@@ -15,7 +15,56 @@ and this paragraph deliberately does not restate them — a numbering rule with
 two copies of its exceptions is the shape 0.8.0 exists to remove. 1.2.1 is the
 third, recorded the same way.
 
-## 1.7.2 (unreleased)
+## 1.7.2 (release candidate)
+
+**1.7.2 is a stabilization patch on the 1.7 line.** The `block-no-verify`
+precision work planned for it (the second half of RP-522) moves to 1.7.3; the
+hook ships as it was in 1.7.1.
+
+### Fixed
+
+- **A queue close reports success only after the tracker confirms it.** The
+  close is journalled once the Done transition is confirmed, and an unconfirmed
+  `PLAN.md` close is rejected (RP-520).
+- **Gate rounds count only recorded reviewer fan-out.** A round reserves
+  reviewer capacity for the exact head before launch and is consumed once by
+  the fan-out the run recorded (RP-521).
+- **Probity audits project edits only, and a required control that cannot run
+  denies the edit.** A completed provider decision is preserved (RP-522, first
+  part).
+- **Review evidence converges.** Reviewers report every instance of a blocker
+  class in one round and may give each blocker a stable id; the evidence rule
+  separates normative, security, refusal, limit and cost claims, which need a
+  test pointer, from descriptive orientation (RP-523).
+- **The gate sweep and duplicate-work discovery run over paginated REST** and
+  fail closed on an answer they cannot validate (RP-524).
+- **Windows credential-path guards normalize trailing dots and spaces and
+  inspect existing aliases** of a credential filename's directory (RP-541).
+- **Usage reports disclose repeated cumulative group attribution** instead of
+  showing one cumulative child repeatedly (RP-542).
+- **The generated Probity configuration covers nested worktrees,** with
+  dependency directories excluded (RP-545).
+- **`revalidate outcome --detection <id>`** resolves one selected blocking
+  observation in the current run (RP-549).
+- **Authorization-history acquisition is bounded** within each fresh
+  authorization computation (RP-566).
+
+### Documented
+
+- **Measured enforcement boundaries** — which layer enforces what, and what
+  none of them does (RP-525).
+- **Bounded Windows CI failure convergence** — the one evidence-backed rerun a
+  confirmed runner instability allows (RP-526).
+
+### Generator repository
+
+- The commit-time and CI credential sweep reads tracked files that contain NUL
+  bytes in every UTF-8, UTF-16 and UTF-32 reading it supports (RP-597).
+- Development and Probity transitive dependency advisories are remediated; the
+  CLI keeps zero runtime dependencies (RP-562).
+- Test reliability: native Windows reviewer-round fixtures, the counter-write
+  barrier, the stale-lock writer race and the admission barrier diagnostics
+  (RP-564, RP-565, RP-598, RP-596).
 
 ### Documentation corrections
 
@@ -30,7 +79,7 @@ third, recorded the same way.
   digest. The later 1.7.1 freeze decision's archive digest retains its unknown
   original recipe; the frozen candidate commit and tree remain unchanged.
 
-## 1.7.1 (release candidate)
+## 1.7.1
 
 **1.7.1 follows the owner's release plan for published 1.7.0.** This patch
 includes additive usage reporting alongside the corrections below, as an
