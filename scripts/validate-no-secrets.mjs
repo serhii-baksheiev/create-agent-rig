@@ -254,10 +254,7 @@ const utf32Reading = (bytes, offset, littleEndian) => {
  * UTF-16 in both byte orders from offsets 0 and 1 (appended UTF-16 can start
  * at an odd one), and as UTF-32 in both byte orders from offsets 0 to 3.
  */
-function* viewsOf(bytes, utf8) {
-  yield utf8;
-  if (!bytes.includes(0)) return;
-  yield utf8.replaceAll('\0', '');
+function* decodedReadingsOf(bytes) {
   for (const offset of [0, 1]) {
     const start = Math.min(offset, bytes.length);
     const pairs = Buffer.from(bytes.subarray(start, bytes.length - ((bytes.length - start) % 2)));
@@ -267,6 +264,18 @@ function* viewsOf(bytes, utf8) {
   }
   for (const offset of [0, 1, 2, 3])
     for (const littleEndian of [true, false]) yield utf32Reading(bytes, offset, littleEndian);
+}
+
+function* viewsOf(bytes, utf8) {
+  yield utf8;
+  if (!bytes.includes(0)) return;
+  yield utf8.replaceAll('\0', '');
+  // A decoded reading can still carry U+0000 inside a shape; it is read both
+  // as decoded and with those removed.
+  for (const reading of decodedReadingsOf(bytes)) {
+    yield reading;
+    if (reading.includes('\0')) yield reading.replaceAll('\0', '');
+  }
 }
 
 const findingsIn = (relativePath, text) => {

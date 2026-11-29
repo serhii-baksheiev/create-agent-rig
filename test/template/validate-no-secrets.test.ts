@@ -530,6 +530,34 @@ describe('RP-597 — NUL-bearing content remains inside the secret-scan contract
     expectNoCredentialValueIn(result.out, CLOUD_ACCESS_KEY);
   }, 20_000);
 
+  it('rejects a UTF-16 or UTF-32 shape split by a U+0000 beside a non-ASCII character', async () => {
+    const dir = await temporaryRepo();
+    // One U+0000 inserted INSIDE the key (not around it): every decoded
+    // UTF-16/UTF-32 reading carries that NUL literally, splitting the shape in
+    // two, and the NUL-removed UTF-8 reading only ever strips bytes from the
+    // raw file — which here glues the non-ASCII neighbour's own bytes onto the
+    // shape instead of rejoining its two halves. RP-597 round 5: today, no
+    // reading recovers the key from either file.
+    //
+    // U+4E41 before the key in the UTF-16LE file, U+20041 (a supplementary
+    // character, as `supp-be.dat` above uses) before the key in the UTF-32BE
+    // one: U+4E41's low word is ASCII-range and would otherwise let a
+    // same-parity UTF-16-BE reading of the UTF-32BE bytes glue onto the key
+    // the same way the big-endian offset case above does, which would no
+    // longer isolate the UTF-32 reading this file is for.
+    const splitKey = `${CLOUD_ACCESS_KEY.slice(0, 10)}\u0000${CLOUD_ACCESS_KEY.slice(10)}`;
+    await put(dir, 'fixtures/nul-split-16le.dat', utf16(`乁${splitKey}\n`, 'le'));
+    await put(dir, 'fixtures/nul-split-32be.dat', utf32(`\u{20041}${splitKey}\n`, 'be'));
+    await git(dir, ['add', '--', 'fixtures/nul-split-16le.dat', 'fixtures/nul-split-32be.dat']);
+
+    const result = await run(dir);
+
+    expect(result.code, result.out).toBe(1);
+    expect(result.out).toMatch(/^fixtures\/nul-split-16le\.dat:1 — cloud-access-key$/m);
+    expect(result.out).toMatch(/^fixtures\/nul-split-32be\.dat:1 — cloud-access-key$/m);
+    expectNoCredentialValueIn(result.out, CLOUD_ACCESS_KEY);
+  }, 20_000);
+
   it('rejects a shape split by a NUL inside UTF-8 text on a later line, at its true line', async () => {
     const dir = await temporaryRepo();
     // One stray NUL inside an otherwise ordinary UTF-8 line — not a UTF-16 or
