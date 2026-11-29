@@ -450,6 +450,15 @@ describe('RP-597 — NUL-bearing content remains inside the secret-scan contract
     expectNoCredentialValueIn(result.out, CLOUD_ACCESS_KEY);
   }, 20_000);
 
+  const utf32 = (text: string, order: 'le' | 'be') => {
+    const points = [...text].map((character) => character.codePointAt(0)!);
+    const out = Buffer.alloc(points.length * 4);
+    points.forEach((point, index) =>
+      order === 'le' ? out.writeUInt32LE(point, index * 4) : out.writeUInt32BE(point, index * 4),
+    );
+    return out;
+  };
+
   it('rejects UTF-32 and big-endian UTF-16 shapes whose neighbouring character only a matching decode separates', async () => {
     const dir = await temporaryRepo();
     const utf32le = (text: string) => {
@@ -472,6 +481,82 @@ describe('RP-597 — NUL-bearing content remains inside the secret-scan contract
     expectNoCredentialValueIn(result.out, CLOUD_ACCESS_KEY);
   }, 20_000);
 
+  it('rejects UTF-32 shapes beside a supplementary character whose low word reads as a letter', async () => {
+    const dir = await temporaryRepo();
+    // U+20041's low 16 bits are 0x0041 — 'A'. A naive byte-level NUL strip of a
+    // UTF-32 file recovers that low word as a stray ASCII letter touching the
+    // key, breaking the pattern's trailing `\b`; placed before the key it breaks
+    // the LEADING `\b` instead. Only a real UTF-32 decode treats the character
+    // as one non-ASCII code point and leaves the boundary alone.
+    await put(dir, 'fixtures/supp-le.dat', utf32(`${CLOUD_ACCESS_KEY}\u{20041}\n`, 'le'));
+    await put(dir, 'fixtures/supp-be.dat', utf32(`\u{20041}${CLOUD_ACCESS_KEY}\n`, 'be'));
+    await git(dir, ['add', '--', 'fixtures/supp-le.dat', 'fixtures/supp-be.dat']);
+
+    const result = await run(dir);
+
+    expect(result.code).toBe(1);
+    expect(result.out).toMatch(/^fixtures\/supp-le\.dat:1 — cloud-access-key$/m);
+    expect(result.out).toMatch(/^fixtures\/supp-be\.dat:1 — cloud-access-key$/m);
+    expectNoCredentialValueIn(result.out, CLOUD_ACCESS_KEY);
+  }, 20_000);
+
+  it('rejects UTF-32 that starts one, two or three bytes into the file', async () => {
+    const dir = await temporaryRepo();
+    // Each prefix is NUL-free ASCII, so the real UTF-32 content starts at byte
+    // offset 1, 2 or 3 rather than at a 4-byte boundary — the same shift the
+    // existing odd-byte-offset UTF-16 case drives, one level up. The content
+    // repeats the supplementary-character boundary break from the case above,
+    // so a NUL-stripped UTF-8 reading cannot catch it either: only a UTF-32
+    // decode that starts at the TRUE offset recovers the key.
+    const body = (prefix: string) =>
+      Buffer.concat([Buffer.from(prefix, 'ascii'), utf32(`${CLOUD_ACCESS_KEY}\u{20041}\n`, 'le')]);
+    await put(dir, 'fixtures/offset1.dat', body('x'));
+    await put(dir, 'fixtures/offset2.dat', body('xy'));
+    await put(dir, 'fixtures/offset3.dat', body('xyz'));
+    await git(dir, [
+      'add',
+      '--',
+      'fixtures/offset1.dat',
+      'fixtures/offset2.dat',
+      'fixtures/offset3.dat',
+    ]);
+
+    const result = await run(dir);
+
+    expect(result.code).toBe(1);
+    expect(result.out).toMatch(/^fixtures\/offset1\.dat:\d+ — cloud-access-key$/m);
+    expect(result.out).toMatch(/^fixtures\/offset2\.dat:\d+ — cloud-access-key$/m);
+    expect(result.out).toMatch(/^fixtures\/offset3\.dat:\d+ — cloud-access-key$/m);
+    expectNoCredentialValueIn(result.out, CLOUD_ACCESS_KEY);
+  }, 20_000);
+
+  it('rejects a shape split by a NUL inside UTF-8 text on a later line, at its true line', async () => {
+    const dir = await temporaryRepo();
+    // One stray NUL inside an otherwise ordinary UTF-8 line — not a UTF-16 or
+    // UTF-32 encoding of anything. Pairing adjacent ASCII bytes as UTF-16, or
+    // grouping them in fours as UTF-32, scrambles this into code points that
+    // do not read back as the key; only decoding it as UTF-8 and dropping the
+    // one NUL recovers it, on the line it actually sits on.
+    const split = Buffer.concat([
+      Buffer.from(CLOUD_ACCESS_KEY.slice(0, 10), 'utf8'),
+      Buffer.from([0x00]),
+      Buffer.from(CLOUD_ACCESS_KEY.slice(10), 'utf8'),
+    ]);
+    const body = Buffer.concat([
+      Buffer.from('first line\n', 'utf8'),
+      split,
+      Buffer.from('\n', 'utf8'),
+    ]);
+    await put(dir, 'fixtures/split-utf8.dat', body);
+    await git(dir, ['add', '--', 'fixtures/split-utf8.dat']);
+
+    const result = await run(dir);
+
+    expect(result.code).toBe(1);
+    expect(result.out).toMatch(/^fixtures\/split-utf8\.dat:2 — cloud-access-key$/m);
+    expectNoCredentialValueIn(result.out, CLOUD_ACCESS_KEY);
+  }, 20_000);
+
   it('reports the true line of a UTF-16 credential shape below other lines, once per finding', async () => {
     const dir = await temporaryRepo();
     await put(dir, 'fixtures/wide-lines.dat', utf16(`first\nsecond\n${CLOUD_ACCESS_KEY}\n`, 'le'));
@@ -488,7 +573,7 @@ describe('RP-597 — NUL-bearing content remains inside the secret-scan contract
     expectNoCredentialValueIn(result.out, CLOUD_ACCESS_KEY);
   }, 20_000);
 
-  it('reports the true line of a UTF-32LE credential shape, which only the NUL-removed view can read', async () => {
+  it('reports the true line of a UTF-32LE credential shape below other lines', async () => {
     const dir = await temporaryRepo();
     const text = `first\nsecond\n${CLOUD_ACCESS_KEY}\n`;
     const wide = Buffer.alloc(text.length * 4);

@@ -38,19 +38,22 @@
 //     validate-no-secrets.test.ts › "rejects tracked credential shapes with NUL
 //     and non-UTF-8 bytes on either side" and › "accepts benign NUL text and
 //     non-UTF-8 binary bytes only after actually inspecting them".
-//   - NUL-bearing content is also decoded as UTF-16LE and UTF-16BE from both
-//     byte offsets, and each reading is also scanned with its NULs removed.
-//     See › "rejects tracked UTF-16LE and UTF-16BE files carrying a credential
-//     shape", › "rejects a UTF-16 credential shape that touches non-ASCII
-//     characters on either side", › "rejects UTF-16 that starts at an odd byte
-//     offset with a non-ASCII character before the shape", › "rejects UTF-32
-//     and big-endian UTF-16 shapes whose neighbouring character only a
+//   - NUL-bearing content is also read with its NULs removed (› "rejects a
+//     shape split by a NUL inside UTF-8 text on a later line, at its true
+//     line"), as UTF-16LE and UTF-16BE from byte offsets 0 and 1 (› "rejects
+//     tracked UTF-16LE and UTF-16BE files carrying a credential shape", ›
+//     "rejects a UTF-16 credential shape that touches non-ASCII characters on
+//     either side", › "rejects UTF-16 that starts at an odd byte offset with a
+//     non-ASCII character before the shape", › "rejects a staged UTF-16LE
+//     credential shape read from the index"), and as UTF-32LE and UTF-32BE
+//     from byte offsets 0 to 3 (› "rejects UTF-32 shapes beside a
+//     supplementary character whose low word reads as a letter", › "rejects
+//     UTF-32 that starts one, two or three bytes into the file", › "rejects
+//     UTF-32 and big-endian UTF-16 shapes whose neighbouring character only a
 //     matching decode separates", › "reports the true line of a UTF-32LE
-//     credential shape, which only the NUL-removed view can read" and ›
-//     "rejects a staged UTF-16LE credential shape read from the index". A
-//     shape several views find at the same line is reported once: › "reports
-//     the true line of a UTF-16 credential shape below other lines, once per
-//     finding".
+//     credential shape below other lines"). A shape several readings find at
+//     the same line is reported once: › "reports the true line of a UTF-16
+//     credential shape below other lines, once per finding".
 //   - An UNREADABLE worktree file or index blob is counted as unread and makes
 //     the sweep fail closed rather than report clean. See
 //     validate-no-secrets.test.ts › "RP-597 rejects and reports a tracked file
@@ -233,6 +236,39 @@ const indexText = (relativePath) =>
 const NO_SCAN_LIMIT = Number.MAX_SAFE_INTEGER;
 
 /** Every finding in one file, path arm first, as data rather than as text. */
+/** One UTF-32 reading from `offset`; a value that is no code point reads as U+FFFD. */
+const utf32Reading = (bytes, offset, littleEndian) => {
+  const characters = [];
+  for (let at = offset; at + 4 <= bytes.length; at += 4) {
+    const point = littleEndian ? bytes.readUInt32LE(at) : bytes.readUInt32BE(at);
+    const valid = point <= 0x10ffff && (point < 0xd800 || point > 0xdfff);
+    characters.push(valid ? String.fromCodePoint(point) : '�');
+  }
+  return characters.join('');
+};
+
+/**
+ * The readings of one file, yielded one at a time so only one is held.
+ * Content without a NUL is read as UTF-8 alone. NUL-bearing content is also
+ * read with its NULs removed (shapes NULs were merely inserted into), as
+ * UTF-16 in both byte orders from offsets 0 and 1 (appended UTF-16 can start
+ * at an odd one), and as UTF-32 in both byte orders from offsets 0 to 3.
+ */
+function* viewsOf(bytes, utf8) {
+  yield utf8;
+  if (!bytes.includes(0)) return;
+  yield utf8.replaceAll('\0', '');
+  for (const offset of [0, 1]) {
+    const start = Math.min(offset, bytes.length);
+    const pairs = Buffer.from(bytes.subarray(start, bytes.length - ((bytes.length - start) % 2)));
+    // `swap16` reorders `pairs` in place, so the little-endian reading comes first.
+    yield pairs.toString('utf16le');
+    yield pairs.swap16().toString('utf16le');
+  }
+  for (const offset of [0, 1, 2, 3])
+    for (const littleEndian of [true, false]) yield utf32Reading(bytes, offset, littleEndian);
+}
+
 const findingsIn = (relativePath, text) => {
   const findings = [];
   if (isCredentialPath(relativePath))
@@ -241,26 +277,8 @@ const findingsIn = (relativePath, text) => {
   // Readers hand over raw bytes; a caller may still pass a string.
   const bytes = typeof text === 'string' ? Buffer.from(text, 'utf8') : text;
   const utf8 = typeof text === 'string' ? text : bytes.toString('utf8');
-  const views = [utf8];
-  if (bytes.includes(0)) {
-    // UTF-16 puts a NUL beside every ASCII byte, so its shapes match only once
-    // the bytes are decoded as UTF-16: both byte orders, and from both byte
-    // offsets, since appended UTF-16 can start at an odd one. Each UTF-16
-    // reading is also scanned with its NULs removed, which is how UTF-32
-    // becomes readable; the NUL-removed UTF-8 view catches shapes NULs were
-    // merely inserted into.
-    views.push(utf8.replaceAll('\0', ''));
-    for (const offset of [0, 1]) {
-      const start = Math.min(offset, bytes.length);
-      const pairs = Buffer.from(bytes.subarray(start, bytes.length - ((bytes.length - start) % 2)));
-      const little = pairs.toString('utf16le');
-      // `swap16` reorders `pairs` in place, so the little-endian reading is taken first.
-      const big = pairs.swap16().toString('utf16le');
-      views.push(little, little.replaceAll('\0', ''), big, big.replaceAll('\0', ''));
-    }
-  }
   const seen = new Set();
-  for (const view of views)
+  for (const view of viewsOf(bytes, utf8))
     for (const finding of findSecretValues(view, { limit: NO_SCAN_LIMIT })) {
       const key = `${finding.id}:${finding.line}`;
       if (seen.has(key)) continue;
