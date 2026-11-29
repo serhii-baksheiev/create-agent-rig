@@ -163,7 +163,7 @@ const spawnWriter = (
   now: string,
   gatePath: string,
   readyPath: string,
-): Promise<{ code: number; out: string }> => {
+): Promise<{ code: number; out: string; pid: number | undefined }> => {
   const program = [
     "import { existsSync, writeFileSync } from 'node:fs';",
     `writeFileSync(${JSON.stringify(readyPath)}, '');`,
@@ -172,7 +172,7 @@ const spawnWriter = (
     `await recordEvent({ runDir: ${JSON.stringify(runDir)}, kind: ${JSON.stringify(kind)}, now: ${JSON.stringify(now)} });`,
   ].join('\n');
   return new Promise((resolve) => {
-    execFile(
+    const child = execFile(
       process.execPath,
       ['--input-type=module', '--eval', program],
       { env: process.env },
@@ -180,6 +180,7 @@ const spawnWriter = (
         resolve({
           code: error ? ((error as { code?: number }).code ?? 1) : 0,
           out: stdout + stderr,
+          pid: child.pid,
         });
       },
     );
@@ -224,6 +225,15 @@ const holdJournalLock = (
     }),
   };
 };
+
+/**
+ * A PID no process can hold: inside the signed 32-bit range `process.kill`
+ * accepts, a multiple of 4 (Windows ignores an ID's two low bits) and far above
+ * every OS's PID ceiling. A just-exited child's PID can be recycled while a
+ * long race runs — Windows does so quickly — and a recycled owner is, by
+ * design, never reclaimed, which leaves every writer busy (RP-598).
+ */
+const NEVER_ASSIGNED_PID = '2147483644';
 
 /** A real process ID whose owner is confirmed to have exited. */
 const confirmedDeadPid = (): Promise<string> =>
@@ -430,6 +440,16 @@ describe('an old journal lock whose PID probe is permission denied', () => {
 // test in this file for that gap; it is written to make the interleaving
 // likely rather than merely possible.
 describe('a stale lock reclaimed by two writers at once must not double-admit', () => {
+  it('plants a stale-lock owner PID that this host reports as nonexistent', () => {
+    let code: string | undefined;
+    try {
+      process.kill(Number(NEVER_ASSIGNED_PID), 0);
+    } catch (error) {
+      code = (error as NodeJS.ErrnoException).code;
+    }
+    expect(code).toBe('ESRCH');
+  });
+
   it('runs the eight-writer race against a pre-planted stale lock repeatedly, and readRun never breaks', async () => {
     // RP-438: 20 iterations hit this project's testTimeout (15_000) once on
     // the hosted macOS runner (e2e.yml run 37575066233, attempt 1, job
@@ -444,7 +464,9 @@ describe('a stale lock reclaimed by two writers at once must not double-admit', 
     // not the budget.
     const iterations = 10;
     const failures: string[] = [];
-    const ownerPid = await confirmedDeadPid();
+    // Not a just-exited child's PID: one of the 80 writers this test launches
+    // can be handed that PID again, and a live owner is never reclaimed.
+    const ownerPid = NEVER_ASSIGNED_PID;
 
     for (let iteration = 0; iteration < iterations; iteration += 1) {
       const runDir = await newRunDir();
@@ -478,6 +500,7 @@ describe('a stale lock reclaimed by two writers at once must not double-admit', 
             path.join(runDir, '.journal.lock.reclaim'),
           ),
           nonzeroWriters: results.filter((result) => result.code !== 0).length,
+          plantedOwnerIsAWriter: results.some((result) => String(result.pid) === ownerPid),
         });
         failures.push(
           `iteration ${iteration}: a writer process exited nonzero\n${raceDiagnostic}\n` +
