@@ -66,7 +66,7 @@ const assertInsideRepository = (projectRoot, path, label) => {
   return { root, resolved };
 };
 
-const readRepositoryFile = (projectRoot, path, { label, maxBytes }) => {
+export const readRepositoryFile = (projectRoot, path, { label, maxBytes }) => {
   let declared;
   try {
     declared = lstatSync(path);
@@ -674,7 +674,7 @@ const isOwnMergeAdvance = (projectRoot, fromSha, toSha, mergeCommit) => {
   return mergeTree === headTree;
 };
 
-const readClaim = (projectRoot, path) => {
+export const readClaim = (projectRoot, path) => {
   const raw = readRepositoryFile(projectRoot, path, {
     label: 'claim record',
     maxBytes: MAX_CLAIM_BYTES,

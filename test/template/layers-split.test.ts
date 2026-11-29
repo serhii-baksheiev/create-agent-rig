@@ -73,6 +73,8 @@ const EXPECTED_WORKFLOW = new Set([
   '.claude/scripts/delegated-decision.mjs',
   // RP-312: shared item-owned record append/read
   '.claude/scripts/lib/item-records.mjs',
+  // RP-553: prospective recovery candidate staging transport
+  '.claude/scripts/lib/recovery-admission.mjs',
   // RP-312: artifact evidence entry point and its decision record
   '.claude/scripts/evidence-attach.mjs',
   'docs/decisions/artifact-evidence.md',

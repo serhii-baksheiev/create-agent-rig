@@ -267,7 +267,7 @@ const lifecycleLabelsOn = (labels) => {
  * disagree about the same item. A checkout that declares no owner cannot
  * confirm a match, and "could not look" is never "it is fine".
  */
-const ownerMismatchOf = (ticket, owner) => {
+export const ownerMismatchOf = (ticket, owner) => {
   if (!ticket.owner) return null;
   if (owner === null || owner === undefined || owner === '') {
     return (
@@ -303,7 +303,7 @@ const normalizedAssignees = (assignee) => {
  * The message never repeats the current actor's own id — only the tracker's
  * assignee(s), which is what a human reading the stop line needs to act on.
  */
-const assigneeMismatchOf = (ticket, currentActor) => {
+export const assigneeMismatchOf = (ticket, currentActor) => {
   const assignees = normalizedAssignees(ticket.assignee);
   if (assignees.length === 0) return null;
   const actorId = currentActor && typeof currentActor.id === 'string' ? currentActor.id : null;

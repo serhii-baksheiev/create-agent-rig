@@ -42,10 +42,14 @@
  * and › "gives up past its budget, removes its temp file, keeps the old count, and names the code and the file".
  */
 
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { closeSync, openSync, renameSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { mainCheckoutRoot } from './checkout.mjs';
+import { withoutGitLocation } from '../git-env.mjs';
+import { readRun } from '../run-journal.mjs';
 
 /**
  * Where the counter lives, unless a caller names the file.
@@ -255,6 +259,89 @@ const readRoundState = (file) => {
 };
 
 const readRounds = (file) => readRoundState(file).rounds;
+
+const recoveryBudgetFor = ({ projectRoot, reservation, rounds, reservations }) => {
+  if (typeof projectRoot !== 'string' || projectRoot === '') return null;
+  try {
+    const policy = execFileSync(
+      'git',
+      ['-C', projectRoot, 'ls-tree', '-r', '--name-only', reservation.head, '--', '.rig/recoveries'],
+      { encoding: 'utf8', env: withoutGitLocation() },
+    )
+      .trim()
+      .split('\n')
+      .filter((path) => /^\.rig\/recoveries\/[A-Za-z0-9][A-Za-z0-9_-]{0,63}\.jsonl$/.test(path))
+      .map((pointer) => {
+        const receipt = execFileSync('git', ['-C', projectRoot, 'show', `${reservation.head}:${pointer}`], {
+          encoding: 'utf8',
+          env: withoutGitLocation(),
+        });
+        return { pointer, candidate: JSON.parse(receipt.trimEnd().split('\n').at(-1)) };
+      })
+      .find(({ candidate }) =>
+        candidate.authorization.budget.branches.some((entry) => entry.branch === reservation.branch),
+      );
+    if (!policy) return null;
+    const { pointer } = policy;
+    const transportCommit = execFileSync(
+      'git',
+      ['-C', projectRoot, 'log', '-1', '--format=%H', reservation.head, '--', pointer],
+      { encoding: 'utf8', env: withoutGitLocation() },
+    ).trim();
+    // Git compares the working copy with the committed receipt. Reading it
+    // through item-records would import continuation.mjs, whose CLI
+    // dynamically imports this module: a cycle that deadlocks its top-level
+    // await.
+    try {
+      execFileSync(
+        'git',
+        ['-C', projectRoot, 'diff', '--quiet', '--no-ext-diff', '--no-textconv', reservation.head, '--', pointer],
+        { env: withoutGitLocation(), stdio: 'ignore' },
+      );
+    } catch {
+      return { refused: true, why: 'committed recovery policy receipt changed or is missing.' };
+    }
+    const currentBytes = execFileSync('git', ['-C', projectRoot, 'show', `${reservation.head}:${pointer}`], {
+      env: withoutGitLocation(),
+    });
+    const rows = currentBytes.toString('utf8').trimEnd().split('\n');
+    const candidate = policy.candidate;
+    if (rows.length > 1) {
+      const prior = Buffer.from(`${rows.slice(0, -1).join('\n')}\n`, 'utf8');
+      const source = execFileSync(
+        'git',
+        ['-C', projectRoot, 'show', `${candidate.attempt.sourceHead}:${pointer}`],
+        { env: withoutGitLocation() },
+      );
+      if (!prior.equals(source)) {
+        return { refused: true, why: 'committed recovery policy prefix does not match its source.' };
+      }
+    }
+    const receiptSha256 = createHash('sha256').update(currentBytes).digest('hex');
+    const admitted = readRun({ runDir: candidate.authorization.run.path }).events.filter(
+      (event) =>
+        event.kind === 'recovery-admitted' &&
+        event.data?.ticket === candidate.ticket &&
+        event.data?.receiptSha256 === receiptSha256 &&
+        event.data?.transportCommit === transportCommit &&
+        event.data?.attemptId === candidate.attempt.id &&
+        event.data?.sourceHead === candidate.oldStop.sourceHead,
+    );
+    if (admitted.length !== 1 || candidate.authorization.run.path !== reservation.runDir) {
+      return { refused: true, why: 'recovery admission evidence is ambiguous or belongs to another run.' };
+    }
+    const budget = candidate.authorization.budget;
+    const branches = budget.branches.map((entry) => entry.branch);
+    const spent = branches.reduce((total, branch) => total + (rounds[branch] ?? 0), 0);
+    const held = reservations.filter((existing) => branches.includes(existing.branch)).length;
+    return { max: budget.maxTotal, spent, held };
+  } catch {
+    return { refused: true, why: 'committed recovery policy cannot be verified.' };
+  }
+};
+
+export const gateRoundStateFor = ({ projectRoot } = {}) =>
+  readRoundState(gateRoundsPathFor(projectRoot));
 
 /**
  * The branch a count belongs to.
@@ -488,6 +575,19 @@ export const reserveGateRound = ({
       const held = reservations.filter((existing) => existing.branch === key).length;
       if (Number.isInteger(max) && spent + held >= max) {
         return { reserved: false, exhausted: true, spent, held };
+      }
+      const recovery = recoveryBudgetFor({ projectRoot, reservation, rounds, reservations });
+      if (recovery?.refused) {
+        return { reserved: false, recoveryRefused: true, why: recovery.why, spent, held };
+      }
+      if (recovery && recovery.spent + recovery.held >= recovery.max) {
+        return {
+          reserved: false,
+          recoveryRefused: true,
+          why: 'committed cumulative recovery budget is exhausted.',
+          spent,
+          held,
+        };
       }
       rounds[reservationKey] = 1;
       writeRoundState(file, rounds);

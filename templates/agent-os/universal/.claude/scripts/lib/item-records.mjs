@@ -17,19 +17,23 @@ import {
   closeSync,
   constants,
   fstatSync,
+  fsyncSync,
   lstatSync,
   mkdirSync,
   openSync,
   readSync,
   realpathSync,
+  renameSync,
+  unlinkSync,
   writeSync,
 } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { basename, dirname, join } from 'node:path';
 
 import { composeTextField } from '../continuation.mjs';
 
 /** The record directories under `.rig/` this module serves. */
-export const ITEM_RECORD_KINDS = Object.freeze(['decisions', 'evidence']);
+export const ITEM_RECORD_KINDS = Object.freeze(['decisions', 'evidence', 'recoveries']);
 
 /** 1-64 characters; starts with a letter or digit; the rest letters, digits, `_` or `-`. */
 const SAFE_TICKET = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
@@ -121,6 +125,25 @@ export const ensureItemRecordDir = (projectRoot, kind) => {
   return kindDir;
 };
 
+const writeComplete = (fd, bytes, recordPath) => {
+  let offset = 0;
+  while (offset < bytes.length) {
+    const written = writeSync(fd, bytes, offset, bytes.length - offset, null);
+    if (written === 0) {
+      throw new Error(`${recordPath} did not make write progress; refusing to report a partial record.`);
+    }
+    offset += written;
+  }
+};
+
+const decodeUtf8 = (bytes) => {
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch {
+    throw new Error('item-records: invalid UTF-8; refusing to re-encode record bytes.');
+  }
+};
+
 /**
  * Append one already-serialised line (the caller supplies its newline) to the
  * record file at `recordPath`, never following a link out of the project.
@@ -203,9 +226,52 @@ export const appendItemRecordLine = (recordPath, line) => {
         closeSync(currentFd);
       }
     }
-    writeSync(fd, line);
+    writeComplete(fd, Buffer.from(line, 'utf8'), recordPath);
   } finally {
     closeSync(fd);
+  }
+};
+
+/** Write a complete item snapshot beside its authoritative record, then publish it atomically. */
+export const publishItemRecordSnapshot = (recordPath, text) => {
+  const temporaryPath = join(
+    dirname(recordPath),
+    `.${basename(recordPath)}.${randomUUID()}.tmp`,
+  );
+  let fd;
+  let created = false;
+  try {
+    fd = openSync(
+      temporaryPath,
+      constants.O_WRONLY |
+        constants.O_CREAT |
+        constants.O_EXCL |
+        (constants.O_NOFOLLOW ?? 0) |
+        (constants.O_NONBLOCK ?? 0),
+      0o600,
+    );
+    created = true;
+    writeComplete(fd, Buffer.from(text, 'utf8'), temporaryPath);
+    fsyncSync(fd);
+    closeSync(fd);
+    fd = undefined;
+    renameSync(temporaryPath, recordPath);
+  } catch (error) {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Preserve the original write or publication error.
+      }
+    }
+    if (created) {
+      try {
+        unlinkSync(temporaryPath);
+      } catch {
+        // Preserve the original write or publication error.
+      }
+    }
+    throw error;
   }
 };
 
@@ -217,7 +283,7 @@ const exceedsBound = (maxBytes) =>
  * `maxBytes`: a byte past the bound means the file grew after its size was
  * checked, and it is refused whole, never returned truncated.
  */
-const readBoundedUtf8 = (fd, maxBytes) => {
+const readBoundedUtf8 = (fd, maxBytes, strictUtf8 = false) => {
   const buf = Buffer.allocUnsafe(maxBytes + 1);
   let offset = 0;
   while (offset <= maxBytes) {
@@ -226,7 +292,9 @@ const readBoundedUtf8 = (fd, maxBytes) => {
     offset += bytesRead;
   }
   if (offset > maxBytes) throw exceedsBound(maxBytes);
-  return buf.toString('utf8', 0, offset);
+  return strictUtf8
+    ? decodeUtf8(buf.subarray(0, offset))
+    : buf.toString('utf8', 0, offset);
 };
 
 /**
@@ -313,7 +381,7 @@ export const readItemRecordFile = (recordPath, options) => {
     if (stat.size > maxBytes) {
       throw exceedsBound(maxBytes);
     }
-    return { exists: true, text: readBoundedUtf8(fd, maxBytes) };
+    return { exists: true, text: readBoundedUtf8(fd, maxBytes, options?.strictUtf8 === true) };
   } finally {
     closeSync(fd);
   }

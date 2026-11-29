@@ -1,0 +1,3963 @@
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import {
+  appendFile,
+  cp,
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  unlink,
+  writeFile,
+} from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { describe, expect, it } from 'vitest';
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+const { withoutGitLocation } = (await import(
+  pathToFileURL(path.join(root, '.claude', 'scripts', 'git-env.mjs')).href
+)) as { withoutGitLocation: (env?: NodeJS.ProcessEnv) => NodeJS.ProcessEnv };
+const admissionUrl = pathToFileURL(
+  path.join(
+    root,
+    'templates',
+    'agent-os',
+    'universal',
+    '.claude',
+    'scripts',
+    'lib',
+    'recovery-admission.mjs',
+  ),
+).href;
+const journalUrl = pathToFileURL(
+  path.join(root, 'templates', 'agent-os', 'universal', '.claude', 'scripts', 'run-journal.mjs'),
+).href;
+const claimsUrl = pathToFileURL(
+  path.join(
+    root,
+    'templates',
+    'agent-os',
+    'universal',
+    '.claude',
+    'scripts',
+    'lib',
+    'claim-records.mjs',
+  ),
+).href;
+const roundsUrl = pathToFileURL(
+  path.join(
+    root,
+    'templates',
+    'agent-os',
+    'universal',
+    '.claude',
+    'scripts',
+    'queue',
+    'gate-rounds.mjs',
+  ),
+).href;
+
+type WorkResult = {
+  status: 'WORK_ADMITTED';
+  capability: 'work-only';
+  integration: 'HOLD';
+  attemptId: string;
+  receiptSha256: string;
+  transportCommit: string;
+  admissionSeq: number;
+};
+type ScopeReviewResult =
+  | {
+      status: 'REVIEW_REFUSED';
+      capability: 'none';
+      reason: 'recovery-budget-exhausted' | 'native-budget-exhausted';
+    }
+  | {
+      status: 'REVIEW_RESERVED';
+      capability: 'scope-review-only';
+      reservationToken: string;
+    };
+type Admission = {
+  inspectRecoverySource: (input: Record<string, unknown>) => { source: Record<string, unknown> };
+  admitRecovery?: (
+    input: Record<string, unknown>,
+    runtime: Record<string, unknown>,
+  ) => Promise<WorkResult>;
+  reserveRecoveryScopeReview?: (
+    input: Record<string, unknown>,
+    runtime: Record<string, unknown>,
+  ) => Promise<ScopeReviewResult>;
+};
+type WorkFixtureOptions = {
+  mutateRequest?: (
+    request: Record<string, unknown>,
+    context: { sourceFanout: Record<string, unknown>; projectRoot: string; origin: string },
+  ) => void;
+  mutateNativeDirective?: (directive: Record<string, unknown>) => void;
+  mutateReport?: (report: Record<string, unknown>) => void;
+  mutateReview?: (review: Record<string, unknown>) => void;
+  omitDispatchStart?: boolean;
+  omitDispatchEnd?: boolean;
+  fanoutReservationToken?: string;
+  skipConsume?: boolean;
+  consumeReservationForOtherRun?: boolean;
+  terminalDiagnosticStop?: boolean;
+  mutateCurrentTicket?: (ticket: Record<string, unknown>) => void;
+  expectedScopeResult?: 'CURRENT' | 'CHANGED';
+  historicalBudgetRounds?: { branch: string; rounds: number }[];
+  pendingBudgetReservation?: boolean;
+  omitHistoricalBudgetRecord?: boolean;
+  committedBudgetPolicy?: boolean;
+  priorCommittedBudgetPolicy?: boolean;
+  prelaunchScopeReview?: 'before-dispatch' | 'after-dispatch-start';
+  rebindPrelaunchDirective?: boolean;
+};
+const git = (cwd: string, args: string[]) =>
+  execFileSync('git', args, { cwd, encoding: 'utf8', env: withoutGitLocation() }).trim();
+const digest = (value: Buffer | string) => createHash('sha256').update(value).digest('hex');
+
+const newWorkFixture = async ({
+  mutateRequest = () => {},
+  mutateNativeDirective = () => {},
+  mutateReport = () => {},
+  mutateReview = () => {},
+  omitDispatchStart = false,
+  omitDispatchEnd = false,
+  fanoutReservationToken = undefined,
+  skipConsume = false,
+  consumeReservationForOtherRun = false,
+  terminalDiagnosticStop = false,
+  mutateCurrentTicket = () => {},
+  expectedScopeResult = 'CURRENT',
+  historicalBudgetRounds = [],
+  pendingBudgetReservation = false,
+  omitHistoricalBudgetRecord = false,
+  committedBudgetPolicy = false,
+  priorCommittedBudgetPolicy = false,
+  prelaunchScopeReview = undefined,
+  rebindPrelaunchDirective = false,
+}: WorkFixtureOptions = {}) => {
+  const projectRoot = await mkdtemp(path.join(tmpdir(), 'recovery-work-'));
+  const origin = await mkdtemp(path.join(tmpdir(), 'recovery-work-origin-'));
+  const ticketId = 'RP-598';
+  const branch = 'fix/rp598-recovery';
+  const sourceRunId = '20261127-rp598-stopped';
+  const sourceRunDir = path.join(projectRoot, '.claude', 'runs', sourceRunId);
+  const runId = 'rp598-recovery-work-1';
+  const runDir = path.join(projectRoot, '.claude', 'runs', runId);
+  const otherRunDir = path.join(projectRoot, '.claude', 'runs', 'rp598-other-cold-review');
+  const claimPath = path.join(projectRoot, '.rig', 'claims', `${ticketId}.json`);
+  await mkdir(sourceRunDir, { recursive: true });
+  await mkdir(runDir, { recursive: true });
+  await mkdir(path.dirname(claimPath), { recursive: true });
+  await writeFile(
+    path.join(projectRoot, '.gitignore'),
+    '.claude/runs/\n.claude/gate-rounds.json\n',
+  );
+  await writeFile(path.join(projectRoot, 'seed.txt'), 'seed\n');
+  await writeFile(
+    path.join(projectRoot, '.rig', 'revalidation.json'),
+    `${JSON.stringify({ schemaVersion: 1, detection: { mode: 'pull', sources: ['run-state', 'journal'], acceptedLatency: '24h', push: false }, pairedFacts: [] })}\n`,
+  );
+  await writeFile(
+    path.join(projectRoot, '.claude', 'queue.json'),
+    `${JSON.stringify({ adapter: 'plan-md', options: { maxGateRounds: 4 } })}\n`,
+  );
+  git(path.dirname(projectRoot), ['init', '-q', '-b', 'main', projectRoot]);
+  if (committedBudgetPolicy) {
+    await cp(
+      path.join(root, 'templates', 'agent-os', 'universal', '.claude', 'scripts'),
+      path.join(projectRoot, '.claude', 'scripts'),
+      { recursive: true },
+    );
+    await cp(
+      path.join(root, 'templates', 'agent-os', 'universal', '.claude', 'hooks', 'lib'),
+      path.join(projectRoot, '.claude', 'hooks', 'lib'),
+      { recursive: true },
+    );
+    git(projectRoot, ['add', '.claude/scripts', '.claude/hooks/lib']);
+  }
+  git(projectRoot, [
+    'add',
+    '.gitignore',
+    '.rig/revalidation.json',
+    '.claude/queue.json',
+    'seed.txt',
+  ]);
+  git(projectRoot, [
+    '-c',
+    'user.email=t@example.invalid',
+    '-c',
+    'user.name=t',
+    'commit',
+    '-qm',
+    'seed',
+  ]);
+  git(origin, ['init', '--bare', '-q']);
+  git(projectRoot, ['remote', 'add', 'origin', origin]);
+  git(projectRoot, ['push', '-q', '-u', 'origin', 'main']);
+  git(projectRoot, ['checkout', '-q', '-b', branch]);
+  const claims = await import(`${claimsUrl}?work=${Date.now()}`);
+  const ticket: {
+    id: string;
+    title: string;
+    body: string | null;
+    state: string;
+    labels: string[];
+    blockedBy: { id: string; resolved: boolean }[];
+    blocks: unknown[];
+    commentary: { count: number; ids: string[]; complete: boolean };
+    owner: string | null;
+    assignee: string | null;
+  } = {
+    id: ticketId,
+    title: 'synthetic recovery',
+    body: null,
+    state: 'open',
+    labels: [],
+    blockedBy: [],
+    blocks: [],
+    commentary: { count: 0, ids: [], complete: true },
+    owner: null,
+    assignee: null,
+  };
+  expect(
+    claims.revalidateClaim({
+      projectRoot,
+      ticket,
+      point: 'SELECT',
+      targetSha: claims.targetShaOf(projectRoot),
+      allowCreate: true,
+    }).result,
+  ).toBe('BASELINE_CREATED');
+  ticket.state = 'in-progress';
+  claims.recordClaimTransition({ projectRoot, ticket, claimedState: 'in-progress' });
+  git(projectRoot, ['add', `.rig/claims/${ticketId}.json`]);
+  git(projectRoot, [
+    '-c',
+    'user.email=t@example.invalid',
+    '-c',
+    'user.name=t',
+    'commit',
+    '-qm',
+    'claim',
+  ]);
+  const sourceHead = git(projectRoot, ['rev-parse', 'HEAD']);
+  const claimBytes = await readFile(claimPath);
+  const journal = await import(`${journalUrl}?work=${Date.now()}`);
+  const now = () => new Date().toISOString();
+  journal.recordDecision({
+    runDir: sourceRunDir,
+    gate: 'item-selection',
+    verdict: `taken ${ticketId}`,
+    now: now(),
+  });
+  if (terminalDiagnosticStop) {
+    journal.recordEvent({
+      runDir: sourceRunDir,
+      kind: 'revalidation',
+      data: {
+        schemaVersion: 1,
+        ticket: ticketId,
+        point: 'SELECT',
+        result: 'BASELINE_CREATED',
+        source: [],
+        sourcePointer: `.rig/claims/${ticketId}.json`,
+        evidence: { claim: `.rig/claims/${ticketId}.json` },
+      },
+      now: now(),
+    });
+  }
+  const sourceFanout = terminalDiagnosticStop
+    ? journal.recordEvent({
+        runDir: sourceRunDir,
+        kind: 'diagnostic-task-stopped-inconclusive',
+        data: { ticket: ticketId, head: sourceHead, outcome: 'inconclusive' },
+        now: now(),
+      })
+    : journal.recordDecision({
+        runDir: sourceRunDir,
+        gate: 'reviewer-fan-out',
+        verdict: 'launched',
+        headSha: sourceHead,
+        reviewers: ['code-reviewer'],
+        now: now(),
+      });
+  const missed = terminalDiagnosticStop
+    ? journal.recordEvent({
+        runDir: sourceRunDir,
+        kind: 'preclaim-prerequisite-missing-discovered',
+        data: {
+          schemaVersion: 1,
+          ticket: ticketId,
+          actual: 'NOT_RUN_NOT_CAPTURED',
+          acceptance: 'HOLD',
+          retroactiveCheckRun: false,
+          claimPreserved: true,
+        },
+        now: now(),
+      })
+    : journal.recordDecision({
+        runDir: sourceRunDir,
+        gate: 'code-reviewer',
+        verdict: 'HOLD',
+        headSha: sourceHead,
+        blockers: [{ rule: 'missed-preclaim-duplicate-work', note: 'synthetic preserved finding' }],
+        now: now(),
+      });
+  const ended = journal.endRun({
+    runDir: sourceRunDir,
+    stop: terminalDiagnosticStop ? 'independent-inconclusive-and-admission-hold' : 'HOLD',
+    now: now(),
+  });
+  const [sourceEvents, sourceDecisions] = await Promise.all([
+    readFile(path.join(sourceRunDir, 'events.jsonl')),
+    readFile(path.join(sourceRunDir, 'decisions.jsonl')),
+  ]);
+  const admission = (await import(`${admissionUrl}?work=${Date.now()}`)) as Admission;
+  const source = admission.inspectRecoverySource({
+    projectRoot,
+    ticket: ticketId,
+    claimPath,
+    runDir: sourceRunDir,
+    headSeq: sourceFanout.seq,
+    expected: {
+      runId: sourceRunId,
+      stopSeq: ended.seq,
+      headSha: sourceHead,
+      claimSha256: digest(claimBytes),
+      eventsSha256: digest(sourceEvents),
+      decisionsSha256: digest(sourceDecisions),
+      headEvidence: {
+        stream: terminalDiagnosticStop ? 'events' : 'decisions',
+        seq: sourceFanout.seq,
+        kind: terminalDiagnosticStop ? 'diagnostic-task-stopped-inconclusive' : 'reviewer-fan-out',
+        role: terminalDiagnosticStop ? 'source-observation' : 'decision-anchor',
+      },
+    },
+  }).source;
+  mutateCurrentTicket(ticket as unknown as Record<string, unknown>);
+  const current = claims.revalidateClaim({
+    projectRoot,
+    ticket,
+    point: 'BEFORE_PR',
+    targetSha: claims.targetShaOf(projectRoot),
+  });
+  expect(current.result).toBe(expectedScopeResult);
+  const rounds = await import(`${roundsUrl}?work=${Date.now()}`);
+  if (!terminalDiagnosticStop && !omitHistoricalBudgetRecord) {
+    rounds.recordEvidenceGateRound({
+      branch,
+      projectRoot,
+      evidenceIdentity: JSON.stringify([sourceRunDir, sourceFanout.seq]),
+      max: 4,
+    });
+  }
+  for (const entry of historicalBudgetRounds) {
+    for (let count = 0; count < entry.rounds; count += 1) {
+      rounds.recordGateRound({ branch: entry.branch, projectRoot });
+    }
+  }
+  const request = {
+    schemaVersion: 1,
+    ticket: ticketId,
+    attempt: { id: runId, branch, sourceHead },
+    source: { ...source, headSeq: sourceFanout.seq },
+    violation: {
+      kind: terminalDiagnosticStop ? 'preclaim-prerequisite-missing' : 'missed-preclaim-check',
+      record: {
+        stream: terminalDiagnosticStop ? 'events' : 'decisions',
+        seq: terminalDiagnosticStop ? ended.seq : missed.seq,
+        sha256: digest(JSON.stringify(terminalDiagnosticStop ? ended : missed)),
+      },
+    },
+    scope: {
+      expectedResult: expectedScopeResult,
+      detectionId: current.id,
+      targetSha: claims.targetShaOf(projectRoot),
+      claimSha256: digest(claimBytes),
+      allowedPaths: ['seed.txt'],
+    },
+    budget: {
+      branches: [{ branch, minimumSpent: terminalDiagnosticStop ? 0 : 1 }],
+      currentBranch: branch,
+      maxTotal: 4,
+    },
+    bounds: {
+      allowedPaths: ['seed.txt'],
+      diagnosticCaptures: 0,
+      oldIntegrationHolds: 'preserve',
+    },
+    authorization: {
+      workspace: {
+        root: projectRoot,
+        commonGitDir: git(projectRoot, ['rev-parse', '--git-common-dir']),
+      },
+      run: { id: runId, path: runDir },
+    },
+  };
+  mutateRequest(request, { sourceFanout, projectRoot, origin });
+  const requestSha256 = digest(JSON.stringify(request));
+  const nativeStoreRoot = await mkdtemp(path.join(tmpdir(), 'recovery-work-native-'));
+  const sessionId = 'work-session-1';
+  let recordId = 'work-record-1';
+  const directive = {
+    schemaVersion: 1,
+    directiveId: 'work-directive-1',
+    ticket: ticketId,
+    authority: 'owner',
+    requestSha256,
+    capability: 'work-only',
+  };
+  mutateNativeDirective(directive);
+  let record = JSON.stringify({
+    timestamp: now(),
+    type: 'response_item',
+    payload: {
+      type: 'message',
+      id: recordId,
+      role: 'user',
+      content: [{ type: 'input_text', text: JSON.stringify(directive) }],
+      internal_chat_message_metadata_passthrough: {
+        content_item_kinds: ['user.text'],
+        content_item_metadata: [{ provenance: { type: 'user' } }],
+      },
+    },
+  });
+  const transcriptPath = path.join(nativeStoreRoot, `rollout-${sessionId}.jsonl`);
+  await writeFile(
+    transcriptPath,
+    `${JSON.stringify({ type: 'session_meta', payload: { id: sessionId, cwd: projectRoot } })}\n${record}\n`,
+  );
+  let reservationId: string = randomUUID();
+  let reservationRunDir = consumeReservationForOtherRun ? otherRunDir : runDir;
+  if (consumeReservationForOtherRun) {
+    await mkdir(otherRunDir, { recursive: true });
+    journal.recordEvent({
+      runDir: otherRunDir,
+      kind: 'dispatch-start',
+      data: { schema: 1, agentType: 'default', agentRef: 'other-cold-fixture' },
+      now: now(),
+    });
+  }
+  const dispatchStart = () => {
+    if (!omitDispatchStart) {
+      journal.recordEvent({
+        runDir,
+        kind: 'dispatch-start',
+        data: { schema: 1, agentType: 'default', agentRef: 'cold-fixture' },
+        now: now(),
+      });
+    }
+  };
+  if (prelaunchScopeReview === undefined) {
+    const reservation = {
+      branch,
+      head: sourceHead,
+      runDir: reservationRunDir,
+      seqFloor: 0,
+      token: reservationId,
+      ticket: ticketId,
+      authorizationHead: sourceHead,
+    };
+    expect(rounds.reserveGateRound({ branch, projectRoot, reservation, max: 4 }).reserved).toBe(
+      true,
+    );
+    dispatchStart();
+  } else {
+    if (prelaunchScopeReview === 'after-dispatch-start') dispatchStart();
+    const prelaunch = await admission.reserveRecoveryScopeReview!(
+      {
+        projectRoot,
+        runDir,
+        sourceRunDir,
+        request,
+        nativeDirective: { harness: 'codex', sessionId, recordId, transcriptPath },
+      },
+      { nativeStoreRoot: () => nativeStoreRoot, now },
+    );
+    expect(prelaunch).toMatchObject({ status: 'REVIEW_RESERVED', capability: 'scope-review-only' });
+    if (prelaunch.status !== 'REVIEW_RESERVED') {
+      throw new Error('the synthetic pre-launch scope reservation was not granted.');
+    }
+    reservationId = prelaunch.reservationToken;
+    reservationRunDir = runDir;
+    if (rebindPrelaunchDirective) {
+      recordId = 'work-record-2';
+      const reboundDirective = { ...directive, directiveId: 'work-directive-2' };
+      record = JSON.stringify({
+        timestamp: now(),
+        type: 'response_item',
+        payload: {
+          type: 'message',
+          id: recordId,
+          role: 'user',
+          content: [{ type: 'input_text', text: JSON.stringify(reboundDirective) }],
+          internal_chat_message_metadata_passthrough: {
+            content_item_kinds: ['user.text'],
+            content_item_metadata: [{ provenance: { type: 'user' } }],
+          },
+        },
+      });
+      await appendFile(transcriptPath, `${record}\n`);
+    }
+    if (prelaunchScopeReview === 'before-dispatch') dispatchStart();
+  }
+  const coldFanout = journal.recordDecision({
+    runDir,
+    gate: 'reviewer-fan-out',
+    verdict: 'launched',
+    headSha: sourceHead,
+    reviewers: ['check-premises'],
+    why: `gate-round reservation: ${fanoutReservationToken ?? reservationId}`,
+    now: now(),
+  });
+  const reportPath = path.join(runDir, 'scope-review.md');
+  const reportVerdict = {
+    gate: 'check-premises',
+    verdict: 'PREMISES_HOLD',
+    headSha: sourceHead,
+    blockers: [],
+    evidence: [
+      `recovery-request-sha256:${requestSha256}`,
+      `native-directive-record-sha256:${digest(record)}`,
+      'mechanism-security:clear',
+      'corrective-scope-security:clear',
+      'historical-integration-holds:preserve',
+    ],
+  };
+  mutateReport(reportVerdict);
+  const report = `synthetic non-production review\n\n\`\`\`json\n${JSON.stringify(reportVerdict)}\n\`\`\`\n`;
+  await writeFile(reportPath, report);
+  const reviewInput = {
+    runDir,
+    gate: 'check-premises',
+    verdict: 'PREMISES_HOLD',
+    headSha: sourceHead,
+    blockers: [],
+    why: JSON.stringify({
+      purpose: 'recovery-work',
+      requestSha256,
+      directiveRecordSha256: digest(record),
+      reportSha256: digest(report),
+      agentRef: 'cold-fixture',
+      reservationToken: reservationId,
+    }),
+    now: now(),
+  };
+  mutateReview(reviewInput);
+  const review = journal.recordDecision(reviewInput);
+  if (!omitDispatchEnd) {
+    journal.recordEvent({
+      runDir,
+      kind: 'dispatch-end',
+      data: { schema: 1, agentType: 'default', agentRef: 'cold-fixture' },
+      now: now(),
+    });
+  }
+  if (!skipConsume) {
+    rounds.consumeReservedEvidenceGateRound({
+      branch,
+      projectRoot,
+      token: reservationId,
+      evidenceIdentities: [JSON.stringify([runDir, coldFanout.seq])],
+    });
+  }
+  if (!terminalDiagnosticStop) {
+    expect(
+      rounds.gateRoundEvidenceRecorded({
+        branch,
+        projectRoot,
+        evidenceIdentity: JSON.stringify([sourceRunDir, sourceFanout.seq]),
+      }),
+    ).toBe(!omitHistoricalBudgetRecord);
+  }
+  if (!skipConsume) {
+    expect(
+      rounds.completedGateRoundReservationFor({ branch, projectRoot, token: reservationId }),
+    ).toMatchObject({ token: reservationId, runDir: reservationRunDir, branch });
+  }
+  if (pendingBudgetReservation) {
+    await mkdir(otherRunDir, { recursive: true });
+    expect(
+      rounds.reserveGateRound({
+        branch,
+        projectRoot,
+        max: 4,
+        reservation: {
+          branch,
+          head: sourceHead,
+          runDir: otherRunDir,
+          seqFloor: 0,
+          token: randomUUID(),
+          ticket: null,
+          authorizationHead: null,
+        },
+      }).reserved,
+    ).toBe(true);
+  }
+  const counterPath = rounds.gateRoundsPathFor(projectRoot);
+  const counterBefore = await readFile(counterPath);
+  const headBefore = git(projectRoot, ['rev-parse', 'HEAD']);
+  const recoveryPath = path.join(projectRoot, '.rig', 'recoveries', `${ticketId}.jsonl`);
+  let budgetPolicy: { receiptSha256: string; transportCommit: string } | null = null;
+  if (committedBudgetPolicy) {
+    const sourceStopPath = path.join(runDir, 'synthetic-budget-source-stop.json');
+    await writeFile(
+      sourceStopPath,
+      JSON.stringify({ runId: sourceRunId, stopSeq: ended.seq, sourceHead }),
+    );
+    const staging = await import(`${admissionUrl}?budget-policy=${Date.now()}`);
+    let priorReceipt: Buffer | null = null;
+    let transportAttempt = request.attempt;
+    if (priorCommittedBudgetPolicy) {
+      const priorStopPath = path.join(runDir, 'synthetic-prior-budget-stop.json');
+      await writeFile(
+        priorStopPath,
+        JSON.stringify({ runId: 'synthetic-prior-budget-stop', stopSeq: 1, sourceHead }),
+      );
+      expect(
+        await staging.stageRecoveryCandidate({
+          projectRoot,
+          ticket: ticketId,
+          claimPath,
+          sourceStopPath: priorStopPath,
+          attempt: { id: 'rp598-prior-budget-policy', branch, sourceHead: headBefore },
+        }),
+      ).toMatchObject({ status: 'PENDING_TRANSPORT' });
+      priorReceipt = await readFile(recoveryPath);
+      git(projectRoot, ['add', `.rig/recoveries/${ticketId}.jsonl`]);
+      git(projectRoot, [
+        '-c',
+        'user.email=t@example.invalid',
+        '-c',
+        'user.name=t',
+        'commit',
+        '-qm',
+        'synthetic prior recovery policy',
+      ]);
+      const priorTransportCommit = git(projectRoot, ['rev-parse', 'HEAD']);
+      git(projectRoot, ['push', '-q', '-u', 'origin', branch]);
+      transportAttempt = { ...request.attempt, sourceHead: priorTransportCommit };
+    }
+    expect(
+      await staging.stageRecoveryCandidate({
+        projectRoot,
+        ticket: ticketId,
+        claimPath,
+        sourceStopPath,
+        attempt: transportAttempt,
+      }),
+    ).toMatchObject({ status: 'PENDING_TRANSPORT' });
+    if (priorReceipt !== null) {
+      expect((await readFile(recoveryPath)).subarray(0, priorReceipt.byteLength)).toEqual(
+        priorReceipt,
+      );
+    }
+    const policyRows = (await readFile(recoveryPath, 'utf8')).trimEnd().split('\n');
+    const policyInput = JSON.parse(policyRows.at(-1)!);
+    policyInput.authorization = {
+      budget: request.budget,
+      requestSha256,
+      source: request.source,
+      workspace: request.authorization.workspace,
+      run: request.authorization.run,
+    };
+    policyInput.authorization.nativeDirective = { recordSha256: digest(record) };
+    policyInput.authorization.coldReview = {
+      reportSha256: digest(report),
+      decisionSeq: review.seq,
+      reservationToken: reservationId,
+      agentRef: 'cold-fixture',
+    };
+    const records = await import(new URL('item-records.mjs', admissionUrl).href);
+    const policyPrefix = policyRows.slice(0, -1).join('\n');
+    records.publishItemRecordSnapshot(
+      recoveryPath,
+      `${policyPrefix}${policyPrefix ? '\n' : ''}${JSON.stringify(policyInput)}\n`,
+    );
+    const receiptSha256 = digest(await readFile(recoveryPath));
+    journal.recordEvent({
+      runDir,
+      kind: 'recovery-receipt-staged',
+      data: {
+        ticket: ticketId,
+        receiptSha256,
+        sourceIdentitySha256: policyInput.sourceIdentitySha256,
+        attemptId: transportAttempt.id,
+        sourceHead: transportAttempt.sourceHead,
+      },
+      now: now(),
+    });
+    git(projectRoot, ['add', `.rig/recoveries/${ticketId}.jsonl`]);
+    git(projectRoot, [
+      '-c',
+      'user.email=t@example.invalid',
+      '-c',
+      'user.name=t',
+      'commit',
+      '-qm',
+      'synthetic recovery policy',
+    ]);
+    const transportCommit = git(projectRoot, ['rev-parse', 'HEAD']);
+    git(projectRoot, ['push', '-q', '-u', 'origin', branch]);
+    expect(
+      staging.inspectRecoveryTransport({ projectRoot, ticket: ticketId, runDir, receiptSha256 }),
+    ).toMatchObject({ status: 'TRANSPORT_VERIFIED', transportCommit, receiptSha256 });
+    // Synthetic already-admitted policy input, not an admitRecovery output, owner proof, or pilot.
+    journal.recordEvent({
+      runDir,
+      kind: 'recovery-admitted',
+      data: {
+        ticket: ticketId,
+        attemptId: runId,
+        capability: 'work-only',
+        integration: 'HOLD',
+        receiptSha256,
+        transportCommit,
+        sourceHead,
+      },
+      now: now(),
+    });
+    budgetPolicy = { receiptSha256, transportCommit };
+  }
+  let claimCalls = 0;
+  let armed: unknown = null;
+  let armObserved: { admitted: boolean; committedReceipt: boolean } | null = null;
+  const runtime = {
+    owner: 'fixture-owner',
+    now,
+    adapter: {
+      claimedState: 'in-progress',
+      find: async () => ticket,
+      currentActor: async () => ({ id: 'fixture-actor' }),
+      resolveBlockers: (currentTicket: { blockedBy?: { id: string; resolved: boolean }[] }) =>
+        (currentTicket.blockedBy ?? []).filter((blocker) => !blocker.resolved),
+      claim: async () => {
+        claimCalls += 1;
+      },
+    },
+    nativeStoreRoot: () => nativeStoreRoot,
+    readCi: async (headSha: string) => ({
+      headSha,
+      state: 'failure',
+      complete: true,
+      checks: [],
+      workflows: [],
+    }),
+    runDuplicateCheck: ({ runDir: fresh }: { runDir: string }) => {
+      journal.recordEvent({
+        runDir: fresh,
+        kind: 'duplicate-work',
+        data: { ticket: ticketId, verdict: 'clean' },
+        now: now(),
+      });
+      return { exitCode: 0, result: { ticket: ticketId, verdict: 'clean' } };
+    },
+    flags: {
+      read: () => ({ on: false }),
+      arm: (binding: unknown) => {
+        const atArm = journal.readRun({ runDir });
+        let committedReceipt = false;
+        try {
+          git(projectRoot, ['show', `HEAD:.rig/recoveries/${ticketId}.jsonl`]);
+          committedReceipt = true;
+        } catch {
+          // The postcondition below names any failed observation.
+        }
+        armObserved = {
+          admitted: atArm.events.some(
+            (event: { kind: string }) => event.kind === 'recovery-admitted',
+          ),
+          committedReceipt,
+        };
+        armed = binding;
+      },
+      verify: (binding: unknown) => armed === binding,
+    },
+  };
+  const assertNoAdmissionEffects = async ({
+    expectedHead = headBefore,
+  }: { expectedHead?: string } = {}) => {
+    expect(claimCalls).toBe(0);
+    expect(armed).toBeNull();
+    expect(await readFile(claimPath)).toEqual(claimBytes);
+    expect(await readFile(counterPath)).toEqual(counterBefore);
+    await expect(readFile(path.join(sourceRunDir, 'events.jsonl'))).resolves.toEqual(sourceEvents);
+    await expect(readFile(path.join(sourceRunDir, 'decisions.jsonl'))).resolves.toEqual(
+      sourceDecisions,
+    );
+    expect(git(projectRoot, ['rev-parse', 'HEAD'])).toBe(expectedHead);
+    await expect(readFile(recoveryPath)).rejects.toMatchObject({ code: 'ENOENT' });
+    const current = journal.readRun({ runDir });
+    expect(
+      current.events.filter(
+        (event: { kind: string }) =>
+          event.kind === 'recovery-receipt-staged' || event.kind === 'recovery-admitted',
+      ),
+    ).toHaveLength(0);
+  };
+  return {
+    admission,
+    input: {
+      projectRoot,
+      runDir,
+      sourceRunDir,
+      request,
+      nativeDirective: { harness: 'codex', sessionId, recordId, transcriptPath },
+      scopeReview: {
+        reportPath,
+        decisionSeq: review.seq,
+        reservationToken: reservationId,
+        agentRef: 'cold-fixture',
+        agentType: 'default',
+      },
+    },
+    runtime,
+    projectRoot,
+    ticket,
+    ticketId,
+    sourceRunDir,
+    sourceEvents,
+    sourceDecisions,
+    sourceHead,
+    runId,
+    runDir,
+    otherRunDir,
+    request,
+    requestSha256,
+    record,
+    report,
+    review,
+    reservationId,
+    claimPath,
+    claimBytes,
+    counterPath,
+    counterBefore,
+    journal,
+    sourceFanout,
+    rounds,
+    branch,
+    budgetPolicy,
+    getClaimCalls: () => claimCalls,
+    getArmed: () => armed,
+    getArmObserved: () => armObserved,
+    reserveFromQueue: () =>
+      spawnSync(
+        process.execPath,
+        [
+          path.join(projectRoot, '.claude', 'scripts', 'queue', 'index.mjs'),
+          'gate-round',
+          '--reserve',
+          '--branch',
+          branch,
+        ],
+        {
+          cwd: projectRoot,
+          encoding: 'utf8',
+          env: { ...withoutGitLocation(), RIG_RUN_DIR: runDir, CLAUDE_PROJECT_DIR: projectRoot },
+        },
+      ),
+    reserveNativeBudget: (selectedRunDir = runDir) =>
+      rounds.reserveGateRound({
+        projectRoot,
+        branch,
+        max: 4,
+        reservation: {
+          branch,
+          head: budgetPolicy!.transportCommit,
+          runDir: selectedRunDir,
+          seqFloor: 0,
+          token: randomUUID(),
+          ticket: null,
+          authorizationHead: null,
+        },
+      }),
+    assertNoAdmissionEffects,
+  };
+};
+
+const newPrelaunchFixture = async ({
+  maxTotal,
+  mutateRequest = () => {},
+  prospectiveRounds = 0,
+  additionalBudgetBranches = [],
+}: {
+  maxTotal: number;
+  mutateRequest?: (request: Record<string, unknown>) => void;
+  prospectiveRounds?: number;
+  additionalBudgetBranches?: string[];
+}) => {
+  const fixture = await newWorkFixture();
+  fixture.journal.endRun({ runDir: fixture.runDir, stop: 'HOLD', now: new Date().toISOString() });
+  const recoveryPath = path.join(
+    fixture.projectRoot,
+    '.rig',
+    'recoveries',
+    `${fixture.ticketId}.jsonl`,
+  );
+  const [
+    claimBefore,
+    sourceEventsBefore,
+    sourceDecisionsBefore,
+    recoveryEventsBefore,
+    recoveryDecisionsBefore,
+    counterBefore,
+  ] = await Promise.all([
+    readFile(fixture.claimPath),
+    readFile(path.join(fixture.sourceRunDir, 'events.jsonl')),
+    readFile(path.join(fixture.sourceRunDir, 'decisions.jsonl')),
+    readFile(path.join(fixture.runDir, 'events.jsonl')),
+    readFile(path.join(fixture.runDir, 'decisions.jsonl')),
+    readFile(fixture.counterPath),
+  ]);
+  expect(
+    fixture.rounds.gateRoundsFor({ branch: fixture.branch, projectRoot: fixture.projectRoot }),
+  ).toBe(2);
+  expect(
+    fixture.rounds.gateRoundsFor({ branch: fixture.branch, projectRoot: fixture.projectRoot }),
+  ).toBeLessThan(4);
+  expect(
+    fixture.rounds.gateRoundStateFor({ projectRoot: fixture.projectRoot }).reservations,
+  ).toEqual([]);
+
+  const prospectiveBranch = 'fix/rp598-prelaunch-budget';
+  const prospectiveRunId = 'rp598-prelaunch-budget-2';
+  const prospectiveRunDir = path.join(fixture.projectRoot, '.claude', 'runs', prospectiveRunId);
+  git(fixture.projectRoot, ['checkout', '-q', '-b', prospectiveBranch]);
+  const prospectiveHead = git(fixture.projectRoot, ['rev-parse', 'HEAD']);
+  git(fixture.projectRoot, ['push', '-q', '-u', 'origin', prospectiveBranch]);
+  await mkdir(prospectiveRunDir, { recursive: true });
+  fixture.journal.recordDecision({
+    runDir: prospectiveRunDir,
+    gate: 'item-selection',
+    verdict: `taken ${fixture.ticketId}`,
+    now: new Date().toISOString(),
+  });
+  for (let round = 0; round < prospectiveRounds; round += 1) {
+    fixture.rounds.recordGateRound({
+      branch: prospectiveBranch,
+      projectRoot: fixture.projectRoot,
+    });
+  }
+  const prospectiveRequest = JSON.parse(JSON.stringify(fixture.request)) as Record<string, unknown>;
+  prospectiveRequest.attempt = {
+    id: prospectiveRunId,
+    branch: prospectiveBranch,
+    sourceHead: prospectiveHead,
+  };
+  prospectiveRequest.authorization = {
+    ...(prospectiveRequest.authorization as Record<string, unknown>),
+    run: { id: prospectiveRunId, path: prospectiveRunDir },
+  };
+  prospectiveRequest.budget = {
+    branches: [
+      { branch: fixture.branch, minimumSpent: 2 },
+      { branch: prospectiveBranch, minimumSpent: 0 },
+      ...additionalBudgetBranches.map((branch) => ({ branch, minimumSpent: 0 })),
+    ],
+    currentBranch: prospectiveBranch,
+    maxTotal,
+  };
+  mutateRequest(prospectiveRequest);
+  const requestSha256 = digest(JSON.stringify(prospectiveRequest));
+  const nativeStoreRoot = await mkdtemp(path.join(tmpdir(), 'recovery-prelaunch-native-'));
+  const sessionId = 'prelaunch-budget-session-2';
+  const recordId = 'prelaunch-budget-record-2';
+  const directive = {
+    schemaVersion: 1,
+    directiveId: 'prelaunch-budget-directive-2',
+    ticket: fixture.ticketId,
+    authority: 'owner',
+    requestSha256,
+    capability: 'work-only',
+  };
+  const record = JSON.stringify({
+    timestamp: new Date().toISOString(),
+    type: 'response_item',
+    payload: {
+      type: 'message',
+      id: recordId,
+      role: 'user',
+      content: [{ type: 'input_text', text: JSON.stringify(directive) }],
+      internal_chat_message_metadata_passthrough: {
+        content_item_kinds: ['user.text'],
+        content_item_metadata: [{ provenance: { type: 'user' } }],
+      },
+    },
+  });
+  const transcriptPath = path.join(nativeStoreRoot, `rollout-${sessionId}.jsonl`);
+  await writeFile(
+    transcriptPath,
+    `${JSON.stringify({ type: 'session_meta', payload: { id: sessionId, cwd: fixture.projectRoot } })}\n${record}\n`,
+  );
+  Object.assign(fixture.runtime, {
+    now: () => new Date().toISOString(),
+    nativeStoreRoot: () => nativeStoreRoot,
+  });
+  const prospectiveInput = {
+    projectRoot: fixture.projectRoot,
+    runDir: prospectiveRunDir,
+    sourceRunDir: fixture.sourceRunDir,
+    request: prospectiveRequest,
+    nativeDirective: { harness: 'codex', sessionId, recordId, transcriptPath },
+  };
+  return {
+    fixture,
+    recoveryPath,
+    claimBefore,
+    sourceEventsBefore,
+    sourceDecisionsBefore,
+    recoveryEventsBefore,
+    recoveryDecisionsBefore,
+    counterBefore,
+    prospectiveBranch,
+    prospectiveRunId,
+    prospectiveRunDir,
+    prospectiveHead,
+    prospectiveInput,
+    requestSha256,
+    directiveRecordSha256: digest(record),
+    prospectiveEventsBefore: fixture.journal.readRun({ runDir: prospectiveRunDir }).events,
+    prospectiveDecisionsBefore: await readFile(path.join(prospectiveRunDir, 'decisions.jsonl')),
+  };
+};
+
+describe('recovery admission', () => {
+  it('grants one synthetic work-only transition only after source, directive, cold review, shared budget, duplicate, transport, and physical run bindings agree', async () => {
+    const fixture = await newWorkFixture({ prelaunchScopeReview: 'before-dispatch' });
+    const {
+      admission,
+      input,
+      runtime,
+      projectRoot,
+      ticketId,
+      sourceRunDir,
+      sourceEvents,
+      sourceDecisions,
+      sourceHead,
+      runId,
+      runDir,
+      request,
+      requestSha256,
+      record,
+      report,
+      review,
+      reservationId,
+      claimPath,
+      claimBytes,
+      counterPath,
+      counterBefore,
+      journal,
+    } = fixture;
+    const prelaunchRun = journal.readRun({ runDir });
+    const prelaunch = prelaunchRun.events.filter(
+      (event: { kind: string }) => event.kind === 'recovery-scope-review-reserved',
+    );
+    const dispatchStart = prelaunchRun.events.find(
+      (event: { kind: string }) => event.kind === 'dispatch-start',
+    );
+    const fanout = prelaunchRun.decisions.find(
+      (decision: { gate: string }) => decision.gate === 'reviewer-fan-out',
+    );
+    expect(prelaunch).toEqual([
+      expect.objectContaining({
+        data: expect.objectContaining({
+          ticket: ticketId,
+          requestSha256,
+          directiveRecordSha256: digest(record),
+          reservationToken: reservationId,
+        }),
+      }),
+    ]);
+    expect(prelaunch[0]!.seq).toBeLessThan(dispatchStart!.seq);
+    expect(dispatchStart!.seq).toBeLessThan(fanout!.seq);
+    expect(fixture.input.scopeReview).toMatchObject({ reservationToken: reservationId });
+    expect(admission.admitRecovery, 'WORK admission is not exported yet').toBeTypeOf('function');
+    const result = await admission.admitRecovery!(input, runtime);
+    expect(result).toMatchObject({
+      status: 'WORK_ADMITTED',
+      capability: 'work-only',
+      integration: 'HOLD',
+      attemptId: runId,
+    });
+    expect(fixture.getClaimCalls()).toBe(0);
+    expect(fixture.getArmed()).not.toBeNull();
+    expect(fixture.getArmObserved()).toEqual({ admitted: true, committedReceipt: true });
+    expect(await readFile(claimPath)).toEqual(claimBytes);
+    expect(await readFile(counterPath)).toEqual(counterBefore);
+    await expect(readFile(path.join(sourceRunDir, 'events.jsonl'))).resolves.toEqual(sourceEvents);
+    await expect(readFile(path.join(sourceRunDir, 'decisions.jsonl'))).resolves.toEqual(
+      sourceDecisions,
+    );
+    const fresh = journal.readRun({ runDir });
+    const staged = fresh.events.filter(
+      (event: { kind: string }) => event.kind === 'recovery-receipt-staged',
+    );
+    expect(staged).toHaveLength(1);
+    const admitted = fresh.events.filter(
+      (event: { kind: string }) => event.kind === 'recovery-admitted',
+    );
+    expect(admitted).toHaveLength(1);
+    expect(admitted[0]).toMatchObject({
+      seq: result.admissionSeq,
+      data: { ticket: ticketId, attemptId: runId, capability: 'work-only', integration: 'HOLD' },
+    });
+    expect(staged[0]!.seq).toBeLessThan(admitted[0]!.seq);
+    const receiptBytes = await readFile(
+      path.join(projectRoot, '.rig', 'recoveries', `${ticketId}.jsonl`),
+    );
+    expect(digest(receiptBytes)).toBe(result.receiptSha256);
+    const receiptRows = receiptBytes.toString('utf8').trimEnd().split('\n');
+    expect(receiptRows).toHaveLength(1);
+    expect(JSON.parse(receiptRows[0]!)).toMatchObject({
+      ticket: ticketId,
+      verdict: 'RECOVERY_STAGED',
+      capability: 'work-only',
+      authorization: {
+        requestSha256,
+        source: { ...request.source },
+        nativeDirective: { recordSha256: digest(record) },
+        coldReview: {
+          reportSha256: digest(report),
+          decisionSeq: review.seq,
+          reservationToken: reservationId,
+          agentRef: 'cold-fixture',
+        },
+        workspace: request.authorization.workspace,
+        run: request.authorization.run,
+      },
+    });
+    expect(git(projectRoot, ['rev-parse', 'HEAD'])).toBe(result.transportCommit);
+    expect(
+      git(projectRoot, ['rev-list', '--parents', '-n', '1', result.transportCommit]).split(' '),
+    ).toEqual([result.transportCommit, sourceHead]);
+    expect(
+      git(projectRoot, [
+        'diff-tree',
+        '--no-commit-id',
+        '--name-only',
+        '-r',
+        result.transportCommit,
+      ]),
+    ).toBe(`.rig/recoveries/${ticketId}.jsonl`);
+  });
+
+  it('refuses legacy cold evidence that has no pre-launch scope reservation event', async () => {
+    const fixture = await newWorkFixture();
+    expect(
+      fixture.journal
+        .readRun({ runDir: fixture.runDir })
+        .events.filter(
+          (event: { kind: string }) => event.kind === 'recovery-scope-review-reserved',
+        ),
+    ).toEqual([]);
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /pre-launch|scope|cold|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses a real pre-launch reservation recorded after cold dispatch started', async () => {
+    const fixture = await newWorkFixture({ prelaunchScopeReview: 'after-dispatch-start' });
+    const current = fixture.journal.readRun({ runDir: fixture.runDir });
+    const reservation = current.events.find(
+      (event: { kind: string }) => event.kind === 'recovery-scope-review-reserved',
+    );
+    const dispatchStart = current.events.find(
+      (event: { kind: string }) => event.kind === 'dispatch-start',
+    );
+    const fanout = current.decisions.find(
+      (decision: { gate: string }) => decision.gate === 'reviewer-fan-out',
+    );
+    expect(reservation).toMatchObject({
+      data: expect.objectContaining({ reservationToken: fixture.reservationId }),
+    });
+    expect(dispatchStart!.seq).toBeLessThan(reservation!.seq);
+    expect(reservation!.seq).toBeLessThan(fanout!.seq);
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /pre-launch|scope|cold|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses ambiguous duplicate pre-launch reservation events', async () => {
+    const fixture = await newWorkFixture({ prelaunchScopeReview: 'before-dispatch' });
+    const current = fixture.journal.readRun({ runDir: fixture.runDir });
+    const reservation = current.events.find(
+      (event: { kind: string }) => event.kind === 'recovery-scope-review-reserved',
+    );
+    expect(reservation).toMatchObject({
+      data: expect.objectContaining({ reservationToken: fixture.reservationId }),
+    });
+    fixture.journal.recordEvent({
+      runDir: fixture.runDir,
+      kind: 'recovery-scope-review-reserved',
+      data: reservation!.data,
+      now: new Date().toISOString(),
+    });
+    expect(
+      fixture.journal
+        .readRun({ runDir: fixture.runDir })
+        .events.filter(
+          (event: { kind: string }) => event.kind === 'recovery-scope-review-reserved',
+        ),
+    ).toHaveLength(2);
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /pre-launch|scope|cold|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses cold evidence rebound to a second valid native directive after reservation', async () => {
+    const fixture = await newWorkFixture({
+      prelaunchScopeReview: 'before-dispatch',
+      rebindPrelaunchDirective: true,
+    });
+    const nativeDirective = fixture.input.nativeDirective as {
+      harness: string;
+      sessionId: string;
+      recordId: string;
+      transcriptPath: string;
+    };
+    const transcript = (await readFile(nativeDirective.transcriptPath, 'utf8'))
+      .trimEnd()
+      .split('\n');
+    const firstRecord = JSON.parse(transcript[1]!);
+    const secondRecord = JSON.parse(transcript[2]!);
+    expect(transcript).toHaveLength(3);
+    expect(firstRecord.payload).toMatchObject({ id: 'work-record-1', role: 'user' });
+    expect(secondRecord.payload).toMatchObject({ id: 'work-record-2', role: 'user' });
+    expect(JSON.parse(firstRecord.payload.content[0].text)).toMatchObject({
+      directiveId: 'work-directive-1',
+      authority: 'owner',
+      requestSha256: fixture.requestSha256,
+    });
+    expect(JSON.parse(secondRecord.payload.content[0].text)).toMatchObject({
+      directiveId: 'work-directive-2',
+      authority: 'owner',
+      requestSha256: fixture.requestSha256,
+    });
+    const inspected = fixture.admission as unknown as {
+      inspectRecoveryDirective: (
+        input: Record<string, unknown>,
+        runtime: { nativeStoreRoot: string },
+      ) => { directive: Record<string, unknown> };
+    };
+    for (const recordId of ['work-record-1', 'work-record-2']) {
+      expect(
+        inspected.inspectRecoveryDirective(
+          {
+            projectRoot: fixture.projectRoot,
+            ...nativeDirective,
+            recordId,
+            requestSha256: fixture.requestSha256,
+          },
+          { nativeStoreRoot: path.dirname(nativeDirective.transcriptPath) },
+        ).directive,
+      ).toMatchObject({ authority: 'owner', requestSha256: fixture.requestSha256 });
+    }
+    const reservation = fixture.journal
+      .readRun({ runDir: fixture.runDir })
+      .events.find((event: { kind: string }) => event.kind === 'recovery-scope-review-reserved');
+    const reservationData = reservation!.data as Record<string, unknown>;
+    expect(nativeDirective.recordId).toBe('work-record-2');
+    expect(reservationData.requestSha256).toBe(fixture.requestSha256);
+    expect(reservationData.directiveRecordSha256).not.toBe(digest(fixture.record));
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /pre-launch|scope|cold|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses a cold-scope launch before dispatch when the owner-bound cumulative recovery budget is already spent', async () => {
+    const setup = await newPrelaunchFixture({ maxTotal: 2 });
+    const { fixture } = setup;
+
+    expect(
+      fixture.admission.reserveRecoveryScopeReview,
+      'pre-launch recovery scope reservation is not exported yet',
+    ).toBeTypeOf('function');
+    const result = await fixture.admission.reserveRecoveryScopeReview!(
+      setup.prospectiveInput,
+      fixture.runtime,
+    );
+
+    expect(result).toEqual({
+      status: 'REVIEW_REFUSED',
+      capability: 'none',
+      reason: 'recovery-budget-exhausted',
+    });
+    await expect(readFile(fixture.counterPath)).resolves.toEqual(setup.counterBefore);
+    expect(
+      fixture.rounds.gateRoundStateFor({ projectRoot: fixture.projectRoot }).reservations,
+    ).toEqual([]);
+    await expect(readFile(fixture.claimPath)).resolves.toEqual(setup.claimBefore);
+    await expect(readFile(path.join(fixture.sourceRunDir, 'events.jsonl'))).resolves.toEqual(
+      setup.sourceEventsBefore,
+    );
+    await expect(readFile(path.join(fixture.sourceRunDir, 'decisions.jsonl'))).resolves.toEqual(
+      setup.sourceDecisionsBefore,
+    );
+    await expect(readFile(path.join(fixture.runDir, 'events.jsonl'))).resolves.toEqual(
+      setup.recoveryEventsBefore,
+    );
+    await expect(readFile(path.join(fixture.runDir, 'decisions.jsonl'))).resolves.toEqual(
+      setup.recoveryDecisionsBefore,
+    );
+    expect(fixture.journal.readRun({ runDir: setup.prospectiveRunDir }).events).toEqual(
+      setup.prospectiveEventsBefore,
+    );
+    await expect(readFile(path.join(setup.prospectiveRunDir, 'decisions.jsonl'))).resolves.toEqual(
+      setup.prospectiveDecisionsBefore,
+    );
+    await expect(readFile(setup.recoveryPath)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(fixture.getClaimCalls()).toBe(0);
+    expect(fixture.getArmed()).toBeNull();
+  });
+
+  it('reserves a cold-scope review below the owner-bound cumulative recovery cap without launching it', async () => {
+    const setup = await newPrelaunchFixture({ maxTotal: 3 });
+    const { fixture } = setup;
+
+    expect(
+      fixture.admission.reserveRecoveryScopeReview,
+      'pre-launch recovery scope reservation is not exported yet',
+    ).toBeTypeOf('function');
+    const result = await fixture.admission.reserveRecoveryScopeReview!(
+      setup.prospectiveInput,
+      fixture.runtime,
+    );
+
+    expect(result).toMatchObject({
+      status: 'REVIEW_RESERVED',
+      capability: 'scope-review-only',
+    });
+    if (result.status !== 'REVIEW_RESERVED') {
+      throw new Error('a below-cap pre-launch recovery scope reservation was not granted.');
+    }
+    expect(result.reservationToken).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
+    );
+    expect(
+      fixture.rounds.gateRoundReservationFor({
+        branch: setup.prospectiveBranch,
+        projectRoot: fixture.projectRoot,
+        token: result.reservationToken,
+      }),
+    ).toMatchObject({
+      branch: setup.prospectiveBranch,
+      head: setup.prospectiveHead,
+      runDir: setup.prospectiveRunDir,
+      ticket: fixture.ticketId,
+      authorizationHead: setup.prospectiveHead,
+    });
+    expect(
+      fixture.rounds.gateRoundsFor({
+        branch: setup.prospectiveBranch,
+        projectRoot: fixture.projectRoot,
+      }),
+    ).toBe(0);
+    expect(
+      fixture.rounds.gateRoundsFor({ branch: fixture.branch, projectRoot: fixture.projectRoot }),
+    ).toBe(2);
+    const prospective = fixture.journal.readRun({ runDir: setup.prospectiveRunDir });
+    const reservationEvents = prospective.events.filter(
+      (event: { kind: string }) => event.kind === 'recovery-scope-review-reserved',
+    );
+    expect(reservationEvents).toHaveLength(1);
+    expect(reservationEvents[0]).toMatchObject({
+      data: {
+        ticket: fixture.ticketId,
+        attemptId: setup.prospectiveRunId,
+        requestSha256: setup.requestSha256,
+        directiveRecordSha256: setup.directiveRecordSha256,
+        reservationToken: result.reservationToken,
+      },
+    });
+    expect(
+      prospective.events.some((event: { kind: string }) => event.kind === 'dispatch-start'),
+    ).toBe(false);
+    expect(
+      prospective.decisions.some(
+        (decision: { gate: string }) => decision.gate === 'reviewer-fan-out',
+      ),
+    ).toBe(false);
+    expect(
+      prospective.events.some((event: { kind: string }) =>
+        ['recovery-receipt-staged', 'recovery-admitted'].includes(event.kind),
+      ),
+    ).toBe(false);
+    await expect(readFile(fixture.claimPath)).resolves.toEqual(setup.claimBefore);
+    await expect(readFile(path.join(fixture.sourceRunDir, 'events.jsonl'))).resolves.toEqual(
+      setup.sourceEventsBefore,
+    );
+    await expect(readFile(path.join(fixture.sourceRunDir, 'decisions.jsonl'))).resolves.toEqual(
+      setup.sourceDecisionsBefore,
+    );
+    await expect(readFile(path.join(fixture.runDir, 'events.jsonl'))).resolves.toEqual(
+      setup.recoveryEventsBefore,
+    );
+    await expect(readFile(path.join(fixture.runDir, 'decisions.jsonl'))).resolves.toEqual(
+      setup.recoveryDecisionsBefore,
+    );
+    await expect(readFile(path.join(setup.prospectiveRunDir, 'decisions.jsonl'))).resolves.toEqual(
+      setup.prospectiveDecisionsBefore,
+    );
+    await expect(readFile(setup.recoveryPath)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(fixture.getClaimCalls()).toBe(0);
+    expect(fixture.getArmed()).toBeNull();
+  });
+
+  it('refuses an assistant native record before reserving a cold-scope review', async () => {
+    const setup = await newPrelaunchFixture({ maxTotal: 3 });
+    const { fixture } = setup;
+    const nativeLines = (
+      await readFile(setup.prospectiveInput.nativeDirective.transcriptPath, 'utf8')
+    )
+      .trimEnd()
+      .split('\n');
+    const assistantRecord = JSON.parse(nativeLines[1]!);
+    assistantRecord.payload.role = 'assistant';
+    await writeFile(
+      setup.prospectiveInput.nativeDirective.transcriptPath,
+      `${nativeLines[0]}\n${JSON.stringify(assistantRecord)}\n`,
+    );
+
+    expect(
+      fixture.admission.reserveRecoveryScopeReview,
+      'pre-launch recovery scope reservation is not exported yet',
+    ).toBeTypeOf('function');
+    await expect(
+      fixture.admission.reserveRecoveryScopeReview!(setup.prospectiveInput, fixture.runtime),
+    ).rejects.toThrow(/native directive|owner|unverifiable/i);
+
+    await expect(readFile(fixture.counterPath)).resolves.toEqual(setup.counterBefore);
+    expect(
+      fixture.rounds.gateRoundStateFor({ projectRoot: fixture.projectRoot }).reservations,
+    ).toEqual([]);
+    await expect(readFile(fixture.claimPath)).resolves.toEqual(setup.claimBefore);
+    await expect(readFile(path.join(fixture.sourceRunDir, 'events.jsonl'))).resolves.toEqual(
+      setup.sourceEventsBefore,
+    );
+    await expect(readFile(path.join(fixture.sourceRunDir, 'decisions.jsonl'))).resolves.toEqual(
+      setup.sourceDecisionsBefore,
+    );
+    await expect(readFile(path.join(fixture.runDir, 'events.jsonl'))).resolves.toEqual(
+      setup.recoveryEventsBefore,
+    );
+    await expect(readFile(path.join(fixture.runDir, 'decisions.jsonl'))).resolves.toEqual(
+      setup.recoveryDecisionsBefore,
+    );
+    expect(fixture.journal.readRun({ runDir: setup.prospectiveRunDir }).events).toEqual(
+      setup.prospectiveEventsBefore,
+    );
+    await expect(readFile(path.join(setup.prospectiveRunDir, 'decisions.jsonl'))).resolves.toEqual(
+      setup.prospectiveDecisionsBefore,
+    );
+    await expect(readFile(setup.recoveryPath)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(fixture.getClaimCalls()).toBe(0);
+    expect(fixture.getArmed()).toBeNull();
+  });
+
+  it('refuses an owner-bound request whose source events digest differs from immutable history before reserving', async () => {
+    const setup = await newPrelaunchFixture({
+      maxTotal: 3,
+      mutateRequest: (request) => {
+        (request.source as Record<string, unknown>).eventsSha256 = '0'.repeat(64);
+      },
+    });
+    const { fixture } = setup;
+
+    expect(
+      fixture.admission.reserveRecoveryScopeReview,
+      'pre-launch recovery scope reservation is not exported yet',
+    ).toBeTypeOf('function');
+    await expect(
+      fixture.admission.reserveRecoveryScopeReview!(setup.prospectiveInput, fixture.runtime),
+    ).rejects.toThrow(/source|history|unverifiable/i);
+
+    await expect(readFile(fixture.counterPath)).resolves.toEqual(setup.counterBefore);
+    expect(
+      fixture.rounds.gateRoundStateFor({ projectRoot: fixture.projectRoot }).reservations,
+    ).toEqual([]);
+    await expect(readFile(fixture.claimPath)).resolves.toEqual(setup.claimBefore);
+    await expect(readFile(path.join(fixture.sourceRunDir, 'events.jsonl'))).resolves.toEqual(
+      setup.sourceEventsBefore,
+    );
+    await expect(readFile(path.join(fixture.sourceRunDir, 'decisions.jsonl'))).resolves.toEqual(
+      setup.sourceDecisionsBefore,
+    );
+    await expect(readFile(path.join(fixture.runDir, 'events.jsonl'))).resolves.toEqual(
+      setup.recoveryEventsBefore,
+    );
+    await expect(readFile(path.join(fixture.runDir, 'decisions.jsonl'))).resolves.toEqual(
+      setup.recoveryDecisionsBefore,
+    );
+    expect(fixture.journal.readRun({ runDir: setup.prospectiveRunDir }).events).toEqual(
+      setup.prospectiveEventsBefore,
+    );
+    await expect(readFile(path.join(setup.prospectiveRunDir, 'decisions.jsonl'))).resolves.toEqual(
+      setup.prospectiveDecisionsBefore,
+    );
+    await expect(readFile(setup.recoveryPath)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(fixture.getClaimCalls()).toBe(0);
+    expect(fixture.getArmed()).toBeNull();
+  });
+
+  it('refuses an owner-bound pre-launch request with an unsupported schema version', async () => {
+    const setup = await newPrelaunchFixture({
+      maxTotal: 3,
+      mutateRequest: (request) => {
+        request.schemaVersion = 2;
+      },
+    });
+    const { fixture } = setup;
+
+    expect(setup.prospectiveInput.request.schemaVersion).toBe(2);
+    await expect(
+      fixture.admission.reserveRecoveryScopeReview!(setup.prospectiveInput, fixture.runtime),
+    ).rejects.toThrow(/schema|request|unverifiable/i);
+
+    await expect(readFile(fixture.counterPath)).resolves.toEqual(setup.counterBefore);
+    expect(
+      fixture.rounds.gateRoundStateFor({ projectRoot: fixture.projectRoot }).reservations,
+    ).toEqual([]);
+    expect(fixture.journal.readRun({ runDir: setup.prospectiveRunDir }).events).toEqual(
+      setup.prospectiveEventsBefore,
+    );
+    await expect(readFile(path.join(setup.prospectiveRunDir, 'decisions.jsonl'))).resolves.toEqual(
+      setup.prospectiveDecisionsBefore,
+    );
+    await expect(readFile(fixture.claimPath)).resolves.toEqual(setup.claimBefore);
+    await expect(readFile(path.join(fixture.sourceRunDir, 'events.jsonl'))).resolves.toEqual(
+      setup.sourceEventsBefore,
+    );
+    await expect(readFile(path.join(fixture.sourceRunDir, 'decisions.jsonl'))).resolves.toEqual(
+      setup.sourceDecisionsBefore,
+    );
+    await expect(readFile(path.join(fixture.runDir, 'events.jsonl'))).resolves.toEqual(
+      setup.recoveryEventsBefore,
+    );
+    await expect(readFile(path.join(fixture.runDir, 'decisions.jsonl'))).resolves.toEqual(
+      setup.recoveryDecisionsBefore,
+    );
+    await expect(readFile(setup.recoveryPath)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(fixture.getClaimCalls()).toBe(0);
+    expect(fixture.getArmed()).toBeNull();
+  });
+
+  it('refuses an owner-bound pre-launch budget whose max total is a JSON string', async () => {
+    const setup = await newPrelaunchFixture({
+      maxTotal: 3,
+      mutateRequest: (request) => {
+        (request.budget as Record<string, unknown>).maxTotal = '3';
+      },
+    });
+    const { fixture } = setup;
+
+    expect((setup.prospectiveInput.request.budget as Record<string, unknown>).maxTotal).toBe('3');
+    await expect(
+      fixture.admission.reserveRecoveryScopeReview!(setup.prospectiveInput, fixture.runtime),
+    ).rejects.toThrow(/budget|max|request|unverifiable/i);
+
+    await expect(readFile(fixture.counterPath)).resolves.toEqual(setup.counterBefore);
+    expect(
+      fixture.rounds.gateRoundStateFor({ projectRoot: fixture.projectRoot }).reservations,
+    ).toEqual([]);
+    expect(fixture.journal.readRun({ runDir: setup.prospectiveRunDir }).events).toEqual(
+      setup.prospectiveEventsBefore,
+    );
+    await expect(readFile(path.join(setup.prospectiveRunDir, 'decisions.jsonl'))).resolves.toEqual(
+      setup.prospectiveDecisionsBefore,
+    );
+    await expect(readFile(fixture.claimPath)).resolves.toEqual(setup.claimBefore);
+    await expect(readFile(path.join(fixture.sourceRunDir, 'events.jsonl'))).resolves.toEqual(
+      setup.sourceEventsBefore,
+    );
+    await expect(readFile(path.join(fixture.sourceRunDir, 'decisions.jsonl'))).resolves.toEqual(
+      setup.sourceDecisionsBefore,
+    );
+    await expect(readFile(path.join(fixture.runDir, 'events.jsonl'))).resolves.toEqual(
+      setup.recoveryEventsBefore,
+    );
+    await expect(readFile(path.join(fixture.runDir, 'decisions.jsonl'))).resolves.toEqual(
+      setup.recoveryDecisionsBefore,
+    );
+    await expect(readFile(setup.recoveryPath)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(fixture.getClaimCalls()).toBe(0);
+    expect(fixture.getArmed()).toBeNull();
+  });
+
+  it('refuses an owner-bound historical minimum spend above the actual native rounds', async () => {
+    const setup = await newPrelaunchFixture({
+      maxTotal: 6,
+      mutateRequest: (request) => {
+        const budget = request.budget as {
+          branches: { branch: string; minimumSpent: number }[];
+        };
+        budget.branches[0]!.minimumSpent = 3;
+      },
+    });
+    const { fixture } = setup;
+
+    expect(
+      fixture.rounds.gateRoundsFor({ branch: fixture.branch, projectRoot: fixture.projectRoot }),
+    ).toBe(2);
+    expect(
+      (setup.prospectiveInput.request.budget as { branches: { minimumSpent: number }[] })
+        .branches[0],
+    ).toEqual({ branch: fixture.branch, minimumSpent: 3 });
+    await expect(
+      fixture.admission.reserveRecoveryScopeReview!(setup.prospectiveInput, fixture.runtime),
+    ).rejects.toThrow(/budget|minimum|history|unverifiable/i);
+
+    await expect(readFile(fixture.counterPath)).resolves.toEqual(setup.counterBefore);
+    expect(
+      fixture.rounds.gateRoundStateFor({ projectRoot: fixture.projectRoot }).reservations,
+    ).toEqual([]);
+    expect(fixture.journal.readRun({ runDir: setup.prospectiveRunDir }).events).toEqual(
+      setup.prospectiveEventsBefore,
+    );
+    await expect(readFile(path.join(setup.prospectiveRunDir, 'decisions.jsonl'))).resolves.toEqual(
+      setup.prospectiveDecisionsBefore,
+    );
+    await expect(readFile(fixture.claimPath)).resolves.toEqual(setup.claimBefore);
+    await expect(readFile(path.join(fixture.sourceRunDir, 'events.jsonl'))).resolves.toEqual(
+      setup.sourceEventsBefore,
+    );
+    await expect(readFile(path.join(fixture.sourceRunDir, 'decisions.jsonl'))).resolves.toEqual(
+      setup.sourceDecisionsBefore,
+    );
+    await expect(readFile(path.join(fixture.runDir, 'events.jsonl'))).resolves.toEqual(
+      setup.recoveryEventsBefore,
+    );
+    await expect(readFile(path.join(fixture.runDir, 'decisions.jsonl'))).resolves.toEqual(
+      setup.recoveryDecisionsBefore,
+    );
+    await expect(readFile(setup.recoveryPath)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(fixture.getClaimCalls()).toBe(0);
+    expect(fixture.getArmed()).toBeNull();
+  });
+
+  it('refuses a cold-scope launch at the independent native base cap despite a larger owner-bound recovery budget', async () => {
+    const setup = await newPrelaunchFixture({ maxTotal: 20, prospectiveRounds: 4 });
+    const { fixture } = setup;
+    const counterBefore = await readFile(fixture.counterPath);
+    expect(
+      JSON.parse(await readFile(path.join(fixture.projectRoot, '.claude', 'queue.json'), 'utf8')),
+    ).toMatchObject({ options: { maxGateRounds: 4 } });
+    expect(
+      fixture.rounds.gateRoundsFor({ branch: fixture.branch, projectRoot: fixture.projectRoot }),
+    ).toBe(2);
+    expect(
+      fixture.rounds.gateRoundsFor({
+        branch: setup.prospectiveBranch,
+        projectRoot: fixture.projectRoot,
+      }),
+    ).toBe(4);
+
+    expect(
+      fixture.admission.reserveRecoveryScopeReview,
+      'pre-launch recovery scope reservation is not exported yet',
+    ).toBeTypeOf('function');
+    const result = await fixture.admission.reserveRecoveryScopeReview!(
+      setup.prospectiveInput,
+      fixture.runtime,
+    );
+
+    expect(result).toEqual({
+      status: 'REVIEW_REFUSED',
+      capability: 'none',
+      reason: 'native-budget-exhausted',
+    });
+    await expect(readFile(fixture.counterPath)).resolves.toEqual(counterBefore);
+    expect(
+      fixture.rounds.gateRoundStateFor({ projectRoot: fixture.projectRoot }).reservations,
+    ).toEqual([]);
+    await expect(readFile(fixture.claimPath)).resolves.toEqual(setup.claimBefore);
+    await expect(readFile(path.join(fixture.sourceRunDir, 'events.jsonl'))).resolves.toEqual(
+      setup.sourceEventsBefore,
+    );
+    await expect(readFile(path.join(fixture.sourceRunDir, 'decisions.jsonl'))).resolves.toEqual(
+      setup.sourceDecisionsBefore,
+    );
+    await expect(readFile(path.join(fixture.runDir, 'events.jsonl'))).resolves.toEqual(
+      setup.recoveryEventsBefore,
+    );
+    await expect(readFile(path.join(fixture.runDir, 'decisions.jsonl'))).resolves.toEqual(
+      setup.recoveryDecisionsBefore,
+    );
+    expect(fixture.journal.readRun({ runDir: setup.prospectiveRunDir }).events).toEqual(
+      setup.prospectiveEventsBefore,
+    );
+    await expect(readFile(path.join(setup.prospectiveRunDir, 'decisions.jsonl'))).resolves.toEqual(
+      setup.prospectiveDecisionsBefore,
+    );
+    await expect(readFile(setup.recoveryPath)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(fixture.getClaimCalls()).toBe(0);
+    expect(fixture.getArmed()).toBeNull();
+  });
+
+  it('refuses a pre-launch reservation when the current run has unaccounted reviewer fan-out evidence', async () => {
+    const setup = await newPrelaunchFixture({ maxTotal: 4 });
+    const { fixture } = setup;
+    const unaccountedToken = randomUUID();
+    const unaccountedFanout = fixture.journal.recordDecision({
+      runDir: setup.prospectiveRunDir,
+      gate: 'reviewer-fan-out',
+      verdict: 'launched',
+      headSha: setup.prospectiveHead,
+      reviewers: ['check-premises'],
+      why: `gate-round reservation: ${unaccountedToken}`,
+      now: new Date().toISOString(),
+    });
+    const counterBefore = await readFile(fixture.counterPath);
+    const prospectiveEventsBefore = fixture.journal.readRun({
+      runDir: setup.prospectiveRunDir,
+    }).events;
+    const prospectiveDecisionsBefore = await readFile(
+      path.join(setup.prospectiveRunDir, 'decisions.jsonl'),
+    );
+    expect(
+      fixture.rounds.gateRoundReservationFor({
+        branch: setup.prospectiveBranch,
+        projectRoot: fixture.projectRoot,
+        token: unaccountedToken,
+      }),
+    ).toBeNull();
+
+    expect(
+      fixture.admission.reserveRecoveryScopeReview,
+      'pre-launch recovery scope reservation is not exported yet',
+    ).toBeTypeOf('function');
+    const result = await fixture.admission.reserveRecoveryScopeReview!(
+      setup.prospectiveInput,
+      fixture.runtime,
+    );
+
+    expect(result).toMatchObject({
+      status: 'REVIEW_REFUSED',
+      capability: 'none',
+      reason: expect.stringMatching(/unaccounted|pending/i),
+    });
+    expect(unaccountedFanout).toMatchObject({
+      gate: 'reviewer-fan-out',
+      verdict: 'launched',
+      headSha: setup.prospectiveHead,
+      why: `gate-round reservation: ${unaccountedToken}`,
+    });
+    await expect(readFile(fixture.counterPath)).resolves.toEqual(counterBefore);
+    expect(
+      fixture.rounds.gateRoundStateFor({ projectRoot: fixture.projectRoot }).reservations,
+    ).toEqual([]);
+    expect(fixture.journal.readRun({ runDir: setup.prospectiveRunDir }).events).toEqual(
+      prospectiveEventsBefore,
+    );
+    await expect(readFile(path.join(setup.prospectiveRunDir, 'decisions.jsonl'))).resolves.toEqual(
+      prospectiveDecisionsBefore,
+    );
+    await expect(readFile(fixture.claimPath)).resolves.toEqual(setup.claimBefore);
+    await expect(readFile(path.join(fixture.sourceRunDir, 'events.jsonl'))).resolves.toEqual(
+      setup.sourceEventsBefore,
+    );
+    await expect(readFile(path.join(fixture.sourceRunDir, 'decisions.jsonl'))).resolves.toEqual(
+      setup.sourceDecisionsBefore,
+    );
+    await expect(readFile(path.join(fixture.runDir, 'events.jsonl'))).resolves.toEqual(
+      setup.recoveryEventsBefore,
+    );
+    await expect(readFile(path.join(fixture.runDir, 'decisions.jsonl'))).resolves.toEqual(
+      setup.recoveryDecisionsBefore,
+    );
+    await expect(readFile(setup.recoveryPath)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(fixture.getClaimCalls()).toBe(0);
+    expect(fixture.getArmed()).toBeNull();
+  });
+
+  it('refuses an owner-bound pre-launch budget that omits the known spent historical branch', async () => {
+    const setup = await newPrelaunchFixture({
+      maxTotal: 1,
+      mutateRequest: (request) => {
+        const budget = request.budget as { branches: { branch: string; minimumSpent: number }[] };
+        budget.branches = budget.branches.filter(
+          (entry) => entry.branch === 'fix/rp598-prelaunch-budget',
+        );
+      },
+    });
+    const { fixture } = setup;
+    const counterBefore = await readFile(fixture.counterPath);
+    expect(
+      fixture.rounds.gateRoundsFor({ branch: fixture.branch, projectRoot: fixture.projectRoot }),
+    ).toBe(2);
+    expect((setup.prospectiveInput.request.budget as Record<string, unknown>).branches).toEqual([
+      { branch: setup.prospectiveBranch, minimumSpent: 0 },
+    ]);
+
+    expect(
+      fixture.admission.reserveRecoveryScopeReview,
+      'pre-launch recovery scope reservation is not exported yet',
+    ).toBeTypeOf('function');
+    await expect(
+      fixture.admission.reserveRecoveryScopeReview!(setup.prospectiveInput, fixture.runtime),
+    ).rejects.toThrow(/budget|history|branch|unverifiable/i);
+
+    await expect(readFile(fixture.counterPath)).resolves.toEqual(counterBefore);
+    expect(
+      fixture.rounds.gateRoundStateFor({ projectRoot: fixture.projectRoot }).reservations,
+    ).toEqual([]);
+    expect(fixture.journal.readRun({ runDir: setup.prospectiveRunDir }).events).toEqual(
+      setup.prospectiveEventsBefore,
+    );
+    await expect(readFile(path.join(setup.prospectiveRunDir, 'decisions.jsonl'))).resolves.toEqual(
+      setup.prospectiveDecisionsBefore,
+    );
+    await expect(readFile(fixture.claimPath)).resolves.toEqual(setup.claimBefore);
+    await expect(readFile(path.join(fixture.sourceRunDir, 'events.jsonl'))).resolves.toEqual(
+      setup.sourceEventsBefore,
+    );
+    await expect(readFile(path.join(fixture.sourceRunDir, 'decisions.jsonl'))).resolves.toEqual(
+      setup.sourceDecisionsBefore,
+    );
+    await expect(readFile(path.join(fixture.runDir, 'events.jsonl'))).resolves.toEqual(
+      setup.recoveryEventsBefore,
+    );
+    await expect(readFile(path.join(fixture.runDir, 'decisions.jsonl'))).resolves.toEqual(
+      setup.recoveryDecisionsBefore,
+    );
+    await expect(readFile(setup.recoveryPath)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(fixture.getClaimCalls()).toBe(0);
+    expect(fixture.getArmed()).toBeNull();
+  });
+
+  it('refuses a cold-scope launch when a real pending historical reservation holds the final recovery slot', async () => {
+    const setup = await newPrelaunchFixture({ maxTotal: 3 });
+    const { fixture } = setup;
+    const heldRunDir = path.join(fixture.projectRoot, '.claude', 'runs', 'rp598-held-budget-3');
+    await mkdir(heldRunDir, { recursive: true });
+    fixture.journal.recordEvent({
+      runDir: heldRunDir,
+      kind: 'dispatch-start',
+      data: { schema: 1, agentType: 'default', agentRef: 'held-budget-fixture' },
+      now: new Date().toISOString(),
+    });
+    const heldToken = randomUUID();
+    expect(
+      fixture.rounds.reserveGateRound({
+        projectRoot: fixture.projectRoot,
+        branch: fixture.branch,
+        max: 4,
+        reservation: {
+          branch: fixture.branch,
+          head: fixture.sourceHead,
+          runDir: heldRunDir,
+          seqFloor: 0,
+          token: heldToken,
+          ticket: null,
+          authorizationHead: null,
+        },
+      }).reserved,
+    ).toBe(true);
+    const counterBefore = await readFile(fixture.counterPath);
+    expect(
+      fixture.rounds.gateRoundReservationFor({
+        branch: fixture.branch,
+        projectRoot: fixture.projectRoot,
+        token: heldToken,
+      }),
+    ).toMatchObject({ branch: fixture.branch, runDir: heldRunDir });
+
+    expect(
+      fixture.admission.reserveRecoveryScopeReview,
+      'pre-launch recovery scope reservation is not exported yet',
+    ).toBeTypeOf('function');
+    const result = await fixture.admission.reserveRecoveryScopeReview!(
+      setup.prospectiveInput,
+      fixture.runtime,
+    );
+
+    expect(result).toMatchObject({ status: 'REVIEW_REFUSED', capability: 'none' });
+    await expect(readFile(fixture.counterPath)).resolves.toEqual(counterBefore);
+    expect(
+      fixture.rounds.gateRoundReservationFor({
+        branch: fixture.branch,
+        projectRoot: fixture.projectRoot,
+        token: heldToken,
+      }),
+    ).toMatchObject({ branch: fixture.branch, runDir: heldRunDir });
+    expect(
+      fixture.rounds
+        .gateRoundStateFor({ projectRoot: fixture.projectRoot })
+        .reservations.filter(
+          (reservation: { branch: string }) => reservation.branch === setup.prospectiveBranch,
+        ),
+    ).toEqual([]);
+    expect(fixture.journal.readRun({ runDir: setup.prospectiveRunDir }).events).toEqual(
+      setup.prospectiveEventsBefore,
+    );
+    await expect(readFile(path.join(setup.prospectiveRunDir, 'decisions.jsonl'))).resolves.toEqual(
+      setup.prospectiveDecisionsBefore,
+    );
+    await expect(readFile(fixture.claimPath)).resolves.toEqual(setup.claimBefore);
+    await expect(readFile(path.join(fixture.sourceRunDir, 'events.jsonl'))).resolves.toEqual(
+      setup.sourceEventsBefore,
+    );
+    await expect(readFile(path.join(fixture.sourceRunDir, 'decisions.jsonl'))).resolves.toEqual(
+      setup.sourceDecisionsBefore,
+    );
+    await expect(readFile(path.join(fixture.runDir, 'events.jsonl'))).resolves.toEqual(
+      setup.recoveryEventsBefore,
+    );
+    await expect(readFile(path.join(fixture.runDir, 'decisions.jsonl'))).resolves.toEqual(
+      setup.recoveryDecisionsBefore,
+    );
+    await expect(readFile(setup.recoveryPath)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(fixture.getClaimCalls()).toBe(0);
+    expect(fixture.getArmed()).toBeNull();
+  });
+
+  it('refuses an exact repeated pre-launch request after granting its first reservation', async () => {
+    const setup = await newPrelaunchFixture({ maxTotal: 4 });
+    const { fixture } = setup;
+
+    expect(
+      fixture.admission.reserveRecoveryScopeReview,
+      'pre-launch recovery scope reservation is not exported yet',
+    ).toBeTypeOf('function');
+    const first = await fixture.admission.reserveRecoveryScopeReview!(
+      setup.prospectiveInput,
+      fixture.runtime,
+    );
+    expect(first).toMatchObject({
+      status: 'REVIEW_RESERVED',
+      capability: 'scope-review-only',
+    });
+    if (first.status !== 'REVIEW_RESERVED') {
+      throw new Error('the first valid pre-launch request did not reserve a cold-scope review.');
+    }
+    const counterAfterFirst = await readFile(fixture.counterPath);
+    const eventsAfterFirst = fixture.journal.readRun({ runDir: setup.prospectiveRunDir }).events;
+    const decisionsAfterFirst = await readFile(
+      path.join(setup.prospectiveRunDir, 'decisions.jsonl'),
+    );
+    expect(
+      fixture.rounds.gateRoundReservationFor({
+        branch: setup.prospectiveBranch,
+        projectRoot: fixture.projectRoot,
+        token: first.reservationToken,
+      }),
+    ).toMatchObject({
+      branch: setup.prospectiveBranch,
+      head: setup.prospectiveHead,
+      runDir: setup.prospectiveRunDir,
+      ticket: fixture.ticketId,
+      authorizationHead: setup.prospectiveHead,
+    });
+    expect(
+      eventsAfterFirst.filter(
+        (event: { kind: string }) => event.kind === 'recovery-scope-review-reserved',
+      ),
+    ).toHaveLength(1);
+
+    const second = await fixture.admission.reserveRecoveryScopeReview!(
+      setup.prospectiveInput,
+      fixture.runtime,
+    );
+
+    expect(second).toMatchObject({ status: 'REVIEW_REFUSED', capability: 'none' });
+    await expect(readFile(fixture.counterPath)).resolves.toEqual(counterAfterFirst);
+    expect(fixture.journal.readRun({ runDir: setup.prospectiveRunDir }).events).toEqual(
+      eventsAfterFirst,
+    );
+    await expect(readFile(path.join(setup.prospectiveRunDir, 'decisions.jsonl'))).resolves.toEqual(
+      decisionsAfterFirst,
+    );
+    expect(
+      fixture.rounds
+        .gateRoundStateFor({ projectRoot: fixture.projectRoot })
+        .reservations.filter(
+          (reservation: { branch: string }) => reservation.branch === setup.prospectiveBranch,
+        ),
+    ).toHaveLength(1);
+    expect(
+      fixture.rounds.gateRoundsFor({
+        branch: setup.prospectiveBranch,
+        projectRoot: fixture.projectRoot,
+      }),
+    ).toBe(0);
+    expect(
+      fixture.journal
+        .readRun({ runDir: setup.prospectiveRunDir })
+        .events.some((event: { kind: string }) => event.kind === 'dispatch-start'),
+    ).toBe(false);
+    expect(
+      fixture.journal
+        .readRun({ runDir: setup.prospectiveRunDir })
+        .decisions.some((decision: { gate: string }) => decision.gate === 'reviewer-fan-out'),
+    ).toBe(false);
+    await expect(readFile(fixture.claimPath)).resolves.toEqual(setup.claimBefore);
+    await expect(readFile(path.join(fixture.sourceRunDir, 'events.jsonl'))).resolves.toEqual(
+      setup.sourceEventsBefore,
+    );
+    await expect(readFile(path.join(fixture.sourceRunDir, 'decisions.jsonl'))).resolves.toEqual(
+      setup.sourceDecisionsBefore,
+    );
+    await expect(readFile(path.join(fixture.runDir, 'events.jsonl'))).resolves.toEqual(
+      setup.recoveryEventsBefore,
+    );
+    await expect(readFile(path.join(fixture.runDir, 'decisions.jsonl'))).resolves.toEqual(
+      setup.recoveryDecisionsBefore,
+    );
+    await expect(readFile(setup.recoveryPath)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(fixture.getClaimCalls()).toBe(0);
+    expect(fixture.getArmed()).toBeNull();
+  });
+
+  it('allows exactly one concurrent linked-worktree pre-launch reservation at the shared final recovery slot', async () => {
+    const linkedBranch = 'fix/rp598-prelaunch-budget-linked';
+    const setup = await newPrelaunchFixture({
+      maxTotal: 3,
+      additionalBudgetBranches: [linkedBranch],
+    });
+    const { fixture } = setup;
+    const linkedRoot = path.join(
+      path.dirname(fixture.projectRoot),
+      `${path.basename(fixture.projectRoot)}-linked`,
+    );
+    const linkedRunId = 'rp598-prelaunch-budget-linked-3';
+    const linkedRunDir = path.join(linkedRoot, '.claude', 'runs', linkedRunId);
+    git(fixture.projectRoot, ['worktree', 'add', '-q', '-b', linkedBranch, linkedRoot]);
+    git(linkedRoot, ['push', '-q', '-u', 'origin', linkedBranch]);
+    const linkedHead = git(linkedRoot, ['rev-parse', 'HEAD']);
+    await mkdir(linkedRunDir, { recursive: true });
+    fixture.journal.recordDecision({
+      runDir: linkedRunDir,
+      gate: 'item-selection',
+      verdict: `taken ${fixture.ticketId}`,
+      now: new Date().toISOString(),
+    });
+    const linkedRequest = JSON.parse(JSON.stringify(setup.prospectiveInput.request)) as Record<
+      string,
+      unknown
+    >;
+    linkedRequest.attempt = { id: linkedRunId, branch: linkedBranch, sourceHead: linkedHead };
+    linkedRequest.authorization = {
+      workspace: {
+        root: linkedRoot,
+        commonGitDir: git(linkedRoot, ['rev-parse', '--git-common-dir']),
+      },
+      run: { id: linkedRunId, path: linkedRunDir },
+    };
+    linkedRequest.budget = {
+      branches: [
+        { branch: fixture.branch, minimumSpent: 2 },
+        { branch: setup.prospectiveBranch, minimumSpent: 0 },
+        { branch: linkedBranch, minimumSpent: 0 },
+      ],
+      currentBranch: linkedBranch,
+      maxTotal: 3,
+    };
+    const linkedRequestSha256 = digest(JSON.stringify(linkedRequest));
+    const linkedNativeStoreRoot = await mkdtemp(
+      path.join(tmpdir(), 'recovery-prelaunch-linked-native-'),
+    );
+    const linkedSessionId = 'prelaunch-budget-linked-session-3';
+    const linkedRecordId = 'prelaunch-budget-linked-record-3';
+    const linkedRecord = JSON.stringify({
+      timestamp: new Date().toISOString(),
+      type: 'response_item',
+      payload: {
+        type: 'message',
+        id: linkedRecordId,
+        role: 'user',
+        content: [
+          {
+            type: 'input_text',
+            text: JSON.stringify({
+              schemaVersion: 1,
+              directiveId: 'prelaunch-budget-linked-directive-3',
+              ticket: fixture.ticketId,
+              authority: 'owner',
+              requestSha256: linkedRequestSha256,
+              capability: 'work-only',
+            }),
+          },
+        ],
+        internal_chat_message_metadata_passthrough: {
+          content_item_kinds: ['user.text'],
+          content_item_metadata: [{ provenance: { type: 'user' } }],
+        },
+      },
+    });
+    const linkedTranscriptPath = path.join(
+      linkedNativeStoreRoot,
+      `rollout-${linkedSessionId}.jsonl`,
+    );
+    await writeFile(
+      linkedTranscriptPath,
+      `${JSON.stringify({ type: 'session_meta', payload: { id: linkedSessionId, cwd: linkedRoot } })}\n${linkedRecord}\n`,
+    );
+    const linkedInput = {
+      projectRoot: linkedRoot,
+      runDir: linkedRunDir,
+      sourceRunDir: fixture.sourceRunDir,
+      request: linkedRequest,
+      nativeDirective: {
+        harness: 'codex',
+        sessionId: linkedSessionId,
+        recordId: linkedRecordId,
+        transcriptPath: linkedTranscriptPath,
+      },
+    };
+    const counterBefore = await readFile(fixture.counterPath);
+    const linkedEventsBefore = fixture.journal.readRun({ runDir: linkedRunDir }).events;
+    const linkedDecisionsBefore = await readFile(path.join(linkedRunDir, 'decisions.jsonl'));
+    const invoke = (input: Record<string, unknown>, nativeStoreRoot: string) =>
+      new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
+        const child = spawn(
+          process.execPath,
+          [
+            '--input-type=module',
+            '--eval',
+            "const admission = await import(process.env.RP553_ADMISSION); const input = JSON.parse(process.env.RP553_INPUT); if (typeof admission.reserveRecoveryScopeReview !== 'function') { process.stdout.write(JSON.stringify({ kind: 'missing-entrypoint' })); } else { try { const value = await admission.reserveRecoveryScopeReview(input, { nativeStoreRoot: () => process.env.RP553_NATIVE_STORE, now: () => new Date().toISOString() }); process.stdout.write(JSON.stringify({ kind: 'result', value })); } catch (error) { process.stdout.write(JSON.stringify({ kind: 'error', message: error instanceof Error ? error.message : String(error) })); } }",
+          ],
+          {
+            cwd: input.projectRoot as string,
+            env: {
+              ...process.env,
+              RP553_ADMISSION: admissionUrl,
+              RP553_INPUT: JSON.stringify(input),
+              RP553_NATIVE_STORE: nativeStoreRoot,
+            },
+            stdio: ['ignore', 'pipe', 'pipe'],
+          },
+        );
+        let stdout = '';
+        let stderr = '';
+        child.stdout.on('data', (chunk) => {
+          stdout += String(chunk);
+        });
+        child.stderr.on('data', (chunk) => {
+          stderr += String(chunk);
+        });
+        child.on('error', reject);
+        child.on('close', (code) => resolve({ code, stdout, stderr }));
+      });
+    const [firstChild, secondChild] = await Promise.all([
+      invoke(
+        setup.prospectiveInput,
+        path.dirname(setup.prospectiveInput.nativeDirective.transcriptPath),
+      ),
+      invoke(linkedInput, linkedNativeStoreRoot),
+    ]);
+    for (const child of [firstChild, secondChild]) {
+      expect(child.code, child.stderr).toBe(0);
+      expect(child.stderr).toBe('');
+    }
+    const childResults = [firstChild, secondChild].map((child) => JSON.parse(child.stdout));
+
+    expect(childResults.some((result) => result.kind === 'missing-entrypoint')).toBe(false);
+    expect(childResults.filter((result) => result.kind === 'result')).toHaveLength(2);
+    const results = childResults.map((result) => result.value as ScopeReviewResult);
+    expect(results.filter((result) => result.status === 'REVIEW_RESERVED')).toHaveLength(1);
+    expect(results.filter((result) => result.status === 'REVIEW_REFUSED')).toHaveLength(1);
+    const state = fixture.rounds.gateRoundStateFor({ projectRoot: fixture.projectRoot });
+    expect(state.reservations).toHaveLength(1);
+    expect(
+      state.reservations[0].branch === setup.prospectiveBranch ||
+        state.reservations[0].branch === linkedBranch,
+    ).toBe(true);
+    expect(
+      fixture.rounds.gateRoundsFor({ branch: fixture.branch, projectRoot: fixture.projectRoot }),
+    ).toBe(2);
+    for (const runDir of [setup.prospectiveRunDir, linkedRunDir]) {
+      const run = fixture.journal.readRun({ runDir });
+      expect(
+        run.decisions.some((decision: { gate: string }) => decision.gate === 'reviewer-fan-out'),
+      ).toBe(false);
+      expect(run.events.some((event: { kind: string }) => event.kind === 'dispatch-start')).toBe(
+        false,
+      );
+      expect(
+        run.events.some((event: { kind: string }) =>
+          ['recovery-receipt-staged', 'recovery-admitted'].includes(event.kind),
+        ),
+      ).toBe(false);
+    }
+    await expect(readFile(fixture.claimPath)).resolves.toEqual(setup.claimBefore);
+    await expect(readFile(path.join(fixture.sourceRunDir, 'events.jsonl'))).resolves.toEqual(
+      setup.sourceEventsBefore,
+    );
+    await expect(readFile(path.join(fixture.sourceRunDir, 'decisions.jsonl'))).resolves.toEqual(
+      setup.sourceDecisionsBefore,
+    );
+    await expect(readFile(path.join(fixture.runDir, 'events.jsonl'))).resolves.toEqual(
+      setup.recoveryEventsBefore,
+    );
+    await expect(readFile(path.join(fixture.runDir, 'decisions.jsonl'))).resolves.toEqual(
+      setup.recoveryDecisionsBefore,
+    );
+    await expect(readFile(path.join(setup.prospectiveRunDir, 'decisions.jsonl'))).resolves.toEqual(
+      setup.prospectiveDecisionsBefore,
+    );
+    await expect(readFile(path.join(linkedRunDir, 'decisions.jsonl'))).resolves.toEqual(
+      linkedDecisionsBefore,
+    );
+    // Either worktree may win the race, so the journal check follows the
+    // winner: its run gains exactly one reserved event, the loser's is untouched.
+    const linkedWon = state.reservations[0].branch === linkedBranch;
+    const runs = [
+      { runDir: setup.prospectiveRunDir, before: setup.prospectiveEventsBefore, won: !linkedWon },
+      { runDir: linkedRunDir, before: linkedEventsBefore, won: linkedWon },
+    ];
+    for (const { runDir, before, won } of runs) {
+      const after = fixture.journal.readRun({ runDir }).events;
+      expect(after.slice(0, before.length)).toEqual(before);
+      const appended = after.slice(before.length);
+      expect(appended.map((event: { kind: string }) => event.kind)).toEqual(
+        won ? ['recovery-scope-review-reserved'] : [],
+      );
+    }
+    await expect(readFile(fixture.counterPath)).resolves.not.toEqual(counterBefore);
+    await expect(readFile(setup.recoveryPath)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(fixture.getClaimCalls()).toBe(0);
+    expect(fixture.getArmed()).toBeNull();
+  });
+
+  it('requires fresh trusted native owner proof for a terminal diagnostic STOP without a prior review HOLD', async () => {
+    const fixture = await newWorkFixture({ terminalDiagnosticStop: true });
+    const source = fixture.journal.readRun({ runDir: fixture.sourceRunDir });
+    const terminal = source.events.at(-1);
+    expect(source.decisions).toHaveLength(1);
+    expect(terminal).toMatchObject({
+      kind: 'run-end',
+      stop: 'independent-inconclusive-and-admission-hold',
+    });
+    expect(fixture.request.violation).toEqual({
+      kind: 'preclaim-prerequisite-missing',
+      record: {
+        stream: 'events',
+        seq: terminal?.seq,
+        sha256: digest(JSON.stringify(terminal)),
+      },
+    });
+    const nativeDirective = fixture.input.nativeDirective as { transcriptPath: string };
+    const callerStore = await mkdtemp(path.join(tmpdir(), 'terminal-stop-owner-copy-'));
+    const copiedTranscript = path.join(callerStore, path.basename(nativeDirective.transcriptPath));
+    await writeFile(copiedTranscript, await readFile(nativeDirective.transcriptPath));
+    nativeDirective.transcriptPath = copiedTranscript;
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /native directive is unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('grants work-only admission for a terminal diagnostic STOP only after fresh owner and cold proof', async () => {
+    const fixture = await newWorkFixture({
+      terminalDiagnosticStop: true,
+      prelaunchScopeReview: 'before-dispatch',
+    });
+    const source = fixture.journal.readRun({ runDir: fixture.sourceRunDir });
+    expect(source.decisions).toHaveLength(1);
+    expect(
+      source.decisions.some(
+        (decision: { gate: string; verdict: string }) =>
+          decision.gate === 'reviewer-fan-out' || decision.verdict === 'HOLD',
+      ),
+    ).toBe(false);
+    const prelaunchRun = fixture.journal.readRun({ runDir: fixture.runDir });
+    const prelaunch = prelaunchRun.events.filter(
+      (event: { kind: string }) => event.kind === 'recovery-scope-review-reserved',
+    );
+    const dispatchStart = prelaunchRun.events.find(
+      (event: { kind: string }) => event.kind === 'dispatch-start',
+    );
+    const fanout = prelaunchRun.decisions.find(
+      (decision: { gate: string }) => decision.gate === 'reviewer-fan-out',
+    );
+    expect(prelaunch).toEqual([
+      expect.objectContaining({
+        data: expect.objectContaining({
+          requestSha256: fixture.requestSha256,
+          directiveRecordSha256: digest(fixture.record),
+          reservationToken: fixture.reservationId,
+        }),
+      }),
+    ]);
+    expect(prelaunch[0]!.seq).toBeLessThan(dispatchStart!.seq);
+    expect(dispatchStart!.seq).toBeLessThan(fanout!.seq);
+    expect(fixture.input.scopeReview).toMatchObject({ reservationToken: fixture.reservationId });
+
+    const result = await fixture.admission.admitRecovery!(fixture.input, fixture.runtime);
+
+    expect(result).toMatchObject({
+      status: 'WORK_ADMITTED',
+      capability: 'work-only',
+      integration: 'HOLD',
+      attemptId: fixture.runId,
+    });
+    expect(fixture.getClaimCalls()).toBe(0);
+    expect(await readFile(fixture.claimPath)).toEqual(fixture.claimBytes);
+    expect(await readFile(fixture.counterPath)).toEqual(fixture.counterBefore);
+    await expect(readFile(path.join(fixture.sourceRunDir, 'events.jsonl'))).resolves.toEqual(
+      fixture.sourceEvents,
+    );
+    await expect(readFile(path.join(fixture.sourceRunDir, 'decisions.jsonl'))).resolves.toEqual(
+      fixture.sourceDecisions,
+    );
+  });
+
+  it('refuses a nonterminal diagnostic source observation as a terminal STOP violation reference', async () => {
+    let sourceAnchor: Record<string, unknown> | undefined;
+    const fixture = await newWorkFixture({
+      terminalDiagnosticStop: true,
+      mutateRequest: (request, { sourceFanout }) => {
+        sourceAnchor = sourceFanout;
+        const record = (request.violation as Record<string, unknown>).record as Record<
+          string,
+          unknown
+        >;
+        record.stream = 'events';
+        record.seq = sourceFanout.seq;
+        record.sha256 = digest(JSON.stringify(sourceFanout));
+      },
+    });
+    const source = fixture.journal.readRun({ runDir: fixture.sourceRunDir });
+    const terminal = source.events.at(-1);
+    expect(sourceAnchor).toMatchObject({ kind: 'diagnostic-task-stopped-inconclusive' });
+    expect(sourceAnchor?.seq).toBeLessThan(terminal?.seq ?? Number.POSITIVE_INFINITY);
+    expect(fixture.request.violation).toEqual({
+      kind: 'preclaim-prerequisite-missing',
+      record: {
+        stream: 'events',
+        seq: sourceAnchor?.seq,
+        sha256: digest(JSON.stringify(sourceAnchor)),
+      },
+    });
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /violation record/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses a recovery request with an unknown field', async () => {
+    const fixture = await newWorkFixture({
+      mutateRequest: (request) => {
+        request.unknown = 'unexpected';
+      },
+    });
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /request|unknown|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses a recovery request whose schema version is unsupported', async () => {
+    const fixture = await newWorkFixture({
+      mutateRequest: (request) => {
+        request.schemaVersion = 2;
+      },
+    });
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /request|schema|version|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses a current recovery context whose owner workspace points to another linked worktree', async () => {
+    let linkedRoot = '';
+    const fixture = await newWorkFixture({
+      mutateRequest: (request, { projectRoot }) => {
+        linkedRoot = path.join(tmpdir(), `recovery-linked-worktree-${randomUUID()}`);
+        git(projectRoot, ['worktree', 'add', '--detach', '-q', linkedRoot, 'HEAD']);
+        (
+          (request.authorization as Record<string, unknown>).workspace as Record<string, unknown>
+        ).root = linkedRoot;
+      },
+    });
+    expect(linkedRoot).not.toBe(fixture.projectRoot);
+    expect(
+      await realpath(path.resolve(linkedRoot, git(linkedRoot, ['rev-parse', '--git-common-dir']))),
+    ).toBe(
+      await realpath(
+        path.resolve(
+          fixture.projectRoot,
+          git(fixture.projectRoot, ['rev-parse', '--git-common-dir']),
+        ),
+      ),
+    );
+    expect(
+      (
+        (fixture.request.authorization as Record<string, unknown>).workspace as Record<
+          string,
+          unknown
+        >
+      ).root,
+    ).toBe(linkedRoot);
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /workspace|worktree|context|authorization|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses a current recovery context whose owner common Git directory is foreign', async () => {
+    let foreignGitDir = '';
+    const fixture = await newWorkFixture({
+      mutateRequest: (request, { origin }) => {
+        foreignGitDir = origin;
+        (
+          (request.authorization as Record<string, unknown>).workspace as Record<string, unknown>
+        ).commonGitDir = foreignGitDir;
+      },
+    });
+    expect(git(foreignGitDir, ['rev-parse', '--is-bare-repository'])).toBe('true');
+    expect(foreignGitDir).not.toBe(git(fixture.projectRoot, ['rev-parse', '--git-common-dir']));
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /workspace|git|context|authorization|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses a current recovery context whose owner run path names the historical source run', async () => {
+    const fixture = await newWorkFixture({
+      mutateRequest: (request, { projectRoot }) => {
+        ((request.authorization as Record<string, unknown>).run as Record<string, unknown>).path =
+          path.join(projectRoot, '.claude', 'runs', '20261127-rp598-stopped');
+      },
+    });
+    expect(
+      ((fixture.request.authorization as Record<string, unknown>).run as Record<string, unknown>)
+        .path,
+    ).toBe(fixture.sourceRunDir);
+    expect(fixture.input.runDir).toBe(fixture.runDir);
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /run|context|authorization|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses a current recovery context whose owner run id differs from the fresh run basename', async () => {
+    const fixture = await newWorkFixture({
+      mutateRequest: (request) => {
+        ((request.authorization as Record<string, unknown>).run as Record<string, unknown>).id =
+          'other-recovery-run';
+      },
+    });
+    expect(
+      ((fixture.request.authorization as Record<string, unknown>).run as Record<string, unknown>)
+        .id,
+    ).not.toBe(path.basename(fixture.input.runDir));
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /run|context|authorization|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses a current recovery context whose attempt id differs from the fresh run id', async () => {
+    const fixture = await newWorkFixture({
+      mutateRequest: (request) => {
+        (request.attempt as Record<string, unknown>).id = 'other-recovery-attempt';
+      },
+    });
+    expect((fixture.request.attempt as Record<string, unknown>).id).not.toBe(fixture.runId);
+    expect(path.basename(fixture.input.runDir)).toBe(fixture.runId);
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /attempt|run|context|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses a current recovery context after the live branch changes at the same head', async () => {
+    const fixture = await newWorkFixture();
+    const liveBranch = 'fix/rp598-live-context';
+    git(fixture.projectRoot, ['checkout', '-q', '-b', liveBranch]);
+    const liveHead = git(fixture.projectRoot, ['rev-parse', 'HEAD']);
+    expect(liveHead).toBe(fixture.sourceHead);
+    expect(git(fixture.projectRoot, ['branch', '--show-current'])).toBe(liveBranch);
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /branch|context|attempt|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects({ expectedHead: liveHead });
+    expect(git(fixture.projectRoot, ['branch', '--show-current'])).toBe(liveBranch);
+  });
+
+  it('refuses a current recovery context after live HEAD advances beyond the owner proof', async () => {
+    const fixture = await newWorkFixture();
+    await writeFile(path.join(fixture.projectRoot, 'seed.txt'), 'advanced after owner proof\n');
+    git(fixture.projectRoot, ['add', 'seed.txt']);
+    git(fixture.projectRoot, [
+      '-c',
+      'user.email=t@example.invalid',
+      '-c',
+      'user.name=t',
+      'commit',
+      '-qm',
+      'advance live head',
+    ]);
+    const advancedHead = git(fixture.projectRoot, ['rev-parse', 'HEAD']);
+    expect(advancedHead).not.toBe(fixture.sourceHead);
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /head|stale|context|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects({ expectedHead: advancedHead });
+    expect(git(fixture.projectRoot, ['rev-parse', 'HEAD'])).toBe(advancedHead);
+  });
+
+  it('refuses a current recovery context with a dirty tracked source file', async () => {
+    const fixture = await newWorkFixture();
+    const dirtySeed = 'dirty after owner proof\n';
+    await writeFile(path.join(fixture.projectRoot, 'seed.txt'), dirtySeed);
+    expect(git(fixture.projectRoot, ['status', '--porcelain'])).toBe('M seed.txt');
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /dirty|worktree|context|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+    await expect(readFile(path.join(fixture.projectRoot, 'seed.txt'), 'utf8')).resolves.toBe(
+      dirtySeed,
+    );
+  });
+
+  it('refuses a current recovery context with an untracked source file outside the allowed scope', async () => {
+    const fixture = await newWorkFixture();
+    const unboundSource = path.join(fixture.projectRoot, 'unbound-source.mjs');
+    const unboundBytes = 'export const unbound = true;\n';
+    await writeFile(unboundSource, unboundBytes);
+    expect(git(fixture.projectRoot, ['status', '--porcelain'])).toBe('?? unbound-source.mjs');
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /dirty|source|context|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+    await expect(readFile(unboundSource, 'utf8')).resolves.toBe(unboundBytes);
+    expect(git(fixture.projectRoot, ['status', '--porcelain'])).toBe('?? unbound-source.mjs');
+  });
+
+  it('refuses a current recovery context whose fresh native run has ended', async () => {
+    const fixture = await newWorkFixture();
+    const ended = fixture.journal.endRun({
+      runDir: fixture.runDir,
+      stop: 'HOLD',
+      now: new Date().toISOString(),
+    });
+    const freshRun = fixture.journal.readRun({ runDir: fixture.runDir });
+    expect(freshRun.ended).toBe(true);
+    expect(freshRun.events.at(-1)).toMatchObject({
+      seq: ended.seq,
+      kind: 'run-end',
+      stop: 'HOLD',
+    });
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /run|ended|context|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses a caller-controlled transcript copy outside the trusted native store', async () => {
+    const fixture = await newWorkFixture();
+    const nativeDirective = fixture.input.nativeDirective as { transcriptPath: string };
+    const callerStore = await mkdtemp(path.join(tmpdir(), 'caller-native-proof-'));
+    const copiedTranscript = path.join(callerStore, path.basename(nativeDirective.transcriptPath));
+    await writeFile(copiedTranscript, await readFile(nativeDirective.transcriptPath));
+    nativeDirective.transcriptPath = copiedTranscript;
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /native|directive|proof|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses a native directive locator that includes an untrusted project root member', async () => {
+    const fixture = await newWorkFixture();
+    const nativeDirective = fixture.input.nativeDirective as Record<string, unknown>;
+    Object.assign(nativeDirective, { projectRoot: fixture.projectRoot });
+    expect(fixture.input.projectRoot).toBe(fixture.projectRoot);
+    expect(nativeDirective.projectRoot).toBe(fixture.projectRoot);
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /native|directive|locator|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses provider eligibility when the current ticket cannot be found', async () => {
+    const fixture = await newWorkFixture();
+    const adapter = fixture.runtime.adapter as Record<string, unknown> as {
+      find: (id: string) => Promise<unknown>;
+    };
+    adapter.find = async () => null;
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /provider|ticket|eligibility|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses provider eligibility when the current ticket read fails', async () => {
+    const fixture = await newWorkFixture();
+    const adapter = fixture.runtime.adapter as Record<string, unknown> as {
+      find: (id: string) => Promise<unknown>;
+    };
+    adapter.find = async () => {
+      throw new Error('synthetic provider read failure');
+    };
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /provider|ticket|eligibility|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses provider eligibility when the current ticket identity differs from the request', async () => {
+    const fixture = await newWorkFixture();
+    fixture.ticket.id = 'OTHER-1';
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /provider|ticket|identity|eligibility|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses provider eligibility when no current actor is resolved', async () => {
+    const fixture = await newWorkFixture();
+    const adapter = fixture.runtime.adapter as Record<string, unknown> as {
+      currentActor: () => Promise<unknown>;
+    };
+    adapter.currentActor = async () => null;
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /provider|actor|eligibility|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses provider eligibility when an owner-authorized scope reflects a reopened ticket', async () => {
+    const fixture = await newWorkFixture({
+      mutateCurrentTicket: (ticket) => {
+        ticket.state = 'open';
+      },
+      expectedScopeResult: 'CHANGED',
+    });
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /provider|state|eligibility|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses provider eligibility when the current ticket assignee is another actor', async () => {
+    const fixture = await newWorkFixture();
+    fixture.ticket.assignee = 'another-actor';
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /provider|assignee|actor|eligibility|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses provider eligibility when the current ticket repository owner is foreign', async () => {
+    const fixture = await newWorkFixture({
+      mutateCurrentTicket: (ticket) => {
+        ticket.owner = 'foreign';
+        ticket.labels = ['owner-foreign'];
+      },
+      expectedScopeResult: 'CHANGED',
+    });
+    expect(fixture.runtime.owner).toBe('fixture-owner');
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /provider|owner|eligibility|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses provider eligibility when the current ticket has an unresolved dependency', async () => {
+    const fixture = await newWorkFixture({
+      mutateCurrentTicket: (ticket) => {
+        ticket.blockedBy = [{ id: 'RP-1', resolved: false }];
+      },
+      expectedScopeResult: 'CHANGED',
+    });
+    expect(fixture.runtime.adapter.resolveBlockers(fixture.ticket)).toEqual([
+      { id: 'RP-1', resolved: false },
+    ]);
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /provider|dependency|blocker|eligibility|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses scope binding when the request claim digest differs from the immutable claim', async () => {
+    const fixture = await newWorkFixture({
+      mutateRequest: (request) => {
+        (request.scope as Record<string, unknown>).claimSha256 = '0'.repeat(64);
+      },
+    });
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /scope|claim|digest|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses scope binding when the ticket body drifts after CURRENT owner proof', async () => {
+    const fixture = await newWorkFixture();
+    fixture.ticket.body = 'changed after authorization';
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /scope|binding|drift|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses scope binding when an already CHANGED ticket drifts again after owner proof', async () => {
+    const fixture = await newWorkFixture({
+      mutateCurrentTicket: (ticket) => {
+        ticket.body = 'authorized delta';
+      },
+      expectedScopeResult: 'CHANGED',
+    });
+    fixture.ticket.body = 'different later delta';
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /scope|binding|drift|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses scope binding when the actual target ref advances after authorization while HEAD remains unchanged', async () => {
+    const fixture = await newWorkFixture({
+      mutateCurrentTicket: (ticket) => {
+        ticket.body = 'authorized delta';
+      },
+      expectedScopeResult: 'CHANGED',
+    });
+    const head = git(fixture.projectRoot, ['rev-parse', 'HEAD']);
+    const requestTarget = (fixture.request.scope as Record<string, unknown>).targetSha;
+    git(fixture.projectRoot, ['push', '-q', 'origin', 'HEAD:main']);
+    const claims = await import(`${claimsUrl}?target-ref=${Date.now()}`);
+    expect(claims.targetShaOf(fixture.projectRoot)).not.toBe(requestTarget);
+    expect(git(fixture.projectRoot, ['rev-parse', 'HEAD'])).toBe(head);
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /scope|target|binding|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses scope binding when current commentary evidence is incomplete', async () => {
+    const fixture = await newWorkFixture();
+    fixture.ticket.commentary.complete = false;
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /scope|binding|commentary|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('grants work-only admission for an exact authorized CHANGED scope with current matching ownership and resolved dependencies', async () => {
+    const fixture = await newWorkFixture({
+      mutateCurrentTicket: (ticket) => {
+        ticket.body = 'authorized delta';
+        ticket.owner = 'fixture-owner';
+        ticket.labels = ['owner-fixture-owner'];
+        ticket.assignee = 'fixture-actor';
+        ticket.blockedBy = [{ id: 'RP-1', resolved: true }];
+      },
+      expectedScopeResult: 'CHANGED',
+      prelaunchScopeReview: 'before-dispatch',
+    });
+    const claims = await import(`${claimsUrl}?changed-positive=${Date.now()}`);
+    expect(
+      claims.revalidateClaim({
+        projectRoot: fixture.projectRoot,
+        ticket: fixture.ticket,
+        point: 'BEFORE_PR',
+        targetSha: claims.targetShaOf(fixture.projectRoot),
+      }).result,
+    ).toBe('CHANGED');
+    const prelaunchRun = fixture.journal.readRun({ runDir: fixture.runDir });
+    const prelaunch = prelaunchRun.events.filter(
+      (event: { kind: string }) => event.kind === 'recovery-scope-review-reserved',
+    );
+    const dispatchStart = prelaunchRun.events.find(
+      (event: { kind: string }) => event.kind === 'dispatch-start',
+    );
+    const fanout = prelaunchRun.decisions.find(
+      (decision: { gate: string }) => decision.gate === 'reviewer-fan-out',
+    );
+    expect(prelaunch).toEqual([
+      expect.objectContaining({
+        data: expect.objectContaining({
+          requestSha256: fixture.requestSha256,
+          directiveRecordSha256: digest(fixture.record),
+          reservationToken: fixture.reservationId,
+        }),
+      }),
+    ]);
+    expect(prelaunch[0]!.seq).toBeLessThan(dispatchStart!.seq);
+    expect(dispatchStart!.seq).toBeLessThan(fanout!.seq);
+    expect(fixture.input.scopeReview).toMatchObject({ reservationToken: fixture.reservationId });
+
+    const result = await fixture.admission.admitRecovery!(fixture.input, fixture.runtime);
+    expect(result).toMatchObject({
+      status: 'WORK_ADMITTED',
+      capability: 'work-only',
+      integration: 'HOLD',
+    });
+    expect(fixture.getClaimCalls()).toBe(0);
+    expect(await readFile(fixture.claimPath)).toEqual(fixture.claimBytes);
+    expect(await readFile(fixture.counterPath)).toEqual(fixture.counterBefore);
+    await expect(readFile(path.join(fixture.sourceRunDir, 'events.jsonl'))).resolves.toEqual(
+      fixture.sourceEvents,
+    );
+    await expect(readFile(path.join(fixture.sourceRunDir, 'decisions.jsonl'))).resolves.toEqual(
+      fixture.sourceDecisions,
+    );
+  });
+
+  it('refuses current CI evidence when the CI reader fails', async () => {
+    const fixture = await newWorkFixture();
+    fixture.runtime.readCi = async () => {
+      throw new Error('synthetic current CI read failure');
+    };
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /ci|current|evidence|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses current CI evidence when the CI snapshot is incomplete', async () => {
+    const fixture = await newWorkFixture();
+    fixture.runtime.readCi = async () => ({
+      headSha: fixture.sourceHead,
+      state: 'failure',
+      complete: false,
+      checks: [],
+      workflows: [],
+    });
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /ci|current|evidence|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses current CI evidence when the CI snapshot head differs from the source head', async () => {
+    const fixture = await newWorkFixture();
+    fixture.runtime.readCi = async () => ({
+      headSha: '0'.repeat(40),
+      state: 'failure',
+      complete: true,
+      checks: [],
+      workflows: [],
+    });
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /ci|current|head|evidence|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses fresh duplicate evidence when a clean callback has no durable event receipt', async () => {
+    const fixture = await newWorkFixture();
+    fixture.runtime.runDuplicateCheck = () => ({
+      exitCode: 0,
+      result: { ticket: fixture.ticketId, verdict: 'clean' },
+    });
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /duplicate|receipt|evidence|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses fresh duplicate evidence when only a stale clean receipt exists before invocation', async () => {
+    const fixture = await newWorkFixture();
+    fixture.journal.recordEvent({
+      runDir: fixture.runDir,
+      kind: 'duplicate-work',
+      data: { ticket: fixture.ticketId, verdict: 'clean' },
+      now: new Date().toISOString(),
+    });
+    fixture.runtime.runDuplicateCheck = () => ({
+      exitCode: 0,
+      result: { ticket: fixture.ticketId, verdict: 'clean' },
+    });
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /duplicate|receipt|evidence|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses fresh duplicate evidence when the duplicate check exits nonzero after a clean receipt', async () => {
+    const fixture = await newWorkFixture();
+    fixture.runtime.runDuplicateCheck = () => {
+      fixture.journal.recordEvent({
+        runDir: fixture.runDir,
+        kind: 'duplicate-work',
+        data: { ticket: fixture.ticketId, verdict: 'clean' },
+        now: new Date().toISOString(),
+      });
+      return { exitCode: 2, result: { ticket: fixture.ticketId, verdict: 'duplicate-work' } };
+    };
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /duplicate|receipt|evidence|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses fresh duplicate evidence when the durable clean receipt names another ticket', async () => {
+    const fixture = await newWorkFixture();
+    fixture.runtime.runDuplicateCheck = () => {
+      fixture.journal.recordEvent({
+        runDir: fixture.runDir,
+        kind: 'duplicate-work',
+        data: { ticket: 'OTHER-1', verdict: 'clean' },
+        now: new Date().toISOString(),
+      });
+      return { exitCode: 0, result: { ticket: fixture.ticketId, verdict: 'clean' } };
+    };
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /duplicate|receipt|ticket|evidence|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses fresh duplicate evidence when the durable receipt verdict is unverifiable', async () => {
+    const fixture = await newWorkFixture();
+    fixture.runtime.runDuplicateCheck = () => {
+      fixture.journal.recordEvent({
+        runDir: fixture.runDir,
+        kind: 'duplicate-work',
+        data: { ticket: fixture.ticketId, verdict: 'unverifiable' },
+        now: new Date().toISOString(),
+      });
+      return { exitCode: 0, result: { ticket: fixture.ticketId, verdict: 'clean' } };
+    };
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /duplicate|receipt|evidence|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses fresh duplicate evidence when the clean receipt belongs to another run', async () => {
+    const fixture = await newWorkFixture();
+    await mkdir(fixture.otherRunDir, { recursive: true });
+    fixture.runtime.runDuplicateCheck = () => {
+      fixture.journal.recordEvent({
+        runDir: fixture.otherRunDir,
+        kind: 'duplicate-work',
+        data: { ticket: fixture.ticketId, verdict: 'clean' },
+        now: new Date().toISOString(),
+      });
+      return { exitCode: 0, result: { ticket: fixture.ticketId, verdict: 'clean' } };
+    };
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /duplicate|receipt|run|evidence|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses cumulative budget when native spent rounds exhaust the authorized total', async () => {
+    const fixture = await newWorkFixture({
+      mutateRequest: (request) => {
+        (request.budget as Record<string, unknown>).maxTotal = 2;
+      },
+    });
+    expect(
+      fixture.rounds.gateRoundsFor({ branch: fixture.branch, projectRoot: fixture.projectRoot }),
+    ).toBe(2);
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /budget|spent|exhaust|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses cumulative budget when declared historical minimum exceeds the native count', async () => {
+    const fixture = await newWorkFixture({
+      mutateRequest: (request) => {
+        (
+          (request.budget as Record<string, unknown>).branches as Record<string, unknown>[]
+        )[0]!.minimumSpent = 3;
+      },
+    });
+    expect(
+      fixture.rounds.gateRoundsFor({ branch: fixture.branch, projectRoot: fixture.projectRoot }),
+    ).toBe(2);
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /budget|history|minimum|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses cumulative budget when its current branch differs from the physical attempt', async () => {
+    const fixture = await newWorkFixture({
+      mutateRequest: (request) => {
+        (request.budget as Record<string, unknown>).currentBranch = 'fix/another-recovery';
+      },
+    });
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /budget|branch|binding|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses cumulative budget when the authorized branch set omits the current attempt', async () => {
+    const fixture = await newWorkFixture({
+      mutateRequest: (request) => {
+        (request.budget as Record<string, unknown>).branches = [];
+      },
+    });
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /budget|branch|coverage|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses cumulative budget when its authorized round cap is not whole', async () => {
+    const fixture = await newWorkFixture({
+      mutateRequest: (request) => {
+        (request.budget as Record<string, unknown>).maxTotal = 2.5;
+      },
+    });
+    expect(
+      fixture.rounds.gateRoundsFor({ branch: fixture.branch, projectRoot: fixture.projectRoot }),
+    ).toBe(2);
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /budget|integer|cap|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses cumulative budget with duplicate branch accounting', async () => {
+    const fixture = await newWorkFixture({
+      mutateRequest: (request) => {
+        const budget = request.budget as Record<string, unknown>;
+        const branches = budget.branches as Record<string, unknown>[];
+        budget.maxTotal = 10;
+        budget.branches = [branches[0], branches[0]];
+      },
+    });
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /budget|branch|duplicate|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses cumulative budget when native historical branches push the total over the owner cap', async () => {
+    const earlier = 'fix/rp598-earlier';
+    const fixture = await newWorkFixture({
+      historicalBudgetRounds: [{ branch: earlier, rounds: 3 }],
+      mutateRequest: (request) => {
+        ((request.budget as Record<string, unknown>).branches as Record<string, unknown>[]).push({
+          branch: earlier,
+          minimumSpent: 3,
+        });
+      },
+    });
+    expect(
+      fixture.rounds.gateRoundsFor({ branch: earlier, projectRoot: fixture.projectRoot }),
+    ).toBe(3);
+    expect(
+      fixture.rounds.gateRoundsFor({ branch: fixture.branch, projectRoot: fixture.projectRoot }),
+    ).toBe(2);
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /budget|cumul|exhaust|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses cumulative budget with an unresolved native reservation', async () => {
+    const fixture = await newWorkFixture({
+      pendingBudgetReservation: true,
+      mutateRequest: (request) => {
+        (request.budget as Record<string, unknown>).maxTotal = 10;
+      },
+    });
+    expect(
+      fixture.rounds.gateRoundsFor({ branch: fixture.branch, projectRoot: fixture.projectRoot }),
+    ).toBe(2);
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /budget|reservation|pending|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses cumulative budget when an immutable historical fanout has no native consumption receipt', async () => {
+    const fixture = await newWorkFixture({ omitHistoricalBudgetRecord: true });
+    expect(
+      fixture.rounds.gateRoundsFor({ branch: fixture.branch, projectRoot: fixture.projectRoot }),
+    ).toBe(1);
+    expect(
+      fixture.rounds.gateRoundEvidenceRecorded({
+        branch: fixture.branch,
+        projectRoot: fixture.projectRoot,
+        evidenceIdentity: JSON.stringify([fixture.sourceRunDir, fixture.sourceFanout.seq]),
+      }),
+    ).toBe(false);
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /budget|evidence|unreconciled|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses cumulative budget with a negative historical round minimum', async () => {
+    const fixture = await newWorkFixture({
+      mutateRequest: (request) => {
+        (
+          (request.budget as Record<string, unknown>).branches as Record<string, unknown>[]
+        )[0]!.minimumSpent = -1;
+      },
+    });
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /budget|minimum|history|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses future native reservation when the cumulative recovery budget is spent', async () => {
+    const fixture = await newWorkFixture({
+      committedBudgetPolicy: true,
+      mutateRequest: (request) => {
+        (request.budget as Record<string, unknown>).maxTotal = 3;
+      },
+    });
+    fixture.rounds.recordGateRound({ branch: fixture.branch, projectRoot: fixture.projectRoot });
+    const before = await readFile(fixture.counterPath);
+    const result = fixture.rounds.reserveGateRound({
+      projectRoot: fixture.projectRoot,
+      branch: fixture.branch,
+      max: 4,
+      reservation: {
+        branch: fixture.branch,
+        head: fixture.budgetPolicy!.transportCommit,
+        runDir: fixture.runDir,
+        seqFloor: 0,
+        token: randomUUID(),
+        ticket: null,
+        authorizationHead: null,
+      },
+    });
+    expect(result.reserved).toBe(false);
+    await expect(readFile(fixture.counterPath)).resolves.toEqual(before);
+  });
+
+  it('allows future native reservation below the committed cumulative recovery cap', async () => {
+    const fixture = await newWorkFixture({ committedBudgetPolicy: true });
+    const token = randomUUID();
+    const result = fixture.rounds.reserveGateRound({
+      projectRoot: fixture.projectRoot,
+      branch: fixture.branch,
+      max: 4,
+      reservation: {
+        branch: fixture.branch,
+        head: fixture.budgetPolicy!.transportCommit,
+        runDir: fixture.runDir,
+        seqFloor: 0,
+        token,
+        ticket: null,
+        authorizationHead: null,
+      },
+    });
+    expect(result.reserved).toBe(true);
+    expect(
+      fixture.rounds.gateRoundsFor({ branch: fixture.branch, projectRoot: fixture.projectRoot }),
+    ).toBe(2);
+    expect(
+      fixture.rounds.gateRoundReservationFor({
+        branch: fixture.branch,
+        projectRoot: fixture.projectRoot,
+        token,
+      }),
+    ).toMatchObject({ runDir: fixture.runDir, head: fixture.budgetPolicy!.transportCommit });
+  });
+
+  it('allows an under-cap future reservation from a committed receipt with a valid earlier prefix and current tail', async () => {
+    const fixture = await newWorkFixture({
+      committedBudgetPolicy: true,
+      priorCommittedBudgetPolicy: true,
+    });
+    const receipt = await readFile(
+      path.join(fixture.projectRoot, '.rig', 'recoveries', fixture.ticketId + '.jsonl'),
+    );
+    const rows = receipt
+      .toString('utf8')
+      .trimEnd()
+      .split('\n')
+      .map((line) => JSON.parse(line));
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toMatchObject({
+      verdict: 'RECOVERY_STAGED',
+      attempt: { id: 'rp598-prior-budget-policy' },
+    });
+    expect(rows[1]).toMatchObject({
+      verdict: 'RECOVERY_STAGED',
+      attempt: { id: fixture.runId },
+    });
+    const parent = git(fixture.projectRoot, [
+      'rev-parse',
+      `${fixture.budgetPolicy!.transportCommit}^`,
+    ]);
+    expect(
+      git(fixture.projectRoot, ['show', `${parent}:.rig/recoveries/${fixture.ticketId}.jsonl`]) +
+        '\n',
+    ).toBe(receipt.subarray(0, Buffer.byteLength(`${JSON.stringify(rows[0])}\n`)).toString('utf8'));
+    expect(rows[1].attempt.sourceHead).toBe(parent);
+    expect(
+      fixture.journal
+        .readRun({ runDir: fixture.runDir })
+        .events.filter((event: { kind: string }) => event.kind === 'recovery-admitted'),
+    ).toEqual([
+      expect.objectContaining({
+        data: expect.objectContaining({
+          attemptId: fixture.runId,
+          receiptSha256: fixture.budgetPolicy!.receiptSha256,
+          transportCommit: fixture.budgetPolicy!.transportCommit,
+        }),
+      }),
+    ]);
+    expect(fixture.reserveNativeBudget().reserved).toBe(true);
+  });
+
+  it('refuses future native reservation when the last recovery slot is held', async () => {
+    const fixture = await newWorkFixture({
+      committedBudgetPolicy: true,
+      mutateRequest: (request) => {
+        (request.budget as Record<string, unknown>).maxTotal = 3;
+      },
+    });
+    expect(fixture.reserveNativeBudget().reserved).toBe(true);
+    await mkdir(fixture.otherRunDir, { recursive: true });
+    const before = await readFile(fixture.counterPath);
+    expect(fixture.reserveNativeBudget(fixture.otherRunDir).reserved).toBe(false);
+    await expect(readFile(fixture.counterPath)).resolves.toEqual(before);
+  });
+
+  it('consumes one future native fanout once and preserves the recovery cap', async () => {
+    const fixture = await newWorkFixture({
+      committedBudgetPolicy: true,
+      mutateRequest: (request) => {
+        (request.budget as Record<string, unknown>).maxTotal = 3;
+      },
+    });
+    const reservation = fixture.reserveNativeBudget();
+    expect(reservation.reserved).toBe(true);
+    const fanout = fixture.journal.recordDecision({
+      runDir: fixture.runDir,
+      gate: 'reviewer-fan-out',
+      verdict: 'launched',
+      headSha: reservation.reservation.head,
+      reviewers: ['check-premises'],
+      why: 'gate-round reservation: ' + reservation.reservation.token,
+      now: new Date().toISOString(),
+    });
+    const binding = {
+      branch: fixture.branch,
+      projectRoot: fixture.projectRoot,
+      token: reservation.reservation.token,
+      evidenceIdentities: [JSON.stringify([fixture.runDir, fanout.seq])],
+    };
+    expect(fixture.rounds.consumeReservedEvidenceGateRound(binding).rounds).toBe(3);
+    expect(
+      fixture.rounds.gateRoundEvidenceRecorded({
+        branch: fixture.branch,
+        projectRoot: fixture.projectRoot,
+        evidenceIdentity: JSON.stringify([fixture.runDir, fanout.seq]),
+      }),
+    ).toBe(true);
+    const afterFirstConsumption = await readFile(fixture.counterPath);
+    expect(fixture.rounds.consumeReservedEvidenceGateRound(binding).recorded).toBe(0);
+    await expect(readFile(fixture.counterPath)).resolves.toEqual(afterFirstConsumption);
+    expect(
+      fixture.rounds.gateRoundsFor({ branch: fixture.branch, projectRoot: fixture.projectRoot }),
+    ).toBe(3);
+    expect(fixture.reserveNativeBudget().reserved).toBe(false);
+  });
+
+  it('refuses future native reservation when historical branches exhaust the committed cap', async () => {
+    const fixture = await newWorkFixture({
+      committedBudgetPolicy: true,
+      historicalBudgetRounds: [{ branch: 'fix/rp598-earlier', rounds: 1 }],
+      mutateRequest: (request) => {
+        (request.budget as Record<string, unknown>).branches = [
+          { branch: 'fix/rp598-recovery', minimumSpent: 1 },
+          { branch: 'fix/rp598-earlier', minimumSpent: 1 },
+        ];
+      },
+    });
+    fixture.rounds.recordGateRound({ branch: fixture.branch, projectRoot: fixture.projectRoot });
+    const before = await readFile(fixture.counterPath);
+    const result = fixture.rounds.reserveGateRound({
+      projectRoot: fixture.projectRoot,
+      branch: fixture.branch,
+      max: 4,
+      reservation: {
+        branch: fixture.branch,
+        head: fixture.budgetPolicy!.transportCommit,
+        runDir: fixture.runDir,
+        seqFloor: 0,
+        token: randomUUID(),
+        ticket: null,
+        authorizationHead: null,
+      },
+    });
+    expect(result.reserved).toBe(false);
+    await expect(readFile(fixture.counterPath)).resolves.toEqual(before);
+  });
+
+  it('refuses cumulative budget exhaustion with an inherited missing branch name', async () => {
+    const fixture = await newWorkFixture({
+      mutateRequest: (request) => {
+        const budget = request.budget as Record<string, unknown>;
+        budget.maxTotal = 2;
+        budget.branches = [
+          { branch: 'fix/rp598-recovery', minimumSpent: 1 },
+          { branch: 'constructor', minimumSpent: 0 },
+        ];
+      },
+    });
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /budget|spent|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses future native reservation budget reset through a different run', async () => {
+    const fixture = await newWorkFixture({
+      committedBudgetPolicy: true,
+      mutateRequest: (request) => {
+        (request.budget as Record<string, unknown>).maxTotal = 3;
+      },
+    });
+    fixture.rounds.recordGateRound({ branch: fixture.branch, projectRoot: fixture.projectRoot });
+    await mkdir(fixture.otherRunDir, { recursive: true });
+    const before = await readFile(fixture.counterPath);
+    const result = fixture.rounds.reserveGateRound({
+      projectRoot: fixture.projectRoot,
+      branch: fixture.branch,
+      max: 4,
+      reservation: {
+        branch: fixture.branch,
+        head: fixture.budgetPolicy!.transportCommit,
+        runDir: fixture.otherRunDir,
+        seqFloor: 0,
+        token: randomUUID(),
+        ticket: null,
+        authorizationHead: null,
+      },
+    });
+    expect(result.reserved).toBe(false);
+    await expect(readFile(fixture.counterPath)).resolves.toEqual(before);
+  });
+
+  it('refuses future native reservation through the queue entrypoint at the recovery cap', async () => {
+    const fixture = await newWorkFixture({
+      committedBudgetPolicy: true,
+      mutateRequest: (request) => {
+        (request.budget as Record<string, unknown>).maxTotal = 3;
+      },
+    });
+    fixture.rounds.recordGateRound({ branch: fixture.branch, projectRoot: fixture.projectRoot });
+    const before = await readFile(fixture.counterPath);
+    const result = fixture.reserveFromQueue();
+    expect(result.status, result.stderr || String(result.error)).toBe(2);
+    expect(result.stderr).toMatch(/recovery|cumulative/i);
+    await expect(readFile(fixture.counterPath)).resolves.toEqual(before);
+  });
+
+  it('refuses future native reservation after a later corrective commit leaves the committed recovery receipt unchanged', async () => {
+    const fixture = await newWorkFixture({
+      committedBudgetPolicy: true,
+      mutateRequest: (request) => {
+        (request.budget as Record<string, unknown>).maxTotal = 3;
+      },
+    });
+    fixture.rounds.recordGateRound({ branch: fixture.branch, projectRoot: fixture.projectRoot });
+    expect(
+      fixture.rounds.gateRoundsFor({ branch: fixture.branch, projectRoot: fixture.projectRoot }),
+    ).toBe(3);
+    const receiptPath = path.join(
+      fixture.projectRoot,
+      '.rig',
+      'recoveries',
+      fixture.ticketId + '.jsonl',
+    );
+    const receiptBefore = await readFile(receiptPath);
+    await writeFile(path.join(fixture.projectRoot, 'seed.txt'), 'corrective source change\n');
+    git(fixture.projectRoot, ['add', 'seed.txt']);
+    git(fixture.projectRoot, [
+      '-c',
+      'user.email=t@example.invalid',
+      '-c',
+      'user.name=t',
+      'commit',
+      '-qm',
+      'synthetic corrective source change',
+    ]);
+    const correctiveHead = git(fixture.projectRoot, ['rev-parse', 'HEAD']);
+    git(fixture.projectRoot, ['push', '-q', 'origin', fixture.branch]);
+    expect(correctiveHead).not.toBe(fixture.budgetPolicy!.transportCommit);
+    await expect(readFile(receiptPath)).resolves.toEqual(receiptBefore);
+    const counterBefore = await readFile(fixture.counterPath);
+
+    const result = fixture.rounds.reserveGateRound({
+      projectRoot: fixture.projectRoot,
+      branch: fixture.branch,
+      max: 4,
+      reservation: {
+        branch: fixture.branch,
+        head: correctiveHead,
+        runDir: fixture.runDir,
+        seqFloor: 0,
+        token: randomUUID(),
+        ticket: null,
+        authorizationHead: null,
+      },
+    });
+
+    expect(result.reserved).toBe(false);
+    await expect(readFile(fixture.counterPath)).resolves.toEqual(counterBefore);
+  });
+
+  it('allows an ordinary native reservation on another branch after an archived recovery receipt', async () => {
+    const fixture = await newWorkFixture({ committedBudgetPolicy: true });
+    const receiptPath = path.join(
+      fixture.projectRoot,
+      '.rig',
+      'recoveries',
+      fixture.ticketId + '.jsonl',
+    );
+    fixture.journal.endRun({
+      runDir: fixture.runDir,
+      stop: 'HOLD',
+      now: new Date().toISOString(),
+    });
+    expect(fixture.journal.readRun({ runDir: fixture.runDir }).ended).toBe(true);
+    const [receiptBefore, eventsBefore, decisionsBefore] = await Promise.all([
+      readFile(receiptPath),
+      readFile(path.join(fixture.runDir, 'events.jsonl')),
+      readFile(path.join(fixture.runDir, 'decisions.jsonl')),
+    ]);
+    const recoveryRoundsBefore = fixture.rounds.gateRoundsFor({
+      branch: fixture.branch,
+      projectRoot: fixture.projectRoot,
+    });
+    const ordinaryBranch = 'fix/rp597-ordinary';
+    const ordinaryRunDir = path.join(
+      fixture.projectRoot,
+      '.claude',
+      'runs',
+      'rp597-ordinary-work-1',
+    );
+    git(fixture.projectRoot, ['checkout', '-q', '-b', ordinaryBranch]);
+    await writeFile(path.join(fixture.projectRoot, 'ordinary.txt'), 'ordinary work\n');
+    git(fixture.projectRoot, ['add', 'ordinary.txt']);
+    git(fixture.projectRoot, [
+      '-c',
+      'user.email=t@example.invalid',
+      '-c',
+      'user.name=t',
+      'commit',
+      '-qm',
+      'synthetic ordinary branch work',
+    ]);
+    const ordinaryHead = git(fixture.projectRoot, ['rev-parse', 'HEAD']);
+    git(fixture.projectRoot, ['push', '-q', '-u', 'origin', ordinaryBranch]);
+    await mkdir(ordinaryRunDir, { recursive: true });
+    fixture.journal.recordEvent({
+      runDir: ordinaryRunDir,
+      kind: 'dispatch-start',
+      data: { schema: 1, agentType: 'default', agentRef: 'ordinary-fixture' },
+      now: new Date().toISOString(),
+    });
+
+    const result = fixture.rounds.reserveGateRound({
+      projectRoot: fixture.projectRoot,
+      branch: ordinaryBranch,
+      max: 4,
+      reservation: {
+        branch: ordinaryBranch,
+        head: ordinaryHead,
+        runDir: ordinaryRunDir,
+        seqFloor: 0,
+        token: randomUUID(),
+        ticket: null,
+        authorizationHead: null,
+      },
+    });
+
+    expect(result.reserved).toBe(true);
+    expect(result).toMatchObject({
+      reservation: { branch: ordinaryBranch, head: ordinaryHead, runDir: ordinaryRunDir },
+    });
+    expect(
+      fixture.rounds.gateRoundsFor({ branch: ordinaryBranch, projectRoot: fixture.projectRoot }),
+    ).toBe(0);
+    expect(
+      fixture.rounds.gateRoundsFor({ branch: fixture.branch, projectRoot: fixture.projectRoot }),
+    ).toBe(recoveryRoundsBefore);
+    await expect(readFile(receiptPath)).resolves.toEqual(receiptBefore);
+    await expect(readFile(path.join(fixture.runDir, 'events.jsonl'))).resolves.toEqual(
+      eventsBefore,
+    );
+    await expect(readFile(path.join(fixture.runDir, 'decisions.jsonl'))).resolves.toEqual(
+      decisionsBefore,
+    );
+  });
+
+  it('refuses future native reservation with an edited committed policy receipt', async () => {
+    const fixture = await newWorkFixture({ committedBudgetPolicy: true });
+    const receiptPath = path.join(
+      fixture.projectRoot,
+      '.rig',
+      'recoveries',
+      fixture.ticketId + '.jsonl',
+    );
+    const row = JSON.parse(await readFile(receiptPath, 'utf8'));
+    row.authorization.budget.maxTotal = 99;
+    await writeFile(receiptPath, JSON.stringify(row) + String.fromCharCode(10));
+    const before = await readFile(fixture.counterPath);
+    expect(fixture.reserveNativeBudget().reserved).toBe(false);
+    await expect(readFile(fixture.counterPath)).resolves.toEqual(before);
+  });
+
+  it('refuses future native reservation with a missing committed policy receipt', async () => {
+    const fixture = await newWorkFixture({ committedBudgetPolicy: true });
+    await unlink(path.join(fixture.projectRoot, '.rig', 'recoveries', fixture.ticketId + '.jsonl'));
+    const before = await readFile(fixture.counterPath);
+    expect(fixture.reserveNativeBudget().reserved).toBe(false);
+    await expect(readFile(fixture.counterPath)).resolves.toEqual(before);
+  });
+
+  it('refuses future native reservation with ambiguous admitted policy journal', async () => {
+    const fixture = await newWorkFixture({ committedBudgetPolicy: true });
+    const admitted = fixture.journal.readRun({ runDir: fixture.runDir }).events.at(-1);
+    expect(admitted).toMatchObject({ kind: 'recovery-admitted' });
+    fixture.journal.recordEvent({
+      runDir: fixture.runDir,
+      kind: 'recovery-admitted',
+      data: admitted.data,
+      now: new Date().toISOString(),
+    });
+    const before = await readFile(fixture.counterPath);
+    expect(fixture.reserveNativeBudget().reserved).toBe(false);
+    await expect(readFile(fixture.counterPath)).resolves.toEqual(before);
+  });
+
+  it('refuses a native user directive whose request hash differs from the exact request', async () => {
+    const fixture = await newWorkFixture({
+      mutateNativeDirective: (directive) => {
+        directive.requestSha256 = '0'.repeat(64);
+      },
+    });
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /native|directive|request|hash|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses a native user directive whose ticket differs from the exact request', async () => {
+    const fixture = await newWorkFixture({
+      mutateNativeDirective: (directive) => {
+        directive.ticket = 'OTHER-1';
+      },
+    });
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /native|directive|ticket|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses a recovery request without its required bounds', async () => {
+    const fixture = await newWorkFixture({
+      mutateRequest: (request) => {
+        delete request.bounds;
+      },
+    });
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /request|required|bounds|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses a recovery request whose source events digest differs from the immutable journal bytes', async () => {
+    const fixture = await newWorkFixture({
+      mutateRequest: (request) => {
+        (request.source as Record<string, unknown>).eventsSha256 = '0'.repeat(64);
+      },
+    });
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /source|digest|history|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses a recovery request whose source baseline differs from the immutable claim target', async () => {
+    const fixture = await newWorkFixture({
+      mutateRequest: (request) => {
+        (request.source as Record<string, unknown>).sourceHead = 'f'.repeat(64);
+      },
+    });
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /source|claim|baseline|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses a recovery request whose violation record sequence does not match its hash', async () => {
+    const fixture = await newWorkFixture({
+      mutateRequest: (request) => {
+        ((request.violation as Record<string, unknown>).record as Record<string, unknown>).seq = 2;
+      },
+    });
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /violation|record|hash|hold|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses a violation reference that names the events stream for a decisions HOLD', async () => {
+    const fixture = await newWorkFixture({
+      mutateRequest: (request) => {
+        ((request.violation as Record<string, unknown>).record as Record<string, unknown>).stream =
+          'events';
+      },
+    });
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /violation|record|stream|hold|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses a violation reference whose stream is unsupported', async () => {
+    const fixture = await newWorkFixture({
+      mutateRequest: (request) => {
+        ((request.violation as Record<string, unknown>).record as Record<string, unknown>).stream =
+          'archive';
+      },
+    });
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /violation|record|stream|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses a cold scope report whose bytes change after its native decision', async () => {
+    const fixture = await newWorkFixture();
+    const reportPath = (fixture.input.scopeReview as { reportPath: string }).reportPath;
+    await writeFile(reportPath, `${await readFile(reportPath, 'utf8')}\nchanged after decision\n`);
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /scope|report|hash|review|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses a cold scope report whose final JSON verdict is malformed', async () => {
+    const fixture = await newWorkFixture({
+      mutateReport: (report) => {
+        report.verdict = { malformed: true };
+      },
+    });
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /scope|report|verdict|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses a cold scope report whose valid verdict is UNVERIFIABLE', async () => {
+    const fixture = await newWorkFixture({
+      mutateReport: (report) => {
+        report.verdict = 'UNVERIFIABLE';
+      },
+    });
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /scope|report|verdict|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses a cold scope report with a nonempty blocker list', async () => {
+    const fixture = await newWorkFixture({
+      mutateReport: (report) => {
+        report.blockers = [{ rule: 'fixture-blocker' }];
+      },
+    });
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /scope|report|blocker|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses a cold scope report whose head is stale', async () => {
+    const fixture = await newWorkFixture({
+      mutateReport: (report) => {
+        report.headSha = 'f'.repeat(40);
+      },
+    });
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /scope|report|head|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses a cold scope report with the wrong recovery request evidence hash', async () => {
+    const fixture = await newWorkFixture({
+      mutateReport: (report) => {
+        (report.evidence as string[])[0] = `recovery-request-sha256:${'0'.repeat(64)}`;
+      },
+    });
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /scope|report|request|hash|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses a cold scope report with the wrong native directive record evidence hash', async () => {
+    const fixture = await newWorkFixture({
+      mutateReport: (report) => {
+        (report.evidence as string[])[1] = `native-directive-record-sha256:${'0'.repeat(64)}`;
+      },
+    });
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /scope|report|directive|hash|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses a cold scope report that retains clear evidence but adds a mechanism security HOLD', async () => {
+    const fixture = await newWorkFixture({
+      mutateReport: (report) => {
+        (report.evidence as string[]).push('mechanism-security:HOLD');
+      },
+    });
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /scope|report|mechanism|hold|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses a cold scope report that retains clear evidence but adds a corrective scope security HOLD', async () => {
+    const fixture = await newWorkFixture({
+      mutateReport: (report) => {
+        (report.evidence as string[]).push('corrective-scope-security:HOLD');
+      },
+    });
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /scope|report|corrective|hold|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses a cold scope report missing historical integration hold preservation evidence', async () => {
+    const fixture = await newWorkFixture({
+      mutateReport: (report) => {
+        report.evidence = (report.evidence as string[]).filter(
+          (evidence) => evidence !== 'historical-integration-holds:preserve',
+        );
+      },
+    });
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /scope|report|integration|preserve|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses a cold native decision whose gate differs from the report gate', async () => {
+    const fixture = await newWorkFixture({
+      mutateReview: (review) => {
+        review.gate = 'code-reviewer';
+      },
+    });
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /cold|review|gate|native|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses a cold native decision whose verdict is UNVERIFIABLE', async () => {
+    const fixture = await newWorkFixture({
+      mutateReview: (review) => {
+        review.verdict = 'UNVERIFIABLE';
+      },
+    });
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /cold|review|verdict|native|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses a cold native decision whose head is stale', async () => {
+    const fixture = await newWorkFixture({
+      mutateReview: (review) => {
+        review.headSha = 'f'.repeat(40);
+      },
+    });
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /cold|review|head|native|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses a cold native decision whose why request hash differs from the report', async () => {
+    const fixture = await newWorkFixture({
+      mutateReview: (review) => {
+        review.why = JSON.stringify({
+          ...JSON.parse(review.why as string),
+          requestSha256: '0'.repeat(64),
+        });
+      },
+    });
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /cold|review|request|hash|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses a cold scope review whose input agent reference differs from native provenance', async () => {
+    const fixture = await newWorkFixture();
+    (fixture.input.scopeReview as Record<string, unknown>).agentRef = 'other-cold-agent';
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /cold|review|agent|native|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses a cold native review with no matching dispatch start', async () => {
+    const fixture = await newWorkFixture({ omitDispatchStart: true });
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /cold|dispatch|start|native|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses a cold native review with no matching dispatch end', async () => {
+    const fixture = await newWorkFixture({ omitDispatchEnd: true });
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /cold|dispatch|end|native|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses a cold native fanout whose reservation token differs from the consumed review token', async () => {
+    const fixture = await newWorkFixture({ fanoutReservationToken: randomUUID() });
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /cold|fanout|reservation|native|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses a cold native review whose real reservation remains pending and unconsumed', async () => {
+    const fixture = await newWorkFixture({ skipConsume: true });
+    expect(
+      fixture.rounds.completedGateRoundReservationFor({
+        branch: fixture.branch,
+        projectRoot: fixture.projectRoot,
+        token: fixture.reservationId,
+      }),
+    ).toBeNull();
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /cold|reservation|pending|native|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses a cold native review whose completed reservation belongs to another existing native run', async () => {
+    const fixture = await newWorkFixture({ consumeReservationForOtherRun: true });
+    expect(fixture.otherRunDir).not.toBe(fixture.runDir);
+    expect(
+      fixture.rounds.completedGateRoundReservationFor({
+        branch: fixture.branch,
+        projectRoot: fixture.projectRoot,
+        token: fixture.reservationId,
+      }),
+    ).toMatchObject({
+      token: fixture.reservationId,
+      branch: fixture.branch,
+      runDir: fixture.otherRunDir,
+    });
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /cold|reservation|run|native|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('refuses a recovery request whose violation reference names a non-HOLD source record', async () => {
+    const fixture = await newWorkFixture({
+      mutateRequest: (request, { sourceFanout }) => {
+        const record = (request.violation as Record<string, unknown>).record as Record<
+          string,
+          unknown
+        >;
+        record.seq = sourceFanout.seq;
+        record.sha256 = digest(JSON.stringify(sourceFanout));
+      },
+    });
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /violation|record|hold|prerequisite|unverifiable/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+});

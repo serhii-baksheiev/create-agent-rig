@@ -589,6 +589,7 @@ if (invokedDirectly()) {
         };
         const reserved = reserveGateRound({
           branch: args.branch,
+          projectRoot: gitRoot,
           roundsPath,
           reservation,
           max,
@@ -660,6 +661,10 @@ if (invokedDirectly()) {
             `GATE ROUNDS EXHAUSTED — ${reserved.spent} rounds plus ${reserved.held} reservation on ` +
               `${args.branch}, cap is ${max}.\n`,
           );
+          process.exit(2);
+        }
+        if (reserved.recoveryRefused) {
+          process.stderr.write(`RECOVERY BUDGET REFUSED — ${reserved.why} Nothing was counted.\n`);
           process.exit(2);
         }
         if (reserved.pending) {

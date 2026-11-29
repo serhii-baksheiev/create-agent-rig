@@ -12,7 +12,7 @@
 //
 // This file pins the new module's contract on its own:
 //
-//   ITEM_RECORD_KINDS                                    -> readonly ['decisions', 'evidence']
+//   ITEM_RECORD_KINDS                                    -> readonly ['decisions', 'evidence', 'recoveries']
 //   itemRecordPathFor(projectRoot, kind, ticket)          -> string   (throws on an unsafe kind/ticket)
 //   ensureItemRecordDir(projectRoot, kind)                -> string   (throws on a symlink/non-directory)
 //   appendItemRecordLine(path, line)                      -> void     (throws on a symlink/hard link/directory)
@@ -93,9 +93,9 @@ const runFifoChild = (args: string[], cwd: string, env: NodeJS.ProcessEnv): Prom
   });
 
 describe('item-records.mjs — ITEM_RECORD_KINDS', () => {
-  it('names exactly decisions and evidence, and is frozen', async () => {
+  it('names exactly decisions, evidence and recoveries, and is frozen', async () => {
     const { ITEM_RECORD_KINDS } = await loadModule();
-    expect(ITEM_RECORD_KINDS).toEqual(['decisions', 'evidence']);
+    expect(ITEM_RECORD_KINDS).toEqual(['decisions', 'evidence', 'recoveries']);
     expect(Object.isFrozen(ITEM_RECORD_KINDS)).toBe(true);
   });
 });
@@ -508,6 +508,21 @@ describe('item-records.mjs — readItemRecordFile', () => {
       exists: true,
       text: '{"a":1}\n',
     });
+  });
+
+  it('preserves replacement-character decoding for malformed bytes in a non-recovery item record', async () => {
+    const dir = await newProjectDir();
+    const { ensureItemRecordDir, readItemRecordFile } = await loadModule();
+    const recordsDir = ensureItemRecordDir(dir, 'decisions');
+    const filePath = path.join(recordsDir, 'RP-1.jsonl');
+    const bytes = Buffer.from([0x66, 0xff, 0x0a]);
+    await writeFile(filePath, bytes);
+
+    expect(readItemRecordFile(filePath, { maxBytes: 16 })).toEqual({
+      exists: true,
+      text: 'f\uFFFD\n',
+    });
+    expect(await readFile(filePath)).toEqual(bytes);
   });
 
   it('reads a file of exactly maxBytes', async () => {
