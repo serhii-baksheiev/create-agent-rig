@@ -135,7 +135,7 @@ describe('dogfooding: the tool repo runs its own agent-os', () => {
     ).resolves.toBeTruthy();
   });
 
-  it('composes a tenth repository-only delegated round without changing universal defaults', async () => {
+  it('composes an eleventh repository-only delegated round without changing universal defaults', async () => {
     const repositoryQueue = JSON.parse(
       await readFile(path.join(repoRoot, '.claude', 'queue.json'), 'utf8'),
     ) as { options?: Record<string, unknown> };
@@ -175,7 +175,7 @@ describe('dogfooding: the tool repo runs its own agent-os', () => {
 
     expect(repositoryQueue.options).toMatchObject({
       maxGateRounds: 3,
-      maxDelegatedRounds: 10,
+      maxDelegatedRounds: 11,
     });
     expect(universalQueue.options?.maxDelegatedRounds).toBeUndefined();
     expect(DEFAULT_MAX_DELEGATED_ROUNDS).toBe(1);

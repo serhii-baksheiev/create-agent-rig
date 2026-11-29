@@ -222,7 +222,7 @@ function compose() {
   // stays unchanged for every project the rig generates. A generated project raising
   // its own cap is that project's decision to make, and AR-103 owns whether the
   // default itself moves. `maxDelegatedRounds` is likewise repository-only:
-  // this recovery permits ten separately head-bound delegated grants, while
+  // this recovery permits eleven separately head-bound delegated grants, while
   // generated rigs retain their one-round default in
   // delegated-decision.mjs.
   // See test/template/delegated-rounds.test.ts:
@@ -244,7 +244,7 @@ function compose() {
           AR: { project: 'AR', owner: 'create-agent-rig' },
           RP: { project: 'RP', owner: 'rig' },
         },
-        options: { maxGateRounds: 3, maxDelegatedRounds: 10 },
+        options: { maxGateRounds: 3, maxDelegatedRounds: 11 },
       },
       null,
       2,
