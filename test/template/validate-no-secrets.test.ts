@@ -586,8 +586,7 @@ describe('RP-597 — NUL-bearing content remains inside the secret-scan contract
     // UTF-16/UTF-32 reading carries that NUL literally, splitting the shape in
     // two, and the NUL-removed UTF-8 reading only ever strips bytes from the
     // raw file — which here glues the non-ASCII neighbour's own bytes onto the
-    // shape instead of rejoining its two halves. RP-597 round 5: today, no
-    // reading recovers the key from either file.
+    // shape instead of rejoining its two halves.
     //
     // U+4E41 before the key in the UTF-16LE file, U+20041 (a supplementary
     // character, as `supp-be.dat` above uses) before the key in the UTF-32BE
@@ -605,6 +604,37 @@ describe('RP-597 — NUL-bearing content remains inside the secret-scan contract
     expect(result.code, result.out).toBe(1);
     expect(result.out).toMatch(/^fixtures\/nul-split-16le\.dat:1 — cloud-access-key$/m);
     expect(result.out).toMatch(/^fixtures\/nul-split-32be\.dat:1 — cloud-access-key$/m);
+    expectNoCredentialValueIn(result.out, CLOUD_ACCESS_KEY);
+  }, 20_000);
+
+  it('rejects a shape split by a U+0000 in each other UTF-16 and UTF-32 reading, at every offset', async () => {
+    const dir = await temporaryRepo();
+    // The test above isolates the UTF-16LE and UTF-32BE readings from offset 0.
+    // Each file here is missed when only its own reading loses the copy with
+    // U+0000 removed: big-endian UTF-16 beside U+4E41, UTF-16 behind one ASCII
+    // byte, UTF-32LE with U+20041 after the key and UTF-32BE with it before.
+    const splitKey = `${CLOUD_ACCESS_KEY.slice(0, 10)}\u0000${CLOUD_ACCESS_KEY.slice(10)}`;
+    const fixtures: Array<[string, Buffer]> = [
+      ['nul-16be-0', utf16(`乁${splitKey}\n`, 'be')],
+      ['nul-16le-1', Buffer.concat([Buffer.from('x'), utf16(`${splitKey}\n`, 'le')])],
+      ['nul-16be-1', Buffer.concat([Buffer.from('x'), utf16(`${splitKey}\n`, 'be')])],
+      ...[0, 1, 2, 3].map((offset): [string, Buffer] => [
+        `nul-32le-${offset}`,
+        Buffer.concat([Buffer.from('xyz'.slice(0, offset)), utf32(`${splitKey}\u{20041}\n`, 'le')]),
+      ]),
+      ...[1, 2, 3].map((offset): [string, Buffer] => [
+        `nul-32be-${offset}`,
+        Buffer.concat([Buffer.from('xyz'.slice(0, offset)), utf32(`\u{20041}${splitKey}\n`, 'be')]),
+      ]),
+    ];
+    for (const [name, bytes] of fixtures) await put(dir, `fixtures/${name}.dat`, bytes);
+    await git(dir, ['add', '--', ...fixtures.map(([name]) => `fixtures/${name}.dat`)]);
+
+    const result = await run(dir);
+
+    expect(result.code, result.out).toBe(1);
+    for (const [name] of fixtures)
+      expect(result.out).toMatch(new RegExp(`^fixtures/${name}\\.dat:1 — cloud-access-key$`, 'm'));
     expectNoCredentialValueIn(result.out, CLOUD_ACCESS_KEY);
   }, 20_000);
 
