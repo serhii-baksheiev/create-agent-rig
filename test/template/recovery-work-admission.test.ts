@@ -15,6 +15,8 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
+import { removeFixture } from '../helpers/remove-fixture.js';
+
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const { withoutGitLocation } = (await import(
   pathToFileURL(path.join(root, '.claude', 'scripts', 'git-env.mjs')).href
@@ -4083,5 +4085,385 @@ describe('recovery admission', () => {
       /violation|record|hold|prerequisite|unverifiable/i,
     );
     await fixture.assertNoAdmissionEffects();
+  });
+});
+
+/**
+ * RP-553: `admitRecovery`'s own locked sequence (publish the receipt row →
+ * record `recovery-receipt-staged` → `git commit` the transport → verify
+ * `TRANSPORT_VERIFIED` → record `recovery-admitted` → arm the WORK flag) is
+ * five crash points wide, and today a crash at any one of them leaves the
+ * attempt stuck forever: the very partial state the crash left behind is
+ * what makes the pre-lock workspace check (`HEAD === sourceHead` and a clean
+ * `git status --porcelain`) refuse every subsequent call with "current
+ * recovery context does not match native workspace." The required fix is an
+ * idempotent resume — re-invoking `admitRecovery` with the identical input
+ * completes the SAME admission instead of refusing or duplicating it.
+ *
+ * Each interruption below is produced without a new production seam: a
+ * counting wrapper around `runtime.now`/`runtime.flags.arm` (both already
+ * caller-supplied), or a real fixture-repo `core.hooksPath` pre-commit hook
+ * that exits 1. Every "resumes after …" test first asserts the interrupted
+ * call actually stopped at the intended point — proving the interruption
+ * really landed where this header claims — before resuming.
+ */
+describe('recovery admission: idempotent resume after an interrupted admission (RP-553)', () => {
+  const recoveryPathFor = (fixture: { projectRoot: string; ticketId: string }) =>
+    path.join(fixture.projectRoot, '.rig', 'recoveries', `${fixture.ticketId}.jsonl`);
+
+  const committedReceiptSha256 = (projectRoot: string, ticketId: string) =>
+    digest(
+      execFileSync('git', ['-C', projectRoot, 'show', `HEAD:.rig/recoveries/${ticketId}.jsonl`], {
+        env: withoutGitLocation(),
+      }),
+    );
+
+  /** Asserts the one-commit-above-sourceHead, matching-bytes transport shape independently of admission's own computation. */
+  const assertSingleVerifiedTransport = (
+    fixture: { projectRoot: string; ticketId: string; sourceHead: string },
+    result: WorkResult,
+  ) => {
+    expect(git(fixture.projectRoot, ['rev-parse', 'HEAD'])).toBe(result.transportCommit);
+    expect(git(fixture.projectRoot, ['rev-parse', 'HEAD^'])).toBe(fixture.sourceHead);
+    expect(git(fixture.projectRoot, ['rev-list', '--count', `${fixture.sourceHead}..HEAD`])).toBe(
+      '1',
+    );
+    expect(committedReceiptSha256(fixture.projectRoot, fixture.ticketId)).toBe(
+      result.receiptSha256,
+    );
+  };
+
+  const installFailingPreCommitHook = async (projectRoot: string) => {
+    const hooksDir = await mkdtemp(path.join(tmpdir(), 'recovery-resume-hooks-'));
+    await writeFile(path.join(hooksDir, 'pre-commit'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    git(projectRoot, ['config', 'core.hooksPath', hooksDir]);
+    return hooksDir;
+  };
+
+  const removeFailingPreCommitHook = async (projectRoot: string, hooksDir: string) => {
+    git(projectRoot, ['config', '--unset', 'core.hooksPath']);
+    await removeFixture(hooksDir);
+  };
+
+  it('[P1] resumes after runtime.now throws on its first call inside the lock, before the receipt-staged event is recorded', async () => {
+    const fixture = await newWorkFixture({ prelaunchScopeReview: 'before-dispatch' });
+    const recoveryPath = recoveryPathFor(fixture);
+    const originalNow = fixture.runtime.now;
+    let nowCalls = 0;
+    fixture.runtime.now = () => {
+      nowCalls += 1;
+      if (nowCalls === 1) {
+        throw new Error('synthetic P1 interruption: runtime.now failed before the staged event');
+      }
+      return originalNow();
+    };
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /synthetic P1 interruption/,
+    );
+
+    // Proves the interruption landed exactly where intended: the receipt
+    // reached disk (publishItemRecordSnapshot already ran), but recordEvent
+    // for recovery-receipt-staged was never invoked -- runtime.now() is
+    // evaluated while building that call's own argument object, so the throw
+    // pre-empts the call itself.
+    const partialRows = (await readFile(recoveryPath)).toString('utf8').trimEnd().split('\n');
+    expect(partialRows).toHaveLength(1);
+    const partialRun = fixture.journal.readRun({ runDir: fixture.runDir });
+    expect(
+      partialRun.events.filter(
+        (event: { kind: string }) => event.kind === 'recovery-receipt-staged',
+      ),
+    ).toHaveLength(0);
+    expect(git(fixture.projectRoot, ['rev-parse', 'HEAD'])).toBe(fixture.sourceHead);
+    expect(git(fixture.projectRoot, ['status', '--porcelain'])).not.toBe('');
+
+    const result = await fixture.admission.admitRecovery!(fixture.input, fixture.runtime);
+
+    expect(result).toMatchObject({ status: 'WORK_ADMITTED', attemptId: fixture.runId });
+    const rows = (await readFile(recoveryPath)).toString('utf8').trimEnd().split('\n');
+    expect(rows).toHaveLength(1);
+    const run = fixture.journal.readRun({ runDir: fixture.runDir });
+    expect(
+      run.events.filter((event: { kind: string }) => event.kind === 'recovery-receipt-staged'),
+    ).toHaveLength(1);
+    expect(
+      run.events.filter((event: { kind: string }) => event.kind === 'recovery-admitted'),
+    ).toHaveLength(1);
+    assertSingleVerifiedTransport(fixture, result);
+    expect(fixture.getArmed()).toMatchObject({
+      ticket: fixture.ticketId,
+      receiptSha256: result.receiptSha256,
+      transportCommit: result.transportCommit,
+    });
+  });
+
+  it('[P2] resumes after a fixture-repo pre-commit hook rejects the transport commit, leaving the receipt staged but uncommitted', async () => {
+    const fixture = await newWorkFixture({ prelaunchScopeReview: 'before-dispatch' });
+    const recoveryPath = recoveryPathFor(fixture);
+    const hooksDir = await installFailingPreCommitHook(fixture.projectRoot);
+
+    await expect(
+      fixture.admission.admitRecovery!(fixture.input, fixture.runtime),
+    ).rejects.toThrow();
+
+    // Proves the interruption landed exactly where intended: the receipt was
+    // published AND staged (recordEvent ran before the commit attempt), `git
+    // add` ran, but `git commit` itself failed on the hook -- so HEAD never
+    // moved and the worktree is still dirty.
+    const partialRows = (await readFile(recoveryPath)).toString('utf8').trimEnd().split('\n');
+    expect(partialRows).toHaveLength(1);
+    const partialRun = fixture.journal.readRun({ runDir: fixture.runDir });
+    expect(
+      partialRun.events.filter(
+        (event: { kind: string }) => event.kind === 'recovery-receipt-staged',
+      ),
+    ).toHaveLength(1);
+    expect(
+      partialRun.events.filter((event: { kind: string }) => event.kind === 'recovery-admitted'),
+    ).toHaveLength(0);
+    expect(git(fixture.projectRoot, ['rev-parse', 'HEAD'])).toBe(fixture.sourceHead);
+    expect(git(fixture.projectRoot, ['status', '--porcelain'])).not.toBe('');
+
+    await removeFailingPreCommitHook(fixture.projectRoot, hooksDir);
+
+    const result = await fixture.admission.admitRecovery!(fixture.input, fixture.runtime);
+
+    expect(result).toMatchObject({ status: 'WORK_ADMITTED', attemptId: fixture.runId });
+    const rows = (await readFile(recoveryPath)).toString('utf8').trimEnd().split('\n');
+    expect(rows).toHaveLength(1);
+    const run = fixture.journal.readRun({ runDir: fixture.runDir });
+    expect(
+      run.events.filter((event: { kind: string }) => event.kind === 'recovery-receipt-staged'),
+    ).toHaveLength(1);
+    expect(
+      run.events.filter((event: { kind: string }) => event.kind === 'recovery-admitted'),
+    ).toHaveLength(1);
+    assertSingleVerifiedTransport(fixture, result);
+    expect(fixture.getArmed()).toMatchObject({
+      ticket: fixture.ticketId,
+      receiptSha256: result.receiptSha256,
+      transportCommit: result.transportCommit,
+    });
+  });
+
+  it('[P3] resumes after runtime.now throws on the admitted-event call, after the transport is already committed and verified', async () => {
+    const fixture = await newWorkFixture({ prelaunchScopeReview: 'before-dispatch' });
+    const recoveryPath = recoveryPathFor(fixture);
+    const originalNow = fixture.runtime.now;
+    let nowCalls = 0;
+    fixture.runtime.now = () => {
+      nowCalls += 1;
+      if (nowCalls === 2) {
+        throw new Error('synthetic P3 interruption: runtime.now failed before the admitted event');
+      }
+      return originalNow();
+    };
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /synthetic P3 interruption/,
+    );
+
+    // Proves the interruption landed exactly where intended: committed and
+    // transport-verified (one commit above sourceHead, worktree clean), but
+    // recordEvent for recovery-admitted was never invoked.
+    const partialRows = (await readFile(recoveryPath)).toString('utf8').trimEnd().split('\n');
+    expect(partialRows).toHaveLength(1);
+    const partialRun = fixture.journal.readRun({ runDir: fixture.runDir });
+    expect(
+      partialRun.events.filter(
+        (event: { kind: string }) => event.kind === 'recovery-receipt-staged',
+      ),
+    ).toHaveLength(1);
+    expect(
+      partialRun.events.filter((event: { kind: string }) => event.kind === 'recovery-admitted'),
+    ).toHaveLength(0);
+    expect(git(fixture.projectRoot, ['rev-list', '--count', `${fixture.sourceHead}..HEAD`])).toBe(
+      '1',
+    );
+    expect(git(fixture.projectRoot, ['status', '--porcelain'])).toBe('');
+
+    const result = await fixture.admission.admitRecovery!(fixture.input, fixture.runtime);
+
+    expect(result).toMatchObject({ status: 'WORK_ADMITTED', attemptId: fixture.runId });
+    const rows = (await readFile(recoveryPath)).toString('utf8').trimEnd().split('\n');
+    expect(rows).toHaveLength(1);
+    const run = fixture.journal.readRun({ runDir: fixture.runDir });
+    expect(
+      run.events.filter((event: { kind: string }) => event.kind === 'recovery-receipt-staged'),
+    ).toHaveLength(1);
+    expect(
+      run.events.filter((event: { kind: string }) => event.kind === 'recovery-admitted'),
+    ).toHaveLength(1);
+    assertSingleVerifiedTransport(fixture, result);
+    expect(fixture.getArmed()).toMatchObject({
+      ticket: fixture.ticketId,
+      receiptSha256: result.receiptSha256,
+      transportCommit: result.transportCommit,
+    });
+  });
+
+  it('[P4] resumes after runtime.flags.arm throws once, after the admitted event is already recorded', async () => {
+    const fixture = await newWorkFixture({ prelaunchScopeReview: 'before-dispatch' });
+    const recoveryPath = recoveryPathFor(fixture);
+    const originalArm = fixture.runtime.flags.arm;
+    let armCalls = 0;
+    fixture.runtime.flags.arm = (binding: unknown) => {
+      armCalls += 1;
+      if (armCalls === 1) {
+        throw new Error('synthetic P4 interruption: runtime.flags.arm failed');
+      }
+      return originalArm(binding);
+    };
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /synthetic P4 interruption/,
+    );
+
+    // Proves the interruption landed exactly where intended: the admitted
+    // event is recorded, but the flag was never armed.
+    const partialRun = fixture.journal.readRun({ runDir: fixture.runDir });
+    expect(
+      partialRun.events.filter(
+        (event: { kind: string }) => event.kind === 'recovery-receipt-staged',
+      ),
+    ).toHaveLength(1);
+    expect(
+      partialRun.events.filter((event: { kind: string }) => event.kind === 'recovery-admitted'),
+    ).toHaveLength(1);
+    expect(fixture.getArmed()).toBeNull();
+    expect(git(fixture.projectRoot, ['rev-list', '--count', `${fixture.sourceHead}..HEAD`])).toBe(
+      '1',
+    );
+
+    const result = await fixture.admission.admitRecovery!(fixture.input, fixture.runtime);
+
+    expect(result).toMatchObject({ status: 'WORK_ADMITTED', attemptId: fixture.runId });
+    const rows = (await readFile(recoveryPath)).toString('utf8').trimEnd().split('\n');
+    expect(rows).toHaveLength(1);
+    const run = fixture.journal.readRun({ runDir: fixture.runDir });
+    expect(
+      run.events.filter((event: { kind: string }) => event.kind === 'recovery-receipt-staged'),
+    ).toHaveLength(1);
+    expect(
+      run.events.filter((event: { kind: string }) => event.kind === 'recovery-admitted'),
+    ).toHaveLength(1);
+    assertSingleVerifiedTransport(fixture, result);
+    expect(fixture.getArmed()).toMatchObject({
+      ticket: fixture.ticketId,
+      receiptSha256: result.receiptSha256,
+      transportCommit: result.transportCommit,
+    });
+  });
+
+  it('[N1] negative control: an unrelated dirty file alongside a P2-style interrupted receipt still refuses resume, and the receipt stays at one row', async () => {
+    const fixture = await newWorkFixture({ prelaunchScopeReview: 'before-dispatch' });
+    const recoveryPath = recoveryPathFor(fixture);
+    const hooksDir = await installFailingPreCommitHook(fixture.projectRoot);
+    await expect(
+      fixture.admission.admitRecovery!(fixture.input, fixture.runtime),
+    ).rejects.toThrow();
+    const partialBytes = await readFile(recoveryPath);
+    await removeFailingPreCommitHook(fixture.projectRoot, hooksDir);
+
+    // Unrelated dirt, never part of this admission.
+    await writeFile(path.join(fixture.projectRoot, 'unrelated.txt'), 'unrelated\n');
+
+    await expect(
+      fixture.admission.admitRecovery!(fixture.input, fixture.runtime),
+    ).rejects.toThrow();
+
+    expect(await readFile(recoveryPath)).toEqual(partialBytes);
+    const run = fixture.journal.readRun({ runDir: fixture.runDir });
+    expect(
+      run.events.filter((event: { kind: string }) => event.kind === 'recovery-receipt-staged'),
+    ).toHaveLength(1);
+    expect(
+      run.events.filter((event: { kind: string }) => event.kind === 'recovery-admitted'),
+    ).toHaveLength(0);
+  });
+
+  it('[N2] negative control: an unrelated commit on top of a P3-style interrupted transport commit still refuses resume', async () => {
+    const fixture = await newWorkFixture({ prelaunchScopeReview: 'before-dispatch' });
+    const recoveryPath = recoveryPathFor(fixture);
+    const originalNow = fixture.runtime.now;
+    let nowCalls = 0;
+    fixture.runtime.now = () => {
+      nowCalls += 1;
+      if (nowCalls === 2) {
+        throw new Error('synthetic P3 interruption: runtime.now failed before the admitted event');
+      }
+      return originalNow();
+    };
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /synthetic P3 interruption/,
+    );
+    const transportCommit = git(fixture.projectRoot, ['rev-parse', 'HEAD']);
+
+    // An unrelated commit, never part of this admission, lands above the transport commit.
+    await writeFile(path.join(fixture.projectRoot, 'unrelated.txt'), 'unrelated\n');
+    git(fixture.projectRoot, ['add', 'unrelated.txt']);
+    git(fixture.projectRoot, [
+      '-c',
+      'user.email=t@example.invalid',
+      '-c',
+      'user.name=t',
+      'commit',
+      '-qm',
+      'unrelated commit',
+    ]);
+    expect(git(fixture.projectRoot, ['rev-parse', 'HEAD'])).not.toBe(transportCommit);
+
+    await expect(
+      fixture.admission.admitRecovery!(fixture.input, fixture.runtime),
+    ).rejects.toThrow();
+
+    expect((await readFile(recoveryPath)).toString('utf8').trimEnd().split('\n')).toHaveLength(1);
+    const run = fixture.journal.readRun({ runDir: fixture.runDir });
+    expect(
+      run.events.filter((event: { kind: string }) => event.kind === 'recovery-admitted'),
+    ).toHaveLength(0);
+  });
+
+  it('[N3] negative control: resuming a P1-style interrupted receipt with a different request still refuses, and leaves the partial receipt bytes unchanged', async () => {
+    const fixture = await newWorkFixture({ prelaunchScopeReview: 'before-dispatch' });
+    const recoveryPath = recoveryPathFor(fixture);
+    const originalNow = fixture.runtime.now;
+    let nowCalls = 0;
+    fixture.runtime.now = () => {
+      nowCalls += 1;
+      if (nowCalls === 1) {
+        throw new Error('synthetic P1 interruption: runtime.now failed before the staged event');
+      }
+      return originalNow();
+    };
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /synthetic P1 interruption/,
+    );
+    const partialBytes = await readFile(recoveryPath);
+    expect(partialBytes.toString('utf8').trimEnd().split('\n')).toHaveLength(1);
+    expect(
+      fixture.journal
+        .readRun({ runDir: fixture.runDir })
+        .events.filter((event: { kind: string }) => event.kind === 'recovery-receipt-staged'),
+    ).toHaveLength(0);
+
+    // A different request -- same attempt/branch/head so earlier structural
+    // checks still pass, but a changed budget so its candidate bytes differ
+    // from what was already staged to disk.
+    const differentRequest = JSON.parse(JSON.stringify(fixture.request)) as Record<string, unknown>;
+    (differentRequest.budget as Record<string, unknown>).maxTotal = 5;
+    const differentInput = { ...fixture.input, request: differentRequest };
+
+    await expect(fixture.admission.admitRecovery!(differentInput, fixture.runtime)).rejects.toThrow(
+      /unverifiable|workspace|context/i,
+    );
+
+    expect(await readFile(recoveryPath)).toEqual(partialBytes);
+    expect(
+      fixture.journal
+        .readRun({ runDir: fixture.runDir })
+        .events.filter((event: { kind: string }) => event.kind === 'recovery-receipt-staged'),
+    ).toHaveLength(0);
   });
 });

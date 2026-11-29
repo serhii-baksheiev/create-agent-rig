@@ -540,8 +540,11 @@ export const admitRecovery = async (
     request.authorization.run.id !== basename(runDir) ||
     request.attempt.id !== basename(runDir) ||
     gitText(projectRoot, ['branch', '--show-current']) !== request.attempt.branch ||
-    gitText(projectRoot, ['rev-parse', 'HEAD']) !== request.attempt.sourceHead ||
-    gitText(projectRoot, ['status', '--porcelain']) !== '' ||
+    admissionStateFor(
+      projectRoot,
+      `.rig/recoveries/${request.ticket}.jsonl`,
+      request.attempt.sourceHead,
+    ) === null ||
     current.ended
   ) {
     recoveryRequestFailure('current recovery context does not match native workspace.');
@@ -690,33 +693,62 @@ export const admitRecovery = async (
   mkdirSync(lockDir, { recursive: true });
 
   return withRunJournalLocks([lockDir], () => {
+    // Classified again under the lock: a concurrent admission may have
+    // moved the workspace since the check above.
+    const state = admissionStateFor(projectRoot, receiptPointer, request.attempt.sourceHead);
+    if (state === null) {
+      recoveryRequestFailure('current recovery context does not match native workspace.');
+    }
     ensureItemRecordDir(projectRoot, 'recoveries');
     const local = readItemRecordFile(recordPath, {
       maxBytes: RECOVERY_RECORD_MAX_BYTES,
       strictUtf8: true,
     });
-    const snapshot = `${local.exists ? local.text : ''}${JSON.stringify(candidate)}\n`;
-    if (Buffer.byteLength(snapshot, 'utf8') > RECOVERY_RECORD_MAX_BYTES) {
-      recoveryRequestFailure('recovery receipt exceeds its bounded publication size.');
+    const candidateLine = `${JSON.stringify(candidate)}\n`;
+    let snapshot;
+    if (state === 'fresh') {
+      snapshot = `${local.exists ? local.text : ''}${candidateLine}`;
+      if (Buffer.byteLength(snapshot, 'utf8') > RECOVERY_RECORD_MAX_BYTES) {
+        recoveryRequestFailure('recovery receipt exceeds its bounded publication size.');
+      }
+      publishItemRecordSnapshot(recordPath, snapshot);
+    } else {
+      // Resuming an interrupted admission: the receipt already on disk must
+      // end with exactly the row this request produces. The candidate holds
+      // no clock or random value, so the same request rebuilds the same row.
+      if (!local.exists || !local.text.endsWith(candidateLine)) {
+        recoveryRequestFailure('interrupted recovery receipt does not match this request.');
+      }
+      snapshot = local.text;
     }
-    publishItemRecordSnapshot(recordPath, snapshot);
     const receiptSha256 = createHash('sha256').update(Buffer.from(snapshot, 'utf8')).digest('hex');
-    recordEvent({
-      runDir,
-      kind: 'recovery-receipt-staged',
-      data: {
-        ticket: request.ticket,
-        receiptSha256,
-        sourceIdentitySha256: candidate.sourceIdentitySha256,
-        attemptId: request.attempt.id,
-        sourceHead: request.attempt.sourceHead,
-      },
-      now: runtime.now(),
-    });
-    execFileSync('git', ['-C', projectRoot, 'add', receiptPointer], { env: withoutGitLocation() });
-    execFileSync('git', ['-C', projectRoot, 'commit', '-m', `stage recovery receipt for ${request.ticket}`], {
-      env: withoutGitLocation(),
-    });
+    const attemptEvents = (kind) =>
+      readRun({ runDir }).events.filter(
+        (event) =>
+          event.kind === kind &&
+          event.data?.ticket === request.ticket &&
+          event.data?.attemptId === request.attempt.id,
+      );
+    if (state !== 'committed' && attemptEvents('recovery-receipt-staged').length === 0) {
+      recordEvent({
+        runDir,
+        kind: 'recovery-receipt-staged',
+        data: {
+          ticket: request.ticket,
+          receiptSha256,
+          sourceIdentitySha256: candidate.sourceIdentitySha256,
+          attemptId: request.attempt.id,
+          sourceHead: request.attempt.sourceHead,
+        },
+        now: runtime.now(),
+      });
+    }
+    if (state !== 'committed') {
+      execFileSync('git', ['-C', projectRoot, 'add', receiptPointer], { env: withoutGitLocation() });
+      execFileSync('git', ['-C', projectRoot, 'commit', '-m', `stage recovery receipt for ${request.ticket}`], {
+        env: withoutGitLocation(),
+      });
+    }
     const transport = inspectRecoveryTransport({
       projectRoot,
       ticket: request.ticket,
@@ -724,22 +756,35 @@ export const admitRecovery = async (
       receiptSha256,
     });
     if (transport.status !== 'TRANSPORT_VERIFIED') transportFailure();
-    const admitted = recordEvent({
-      runDir,
-      kind: 'recovery-admitted',
-      data: {
-        ticket: request.ticket,
-        attemptId: request.attempt.id,
-        capability: 'work-only',
-        integration: 'HOLD',
-        receiptSha256,
-        transportCommit: transport.transportCommit,
-        sourceHead: request.attempt.sourceHead,
-      },
-      now: runtime.now(),
-    });
+    const priorAdmissions = attemptEvents('recovery-admitted');
+    if (
+      priorAdmissions.length > 1 ||
+      priorAdmissions.some(
+        (event) =>
+          event.data.receiptSha256 !== receiptSha256 ||
+          event.data.transportCommit !== transport.transportCommit,
+      )
+    ) {
+      transportFailure();
+    }
+    const admitted =
+      priorAdmissions[0] ??
+      recordEvent({
+        runDir,
+        kind: 'recovery-admitted',
+        data: {
+          ticket: request.ticket,
+          attemptId: request.attempt.id,
+          capability: 'work-only',
+          integration: 'HOLD',
+          receiptSha256,
+          transportCommit: transport.transportCommit,
+          sourceHead: request.attempt.sourceHead,
+        },
+        now: runtime.now(),
+      });
     const binding = { ticket: request.ticket, receiptSha256, transportCommit: transport.transportCommit };
-    runtime.flags.arm(binding);
+    if (!runtime.flags.verify(binding)) runtime.flags.arm(binding);
     if (!runtime.flags.verify(binding)) recoveryRequestFailure('WORK flag did not remain armed.');
     return {
       status: 'WORK_ADMITTED',
@@ -761,6 +806,42 @@ const gitText = (projectRoot, args) =>
     encoding: 'utf8',
     env: withoutGitLocation(),
   }).trim();
+
+// Where an admission of this attempt has left the workspace: untouched
+// (`fresh`), interrupted after publishing the receipt (`uncommitted`), or
+// interrupted after its transport commit (`committed`). Anything else, such
+// as another dirty path or another commit, is null and is refused.
+const RESUMABLE_RECEIPT_STATUS = new Set(['??', 'A ', 'AM', 'M ', ' M', 'MM']);
+const admissionStateFor = (projectRoot, receiptPointer, sourceHead) => {
+  const head = gitText(projectRoot, ['rev-parse', 'HEAD']);
+  const entries = execFileSync(
+    'git',
+    ['-C', projectRoot, 'status', '--porcelain=v1', '-z', '--untracked-files=all'],
+    { encoding: 'utf8', env: withoutGitLocation() },
+  )
+    .split('\0')
+    .filter(Boolean);
+  if (head === sourceHead) {
+    if (entries.length === 0) return 'fresh';
+    const [entry] = entries;
+    return entries.length === 1 &&
+      RESUMABLE_RECEIPT_STATUS.has(entry.slice(0, 2)) &&
+      entry.slice(3) === receiptPointer
+      ? 'uncommitted'
+      : null;
+  }
+  if (entries.length !== 0) return null;
+  const parents = gitText(projectRoot, ['show', '-s', '--format=%P', 'HEAD']).split(' ').filter(Boolean);
+  const changed = gitText(projectRoot, ['diff-tree', '--no-commit-id', '--name-only', '-r', 'HEAD'])
+    .split('\n')
+    .filter(Boolean);
+  return parents.length === 1 &&
+    parents[0] === sourceHead &&
+    changed.length === 1 &&
+    changed[0] === receiptPointer
+    ? 'committed'
+    : null;
+};
 
 const transportCommitFor = (projectRoot, receiptPointer, receiptBytes, sourceHead) => {
   const candidates = [];
