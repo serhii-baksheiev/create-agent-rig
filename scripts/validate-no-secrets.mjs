@@ -38,6 +38,10 @@
 //     validate-no-secrets.test.ts › "rejects tracked credential shapes with NUL
 //     and non-UTF-8 bytes on either side" and › "accepts benign NUL text and
 //     non-UTF-8 binary bytes only after actually inspecting them".
+//   - NUL-bearing content is also scanned with its NULs removed, which is what
+//     makes an ASCII shape in UTF-16 contiguous. See › "rejects tracked
+//     UTF-16LE and UTF-16BE files carrying a credential shape" and › "rejects a
+//     staged UTF-16LE credential shape read from the index".
 //   - An UNREADABLE worktree file or index blob is counted as unread and makes
 //     the sweep fail closed rather than report clean. See
 //     validate-no-secrets.test.ts › "RP-597 rejects and reports a tracked file
@@ -224,9 +228,19 @@ const findingsIn = (relativePath, text) => {
   const findings = [];
   if (isCredentialPath(relativePath))
     findings.push({ path: relativePath, id: CREDENTIAL_PATH_ID, line: null });
-  if (text !== null)
-    for (const finding of findSecretValues(text, { limit: NO_SCAN_LIMIT }))
+  if (text === null) return findings;
+  // UTF-16 puts a NUL beside every ASCII byte, so its credential shapes only
+  // become contiguous with the NULs removed. Lines survive: UTF-16's `\n`
+  // keeps its byte once its NUL is gone.
+  const views = text.includes('\0') ? [text, text.replaceAll('\0', '')] : [text];
+  const seen = new Set();
+  for (const view of views)
+    for (const finding of findSecretValues(view, { limit: NO_SCAN_LIMIT })) {
+      const key = `${finding.id}:${finding.line}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
       findings.push({ path: relativePath, id: finding.id, line: finding.line });
+    }
   return findings;
 };
 

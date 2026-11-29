@@ -394,11 +394,51 @@ describe('RP-597 — NUL-bearing content remains inside the secret-scan contract
     expectNoCredentialValueIn(result.out, CLOUD_ACCESS_KEY);
   }, 20_000);
 
+  // UTF-16 interleaves a NUL with every ASCII byte, so a credential shape in a
+  // UTF-16 file never appears contiguously in its UTF-8 reading.
+  const utf16 = (text: string, order: 'le' | 'be') => {
+    const bytes = Buffer.from(text, 'utf16le');
+    return order === 'le' ? bytes : bytes.swap16();
+  };
+
+  it('rejects tracked UTF-16LE and UTF-16BE files carrying a credential shape', async () => {
+    const dir = await temporaryRepo();
+    await put(dir, 'fixtures/wide-le.dat', utf16(`${CLOUD_ACCESS_KEY}\n`, 'le'));
+    await put(dir, 'fixtures/wide-be.dat', utf16(`${CLOUD_ACCESS_KEY}\n`, 'be'));
+    await git(dir, ['add', '--', 'fixtures/wide-le.dat', 'fixtures/wide-be.dat']);
+
+    const result = await run(dir);
+
+    expect(result.code).toBe(1);
+    expect(result.out).toMatch(/^fixtures\/wide-le\.dat:1 — cloud-access-key$/m);
+    expect(result.out).toMatch(/^fixtures\/wide-be\.dat:1 — cloud-access-key$/m);
+    expectNoCredentialValueIn(result.out, CLOUD_ACCESS_KEY);
+  }, 20_000);
+
+  it('rejects a staged UTF-16LE credential shape read from the index', async () => {
+    const dir = await temporaryRepo();
+    await put(dir, 'seed.txt', 'seed\n');
+    await git(dir, ['add', '--', 'seed.txt']);
+    await commitAll(dir);
+
+    await put(dir, 'deploy/wide.dat', utf16(`${CLOUD_ACCESS_KEY}\n`, 'le'));
+    await git(dir, ['add', '--', 'deploy/wide.dat']);
+    await put(dir, 'deploy/wide.dat', 'the worktree is clean after staging\n');
+
+    const result = await run(dir, ['--staged']);
+
+    expect(result.code).toBe(1);
+    expect(result.out).toMatch(/^deploy\/wide\.dat:1 — cloud-access-key$/m);
+    expectNoCredentialValueIn(result.out, CLOUD_ACCESS_KEY);
+  }, 20_000);
+
   it('accepts benign NUL text and non-UTF-8 binary bytes only after actually inspecting them', async () => {
     const dir = await temporaryRepo();
-    await put(dir, 'fixtures/nul.txt', 'ordinary\0text\n');
+    // Not `nul.txt`: NUL is a reserved device name on Windows whatever the
+    // extension, so `git add` there cannot open it.
+    await put(dir, 'fixtures/nul-bearing.txt', 'ordinary\0text\n');
     await put(dir, 'fixtures/benign.dat', Buffer.from([0xff, 0x00, 0x80, 0x0a]));
-    await git(dir, ['add', '--', 'fixtures/nul.txt', 'fixtures/benign.dat']);
+    await git(dir, ['add', '--', 'fixtures/nul-bearing.txt', 'fixtures/benign.dat']);
 
     const result = await run(dir);
 
