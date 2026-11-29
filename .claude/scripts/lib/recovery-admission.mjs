@@ -11,6 +11,8 @@ import {
   completedGateRoundReservationFor,
   gateRoundEvidenceRecorded,
   gateRoundStateFor,
+  recoveryAdmissionsFor,
+  registerRecoveryAdmission,
   reserveGateRound,
 } from '../queue/gate-rounds.mjs';
 import { assigneeMismatchOf, gateRoundVerdict, ownerMismatchOf } from '../queue/core.mjs';
@@ -714,6 +716,16 @@ export const admitRecovery = async (
     if (state === null) {
       recoveryRequestFailure('current recovery context does not match native workspace.');
     }
+    // One admission per stopped run on this host, whichever worktree asks.
+    if (
+      recoveryAdmissionsFor({ projectRoot }).some(
+        (entry) =>
+          entry.sourceIdentitySha256 === candidate.sourceIdentitySha256 &&
+          entry.runId !== request.authorization.run.id,
+      )
+    ) {
+      recoveryRequestFailure('this stopped run is already admitted from another run.');
+    }
     ensureItemRecordDir(projectRoot, 'recoveries');
     const local = readItemRecordFile(recordPath, {
       maxBytes: RECOVERY_RECORD_MAX_BYTES,
@@ -780,6 +792,23 @@ export const admitRecovery = async (
       receiptSha256,
     });
     if (transport.status !== 'TRANSPORT_VERIFIED') transportFailure();
+    try {
+      registerRecoveryAdmission({
+        projectRoot,
+        entry: {
+          schemaVersion: 1,
+          ticket: request.ticket,
+          sourceIdentitySha256: candidate.sourceIdentitySha256,
+          runId: request.authorization.run.id,
+          branches: request.budget.branches.map((entry) => entry.branch),
+          maxTotal: request.budget.maxTotal,
+          transportCommit: transport.transportCommit,
+          receiptSha256,
+        },
+      });
+    } catch {
+      recoveryRequestFailure('this stopped run is already admitted from another run.');
+    }
     const priorAdmissions = attemptEvents('recovery-admitted');
     if (
       priorAdmissions.length > 1 ||

@@ -783,6 +783,26 @@ const newWorkFixture = async ({
       },
       now: now(),
     });
+    // RP-553 (same-host admission registry): the synthetic admission above
+    // is not produced by admitRecovery itself, so it has to register its own
+    // entry the same way admitRecovery is designed to -- or recoveryBudgetFor
+    // (once it reads the registry instead of the journal) would see no
+    // registered admission for this committed policy at all.
+    rounds.registerRecoveryAdmission({
+      projectRoot,
+      entry: {
+        schemaVersion: 1,
+        ticket: ticketId,
+        sourceIdentitySha256: policyInput.sourceIdentitySha256,
+        runId: request.authorization.run.id,
+        branches: (request.budget as { branches: { branch: string }[] }).branches.map(
+          (entry) => entry.branch,
+        ),
+        maxTotal: (request.budget as { maxTotal: number }).maxTotal,
+        transportCommit,
+        receiptSha256,
+      },
+    });
     budgetPolicy = { receiptSha256, transportCommit };
   }
   let claimCalls = 0;
@@ -1379,6 +1399,21 @@ describe('recovery admission', () => {
       },
       now: new Date().toISOString(),
     });
+    // The registry is what names this run as the admitted one, so the refusal
+    // below can only come from the missing prefix, not from "another run".
+    fixture.rounds.registerRecoveryAdmission({
+      projectRoot: fixture.projectRoot,
+      entry: {
+        schemaVersion: 1,
+        ticket: fixture.ticketId,
+        sourceIdentitySha256: 'c'.repeat(64),
+        runId: fixture.runId,
+        branches: [fixture.branch],
+        maxTotal: 4,
+        transportCommit,
+        receiptSha256: truncatedReceiptSha256,
+      },
+    });
     const before = await readFile(fixture.counterPath);
 
     const reservation = fixture.rounds.reserveGateRound({
@@ -1544,18 +1579,14 @@ describe('recovery admission', () => {
   });
 
   it('[A3] refuses a future reservation from the admitted run when its transport commit is checked out under a new branch name absent from the committed budget policy', async () => {
-    const fixture = await newWorkFixture({
-      prelaunchScopeReview: 'before-dispatch',
-      mutateRequest: (request) => {
-        (request.budget as Record<string, unknown>).maxTotal = 3;
-      },
-    });
+    // RP-553: rewritten so budget is LEFT, not exhausted -- the committed
+    // cap (default maxTotal 4, 2 already spent) stays open, so only the
+    // branch-membership guard below, never exhaustion, can refuse the
+    // renamed-branch reservation. Deleting just that guard, with this test
+    // in place, must turn it red: the control proves the cap is still open.
+    const fixture = await newWorkFixture({ prelaunchScopeReview: 'before-dispatch' });
     const result = await fixture.admission.admitRecovery!(fixture.input, fixture.runtime);
     expect(result).toMatchObject({ status: 'WORK_ADMITTED' });
-    fixture.rounds.recordGateRound({ branch: fixture.branch, projectRoot: fixture.projectRoot });
-    expect(
-      fixture.rounds.gateRoundsFor({ branch: fixture.branch, projectRoot: fixture.projectRoot }),
-    ).toBe(3);
 
     const control = fixture.rounds.reserveGateRound({
       projectRoot: fixture.projectRoot,
@@ -1571,8 +1602,7 @@ describe('recovery admission', () => {
         authorizationHead: null,
       },
     });
-    expect(control.reserved, String(control.why)).toBe(false);
-    expect(control.recoveryRefused).toBe(true);
+    expect(control.reserved, String(control.why)).toBe(true);
     const before = await readFile(fixture.counterPath);
 
     const renamedBranch = 'fix/rp598-recovery-renamed';
@@ -1595,7 +1625,393 @@ describe('recovery admission', () => {
 
     expect(reservation.reserved, String(reservation.why)).toBe(false);
     expect(reservation.recoveryRefused).toBe(true);
+    expect(reservation.why).toMatch(/outside the committed recovery budget/i);
     await expect(readFile(fixture.counterPath)).resolves.toEqual(before);
+  });
+
+  it('[R3-one-use] refuses a real admission over a stopped source whose identity is already registered under another run', async () => {
+    // RP-553 (R3): the registry is the single place two same-host runs over
+    // the SAME stopped source can collide. A fully valid second concurrent
+    // admission (a second linked worktree racing its own request to
+    // completion) is impractical to assemble here, so this pre-seeds the
+    // registry with an entry for the same sourceIdentity under a FOREIGN
+    // runId -- simulating "another worktree's run already admitted this
+    // identity" -- and shows the fixture's own, otherwise fully valid,
+    // admission is refused with no effect. sourceIdentitySha256 is
+    // re-derived here from the fixture's own untouched claim bytes and
+    // source tuple, by the formula admitRecovery's own candidate uses
+    // (claim.raw, '\0', oldStop.runId, '\0', String(oldStop.stopSeq), '\0',
+    // oldStop.sourceHead) -- an independent computation, not a call into the
+    // mechanism under test.
+    const fixture = await newWorkFixture({ prelaunchScopeReview: 'before-dispatch' });
+    const sourceIdentitySha256 = createHash('sha256')
+      .update(fixture.claimBytes)
+      .update('\0')
+      .update(String((fixture.request.source as Record<string, unknown>).runId))
+      .update('\0')
+      .update(String((fixture.request.source as Record<string, unknown>).stopSeq))
+      .update('\0')
+      .update(String((fixture.request.source as Record<string, unknown>).headSha))
+      .digest('hex');
+
+    fixture.rounds.registerRecoveryAdmission({
+      projectRoot: fixture.projectRoot,
+      entry: {
+        schemaVersion: 1,
+        ticket: fixture.ticketId,
+        sourceIdentitySha256,
+        runId: 'rp598-other-worktree-run',
+        branches: [fixture.branch],
+        maxTotal: (fixture.request.budget as { maxTotal: number }).maxTotal,
+        transportCommit: fixture.sourceHead,
+        receiptSha256: 'f'.repeat(64),
+      },
+    });
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /already admitted from another run/i,
+    );
+    await fixture.assertNoAdmissionEffects();
+  });
+
+  it('[R3-other-run-removed] refuses a reservation from a different run on the admitted branch once a later commit removes the committed recovery receipt from the head tree', async () => {
+    // RP-553 (R3): with budget left (a generous ordinary cap, so nothing but
+    // the registry's own branch binding can refuse this), a run that never
+    // admitted anything must not be able to reserve on the admitted run's
+    // branch just because the head tree no longer carries evidence either
+    // way.
+    const fixture = await newWorkFixture({ prelaunchScopeReview: 'before-dispatch' });
+    const result = await fixture.admission.admitRecovery!(fixture.input, fixture.runtime);
+    expect(result).toMatchObject({ status: 'WORK_ADMITTED' });
+
+    git(fixture.projectRoot, ['rm', '-q', `.rig/recoveries/${fixture.ticketId}.jsonl`]);
+    git(fixture.projectRoot, [
+      '-c',
+      'user.email=t@example.invalid',
+      '-c',
+      'user.name=t',
+      'commit',
+      '-qm',
+      'remove committed recovery receipt',
+    ]);
+    const newHead = git(fixture.projectRoot, ['rev-parse', 'HEAD']);
+
+    await mkdir(fixture.otherRunDir, { recursive: true });
+    fixture.journal.recordDecision({
+      runDir: fixture.otherRunDir,
+      gate: 'item-selection',
+      verdict: `taken ${fixture.ticketId}`,
+      now: new Date().toISOString(),
+    });
+    const before = await readFile(fixture.counterPath);
+
+    const reservation = fixture.rounds.reserveGateRound({
+      projectRoot: fixture.projectRoot,
+      branch: fixture.branch,
+      max: 100,
+      reservation: {
+        branch: fixture.branch,
+        head: newHead,
+        runDir: fixture.otherRunDir,
+        seqFloor: 0,
+        token: randomUUID(),
+        ticket: null,
+        authorizationHead: null,
+      },
+    });
+
+    expect(reservation.reserved, String(reservation.why)).toBe(false);
+    expect(reservation.why).toMatch(/belongs to another run/i);
+    await expect(readFile(fixture.counterPath)).resolves.toEqual(before);
+  });
+
+  it('[R3-other-run-appended] refuses a reservation from a different run on the admitted branch once a later commit appends a decoy row whose own budget excludes that branch', async () => {
+    // RP-553 (R3): same shape as [R3-other-run-removed], but instead of
+    // deleting the evidence a later commit SHADOWS it by appending a second,
+    // well-formed row whose own budget never names the admitted branch --
+    // a head-tree trick that must not let a foreign run reserve on the
+    // admitted branch either.
+    const fixture = await newWorkFixture({ prelaunchScopeReview: 'before-dispatch' });
+    const result = await fixture.admission.admitRecovery!(fixture.input, fixture.runtime);
+    expect(result).toMatchObject({ status: 'WORK_ADMITTED' });
+
+    const recoveryPath = path.join(
+      fixture.projectRoot,
+      '.rig',
+      'recoveries',
+      `${fixture.ticketId}.jsonl`,
+    );
+    const decoyRow = `${JSON.stringify({
+      ticket: fixture.ticketId,
+      verdict: 'RECOVERY_STAGED',
+      capability: 'work-only',
+      sourceIdentitySha256: 'd'.repeat(64),
+      immutableClaimSha256: 'd'.repeat(64),
+      oldStop: { runId: 'rp598-decoy-stop', stopSeq: 1, sourceHead: 'd'.repeat(40) },
+      attempt: {
+        id: 'rp598-decoy-attempt',
+        branch: fixture.branch,
+        sourceHead: result.transportCommit,
+      },
+      authorization: {
+        budget: {
+          branches: [{ branch: 'unrelated-decoy-branch', minimumSpent: 0 }],
+          currentBranch: 'unrelated-decoy-branch',
+          maxTotal: 1,
+        },
+        run: { id: 'rp598-decoy-attempt' },
+      },
+    })}\n`;
+    await appendFile(recoveryPath, decoyRow);
+    git(fixture.projectRoot, ['add', `.rig/recoveries/${fixture.ticketId}.jsonl`]);
+    git(fixture.projectRoot, [
+      '-c',
+      'user.email=t@example.invalid',
+      '-c',
+      'user.name=t',
+      'commit',
+      '-qm',
+      'append decoy recovery policy row',
+    ]);
+    const newHead = git(fixture.projectRoot, ['rev-parse', 'HEAD']);
+
+    await mkdir(fixture.otherRunDir, { recursive: true });
+    fixture.journal.recordDecision({
+      runDir: fixture.otherRunDir,
+      gate: 'item-selection',
+      verdict: `taken ${fixture.ticketId}`,
+      now: new Date().toISOString(),
+    });
+    const before = await readFile(fixture.counterPath);
+
+    const reservation = fixture.rounds.reserveGateRound({
+      projectRoot: fixture.projectRoot,
+      branch: fixture.branch,
+      max: 100,
+      reservation: {
+        branch: fixture.branch,
+        head: newHead,
+        runDir: fixture.otherRunDir,
+        seqFloor: 0,
+        token: randomUUID(),
+        ticket: null,
+        authorizationHead: null,
+      },
+    });
+
+    expect(reservation.reserved, String(reservation.why)).toBe(false);
+    expect(reservation.why).toMatch(/belongs to another run/i);
+    await expect(readFile(fixture.counterPath)).resolves.toEqual(before);
+  });
+
+  it('[R3-forged-admission] refuses a reservation from the admitted run itself when it forges a budget-boosting receipt row and a matching second recovery-admitted event', async () => {
+    const fixture = await newWorkFixture({
+      prelaunchScopeReview: 'before-dispatch',
+      mutateRequest: (request) => {
+        (request.budget as Record<string, unknown>).maxTotal = 3;
+      },
+    });
+    const result = await fixture.admission.admitRecovery!(fixture.input, fixture.runtime);
+    expect(result).toMatchObject({ status: 'WORK_ADMITTED' });
+    fixture.rounds.recordGateRound({ branch: fixture.branch, projectRoot: fixture.projectRoot });
+    expect(
+      fixture.rounds.gateRoundsFor({ branch: fixture.branch, projectRoot: fixture.projectRoot }),
+    ).toBe(3);
+
+    const recoveryPath = path.join(
+      fixture.projectRoot,
+      '.rig',
+      'recoveries',
+      `${fixture.ticketId}.jsonl`,
+    );
+    const originalReceipt = await readFile(recoveryPath);
+    const forgedRow = `${JSON.stringify({
+      ticket: fixture.ticketId,
+      verdict: 'RECOVERY_STAGED',
+      capability: 'work-only',
+      sourceIdentitySha256: 'e'.repeat(64),
+      immutableClaimSha256: 'e'.repeat(64),
+      oldStop: { runId: 'rp598-forged-stop', stopSeq: 1, sourceHead: result.transportCommit },
+      attempt: { id: fixture.runId, branch: fixture.branch, sourceHead: result.transportCommit },
+      authorization: {
+        budget: {
+          branches: [{ branch: fixture.branch, minimumSpent: 0 }],
+          currentBranch: fixture.branch,
+          maxTotal: 100,
+        },
+        run: { id: fixture.runId },
+      },
+    })}\n`;
+    const newContent = Buffer.concat([originalReceipt, Buffer.from(forgedRow, 'utf8')]);
+    await writeFile(recoveryPath, newContent);
+    git(fixture.projectRoot, ['add', `.rig/recoveries/${fixture.ticketId}.jsonl`]);
+    git(fixture.projectRoot, [
+      '-c',
+      'user.email=t@example.invalid',
+      '-c',
+      'user.name=t',
+      'commit',
+      '-qm',
+      'forge a budget-boosting recovery policy row',
+    ]);
+    const newHead = git(fixture.projectRoot, ['rev-parse', 'HEAD']);
+    const newReceiptSha256 = digest(newContent);
+
+    fixture.journal.recordEvent({
+      runDir: fixture.runDir,
+      kind: 'recovery-admitted',
+      data: {
+        ticket: fixture.ticketId,
+        attemptId: fixture.runId,
+        capability: 'work-only',
+        integration: 'HOLD',
+        receiptSha256: newReceiptSha256,
+        transportCommit: newHead,
+        sourceHead: result.transportCommit,
+      },
+      now: new Date().toISOString(),
+    });
+
+    const before = await readFile(fixture.counterPath);
+    const reservation = fixture.rounds.reserveGateRound({
+      projectRoot: fixture.projectRoot,
+      branch: fixture.branch,
+      max: 100,
+      reservation: {
+        branch: fixture.branch,
+        head: newHead,
+        runDir: fixture.runDir,
+        seqFloor: 0,
+        token: randomUUID(),
+        ticket: null,
+        authorizationHead: null,
+      },
+    });
+
+    expect(reservation.reserved, String(reservation.why)).toBe(false);
+    await expect(readFile(fixture.counterPath)).resolves.toEqual(before);
+  });
+
+  it('[R3-ancestor] refuses a reservation at a sibling commit that carries a byte-identical committed receipt but does not descend from the transport commit', async () => {
+    // RP-553 (R3): the ancestry tripwire, not the registry, has to be the
+    // thing that catches this one -- a sibling commit built from the SAME
+    // tree as the real transport commit (so the receipt bytes are
+    // identical), but chained from the source head directly rather than
+    // through the transport commit, so it never descends from it.
+    const fixture = await newWorkFixture({ prelaunchScopeReview: 'before-dispatch' });
+    const result = await fixture.admission.admitRecovery!(fixture.input, fixture.runtime);
+    expect(result).toMatchObject({ status: 'WORK_ADMITTED' });
+
+    const siblingCommit = git(fixture.projectRoot, [
+      'commit-tree',
+      `${result.transportCommit}^{tree}`,
+      '-p',
+      fixture.sourceHead,
+    ]);
+    expect(() =>
+      git(fixture.projectRoot, [
+        'merge-base',
+        '--is-ancestor',
+        result.transportCommit,
+        siblingCommit,
+      ]),
+    ).toThrow();
+    expect(git(fixture.projectRoot, ['rev-parse', `${siblingCommit}^{tree}`])).toBe(
+      git(fixture.projectRoot, ['rev-parse', `${result.transportCommit}^{tree}`]),
+    );
+
+    const before = await readFile(fixture.counterPath);
+    const reservation = fixture.rounds.reserveGateRound({
+      projectRoot: fixture.projectRoot,
+      branch: fixture.branch,
+      max: 100,
+      reservation: {
+        branch: fixture.branch,
+        head: siblingCommit,
+        runDir: fixture.runDir,
+        seqFloor: 0,
+        token: randomUUID(),
+        ticket: null,
+        authorizationHead: null,
+      },
+    });
+
+    expect(reservation.reserved, String(reservation.why)).toBe(false);
+    expect(reservation.why).toMatch(/receipt changed or is missing/i);
+    await expect(readFile(fixture.counterPath)).resolves.toEqual(before);
+  });
+
+  it("[R3-run-binding] refuses a reservation from a differently named run directory into which the admitted run's own recovery-admitted event was copied", async () => {
+    // RP-553 (R3): copying the real admission event verbatim into a
+    // foreign, differently named run directory must not let that run
+    // inherit the admission's budget -- the run binding is by the
+    // directory's own name, not by whatever event happens to sit in it.
+    const fixture = await newWorkFixture({ prelaunchScopeReview: 'before-dispatch' });
+    const result = await fixture.admission.admitRecovery!(fixture.input, fixture.runtime);
+    expect(result).toMatchObject({ status: 'WORK_ADMITTED' });
+
+    const admittedRun = fixture.journal.readRun({ runDir: fixture.runDir });
+    const admittedEvent = admittedRun.events.find(
+      (event: { kind: string }) => event.kind === 'recovery-admitted',
+    );
+    expect(admittedEvent).toBeDefined();
+
+    await mkdir(fixture.otherRunDir, { recursive: true });
+    fixture.journal.recordEvent({
+      runDir: fixture.otherRunDir,
+      kind: admittedEvent.kind,
+      data: admittedEvent.data,
+      now: new Date().toISOString(),
+    });
+
+    const before = await readFile(fixture.counterPath);
+    const reservation = fixture.rounds.reserveGateRound({
+      projectRoot: fixture.projectRoot,
+      branch: fixture.branch,
+      max: 100,
+      reservation: {
+        branch: fixture.branch,
+        head: result.transportCommit,
+        runDir: fixture.otherRunDir,
+        seqFloor: 0,
+        token: randomUUID(),
+        ticket: null,
+        authorizationHead: null,
+      },
+    });
+
+    expect(reservation.reserved, String(reservation.why)).toBe(false);
+    expect(reservation.why).toMatch(/belongs to another run/i);
+    await expect(readFile(fixture.counterPath)).resolves.toEqual(before);
+  });
+
+  it('[R3-limit] allows an ordinary reservation on a brand-new branch that names no registered admission at all (an accepted, documented limit)', async () => {
+    // RP-553 (R3): a fresh branch cut from the attempt head, with nothing
+    // ever registered or committed for it, is an ordinary reservation --
+    // not every branch is a recovery, and the committed-budget machinery
+    // must stay out of the way of the common case.
+    const fixture = await newWorkFixture();
+    const freshBranch = 'fix/rp598-fresh-unrelated-branch';
+    git(fixture.projectRoot, ['checkout', '-q', '-b', freshBranch]);
+    const freshHead = git(fixture.projectRoot, ['rev-parse', 'HEAD']);
+    await mkdir(fixture.otherRunDir, { recursive: true });
+
+    const reservation = fixture.rounds.reserveGateRound({
+      projectRoot: fixture.projectRoot,
+      branch: freshBranch,
+      max: 4,
+      reservation: {
+        branch: freshBranch,
+        head: freshHead,
+        runDir: fixture.otherRunDir,
+        seqFloor: 0,
+        token: randomUUID(),
+        ticket: null,
+        authorizationHead: null,
+      },
+    });
+
+    expect(reservation.reserved, String(reservation.why)).toBe(true);
   });
 
   it('binds the produced receipt oldStop to the observed source head, not the claim baseline', async () => {

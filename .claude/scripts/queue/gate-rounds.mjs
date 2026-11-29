@@ -47,7 +47,9 @@ import { createHash } from 'node:crypto';
 import {
   closeSync,
   lstatSync,
+  mkdirSync,
   openSync,
+  readdirSync,
   renameSync,
   readFileSync,
   realpathSync,
@@ -269,7 +271,6 @@ const readRoundState = (file) => {
 
 const readRounds = (file) => readRoundState(file).rounds;
 
-const RECOVERY_POINTER = /^\.rig\/recoveries\/[A-Za-z0-9][A-Za-z0-9_-]{0,63}\.jsonl$/;
 const COMMIT_SHA = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
 
 // The receipt bytes committed at a revision, or null when it has none there.
@@ -285,42 +286,127 @@ const committedReceiptAt = (projectRoot, revision, pointer) => {
     : null;
 };
 
+// The same-host admission registry: one file per admitted stopped run, under
+// the Git common directory, where no commit and no run journal can reach it.
+// It, not the head tree or a journal, decides which run owns a recovery budget.
+const SAFE_NAME = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+const SHA256_HEX = /^[0-9a-f]{64}$/;
+const REGISTRY_FIELDS = [
+  'schemaVersion',
+  'ticket',
+  'sourceIdentitySha256',
+  'runId',
+  'branches',
+  'maxTotal',
+  'transportCommit',
+  'receiptSha256',
+];
+
+const isRegistryEntry = (entry) =>
+  entry !== null &&
+  typeof entry === 'object' &&
+  !Array.isArray(entry) &&
+  Object.keys(entry).length === REGISTRY_FIELDS.length &&
+  REGISTRY_FIELDS.every((field) => Object.hasOwn(entry, field)) &&
+  entry.schemaVersion === 1 &&
+  SAFE_NAME.test(entry.ticket) &&
+  SHA256_HEX.test(entry.sourceIdentitySha256) &&
+  SAFE_NAME.test(entry.runId) &&
+  Array.isArray(entry.branches) &&
+  entry.branches.length > 0 &&
+  entry.branches.every((branch) => typeof branch === 'string' && branch !== '') &&
+  Number.isInteger(entry.maxTotal) &&
+  entry.maxTotal > 0 &&
+  COMMIT_SHA.test(entry.transportCommit) &&
+  SHA256_HEX.test(entry.receiptSha256);
+
+const recoveryRegistryDir = (projectRoot) =>
+  join(
+    execFileSync('git', ['-C', projectRoot, 'rev-parse', '--path-format=absolute', '--git-common-dir'], {
+      encoding: 'utf8',
+      env: withoutGitLocation(),
+    }).trim(),
+    'rig-recoveries',
+  );
+
+/**
+ * Record one admission, create-only: the exclusive create is the
+ * compare-and-append across same-host worktrees. Repeating the identical entry
+ * is a no-op, so an interrupted admission can resume; any other entry for the
+ * same stopped run is refused.
+ */
+export const registerRecoveryAdmission = ({ projectRoot, entry } = {}) => {
+  if (!isRegistryEntry(entry)) throw new Error('recovery admission registry entry is malformed.');
+  const dir = recoveryRegistryDir(projectRoot);
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, `${entry.ticket}.${entry.sourceIdentitySha256}.json`);
+  const text = `${JSON.stringify(entry)}\n`;
+  try {
+    writeFileSync(file, text, { flag: 'wx' });
+    return { registered: true };
+  } catch (error) {
+    if (error?.code !== 'EEXIST') throw error;
+  }
+  if (readFileSync(file, 'utf8') !== text) {
+    throw new Error('this stopped run is already admitted from another run.');
+  }
+  return { registered: false };
+};
+
+/** Every registered admission; a malformed registry file fails closed. */
+export const recoveryAdmissionsFor = ({ projectRoot } = {}) => {
+  const dir = recoveryRegistryDir(projectRoot);
+  let names;
+  try {
+    names = readdirSync(dir);
+  } catch (error) {
+    if (error?.code === 'ENOENT') return [];
+    throw error;
+  }
+  return names
+    .filter((name) => name.endsWith('.json'))
+    .map((name) => {
+      const entry = JSON.parse(readFileSync(join(dir, name), 'utf8'));
+      if (!isRegistryEntry(entry) || name !== `${entry.ticket}.${entry.sourceIdentitySha256}.json`) {
+        throw new Error(`recovery admission registry file ${name} is malformed.`);
+      }
+      return entry;
+    });
+};
+
 const recoveryBudgetFor = ({ projectRoot, reservation, rounds, reservations }) => {
   if (typeof projectRoot !== 'string' || projectRoot === '') return null;
   try {
-    // The budget belongs to the run that was admitted, not to whatever the
-    // head tree now carries: a later commit that removes or edits the
-    // receipt, or another branch name for the same work, must not drop it.
-    const admissions =
-      typeof reservation.runDir === 'string'
-        ? readRun({ runDir: reservation.runDir }).events.filter((event) => event.kind === 'recovery-admitted')
-        : [];
-    if (admissions.length === 0) {
-      // Not an admitted run: a receipt at the head that names this branch
-      // belongs to another run.
-      const named = execFileSync(
-        'git',
-        ['-C', projectRoot, 'ls-tree', '-r', '--name-only', reservation.head, '--', '.rig/recoveries'],
-        { encoding: 'utf8', env: withoutGitLocation() },
-      )
-        .trim()
-        .split('\n')
-        .filter((path) => RECOVERY_POINTER.test(path))
-        .some((path) => {
-          const receipt = committedReceiptAt(projectRoot, reservation.head, path);
-          const row = JSON.parse(receipt.toString('utf8').trimEnd().split('\n').at(-1));
-          return row.authorization.budget.branches.some((entry) => entry.branch === reservation.branch);
-        });
-      return named
-        ? { refused: true, why: 'recovery admission evidence is ambiguous or belongs to another run.' }
-        : null;
+    const entries = recoveryAdmissionsFor({ projectRoot });
+    if (entries.length === 0) return null;
+    const runId =
+      typeof reservation.runDir === 'string' ? basename(realpathSync(reservation.runDir)) : null;
+    const byBranch = entries.filter((entry) => entry.branches.includes(reservation.branch));
+    const byRun = entries.filter((entry) => entry.runId === runId);
+    if (byBranch.length === 0 && byRun.length === 0) return null;
+    // A branch some admission names belongs to that admission's run alone, and
+    // an admitted run may reserve only on the branches its admission names.
+    const entry = byRun.length === 1 ? byRun[0] : null;
+    if (entry === null || byBranch.some((other) => other !== entry)) {
+      return { refused: true, why: 'recovery admission evidence is ambiguous or belongs to another run.' };
     }
-    const admittedEvent = admissions.at(-1);
-    const pointer = `.rig/recoveries/${admittedEvent.data?.ticket}.jsonl`;
-    const transportCommit = admittedEvent.data?.transportCommit;
-    if (!RECOVERY_POINTER.test(pointer) || !COMMIT_SHA.test(transportCommit ?? '')) {
-      return { refused: true, why: 'committed recovery policy cannot be verified.' };
+    if (!entry.branches.includes(reservation.branch)) {
+      return { refused: true, why: 'this branch is outside the committed recovery budget of its admitted run.' };
     }
+    // The run's journal must carry exactly the one admission the registry names.
+    const admissions = readRun({ runDir: reservation.runDir }).events.filter(
+      (event) => event.kind === 'recovery-admitted',
+    );
+    if (
+      admissions.length !== 1 ||
+      admissions[0].data?.ticket !== entry.ticket ||
+      admissions[0].data?.receiptSha256 !== entry.receiptSha256 ||
+      admissions[0].data?.transportCommit !== entry.transportCommit
+    ) {
+      return { refused: true, why: 'recovery admission evidence is ambiguous or belongs to another run.' };
+    }
+    const pointer = `.rig/recoveries/${entry.ticket}.jsonl`;
+    const transportCommit = entry.transportCommit;
     const atTransport = committedReceiptAt(projectRoot, transportCommit, pointer);
     const atHead = committedReceiptAt(projectRoot, reservation.head, pointer);
     let ancestor = true;
@@ -378,28 +464,17 @@ const recoveryBudgetFor = ({ projectRoot, reservation, rounds, reservations }) =
     if (!prior.equals(committedReceiptAt(projectRoot, candidate.attempt.sourceHead, pointer) ?? Buffer.alloc(0))) {
       return { refused: true, why: 'committed recovery policy prefix does not match its source.' };
     }
-    const receiptSha256 = createHash('sha256').update(currentBytes).digest('hex');
-    const admitted = admissions.filter(
-      (event) =>
-        event.data?.ticket === candidate.ticket &&
-        event.data?.receiptSha256 === receiptSha256 &&
-        event.data?.transportCommit === transportCommit &&
-        event.data?.attemptId === candidate.attempt.id &&
-        event.data?.sourceHead === candidate.attempt.sourceHead,
-    );
-    // The receipt names its run by id; the run directory is compared by its
-    // canonical name, so a symlinked spelling of the same run still matches.
-    if (admitted.length !== 1 || basename(realpathSync(reservation.runDir)) !== candidate.authorization.run.id) {
-      return { refused: true, why: 'recovery admission evidence is ambiguous or belongs to another run.' };
+    // The committed receipt is still a tripwire: it must be the one admitted.
+    if (
+      createHash('sha256').update(currentBytes).digest('hex') !== entry.receiptSha256 ||
+      candidate.authorization?.run?.id !== entry.runId
+    ) {
+      return { refused: true, why: 'committed recovery policy receipt changed or is missing.' };
     }
-    const budget = candidate.authorization.budget;
-    const branches = budget.branches.map((entry) => entry.branch);
-    if (!branches.includes(reservation.branch)) {
-      return { refused: true, why: 'this branch is outside the committed recovery budget of its admitted run.' };
-    }
+    const branches = entry.branches;
     const spent = branches.reduce((total, branch) => total + (rounds[branch] ?? 0), 0);
     const held = reservations.filter((existing) => branches.includes(existing.branch)).length;
-    return { max: budget.maxTotal, spent, held };
+    return { max: entry.maxTotal, spent, held };
   } catch {
     return { refused: true, why: 'committed recovery policy cannot be verified.' };
   }
