@@ -613,10 +613,44 @@ const bash = (command: string) => ({
 });
 
 const inspect = (command: string, cwd?: string) =>
-  runNodeTimed(hook, { input: JSON.stringify(bash(command)), cwd, env: gitEnv(), timeout: 10_000 });
+  runNodeTimed(hook, {
+    input: JSON.stringify(bash(command)),
+    cwd,
+    env: withGitConfigDiagnostic(gitEnv()),
+    timeout: 10_000,
+  });
 
 const inspectWithEnv = (command: string, env: NodeJS.ProcessEnv, cwd?: string) =>
-  runNodeTimed(hook, { input: JSON.stringify(bash(command)), cwd, env, timeout: 10_000 });
+  runNodeTimed(hook, {
+    input: JSON.stringify(bash(command)),
+    cwd,
+    env: withGitConfigDiagnostic(env),
+    timeout: 10_000,
+  });
+
+// RP-522 owner decision (Jira RP-522 comment 25402): with the environment
+// cleared, a cold first lookup by the system git can cross the hook's bound
+// and the hook then fails closed. Besides an allow, only that refusal, with
+// the diagnostic recording a timeout, is accepted, and only for a command that
+// clears the environment.
+const CLEARS_ENVIRONMENT = /\benv\b[^;|&\n]*?\s(?:-i|--ignore-environment)(?=\s)/;
+const coldGitConfigRefusal = (stderr: string) =>
+  stderr.includes('BLOCKED — Git hook configuration could not be read safely.') &&
+  /"diagnostic":"rp522-git-config-preflight"[^\n]*"code":"timeout"/.test(stderr);
+const expectAllowed = (
+  command: string,
+  result: { code: number | 'TIMEOUT'; stderr: string },
+  { soft = false } = {},
+) => {
+  if (
+    CLEARS_ENVIRONMENT.test(command) &&
+    result.code === 2 &&
+    coldGitConfigRefusal(result.stderr)
+  ) {
+    return;
+  }
+  (soft ? expect.soft : expect)(result.code, `${command}: ${result.stderr}`).toBe(0);
+};
 
 type CommandResult = { code: number; stdout: string; stderr: string };
 
@@ -803,12 +837,8 @@ describe('block-no-verify precise commit bypass detection (RP-522)', () => {
       fixture,
     );
     expect(benign.code, benign.stderr).toBe(0);
-    const cleared = await inspectWithEnv(
-      'env -i git commit -m x',
-      withGitConfigDiagnostic(inherited),
-      fixture,
-    );
-    expect(cleared.code, cleared.stderr).toBe(0);
+    const cleared = await inspectWithEnv('env -i git commit -m x', inherited, fixture);
+    expectAllowed('env -i git commit -m x', cleared);
     const unset = await inspectWithEnv(
       'env -u GIT_CONFIG_COUNT -u GIT_CONFIG_KEY_0 -u GIT_CONFIG_VALUE_0 git commit -m x',
       inherited,
@@ -846,7 +876,7 @@ describe('block-no-verify precise commit bypass detection (RP-522)', () => {
       'env -u GIT_CONFIG_COUNT -u GIT_CONFIG_KEY_0 -u GIT_CONFIG_VALUE_0 git commit -m x',
     ]) {
       const result = await inspectWithEnv(command, inherited, fixture);
-      expect.soft(result.code, `${command}: ${result.stderr}`).toBe(0);
+      expectAllowed(command, result, { soft: true });
     }
 
     await gitMustSucceed(['config', 'core.hooksPath', '.disabled-hooks'], fixture);
@@ -867,7 +897,7 @@ describe('block-no-verify precise commit bypass detection (RP-522)', () => {
       inherited,
       fixture,
     );
-    expect(cleared.code, cleared.stderr).toBe(0);
+    expectAllowed('env --ignore-environment git commit -m x', cleared);
 
     await gitMustSucceed(['config', 'core.hooksPath', '.disabled-hooks'], fixture);
     const persistent = await inspectWithEnv(
@@ -895,7 +925,9 @@ describe('block-no-verify precise commit bypass detection (RP-522)', () => {
       inherited,
       fixture,
     );
-    expect.soft(ignoredByHook.code, ignoredByHook.stderr).toBe(0);
+    expectAllowed('env -i GIT_CONFIG_KEY_0=core.hooksPath git commit -m x', ignoredByHook, {
+      soft: true,
+    });
 
     const unset: NodeJS.ProcessEnv = { ...inherited, GIT_CONFIG_KEY_0: 'core.hooksPath' };
     delete unset.GIT_CONFIG_COUNT;
@@ -987,7 +1019,7 @@ describe('block-no-verify precise commit bypass detection (RP-522)', () => {
       `printf '%s' "$(git commit -m x)"; export GIT_CONFIG_PARAMETERS="${disabledParameters}"`,
     ]) {
       const result = await inspect(command, fixture);
-      expect.soft(result.code, `${command}: ${result.stderr}`).toBe(0);
+      expectAllowed(command, result, { soft: true });
     }
   });
 
@@ -1002,7 +1034,7 @@ describe('block-no-verify precise commit bypass detection (RP-522)', () => {
       'export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null; unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0; git commit -m x',
     ]) {
       const result = await inspect(command, fixture);
-      expect.soft(result.code, `${command}: ${result.stderr}`).toBe(0);
+      expectAllowed(command, result, { soft: true });
     }
   });
 
@@ -1031,7 +1063,7 @@ describe('block-no-verify precise commit bypass detection (RP-522)', () => {
       const bypass = await inspectWithEnv('git commit -m x', environment, fixture);
       expect.soft(bypass.code, bypass.stderr).toBe(2);
       const result = await inspectWithEnv(cleared, environment, fixture);
-      expect.soft(result.code, `${cleared}: ${result.stderr}`).toBe(0);
+      expectAllowed(cleared, result, { soft: true });
     }
   });
 
@@ -1119,7 +1151,8 @@ B'`);
 commit --no-verify -m x'`);
     await recordEnvSplitWitness(native, result.code);
     expect(native.code, native.stderr).toBe(0);
-    expect(native.stdout, native.stderr).toBe('A|B|');
+    // Git Bash's env -S on Windows keeps the newline inside one argument.
+    expect(['A|B|', 'A\nB|'], native.stderr).toContain(native.stdout);
 
     expect(result.code, result.stderr).toBe(2);
   });
@@ -1190,7 +1223,8 @@ commit --no-verify -m x'`);
       ["export HUSKY=0; env -i -S 'git commit -m x'", 0],
     ] as const) {
       const result = await inspect(command);
-      expect.soft(result.code, `${command}: ${result.stderr}`).toBe(expected);
+      if (expected === 0) expectAllowed(command, result, { soft: true });
+      else expect.soft(result.code, `${command}: ${result.stderr}`).toBe(expected);
     }
   });
 
@@ -1322,7 +1356,7 @@ commit --no-verify -m x'`);
       `env -C ${fixtureJson} -i git commit -m x`,
     ]) {
       const result = await inspectWithEnv(command, inherited, fixture);
-      expect.soft(result.code, `${command}: ${result.stderr}`).toBe(0);
+      expectAllowed(command, result, { soft: true });
     }
 
     for (const command of [
@@ -1531,7 +1565,7 @@ commit --no-verify -m x'`);
 
   it('lets env -i clear inherited HUSKY while refusing an explicit replacement', async () => {
     const cleared = await inspect('HUSKY=0 env -i git commit -m x');
-    expect.soft(cleared.code, cleared.stderr).toBe(0);
+    expectAllowed('HUSKY=0 env -i git commit -m x', cleared, { soft: true });
     const explicit = await inspect('HUSKY=0 env -i HUSKY=0 git commit -m x');
     expect(explicit.code, explicit.stderr).toBe(2);
   });
@@ -1557,7 +1591,7 @@ commit --no-verify -m x'`);
 
     for (const command of ['env -i git commit -m x', 'env -u HUSKY git commit -m x']) {
       const cleared = await inspectWithEnv(command, inherited, fixture);
-      expect.soft(cleared.code, `${command}: ${cleared.stderr}`).toBe(0);
+      expectAllowed(command, cleared, { soft: true });
     }
     const prose = await inspectWithEnv('printf %s HUSKY=0', inherited, fixture);
     expect(prose.code, prose.stderr).toBe(0);
