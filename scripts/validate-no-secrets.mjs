@@ -51,7 +51,12 @@
 //     UTF-32 that starts one, two or three bytes into the file", › "rejects
 //     UTF-32 and big-endian UTF-16 shapes whose neighbouring character only a
 //     matching decode separates", › "reports the true line of a UTF-32LE
-//     credential shape below other lines"). A shape several readings find at
+//     credential shape below other lines", › "rejects big-endian UTF-16 and
+//     UTF-32 that start one, two or three bytes into the file", › "rejects
+//     big-endian UTF-32 beside a supplementary character from byte offsets one
+//     to three"). A decoded reading that still carries U+0000 is also read
+//     with it removed (› "rejects a UTF-16 or UTF-32 shape split by a U+0000
+//     beside a non-ASCII character"). A shape several readings find at
 //     the same line is reported once: › "reports the true line of a UTF-16
 //     credential shape below other lines, once per finding".
 //   - An UNREADABLE worktree file or index blob is counted as unread and makes

@@ -530,6 +530,56 @@ describe('RP-597 — NUL-bearing content remains inside the secret-scan contract
     expectNoCredentialValueIn(result.out, CLOUD_ACCESS_KEY);
   }, 20_000);
 
+  it('rejects big-endian UTF-16 and UTF-32 that start one, two or three bytes into the file', async () => {
+    const dir = await temporaryRepo();
+    const body = (prefix: string, encoded: Buffer) =>
+      Buffer.concat([Buffer.from(prefix, 'ascii'), encoded]);
+    await put(dir, 'fixtures/be16-offset1.dat', body('x', utf16(`${CLOUD_ACCESS_KEY}\n`, 'be')));
+    await put(dir, 'fixtures/be32-offset1.dat', body('x', utf32(`${CLOUD_ACCESS_KEY}\n`, 'be')));
+    await put(dir, 'fixtures/be32-offset2.dat', body('xy', utf32(`${CLOUD_ACCESS_KEY}\n`, 'be')));
+    await put(dir, 'fixtures/be32-offset3.dat', body('xyz', utf32(`${CLOUD_ACCESS_KEY}\n`, 'be')));
+    await git(dir, [
+      'add',
+      '--',
+      'fixtures/be16-offset1.dat',
+      'fixtures/be32-offset1.dat',
+      'fixtures/be32-offset2.dat',
+      'fixtures/be32-offset3.dat',
+    ]);
+
+    const result = await run(dir);
+
+    expect(result.code).toBe(1);
+    for (const name of ['be16-offset1', 'be32-offset1', 'be32-offset2', 'be32-offset3'])
+      expect(result.out).toMatch(
+        new RegExp(`^fixtures/${name}\\.dat:\\d+ — cloud-access-key$`, 'm'),
+      );
+    expectNoCredentialValueIn(result.out, CLOUD_ACCESS_KEY);
+  }, 20_000);
+
+  it('rejects big-endian UTF-32 beside a supplementary character from byte offsets one to three', async () => {
+    const dir = await temporaryRepo();
+    for (const prefix of ['x', 'xy', 'xyz'])
+      await put(
+        dir,
+        `fixtures/supp-be32-${prefix.length}.dat`,
+        Buffer.concat([
+          Buffer.from(prefix, 'ascii'),
+          utf32(`\u{20041}${CLOUD_ACCESS_KEY}\n`, 'be'),
+        ]),
+      );
+    await git(dir, ['add', '--', 'fixtures']);
+
+    const result = await run(dir);
+
+    expect(result.code).toBe(1);
+    for (const offset of [1, 2, 3])
+      expect(result.out).toMatch(
+        new RegExp(`^fixtures/supp-be32-${offset}\\.dat:\\d+ — cloud-access-key$`, 'm'),
+      );
+    expectNoCredentialValueIn(result.out, CLOUD_ACCESS_KEY);
+  }, 20_000);
+
   it('rejects a UTF-16 or UTF-32 shape split by a U+0000 beside a non-ASCII character', async () => {
     const dir = await temporaryRepo();
     // One U+0000 inserted INSIDE the key (not around it): every decoded
