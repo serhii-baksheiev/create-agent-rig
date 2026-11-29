@@ -17,47 +17,59 @@ third, recorded the same way.
 
 ## 1.7.2 (release candidate)
 
-**1.7.2 is a stabilization patch on the 1.7 line.** The `block-no-verify`
-precision work planned for it (the second half of RP-522) moves to 1.7.3; the
-hook ships as it was in 1.7.1.
+**1.7.2 is the stabilization release the owner directed for the 1.7 line.** It
+also carries additive surface — command contract 1.1, `verdict.mjs findings`,
+`revalidate outcome --detection` and a `cumulativeUsageRepeated` usage field —
+as an owner-directed exception to the additive-is-a-minor convention, as 1.7.1
+did. The `block-no-verify` precision work planned for it (the second half of
+RP-522) moves to 1.7.3; the hook ships as it was in 1.7.1.
 
 ### Fixed
 
 - **A queue close reports success only after the tracker confirms it.** The
-  close is journalled once the Done transition is confirmed, and an unconfirmed
-  `PLAN.md` close is rejected (RP-520).
+  close is journalled once the Done transition is read back, an unconfirmed
+  `PLAN.md` close is rejected, and the Jira adapter finds the Done transition
+  itself when none is given. An adapter `close()` can now answer `ok: false`
+  with `transitioned: true` when the transition landed but a later step did not
+  (RP-520).
 - **Gate rounds count only recorded reviewer fan-out.** A round reserves
   reviewer capacity for the exact head before launch and is consumed once by
   the fan-out the run recorded (RP-521).
-- **Probity audits project edits only, and a required control that cannot run
-  denies the edit.** A completed provider decision is preserved (RP-522, first
+- **Probity skips edits that are provably outside the project, and a required
+  control that cannot run denies the edit.** Mixed, uncertain and unreadable
+  targets are still audited, and a completed provider decision is preserved.
+  A `.rig/integrations.json` that cannot be read or parsed now blocks the edit
+  in an unattended session; an attended session still warns (RP-522, first
   part).
 - **Review evidence converges.** Reviewers report every instance of a blocker
   class in one round and may give each blocker a stable id; the evidence rule
   separates normative, security, refusal, limit and cost claims, which need a
-  test pointer, from descriptive orientation (RP-523).
+  test pointer, from descriptive orientation; and
+  `verdict.mjs findings <before-seq> <after-seq>` compares the findings of two
+  journalled verdicts from the same reviewer role (RP-523).
 - **The gate sweep and duplicate-work discovery run over paginated REST** and
   fail closed on an answer they cannot validate (RP-524).
 - **Windows credential-path guards normalize trailing dots and spaces and
   inspect existing aliases** of a credential filename's directory (RP-541).
-- **Usage reports disclose repeated cumulative group attribution** instead of
-  showing one cumulative child repeatedly (RP-542).
+- **Usage reports mark repeated cumulative group attribution** with a
+  `cumulativeUsageRepeated` field beside each group's usage (RP-542).
 - **The generated Probity configuration covers nested worktrees,** with
-  dependency directories excluded (RP-545).
+  dependency directories excluded. Command contract 1.1 adds the `doctor`
+  reason `nested-worktree-scope`, which tells an existing rig how to widen its
+  scope and keep its config with `setup add probity --adopt` (RP-545).
 - **`revalidate outcome --detection <id>`** resolves one selected blocking
   observation in the current run (RP-549).
-- **Authorization-history acquisition is bounded** within each fresh
-  authorization computation (RP-566).
+- **Repeated authorization-history acquisition is bounded:** history facts are
+  shared within each fresh authorization computation (RP-566).
 
 ### Documented
 
-- **Measured enforcement boundaries** — which layer enforces what, and what
-  none of them does (RP-525).
 - **Bounded Windows CI failure convergence** — the one evidence-backed rerun a
   confirmed runner instability allows (RP-526).
 
 ### Generator repository
 
+- Measured enforcement boundaries are recorded in `docs/audits/` (RP-525).
 - The commit-time and CI credential sweep reads tracked files that contain NUL
   bytes in every UTF-8, UTF-16 and UTF-32 reading it supports (RP-597).
 - Development and Probity transitive dependency advisories are remediated; the

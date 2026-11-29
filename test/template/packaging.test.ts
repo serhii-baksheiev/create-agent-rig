@@ -101,9 +101,11 @@ describe('the root manifest is publish-complete', () => {
     for (const ticket of ['RP-520', 'RP-521', 'RP-523', 'RP-524', 'RP-541', 'RP-542', 'RP-545']) {
       expect(first?.[2]).toMatch(new RegExp(ticket));
     }
-    expect(first?.[2]).toMatch(/second half of RP-522\) moves to 1\.7\.3/);
+    expect(first?.[2]).toMatch(/second half of\s+RP-522\)\s+moves to 1\.7\.3/);
+    expect(first?.[2]).toMatch(/owner-directed exception/i);
 
     const published171 = changelog.match(/^## 1\.7\.1\n([\s\S]*?)(?=^## \d+\.\d+\.\d+)/m);
+    expect(published171?.[1]).toMatch(/Outcome Evidence/i);
     expect(published171?.[1]).toMatch(/controller and subagent measurements/i);
     expect(published171?.[1]).toMatch(/version provenance/i);
     expect(published171?.[1]).toMatch(/8\.3 aliases/i);
@@ -502,6 +504,7 @@ describe('the root manifest is publish-complete', () => {
     expect(plan).not.toMatch(/Status \(1\.7\.2 published/);
     expect(plan).not.toMatch(/`?1\.7\.2`? is `latest`/);
     expect(plan).not.toMatch(/`?1\.7\.2`? is frozen|frozen (?:release candidate )?`?1\.7\.2`?/i);
+    expect(plan).not.toMatch(/`?1\.7\.1`? is frozen|frozen (?:release candidate )?`?1\.7\.1`?/i);
 
     // 🔴 What is deliberately NOT here any more, so the next reader does not
     // restore it: while 0.9.0 was prepared, an ENUMERATED negative forbade
