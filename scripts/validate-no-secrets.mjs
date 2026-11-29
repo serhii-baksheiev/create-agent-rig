@@ -38,10 +38,15 @@
 //     validate-no-secrets.test.ts › "rejects tracked credential shapes with NUL
 //     and non-UTF-8 bytes on either side" and › "accepts benign NUL text and
 //     non-UTF-8 binary bytes only after actually inspecting them".
-//   - NUL-bearing content is also scanned with its NULs removed, which is what
-//     makes an ASCII shape in UTF-16 contiguous. See › "rejects tracked
-//     UTF-16LE and UTF-16BE files carrying a credential shape" and › "rejects a
-//     staged UTF-16LE credential shape read from the index".
+//   - NUL-bearing content is also decoded as UTF-16LE and UTF-16BE, and
+//     scanned with its NULs removed. See › "rejects tracked UTF-16LE and
+//     UTF-16BE files carrying a credential shape", › "rejects a UTF-16
+//     credential shape that touches non-ASCII characters on either side", ›
+//     "reports the true line of a UTF-32LE credential shape, which only the
+//     NUL-removed view can read" and › "rejects a staged UTF-16LE credential
+//     shape read from the index". A shape found by several views is reported
+//     once: › "reports the true line of a UTF-16 credential shape below other
+//     lines, once per finding".
 //   - An UNREADABLE worktree file or index blob is counted as unread and makes
 //     the sweep fail closed rather than report clean. See
 //     validate-no-secrets.test.ts › "RP-597 rejects and reports a tracked file
@@ -188,7 +193,7 @@ const stagedFiles = () =>
     git(['diff', '--cached', '--name-only', '--diff-filter=d', '-z'], { inheritLocation: true }),
   );
 
-/** Text of a file, or `null` when it cannot be read — never a throw. */
+/** The raw bytes of a file, or `null` when it cannot be read — never a throw. */
 const textOf = (read) => {
   try {
     return read();
@@ -198,14 +203,14 @@ const textOf = (read) => {
 };
 
 const worktreeText = (relativePath) =>
-  textOf(() => readFileSync(path.join(process.cwd(), relativePath), 'utf8'));
+  textOf(() => readFileSync(path.join(process.cwd(), relativePath)));
 
 // 🔴 From the INDEX, not the worktree. `--staged` answers "what would this
 // commit contain", and a file edited after `git add` differs from what is
 // staged — reading the worktree would refuse a commit over text nobody is
 // committing, or wave through text nobody has on disk.
 const indexText = (relativePath) =>
-  textOf(() => git(['show', `:${relativePath}`], { inheritLocation: true }));
+  textOf(() => git(['show', `:${relativePath}`], { inheritLocation: true, encoding: 'buffer' }));
 
 /**
  * The whole file, not the first two megabytes.
@@ -229,10 +234,21 @@ const findingsIn = (relativePath, text) => {
   if (isCredentialPath(relativePath))
     findings.push({ path: relativePath, id: CREDENTIAL_PATH_ID, line: null });
   if (text === null) return findings;
-  // UTF-16 puts a NUL beside every ASCII byte, so its credential shapes only
-  // become contiguous with the NULs removed. Lines survive: UTF-16's `\n`
-  // keeps its byte once its NUL is gone.
-  const views = text.includes('\0') ? [text, text.replaceAll('\0', '')] : [text];
+  // Readers hand over raw bytes; a caller may still pass a string.
+  const bytes = typeof text === 'string' ? Buffer.from(text, 'utf8') : text;
+  const utf8 = typeof text === 'string' ? text : bytes.toString('utf8');
+  const views = [utf8];
+  if (bytes.includes(0)) {
+    // UTF-16 puts a NUL beside every ASCII byte, so its shapes match only once
+    // the bytes are decoded as UTF-16 (both byte orders). The NUL-removed UTF-8
+    // view also catches shapes NULs were merely inserted into.
+    const even = Buffer.from(bytes.subarray(0, bytes.length - (bytes.length % 2)));
+    views.push(
+      utf8.replaceAll('\0', ''),
+      even.toString('utf16le'),
+      even.swap16().toString('utf16le'),
+    );
+  }
   const seen = new Set();
   for (const view of views)
     for (const finding of findSecretValues(view, { limit: NO_SCAN_LIMIT })) {

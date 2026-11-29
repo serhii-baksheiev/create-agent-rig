@@ -415,6 +415,55 @@ describe('RP-597 — NUL-bearing content remains inside the secret-scan contract
     expectNoCredentialValueIn(result.out, CLOUD_ACCESS_KEY);
   }, 20_000);
 
+  it('rejects a UTF-16 credential shape that touches non-ASCII characters on either side', async () => {
+    const dir = await temporaryRepo();
+    // U+30FC before and U+0441 after: each contributes an ASCII byte that,
+    // once the NULs are dropped, would sit against the shape's boundary.
+    const text = `ー${CLOUD_ACCESS_KEY}с\n`;
+    await put(dir, 'fixtures/kana-le.dat', utf16(text, 'le'));
+    await put(dir, 'fixtures/kana-be.dat', utf16(text, 'be'));
+    await git(dir, ['add', '--', 'fixtures/kana-le.dat', 'fixtures/kana-be.dat']);
+
+    const result = await run(dir);
+
+    expect(result.code).toBe(1);
+    expect(result.out).toMatch(/^fixtures\/kana-le\.dat:1 — cloud-access-key$/m);
+    expect(result.out).toMatch(/^fixtures\/kana-be\.dat:1 — cloud-access-key$/m);
+    expectNoCredentialValueIn(result.out, CLOUD_ACCESS_KEY);
+  }, 20_000);
+
+  it('reports the true line of a UTF-16 credential shape below other lines, once per finding', async () => {
+    const dir = await temporaryRepo();
+    await put(dir, 'fixtures/wide-lines.dat', utf16(`first\nsecond\n${CLOUD_ACCESS_KEY}\n`, 'le'));
+    await put(dir, 'fixtures/nul-before.dat', nulWrapped(CLOUD_ACCESS_KEY, 'before'));
+    await git(dir, ['add', '--', 'fixtures/wide-lines.dat', 'fixtures/nul-before.dat']);
+
+    const result = await run(dir);
+
+    expect(result.code).toBe(1);
+    // Several views of one file can find the same shape; each finding is one line.
+    expect(result.out.match(/^fixtures\/wide-lines\.dat:3 — cloud-access-key$/gm)).toHaveLength(1);
+    expect(result.out.match(/^fixtures\/nul-before\.dat:1 — cloud-access-key$/gm)).toHaveLength(1);
+    expect(result.out).toMatch(/\b2 finding\(s\)/);
+    expectNoCredentialValueIn(result.out, CLOUD_ACCESS_KEY);
+  }, 20_000);
+
+  it('reports the true line of a UTF-32LE credential shape, which only the NUL-removed view can read', async () => {
+    const dir = await temporaryRepo();
+    const text = `first\nsecond\n${CLOUD_ACCESS_KEY}\n`;
+    const wide = Buffer.alloc(text.length * 4);
+    for (let index = 0; index < text.length; index += 1)
+      wide.writeUInt32LE(text.charCodeAt(index), index * 4);
+    await put(dir, 'fixtures/wide32.dat', wide);
+    await git(dir, ['add', '--', 'fixtures/wide32.dat']);
+
+    const result = await run(dir);
+
+    expect(result.code).toBe(1);
+    expect(result.out).toMatch(/^fixtures\/wide32\.dat:3 — cloud-access-key$/m);
+    expectNoCredentialValueIn(result.out, CLOUD_ACCESS_KEY);
+  }, 20_000);
+
   it('rejects a staged UTF-16LE credential shape read from the index', async () => {
     const dir = await temporaryRepo();
     await put(dir, 'seed.txt', 'seed\n');
