@@ -377,6 +377,18 @@ export const admitRecovery = async (
   if (request.schemaVersion !== 1) {
     recoveryRequestFailure('request schema version is unsupported.');
   }
+  // Refused before any check runs, so a replay leaves no trace; the same
+  // test is repeated under the admission lock for a concurrent completion.
+  if (
+    readRun({ runDir }).events.some(
+      (event) =>
+        event.kind === 'recovery-work-armed' &&
+        event.data?.ticket === request.ticket &&
+        event.data?.attemptId === request.attempt?.id,
+    )
+  ) {
+    recoveryRequestFailure('recovery admission already completed; a replayed request is refused.');
+  }
   const { headSeq, ...expected } = request.source;
   const observed = inspectRecoverySource({
     projectRoot,
@@ -729,6 +741,12 @@ export const admitRecovery = async (
           event.data?.ticket === request.ticket &&
           event.data?.attemptId === request.attempt.id,
       );
+    // A completed admission is a durable fact, not the flag's current state:
+    // without it a later disarm would make a replay look like an interrupted
+    // arm, and the replay would re-arm the flag.
+    if (attemptEvents('recovery-work-armed').length !== 0) {
+      recoveryRequestFailure('recovery admission already completed; a replayed request is refused.');
+    }
     if (state !== 'committed' && attemptEvents('recovery-receipt-staged').length === 0) {
       recordEvent({
         runDir,
@@ -786,6 +804,12 @@ export const admitRecovery = async (
     const binding = { ticket: request.ticket, receiptSha256, transportCommit: transport.transportCommit };
     if (!runtime.flags.verify(binding)) runtime.flags.arm(binding);
     if (!runtime.flags.verify(binding)) recoveryRequestFailure('WORK flag did not remain armed.');
+    recordEvent({
+      runDir,
+      kind: 'recovery-work-armed',
+      data: { ticket: request.ticket, attemptId: request.attempt.id, receiptSha256 },
+      now: runtime.now(),
+    });
     return {
       status: 'WORK_ADMITTED',
       capability: 'work-only',

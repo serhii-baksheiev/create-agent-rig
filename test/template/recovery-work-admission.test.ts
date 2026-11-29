@@ -783,14 +783,22 @@ const newWorkFixture = async ({
   };
   const assertNoAdmissionEffects = async ({
     expectedHead = headBefore,
-  }: { expectedHead?: string } = {}) => {
+    expectedSourceEvents = sourceEvents,
+    expectedSourceDecisions = sourceDecisions,
+  }: {
+    expectedHead?: string;
+    expectedSourceEvents?: Buffer;
+    expectedSourceDecisions?: Buffer;
+  } = {}) => {
     expect(claimCalls).toBe(0);
     expect(armed).toBeNull();
     expect(await readFile(claimPath)).toEqual(claimBytes);
     expect(await readFile(counterPath)).toEqual(counterBefore);
-    await expect(readFile(path.join(sourceRunDir, 'events.jsonl'))).resolves.toEqual(sourceEvents);
+    await expect(readFile(path.join(sourceRunDir, 'events.jsonl'))).resolves.toEqual(
+      expectedSourceEvents,
+    );
     await expect(readFile(path.join(sourceRunDir, 'decisions.jsonl'))).resolves.toEqual(
-      sourceDecisions,
+      expectedSourceDecisions,
     );
     expect(git(projectRoot, ['rev-parse', 'HEAD'])).toBe(expectedHead);
     await expect(readFile(recoveryPath)).rejects.toMatchObject({ code: 'ENOENT' });
@@ -847,6 +855,13 @@ const newWorkFixture = async ({
     getClaimCalls: () => claimCalls,
     getArmed: () => armed,
     getArmObserved: () => armObserved,
+    // Test-local only: simulates an operator/session disarming the WORK flag
+    // after a completed admission. There is no production seam for this --
+    // it reaches the same closure variable `runtime.flags.arm`/`verify`
+    // already share, the way those two already do.
+    disarmFlag: () => {
+      armed = null;
+    },
     reserveFromQueue: () =>
       spawnSync(
         process.execPath,
@@ -4356,6 +4371,66 @@ describe('recovery admission: idempotent resume after an interrupted admission (
     });
   });
 
+  it('[R1] refuses a replayed admission after completion and a later disarm, without re-arming', async () => {
+    const fixture = await newWorkFixture({ prelaunchScopeReview: 'before-dispatch' });
+    const recoveryPath = recoveryPathFor(fixture);
+
+    const firstResult = await fixture.admission.admitRecovery!(fixture.input, fixture.runtime);
+    expect(firstResult).toMatchObject({ status: 'WORK_ADMITTED', attemptId: fixture.runId });
+    expect(fixture.getArmed()).not.toBeNull();
+
+    // Simulate the flag being disarmed after the fact (an operator, or a
+    // later session) -- the fixture's flags stub has no production disarm
+    // seam, so this test-local hook reaches the same closure variable
+    // `arm`/`verify` already share.
+    fixture.disarmFlag();
+    expect(fixture.getArmed()).toBeNull();
+
+    const receiptBefore = await readFile(recoveryPath);
+    const headBefore = git(fixture.projectRoot, ['rev-parse', 'HEAD']);
+    const runBefore = fixture.journal.readRun({ runDir: fixture.runDir });
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /replay|already|completed|unverifiable/i,
+    );
+
+    // Fails closed, not just "stays disarmed by accident": the flag must not
+    // be re-armed by the replayed call.
+    expect(fixture.getArmed()).toBeNull();
+    expect(await readFile(recoveryPath)).toEqual(receiptBefore);
+    expect(git(fixture.projectRoot, ['rev-parse', 'HEAD'])).toBe(headBefore);
+    const runAfter = fixture.journal.readRun({ runDir: fixture.runDir });
+    expect(runAfter.events).toEqual(runBefore.events);
+    expect(runAfter.decisions).toEqual(runBefore.decisions);
+  });
+
+  it('[R2] refuses a replayed admission after completion while the flag is still armed', async () => {
+    const fixture = await newWorkFixture({ prelaunchScopeReview: 'before-dispatch' });
+    const recoveryPath = recoveryPathFor(fixture);
+
+    const firstResult = await fixture.admission.admitRecovery!(fixture.input, fixture.runtime);
+    expect(firstResult).toMatchObject({ status: 'WORK_ADMITTED', attemptId: fixture.runId });
+    const armedBefore = fixture.getArmed();
+    expect(armedBefore).not.toBeNull();
+
+    const receiptBefore = await readFile(recoveryPath);
+    const headBefore = git(fixture.projectRoot, ['rev-parse', 'HEAD']);
+    const runBefore = fixture.journal.readRun({ runDir: fixture.runDir });
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /replay|already|completed|unverifiable/i,
+    );
+
+    // Still armed with the SAME binding -- a refused replay must not touch
+    // the flag at all, armed or not.
+    expect(fixture.getArmed()).toBe(armedBefore);
+    expect(await readFile(recoveryPath)).toEqual(receiptBefore);
+    expect(git(fixture.projectRoot, ['rev-parse', 'HEAD'])).toBe(headBefore);
+    const runAfter = fixture.journal.readRun({ runDir: fixture.runDir });
+    expect(runAfter.events).toEqual(runBefore.events);
+    expect(runAfter.decisions).toEqual(runBefore.decisions);
+  });
+
   it('[N1] negative control: an unrelated dirty file alongside a P2-style interrupted receipt still refuses resume, and the receipt stays at one row', async () => {
     const fixture = await newWorkFixture({ prelaunchScopeReview: 'before-dispatch' });
     const recoveryPath = recoveryPathFor(fixture);
@@ -4465,5 +4540,139 @@ describe('recovery admission: idempotent resume after an interrupted admission (
         .readRun({ runDir: fixture.runDir })
         .events.filter((event: { kind: string }) => event.kind === 'recovery-receipt-staged'),
     ).toHaveLength(0);
+  });
+});
+
+/**
+ * RP-598 (synthetic, non-production): a pilot of the SMB-58 pattern -- a
+ * successful claim whose original attempt stopped with a reviewer HOLD that
+ * named a missed pre-claim check (`missed-preclaim-duplicate-work`). These
+ * tests characterise `admitRecovery` against the default `newWorkFixture`
+ * shape, which already builds exactly that: a successful claim (BASELINE_CREATED),
+ * a source run decision trail carrying the claim/selection and the HOLD, and
+ * a terminal stop. Every expectation below is read from bytes/hashes captured
+ * independently of `admitRecovery`/`inspectRecoverySource` (raw file reads,
+ * `git`, and parsing the fixture's own pre-call JSONL rows) -- never from
+ * calling the mechanism under test to compute its own expected answer.
+ */
+describe('recovery admission: synthetic SMB-58 pilot (RP-598, non-production)', () => {
+  it('pilot: synthetic SMB-58 pattern — a successful claim whose pre-claim duplicate check was missed is admitted for WORK only, with history immutable and the HOLD still gating SHIP', async () => {
+    const fixture = await newWorkFixture({ prelaunchScopeReview: 'before-dispatch' });
+    const sourceRunId = path.basename(fixture.sourceRunDir);
+
+    // Independent oracle: parse the fixture's own pre-call JSONL bytes
+    // directly, never through run-journal or recovery-admission.
+    const sourceDecisionRows = fixture.sourceDecisions
+      .toString('utf8')
+      .trimEnd()
+      .split('\n')
+      .map((line) => JSON.parse(line));
+    const sourceEventRows = fixture.sourceEvents
+      .toString('utf8')
+      .trimEnd()
+      .split('\n')
+      .map((line) => JSON.parse(line));
+    expect(
+      sourceDecisionRows.some(
+        (decision) =>
+          decision.gate === 'item-selection' && decision.verdict === `taken ${fixture.ticketId}`,
+      ),
+    ).toBe(true);
+    const holdDecision = sourceDecisionRows.find(
+      (decision) => decision.gate === 'code-reviewer' && decision.verdict === 'HOLD',
+    );
+    expect(holdDecision).toBeTruthy();
+    expect(
+      (holdDecision.blockers as { rule: string }[]).some(
+        (blocker) => blocker.rule === 'missed-preclaim-duplicate-work',
+      ),
+    ).toBe(true);
+    const terminalStop = sourceEventRows.find((event) => event.kind === 'run-end');
+    expect(terminalStop).toBeTruthy();
+
+    const runEventsBeforeBytes = await readFile(path.join(fixture.runDir, 'events.jsonl'));
+    const runEventsBeforeRows = runEventsBeforeBytes
+      .toString('utf8')
+      .trimEnd()
+      .split('\n')
+      .map((line) => JSON.parse(line));
+    expect(runEventsBeforeRows.some((event) => event.kind === 'duplicate-work')).toBe(false);
+
+    const result = await fixture.admission.admitRecovery!(fixture.input, fixture.runtime);
+
+    expect(result).toMatchObject({
+      status: 'WORK_ADMITTED',
+      capability: 'work-only',
+      integration: 'HOLD',
+    });
+
+    // History immutable: the claim file and the source run's own two journal
+    // files are byte-for-byte what they were before the call.
+    expect(await readFile(fixture.claimPath)).toEqual(fixture.claimBytes);
+    await expect(readFile(path.join(fixture.sourceRunDir, 'events.jsonl'))).resolves.toEqual(
+      fixture.sourceEvents,
+    );
+    await expect(readFile(path.join(fixture.sourceRunDir, 'decisions.jsonl'))).resolves.toEqual(
+      fixture.sourceDecisions,
+    );
+
+    // Exactly one receipt row, binding oldStop to the source run's own id and
+    // terminal stop seq.
+    const receiptBytes = await readFile(
+      path.join(fixture.projectRoot, '.rig', 'recoveries', `${fixture.ticketId}.jsonl`),
+    );
+    const receiptRows = receiptBytes.toString('utf8').trimEnd().split('\n');
+    expect(receiptRows).toHaveLength(1);
+    const row = JSON.parse(receiptRows[0]!);
+    expect(row.oldStop.runId).toBe(sourceRunId);
+    expect(row.oldStop.stopSeq).toBe(terminalStop.seq);
+
+    // The fresh duplicate check genuinely ran against the NEW run, and
+    // nothing was backdated into the stopped run's own history.
+    const runEventsAfterBytes = await readFile(path.join(fixture.runDir, 'events.jsonl'));
+    const runEventsAfterRows = runEventsAfterBytes
+      .toString('utf8')
+      .trimEnd()
+      .split('\n')
+      .map((line) => JSON.parse(line));
+    const duplicateEvents = runEventsAfterRows.filter((event) => event.kind === 'duplicate-work');
+    expect(duplicateEvents).toHaveLength(1);
+    expect(duplicateEvents[0].data).toMatchObject({ ticket: fixture.ticketId, verdict: 'clean' });
+    await expect(readFile(path.join(fixture.sourceRunDir, 'events.jsonl'))).resolves.toEqual(
+      fixture.sourceEvents,
+    );
+  });
+
+  it("pilot: a pre-claim duplicate-work receipt backfilled into the stopped run's history is refused", async () => {
+    const fixture = await newWorkFixture({ prelaunchScopeReview: 'before-dispatch' });
+
+    // Forge a clean duplicate-work event directly into the already-ended
+    // source run's events.jsonl, bypassing the journal API (which refuses
+    // any further record once a run carries its run-end marker) -- the way a
+    // backfilled, tampered history would actually reach disk.
+    const sourceRun = fixture.journal.readRun({ runDir: fixture.sourceRunDir });
+    const nextSeq =
+      Math.max(
+        0,
+        ...sourceRun.events.map((event: { seq: number }) => event.seq),
+        ...sourceRun.decisions.map((decision: { seq: number }) => decision.seq),
+      ) + 1;
+    const forged = {
+      seq: nextSeq,
+      at: new Date().toISOString(),
+      kind: 'duplicate-work',
+      data: { ticket: fixture.ticketId, verdict: 'clean' },
+    };
+    await appendFile(
+      path.join(fixture.sourceRunDir, 'events.jsonl'),
+      `${JSON.stringify(forged)}\n`,
+    );
+    const forgedEventsBytes = await readFile(path.join(fixture.sourceRunDir, 'events.jsonl'));
+
+    await expect(
+      fixture.admission.admitRecovery!(fixture.input, fixture.runtime),
+    ).rejects.toThrow();
+
+    await fixture.assertNoAdmissionEffects({ expectedSourceEvents: forgedEventsBytes });
   });
 });
