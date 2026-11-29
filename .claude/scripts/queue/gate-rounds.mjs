@@ -44,7 +44,15 @@
 
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { closeSync, openSync, renameSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  closeSync,
+  lstatSync,
+  openSync,
+  renameSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
 
 import { mainCheckoutRoot } from './checkout.mjs';
@@ -288,17 +296,35 @@ const recoveryBudgetFor = ({ projectRoot, reservation, rounds, reservations }) =
       ['-C', projectRoot, 'log', '-1', '--format=%H', reservation.head, '--', pointer],
       { encoding: 'utf8', env: withoutGitLocation() },
     ).trim();
-    // Git compares the working copy with the committed receipt. Reading it
-    // through item-records would import continuation.mjs, whose CLI
-    // dynamically imports this module: a cycle that deadlocks its top-level
-    // await.
-    try {
-      execFileSync(
-        'git',
-        ['-C', projectRoot, 'diff', '--quiet', '--no-ext-diff', '--no-textconv', reservation.head, '--', pointer],
-        { env: withoutGitLocation(), stdio: 'ignore' },
-      );
-    } catch {
+    // The working copy's raw bytes must hash to the committed blob. This
+    // deliberately avoids both `git diff`, which honours skip-worktree and
+    // assume-unchanged, and item-records, which imports continuation.mjs,
+    // whose CLI dynamically imports this module: a cycle that deadlocks its
+    // top-level await.
+    const unchanged = (() => {
+      let directory = projectRoot;
+      for (const part of pointer.split('/')) {
+        directory = join(directory, part);
+        let stat;
+        try {
+          stat = lstatSync(directory);
+        } catch {
+          return false;
+        }
+        if (stat.isSymbolicLink()) return false;
+      }
+      if (!lstatSync(directory).isFile()) return false;
+      const working = execFileSync('git', ['-C', projectRoot, 'hash-object', '--no-filters', '--', pointer], {
+        encoding: 'utf8',
+        env: withoutGitLocation(),
+      }).trim();
+      const committed = execFileSync('git', ['-C', projectRoot, 'rev-parse', `${reservation.head}:${pointer}`], {
+        encoding: 'utf8',
+        env: withoutGitLocation(),
+      }).trim();
+      return working === committed;
+    })();
+    if (!unchanged) {
       return { refused: true, why: 'committed recovery policy receipt changed or is missing.' };
     }
     const currentBytes = execFileSync('git', ['-C', projectRoot, 'show', `${reservation.head}:${pointer}`], {
@@ -325,7 +351,7 @@ const recoveryBudgetFor = ({ projectRoot, reservation, rounds, reservations }) =
         event.data?.receiptSha256 === receiptSha256 &&
         event.data?.transportCommit === transportCommit &&
         event.data?.attemptId === candidate.attempt.id &&
-        event.data?.sourceHead === candidate.oldStop.sourceHead,
+        event.data?.sourceHead === candidate.attempt.sourceHead,
     );
     if (admitted.length !== 1 || candidate.authorization.run.path !== reservation.runDir) {
       return { refused: true, why: 'recovery admission evidence is ambiguous or belongs to another run.' };

@@ -717,7 +717,8 @@ const newWorkFixture = async ({
         integration: 'HOLD',
         receiptSha256,
         transportCommit,
-        sourceHead,
+        // admitRecovery records the ATTEMPT head here, not the stopped run's.
+        sourceHead: transportAttempt.sourceHead,
       },
       now: now(),
     });
@@ -1143,6 +1144,112 @@ describe('recovery admission', () => {
         result.transportCommit,
       ]),
     ).toBe(`.rig/recoveries/${ticketId}.jsonl`);
+  });
+
+  it('reserves a future gate round on the attempt branch from a real admitted recovery receipt with budget left', async () => {
+    const fixture = await newWorkFixture({ prelaunchScopeReview: 'before-dispatch' });
+    const result = await fixture.admission.admitRecovery!(fixture.input, fixture.runtime);
+    expect(result).toMatchObject({ status: 'WORK_ADMITTED' });
+    expect(
+      fixture.rounds.gateRoundsFor({ branch: fixture.branch, projectRoot: fixture.projectRoot }),
+    ).toBe(2);
+    expect(
+      fixture.rounds.gateRoundStateFor({ projectRoot: fixture.projectRoot }).reservations,
+    ).toEqual([]);
+
+    const reservation = fixture.rounds.reserveGateRound({
+      projectRoot: fixture.projectRoot,
+      branch: fixture.branch,
+      max: 100,
+      reservation: {
+        branch: fixture.branch,
+        head: result.transportCommit,
+        runDir: fixture.runDir,
+        seqFloor: 0,
+        token: randomUUID(),
+        ticket: null,
+        authorizationHead: null,
+      },
+    });
+
+    expect(reservation.reserved, String(reservation.why)).toBe(true);
+  });
+
+  it('refuses a future gate round naming the exhausted cumulative recovery budget, from a real admitted recovery receipt, and leaves the counter untouched', async () => {
+    const fixture = await newWorkFixture({
+      prelaunchScopeReview: 'before-dispatch',
+      mutateRequest: (request) => {
+        (request.budget as Record<string, unknown>).maxTotal = 3;
+      },
+    });
+    const result = await fixture.admission.admitRecovery!(fixture.input, fixture.runtime);
+    expect(result).toMatchObject({ status: 'WORK_ADMITTED' });
+    // Bumps the branch's recorded rounds to exactly the committed cap (3), so the
+    // next reservation attempt below is refused by the cumulative recovery budget
+    // itself rather than by anything else.
+    fixture.rounds.recordGateRound({ branch: fixture.branch, projectRoot: fixture.projectRoot });
+    expect(
+      fixture.rounds.gateRoundsFor({ branch: fixture.branch, projectRoot: fixture.projectRoot }),
+    ).toBe(3);
+    const before = await readFile(fixture.counterPath);
+
+    const reservation = fixture.rounds.reserveGateRound({
+      projectRoot: fixture.projectRoot,
+      branch: fixture.branch,
+      max: 100,
+      reservation: {
+        branch: fixture.branch,
+        head: result.transportCommit,
+        runDir: fixture.runDir,
+        seqFloor: 0,
+        token: randomUUID(),
+        ticket: null,
+        authorizationHead: null,
+      },
+    });
+
+    expect(reservation.reserved).toBe(false);
+    expect(reservation.recoveryRefused).toBe(true);
+    expect(reservation.why).toMatch(/cumulative.*recovery.*budget.*exhaust/i);
+    await expect(readFile(fixture.counterPath)).resolves.toEqual(before);
+  });
+
+  it('binds the produced receipt oldStop to the observed source head, not the claim baseline', async () => {
+    const fixture = await newWorkFixture({ prelaunchScopeReview: 'before-dispatch' });
+    // Independent oracle: the claim baseline is read straight from the committed
+    // claim's own fingerprint, never from calling inspectRecoverySource or
+    // admitRecovery (the mechanisms under test) to compute it. fixture.sourceHead
+    // is the git SHA journaled as the source run's observed head, captured before
+    // it was ever embedded into the request.
+    const claimBaselineSha = (
+      JSON.parse(fixture.claimBytes.toString('utf8')) as {
+        fingerprints: { scope: { targetSha: string } };
+      }
+    ).fingerprints.scope.targetSha;
+    expect(claimBaselineSha).not.toBe(fixture.sourceHead);
+
+    const result = await fixture.admission.admitRecovery!(fixture.input, fixture.runtime);
+    expect(result).toMatchObject({ status: 'WORK_ADMITTED' });
+
+    const receiptBytes = await readFile(
+      path.join(fixture.projectRoot, '.rig', 'recoveries', `${fixture.ticketId}.jsonl`),
+    );
+    const row = JSON.parse(receiptBytes.toString('utf8').trimEnd().split('\n').at(-1)!);
+
+    expect(row.oldStop.sourceHead).toBe(fixture.sourceHead);
+  });
+
+  it('carries the request budget on the produced receipt authorization', async () => {
+    const fixture = await newWorkFixture({ prelaunchScopeReview: 'before-dispatch' });
+    const result = await fixture.admission.admitRecovery!(fixture.input, fixture.runtime);
+    expect(result).toMatchObject({ status: 'WORK_ADMITTED' });
+
+    const receiptBytes = await readFile(
+      path.join(fixture.projectRoot, '.rig', 'recoveries', `${fixture.ticketId}.jsonl`),
+    );
+    const row = JSON.parse(receiptBytes.toString('utf8').trimEnd().split('\n').at(-1)!);
+
+    expect(row.authorization.budget).toEqual(fixture.request.budget);
   });
 
   it('refuses legacy cold evidence that has no pre-launch scope reservation event', async () => {
@@ -3552,6 +3659,23 @@ describe('recovery admission', () => {
     await writeFile(receiptPath, JSON.stringify(row) + String.fromCharCode(10));
     const before = await readFile(fixture.counterPath);
     expect(fixture.reserveNativeBudget().reserved).toBe(false);
+    await expect(readFile(fixture.counterPath)).resolves.toEqual(before);
+  });
+
+  it('refuses future native reservation with an edited committed policy receipt hidden from git by skip-worktree', async () => {
+    const fixture = await newWorkFixture({ committedBudgetPolicy: true });
+    const pointer = `.rig/recoveries/${fixture.ticketId}.jsonl`;
+    const receiptPath = path.join(fixture.projectRoot, pointer);
+    const row = JSON.parse(await readFile(receiptPath, 'utf8'));
+    row.authorization.budget.maxTotal = 99;
+    git(fixture.projectRoot, ['update-index', '--skip-worktree', pointer]);
+    await writeFile(receiptPath, JSON.stringify(row) + String.fromCharCode(10));
+    // The bit really hides the edit from git's own comparison.
+    expect(git(fixture.projectRoot, ['status', '--porcelain'])).toBe('');
+    const before = await readFile(fixture.counterPath);
+    const result = fixture.reserveNativeBudget();
+    expect(result.reserved).toBe(false);
+    expect(result.why).toMatch(/receipt changed or is missing/);
     await expect(readFile(fixture.counterPath)).resolves.toEqual(before);
   });
 

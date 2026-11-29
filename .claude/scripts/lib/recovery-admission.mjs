@@ -647,10 +647,11 @@ export const admitRecovery = async (
   ) {
     recoveryRequestFailure('cumulative budget evidence is unverifiable.');
   }
+  // The head the stopped run was observed at, not the claim's baseline.
   const oldStop = {
     runId: observed.runId,
     stopSeq: observed.stopSeq,
-    sourceHead: observed.sourceHead,
+    sourceHead: observed.headSha,
   };
   const candidate = {
     ticket: request.ticket,
@@ -680,6 +681,7 @@ export const admitRecovery = async (
       },
       workspace: request.authorization.workspace,
       run: request.authorization.run,
+      budget: request.budget,
     },
   };
   const recordPath = itemRecordPathFor(projectRoot, 'recoveries', request.ticket);
