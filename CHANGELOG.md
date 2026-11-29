@@ -38,9 +38,12 @@ RP-522) moves to 1.7.3; the hook ships as it was in 1.7.1.
 - **Probity skips edits that are provably outside the project, and a required
   control that cannot run denies the edit.** Mixed, uncertain and unreadable
   targets are still audited, and a completed provider decision is preserved.
-  A `.rig/integrations.json` that cannot be read or parsed now blocks the edit
-  in an unattended session; an attended session still warns (RP-522, first
-  part).
+  A `.rig/integrations.json` that cannot be read, parsed or validated now
+  blocks the edit in an unattended session; an attended session still warns.
+  **Relaxed:** in an attended session a missing launcher for an optional
+  Probity entry (an entry is optional unless declared `required`) now warns
+  and allows the edit, where 1.7.1 blocked it; a required entry, or any entry
+  in an unattended session, still blocks (RP-522, first part).
 - **Review evidence converges.** Reviewers report every instance of a blocker
   class in one round and may give each blocker a stable id; the evidence rule
   separates normative, security, refusal, limit and cost claims, which need a
@@ -52,7 +55,8 @@ RP-522) moves to 1.7.3; the hook ships as it was in 1.7.1.
 - **Windows credential-path guards normalize trailing dots and spaces and
   inspect existing aliases** of a credential filename's directory (RP-541).
 - **Usage reports mark repeated cumulative group attribution** with a
-  `cumulativeUsageRepeated` field beside each group's usage (RP-542).
+  `cumulativeUsageRepeated` field on each group whose cumulative child repeats
+  (RP-542).
 - **The generated Probity configuration covers nested worktrees,** with
   dependency directories excluded. Command contract 1.1 adds the `doctor`
   reason `nested-worktree-scope`, which tells an existing rig how to widen its
