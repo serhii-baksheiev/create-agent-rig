@@ -432,6 +432,46 @@ describe('RP-597 — NUL-bearing content remains inside the secret-scan contract
     expectNoCredentialValueIn(result.out, CLOUD_ACCESS_KEY);
   }, 20_000);
 
+  it('rejects UTF-16 that starts at an odd byte offset with a non-ASCII character before the shape', async () => {
+    const dir = await temporaryRepo();
+    // An odd-length UTF-8 header, then appended UTF-16LE: every pair is out of
+    // step by one byte from the start of the file.
+    const body = Buffer.concat([
+      Buffer.from('notes:\n', 'utf8'),
+      utf16(`\ufeff\u30fc${CLOUD_ACCESS_KEY}\n`, 'le'),
+    ]);
+    await put(dir, 'fixtures/odd-offset.dat', body);
+    await git(dir, ['add', '--', 'fixtures/odd-offset.dat']);
+
+    const result = await run(dir);
+
+    expect(result.code).toBe(1);
+    expect(result.out).toMatch(/^fixtures\/odd-offset\.dat:\d+ — cloud-access-key$/m);
+    expectNoCredentialValueIn(result.out, CLOUD_ACCESS_KEY);
+  }, 20_000);
+
+  it('rejects UTF-32 and big-endian UTF-16 shapes whose neighbouring character only a matching decode separates', async () => {
+    const dir = await temporaryRepo();
+    const utf32le = (text: string) => {
+      const out = Buffer.alloc(text.length * 4);
+      for (let index = 0; index < text.length; index += 1)
+        out.writeUInt32LE(text.charCodeAt(index), index * 4);
+      return out;
+    };
+    // U+30FC before the key leaves '0' against it once a UTF-32 file loses its NULs.
+    await put(dir, 'fixtures/kana32.dat', utf32le(`ー${CLOUD_ACCESS_KEY}\n`));
+    // U+4E41 before the key in UTF-16BE: only a big-endian decode keeps 'A' off it.
+    await put(dir, 'fixtures/cjk-be.dat', utf16(`乁${CLOUD_ACCESS_KEY}\n`, 'be'));
+    await git(dir, ['add', '--', 'fixtures/kana32.dat', 'fixtures/cjk-be.dat']);
+
+    const result = await run(dir);
+
+    expect(result.code).toBe(1);
+    expect(result.out).toMatch(/^fixtures\/kana32\.dat:1 — cloud-access-key$/m);
+    expect(result.out).toMatch(/^fixtures\/cjk-be\.dat:1 — cloud-access-key$/m);
+    expectNoCredentialValueIn(result.out, CLOUD_ACCESS_KEY);
+  }, 20_000);
+
   it('reports the true line of a UTF-16 credential shape below other lines, once per finding', async () => {
     const dir = await temporaryRepo();
     await put(dir, 'fixtures/wide-lines.dat', utf16(`first\nsecond\n${CLOUD_ACCESS_KEY}\n`, 'le'));
