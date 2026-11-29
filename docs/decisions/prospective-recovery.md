@@ -45,9 +45,10 @@ Case (c) is pinned by:
 Recovery is a **new, prospective event**, never a repair of the old one. The
 original SELECT, claim, STOP and HOLD records stay byte-unchanged. A new
 attempt is admitted for **WORK only**: it may correct the old finding on a new
-branch. **SHIP stays held** until a fresh independent review of current source
-passes. Nothing is inherited from the stopped attempt: no old review, no CI
-result, no grant and no acceptance.
+branch. Nothing is inherited from the stopped attempt: no old review, no CI
+result, no grant and no acceptance. The receipt and the admission event record
+`integration: 'HOLD'`, but nothing reads that field yet; merging the new branch
+is the ordinary PR flow's decision.
 
 ### The admission sequence
 
@@ -65,8 +66,9 @@ result, no grant and no acceptance.
    a fresh duplicate-work check and requires its durable receipt. It writes
    one receipt row to `.rig/recoveries/<ticket>.jsonl`, committed alone above
    the attempt head, and arms the WORK flag.
-5. **Enforce the budget on later rounds.** `gate-rounds.mjs` enforces the
-   receipt's cumulative budget on every later gate round of the attempt.
+5. **Enforce the budget on later rounds.** `gate-rounds.mjs` holds every later
+   gate round reserved by the admitted run to the receipt's cumulative budget.
+   The admitted run is what binds the budget, not the head tree.
 
 The full positive path is pinned by
 `recovery-work-admission.test.ts` › "grants one synthetic work-only transition only after source, directive, cold review, shared budget, duplicate, transport, and physical run bindings agree".
@@ -74,9 +76,19 @@ The full positive path is pinned by
 ## What it guarantees, and where that is tested
 
 **History is immutable, and forgery is refused.**
-- `recovery-work-admission.test.ts` › "pilot: synthetic SMB-58 pattern — a successful claim whose pre-claim duplicate check was missed is admitted for WORK only, with history immutable and the HOLD still gating SHIP";
+- `recovery-work-admission.test.ts` › "pilot: synthetic SMB-58 pattern — a successful claim whose pre-claim duplicate check was missed is admitted for WORK only, with history immutable and integration still recorded as HOLD";
 - › "pilot: a pre-claim duplicate-work receipt backfilled into the stopped run's history is refused";
 - `recovery-source.test.ts` › "refuses a requested events digest that differs from the raw native journal bytes".
+
+**Receipt history is never truncated.** Every row before the new one must be
+the history committed at the attempt head.
+- `recovery-work-admission.test.ts` › "[B1] refuses to resume over a working receipt that drops a prior committed row";
+- `recovery-transport.test.ts` › "[B2] refuses a second receipt that drops the first committed row even though the file ends with its own new row";
+- `recovery-work-admission.test.ts` › "[B3] refuses a future reservation whose committed recovery policy dropped the row its own sourceHead already carried".
+
+**The receipt records the violation and bounds, and carries no host path.**
+- › "[E] carries the request violation and bounds on the produced receipt authorization";
+- › "[D1] keeps no absolute host path on the produced receipt, and binds authorization.run to only the run id".
 
 **Only a typed human owner record authorizes.**
 - `recovery-directive.test.ts` › "refuses a Claude tool-result user record instead of treating it as a typed owner directive";
@@ -92,10 +104,16 @@ The full positive path is pinned by
 - › "refuses provider eligibility when the current ticket has an unresolved dependency";
 - › "refuses current CI evidence when the CI snapshot head differs from the source head".
 
-**The budget is cumulative and is not reset.**
+**The admitted run stays under the cumulative budget.** Removing or editing
+the committed receipt, or moving the work to another branch name, does not
+release it.
 - › "refuses a future gate round naming the exhausted cumulative recovery budget, from a real admitted recovery receipt, and leaves the counter untouched";
 - › "reserves a future gate round on the attempt branch from a real admitted recovery receipt with budget left";
-- › "refuses future native reservation with an edited committed policy receipt hidden from git by skip-worktree".
+- › "[A1] refuses a future reservation from the admitted run when a later commit removes the committed recovery receipt from the head tree";
+- › "[A2] refuses a future reservation from the admitted run when a later commit drops its branch from the committed budget policy";
+- › "[A3] refuses a future reservation from the admitted run when its transport commit is checked out under a new branch name absent from the committed budget policy";
+- › "refuses future native reservation with an edited committed policy receipt hidden from git by skip-worktree";
+- › "[D2] reserves from the admitted run when the reservation names it by realpath but admission recorded a symlinked spelling".
 
 **One use per attempt.** An interrupted admission resumes, and a completed one
 refuses a replay.
@@ -103,8 +121,7 @@ refuses a replay.
 - › "[R1] refuses a replayed admission after completion and a later disarm, without re-arming";
 - › "[N1] negative control: an unrelated dirty file alongside a P2-style interrupted receipt still refuses resume, and the receipt stays at one row".
 
-**Serialization holds across same-host linked worktrees.**
-- `recovery-serialization.test.ts` › "stages exactly one competing recovery attempt across two linked worktrees and preserves their immutable claims";
+**Two linked worktrees racing for the last review slot get one slot.**
 - `recovery-work-admission.test.ts` › "allows exactly one concurrent linked-worktree pre-launch reservation at the shared final recovery slot".
 
 ## The trust model, stated exactly
@@ -116,6 +133,16 @@ refuses a replay.
 - **Serialization is same-host only.** It uses a lock under the shared Git
   common directory. Two hosts, or unpushed work on another machine, are not
   serialized.
+- **One stopped run is not limited to one admission.** `admitRecovery` does
+  not look for another worktree's receipt over the same stopped run. Two
+  worktrees can each be admitted over it, and each needs its own owner
+  directive, because the directive binds the hash of a request that names its
+  own attempt and run.
+- **The budget binds the admitted run only.** A different run, on a branch
+  that no receipt at its head names, is ordinary work under the ordinary cap.
+- **The cold review's evidence is written by the session.** The report file
+  and its dispatch events are journal entries the session records. The check
+  is only as strong as the session copying the reviewer's answer faithfully.
 - **The flag the library arms is the runtime's.** What a recovered attempt may
   edit is decided by RP-599's mapping onto `unattended-flag.mjs`, not here.
 
@@ -140,9 +167,11 @@ legitimately continue:
    lines `recovery-request-sha256:…`, `native-directive-record-sha256:…`,
    `mechanism-security:clear`, `corrective-scope-security:clear` and
    `historical-integration-holds:preserve`.
-6. **Admit.** Then do the corrective work on the attempt branch. The old HOLD
-   still gates SHIP. Merge needs fresh independent reviews and CI on the
-   current source.
+6. **Admit.** Then do the corrective work on the attempt branch, in the
+   admitted run: a gate round on that branch reserved from any other run is
+   refused (`recovery-work-admission.test.ts` › "refuses future native reservation budget reset through a different run").
+   Merge needs fresh independent reviews and CI on the current
+   source, as for any PR.
 7. **If admission was interrupted,** run the identical request again; it
    resumes. A different request, a stray dirty file or an extra commit is
    refused. A completed admission refuses a second run.

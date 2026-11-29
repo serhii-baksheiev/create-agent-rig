@@ -694,9 +694,12 @@ export const admitRecovery = async (
         reservationToken: scopeReview.reservationToken,
         agentRef: scopeReview.agentRef,
       },
-      workspace: request.authorization.workspace,
-      run: request.authorization.run,
+      // Committed and travelling with merges, so it names the run by id, not
+      // by a host path; the workspace binding is already in requestSha256.
+      run: { id: request.authorization.run.id },
       budget: request.budget,
+      violation: request.violation,
+      bounds: request.bounds,
     },
   };
   const recordPath = itemRecordPathFor(projectRoot, 'recoveries', request.ticket);
@@ -725,10 +728,13 @@ export const admitRecovery = async (
       }
       publishItemRecordSnapshot(recordPath, snapshot);
     } else {
-      // Resuming an interrupted admission: the receipt already on disk must
-      // end with exactly the row this request produces. The candidate holds
-      // no clock or random value, so the same request rebuilds the same row.
-      if (!local.exists || !local.text.endsWith(candidateLine)) {
+      // Resuming an interrupted admission: the receipt on disk must be the
+      // history committed at the attempt head plus exactly the row this
+      // request produces, so a resume can neither truncate that history nor
+      // carry a different row. The candidate holds no clock or random value,
+      // so the same request rebuilds the same row.
+      const committed = committedReceiptAt(projectRoot, request.attempt.sourceHead, receiptPointer);
+      if (!local.exists || local.text !== `${committed.toString('utf8')}${candidateLine}`) {
         recoveryRequestFailure('interrupted recovery receipt does not match this request.');
       }
       snapshot = local.text;
@@ -831,6 +837,17 @@ const gitText = (projectRoot, args) =>
     env: withoutGitLocation(),
   }).trim();
 
+const COMMIT_SHA = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
+
+// The receipt bytes committed at a revision, or empty when the revision has
+// no receipt there. A revision that is not a commit id is refused, never
+// handed to git as an option.
+const committedReceiptAt = (projectRoot, revision, receiptPointer) => {
+  if (typeof revision !== 'string' || !COMMIT_SHA.test(revision)) transportFailure();
+  const listed = gitText(projectRoot, ['ls-tree', '--name-only', revision, '--', receiptPointer]);
+  return listed === receiptPointer ? gitBytes(projectRoot, ['show', `${revision}:${receiptPointer}`]) : Buffer.alloc(0);
+};
+
 // Where an admission of this attempt has left the workspace: untouched
 // (`fresh`), interrupted after publishing the receipt (`uncommitted`), or
 // interrupted after its transport commit (`committed`). Anything else, such
@@ -907,13 +924,17 @@ export const inspectRecoveryTransport = ({ projectRoot, ticket, runDir, receiptS
     ) {
       transportFailure();
     }
-    if (rows.length > 1) {
-      const priorReceipt = gitBytes(projectRoot, [
-        'show',
-        `${candidate.attempt.sourceHead}:${receiptPointer}`,
-      ]);
-      const priorRows = Buffer.from(`${rows.slice(0, -1).join('\n')}\n`, 'utf8');
-      if (!priorReceipt.equals(priorRows)) transportFailure();
+    // Every row before the new one is exactly the history committed at the
+    // attempt head, a one-row receipt included: a receipt that drops a prior
+    // row is not a transport of that history.
+    const priorRows = Buffer.from(
+      rows.length > 1 ? `${rows.slice(0, -1).join('\n')}\n` : '',
+      'utf8',
+    );
+    if (
+      !committedReceiptAt(projectRoot, candidate.attempt.sourceHead, receiptPointer).equals(priorRows)
+    ) {
+      transportFailure();
     }
 
     const fresh = readRun({ runDir });

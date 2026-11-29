@@ -50,10 +50,11 @@ import {
   openSync,
   renameSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 
 import { mainCheckoutRoot } from './checkout.mjs';
 import { withoutGitLocation } from '../git-env.mjs';
@@ -268,34 +269,72 @@ const readRoundState = (file) => {
 
 const readRounds = (file) => readRoundState(file).rounds;
 
+const RECOVERY_POINTER = /^\.rig\/recoveries\/[A-Za-z0-9][A-Za-z0-9_-]{0,63}\.jsonl$/;
+const COMMIT_SHA = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
+
+// The receipt bytes committed at a revision, or null when it has none there.
+// A revision that is not a commit id is never handed to git.
+const committedReceiptAt = (projectRoot, revision, pointer) => {
+  if (typeof revision !== 'string' || !COMMIT_SHA.test(revision)) return null;
+  const listed = execFileSync('git', ['-C', projectRoot, 'ls-tree', '--name-only', revision, '--', pointer], {
+    encoding: 'utf8',
+    env: withoutGitLocation(),
+  }).trim();
+  return listed === pointer
+    ? execFileSync('git', ['-C', projectRoot, 'show', `${revision}:${pointer}`], { env: withoutGitLocation() })
+    : null;
+};
+
 const recoveryBudgetFor = ({ projectRoot, reservation, rounds, reservations }) => {
   if (typeof projectRoot !== 'string' || projectRoot === '') return null;
   try {
-    const policy = execFileSync(
-      'git',
-      ['-C', projectRoot, 'ls-tree', '-r', '--name-only', reservation.head, '--', '.rig/recoveries'],
-      { encoding: 'utf8', env: withoutGitLocation() },
-    )
-      .trim()
-      .split('\n')
-      .filter((path) => /^\.rig\/recoveries\/[A-Za-z0-9][A-Za-z0-9_-]{0,63}\.jsonl$/.test(path))
-      .map((pointer) => {
-        const receipt = execFileSync('git', ['-C', projectRoot, 'show', `${reservation.head}:${pointer}`], {
-          encoding: 'utf8',
-          env: withoutGitLocation(),
+    // The budget belongs to the run that was admitted, not to whatever the
+    // head tree now carries: a later commit that removes or edits the
+    // receipt, or another branch name for the same work, must not drop it.
+    const admissions =
+      typeof reservation.runDir === 'string'
+        ? readRun({ runDir: reservation.runDir }).events.filter((event) => event.kind === 'recovery-admitted')
+        : [];
+    if (admissions.length === 0) {
+      // Not an admitted run: a receipt at the head that names this branch
+      // belongs to another run.
+      const named = execFileSync(
+        'git',
+        ['-C', projectRoot, 'ls-tree', '-r', '--name-only', reservation.head, '--', '.rig/recoveries'],
+        { encoding: 'utf8', env: withoutGitLocation() },
+      )
+        .trim()
+        .split('\n')
+        .filter((path) => RECOVERY_POINTER.test(path))
+        .some((path) => {
+          const receipt = committedReceiptAt(projectRoot, reservation.head, path);
+          const row = JSON.parse(receipt.toString('utf8').trimEnd().split('\n').at(-1));
+          return row.authorization.budget.branches.some((entry) => entry.branch === reservation.branch);
         });
-        return { pointer, candidate: JSON.parse(receipt.trimEnd().split('\n').at(-1)) };
-      })
-      .find(({ candidate }) =>
-        candidate.authorization.budget.branches.some((entry) => entry.branch === reservation.branch),
-      );
-    if (!policy) return null;
-    const { pointer } = policy;
-    const transportCommit = execFileSync(
-      'git',
-      ['-C', projectRoot, 'log', '-1', '--format=%H', reservation.head, '--', pointer],
-      { encoding: 'utf8', env: withoutGitLocation() },
-    ).trim();
+      return named
+        ? { refused: true, why: 'recovery admission evidence is ambiguous or belongs to another run.' }
+        : null;
+    }
+    const admittedEvent = admissions.at(-1);
+    const pointer = `.rig/recoveries/${admittedEvent.data?.ticket}.jsonl`;
+    const transportCommit = admittedEvent.data?.transportCommit;
+    if (!RECOVERY_POINTER.test(pointer) || !COMMIT_SHA.test(transportCommit ?? '')) {
+      return { refused: true, why: 'committed recovery policy cannot be verified.' };
+    }
+    const atTransport = committedReceiptAt(projectRoot, transportCommit, pointer);
+    const atHead = committedReceiptAt(projectRoot, reservation.head, pointer);
+    let ancestor = true;
+    try {
+      execFileSync('git', ['-C', projectRoot, 'merge-base', '--is-ancestor', transportCommit, reservation.head], {
+        env: withoutGitLocation(),
+        stdio: 'ignore',
+      });
+    } catch {
+      ancestor = false;
+    }
+    if (!ancestor || atTransport === null || atHead === null || !atTransport.equals(atHead)) {
+      return { refused: true, why: 'committed recovery policy receipt changed or is missing.' };
+    }
     // The working copy's raw bytes must hash to the committed blob. This
     // deliberately avoids both `git diff`, which honours skip-worktree and
     // assume-unchanged, and item-records, which imports continuation.mjs,
@@ -327,37 +366,37 @@ const recoveryBudgetFor = ({ projectRoot, reservation, rounds, reservations }) =
     if (!unchanged) {
       return { refused: true, why: 'committed recovery policy receipt changed or is missing.' };
     }
-    const currentBytes = execFileSync('git', ['-C', projectRoot, 'show', `${reservation.head}:${pointer}`], {
-      env: withoutGitLocation(),
-    });
+    const currentBytes = atHead;
     const rows = currentBytes.toString('utf8').trimEnd().split('\n');
-    const candidate = policy.candidate;
-    if (rows.length > 1) {
-      const prior = Buffer.from(`${rows.slice(0, -1).join('\n')}\n`, 'utf8');
-      const source = execFileSync(
-        'git',
-        ['-C', projectRoot, 'show', `${candidate.attempt.sourceHead}:${pointer}`],
-        { env: withoutGitLocation() },
-      );
-      if (!prior.equals(source)) {
-        return { refused: true, why: 'committed recovery policy prefix does not match its source.' };
-      }
+    const candidate = JSON.parse(rows.at(-1));
+    // Every earlier row is exactly the history committed at the attempt
+    // head, a one-row receipt included.
+    const prior = Buffer.from(rows.length > 1 ? `${rows.slice(0, -1).join('\n')}\n` : '', 'utf8');
+    if (!COMMIT_SHA.test(candidate.attempt?.sourceHead ?? '')) {
+      return { refused: true, why: 'committed recovery policy cannot be verified.' };
+    }
+    if (!prior.equals(committedReceiptAt(projectRoot, candidate.attempt.sourceHead, pointer) ?? Buffer.alloc(0))) {
+      return { refused: true, why: 'committed recovery policy prefix does not match its source.' };
     }
     const receiptSha256 = createHash('sha256').update(currentBytes).digest('hex');
-    const admitted = readRun({ runDir: candidate.authorization.run.path }).events.filter(
+    const admitted = admissions.filter(
       (event) =>
-        event.kind === 'recovery-admitted' &&
         event.data?.ticket === candidate.ticket &&
         event.data?.receiptSha256 === receiptSha256 &&
         event.data?.transportCommit === transportCommit &&
         event.data?.attemptId === candidate.attempt.id &&
         event.data?.sourceHead === candidate.attempt.sourceHead,
     );
-    if (admitted.length !== 1 || candidate.authorization.run.path !== reservation.runDir) {
+    // The receipt names its run by id; the run directory is compared by its
+    // canonical name, so a symlinked spelling of the same run still matches.
+    if (admitted.length !== 1 || basename(realpathSync(reservation.runDir)) !== candidate.authorization.run.id) {
       return { refused: true, why: 'recovery admission evidence is ambiguous or belongs to another run.' };
     }
     const budget = candidate.authorization.budget;
     const branches = budget.branches.map((entry) => entry.branch);
+    if (!branches.includes(reservation.branch)) {
+      return { refused: true, why: 'this branch is outside the committed recovery budget of its admitted run.' };
+    }
     const spent = branches.reduce((total, branch) => total + (rounds[branch] ?? 0), 0);
     const held = reservations.filter((existing) => branches.includes(existing.branch)).length;
     return { max: budget.maxTotal, spent, held };

@@ -244,6 +244,72 @@ describe('recovery-admission.mjs — staged receipt transport', () => {
     });
   });
 
+  it('[B2] refuses a second receipt that drops the first committed row even though the file ends with its own new row', async () => {
+    const fixture = await newTransportFixture();
+    fixture.recordPending();
+    const firstTransportCommit = await fixture.commitReceipt();
+    const secondAttempt = {
+      id: 'rp598-recovery-2',
+      branch: git(fixture.projectRoot, ['rev-parse', '--abbrev-ref', 'HEAD']),
+      sourceHead: firstTransportCommit,
+    };
+    const secondRunDir = path.join(fixture.projectRoot, '.claude', 'runs', secondAttempt.id);
+    const secondStopPath = path.join(
+      fixture.projectRoot,
+      '.claude',
+      'runs',
+      'old-stop-2',
+      'source-stop.json',
+    );
+    await mkdir(secondRunDir, { recursive: true });
+    await mkdir(path.dirname(secondStopPath), { recursive: true });
+    await writeFile(
+      secondStopPath,
+      `${JSON.stringify({ runId: 'old-stop-2', stopSeq: 10, sourceHead: 'b'.repeat(40) })}\n`,
+    );
+    const secondStaged = fixture.admission.stageRecoveryCandidate({
+      projectRoot: fixture.projectRoot,
+      ticket: fixture.ticket,
+      claimPath: fixture.claimPath,
+      sourceStopPath: secondStopPath,
+      attempt: secondAttempt,
+    });
+    // Drop the first committed row from the working copy -- only this
+    // attempt's own new candidate line remains, which is all the file
+    // needs to "end with" its own row.
+    const rows = (await readFile(fixture.receiptPath, 'utf8')).trimEnd().split('\n');
+    expect(rows).toHaveLength(2);
+    await writeFile(fixture.receiptPath, `${rows[1]}\n`);
+    const truncatedReceiptBytes = await readFile(fixture.receiptPath);
+    const truncatedReceiptSha256 = sha256(truncatedReceiptBytes);
+    const journal = await import(`${journalUrl}?truncated=${Date.now()}`);
+    journal.recordEvent({
+      runDir: secondRunDir,
+      kind: 'recovery-receipt-staged',
+      data: {
+        ticket: fixture.ticket,
+        receiptSha256: truncatedReceiptSha256,
+        sourceIdentitySha256: secondStaged.candidate.sourceIdentitySha256,
+        attemptId: secondAttempt.id,
+        sourceHead: secondAttempt.sourceHead,
+      },
+      now: '2026-11-28T00:01:00.000Z',
+    });
+    const truncatedTransportCommit = await fixture.commitReceipt();
+
+    expect(git(fixture.projectRoot, ['rev-parse', `${truncatedTransportCommit}^`])).toBe(
+      firstTransportCommit,
+    );
+    expect(() =>
+      fixture.admission.inspectRecoveryTransport!({
+        projectRoot: fixture.projectRoot,
+        ticket: fixture.ticket,
+        runDir: secondRunDir,
+        receiptSha256: truncatedReceiptSha256,
+      }),
+    ).toThrow(/transport|receipt|history|unverifiable/i);
+  });
+
   it('refuses a second full-snapshot receipt that rewrites the prior committed row despite a matching new hash, event, and parent', async () => {
     const fixture = await newTransportFixture();
     fixture.recordPending();
