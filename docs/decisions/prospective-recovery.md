@@ -1,0 +1,151 @@
+# ADR-RP-553 — Prospective recovery from a post-claim governance HOLD
+
+⚠ **This record is not synced.** It is authored here and stays here, like
+`adopt-wrap-extend-build.md` beside it. No shipped rulebook file cites it.
+**Edit it in place.**
+
+Status: accepted for implementation 2026-11-29 (RP-553, owner direction).
+
+The library is `templates/agent-os/universal/.claude/scripts/lib/recovery-admission.mjs`,
+which ships with the opt-in workflow layer. The operational entrypoint that
+composes a real runtime for it is RP-599 and is **not** part of this record.
+Until RP-599 merges, no supported command recovers a real stopped item.
+
+Every test named below lives in `test/template/`.
+
+## The problem
+
+OSDU SMB-58 and Rig's own RP-598 both had a successful claim whose mandatory
+pre-claim duplicate-work check had not run before the claim. An independent
+reviewer then set a HOLD.
+
+The rulebook offered no supported way forward:
+
+- It had no release, reclaim or new attempt after a successful claim.
+- Reverting the tracker to To Do creates `workflowClaim` drift.
+- Converting the HOLD with an owner note is a waiver, and waivers are not
+  permitted.
+
+## Four cases, four exits
+
+| Case | What it is | Exit |
+| --- | --- | --- |
+| (a) rejected or failed claim | the claim never succeeded | existing cleanup; nothing here applies |
+| (b) successful claim, missed pre-claim requirement | the case this record is for | prospective WORK-only admission, below |
+| (c) stale or contended claim | revalidation answers CHANGED, CONFLICT or UNVERIFIABLE | only an exactly authorized CHANGED scope is admissible; everything else stops |
+| (d) legitimate new attempt | new work on an item nobody holds | ordinary SELECT and claim |
+
+Case (c) is pinned by:
+
+- `recovery-work-admission.test.ts` › "grants work-only admission for an exact authorized CHANGED scope with current matching ownership and resolved dependencies";
+- › "refuses scope binding when an already CHANGED ticket drifts again after owner proof".
+
+## Decision
+
+Recovery is a **new, prospective event**, never a repair of the old one. The
+original SELECT, claim, STOP and HOLD records stay byte-unchanged. A new
+attempt is admitted for **WORK only**: it may correct the old finding on a new
+branch. **SHIP stays held** until a fresh independent review of current source
+passes. Nothing is inherited from the stopped attempt: no old review, no CI
+result, no grant and no acceptance.
+
+### The admission sequence
+
+1. **Bind the stopped run.** `inspectRecoverySource` binds the stopped run by
+   its raw journal digests, its terminal `run-end`, and the head the run was
+   observed at.
+2. **Read the owner's directive.** `inspectRecoveryDirective` reads a typed
+   owner directive from the native transcript of Codex or Claude Code. The
+   directive is bound to the hash of the exact request.
+3. **Reserve and run a cold review.** `reserveRecoveryScopeReview` reserves a
+   cold `check-premises` review within the cumulative recovery budget, then
+   the review runs.
+4. **Admit.** `admitRecovery` re-verifies source, directive, cold review,
+   budget, current ownership, dependencies, revalidation and CI. It then runs
+   a fresh duplicate-work check and requires its durable receipt. It writes
+   one receipt row to `.rig/recoveries/<ticket>.jsonl`, committed alone above
+   the attempt head, and arms the WORK flag.
+5. **Enforce the budget on later rounds.** `gate-rounds.mjs` enforces the
+   receipt's cumulative budget on every later gate round of the attempt.
+
+The full positive path is pinned by
+`recovery-work-admission.test.ts` › "grants one synthetic work-only transition only after source, directive, cold review, shared budget, duplicate, transport, and physical run bindings agree".
+
+## What it guarantees, and where that is tested
+
+**History is immutable, and forgery is refused.**
+- `recovery-work-admission.test.ts` › "pilot: synthetic SMB-58 pattern — a successful claim whose pre-claim duplicate check was missed is admitted for WORK only, with history immutable and the HOLD still gating SHIP";
+- › "pilot: a pre-claim duplicate-work receipt backfilled into the stopped run's history is refused";
+- `recovery-source.test.ts` › "refuses a requested events digest that differs from the raw native journal bytes".
+
+**Only a typed human owner record authorizes.**
+- `recovery-directive.test.ts` › "refuses a Claude tool-result user record instead of treating it as a typed owner directive";
+- › "refuses a Codex assistant record carrying an otherwise valid directive envelope";
+- › "refuses a genuine native directive that requests SHIP rather than work-only capability".
+
+**A security HOLD on the mechanism or on the corrective scope prevents admission.**
+- `recovery-work-admission.test.ts` › "refuses a cold scope report that retains clear evidence but adds a mechanism security HOLD";
+- › "refuses a cold scope report that retains clear evidence but adds a corrective scope security HOLD".
+
+**Current eligibility is re-read, not inherited.**
+- › "refuses provider eligibility when the current ticket assignee is another actor";
+- › "refuses provider eligibility when the current ticket has an unresolved dependency";
+- › "refuses current CI evidence when the CI snapshot head differs from the source head".
+
+**The budget is cumulative and is not reset.**
+- › "refuses a future gate round naming the exhausted cumulative recovery budget, from a real admitted recovery receipt, and leaves the counter untouched";
+- › "reserves a future gate round on the attempt branch from a real admitted recovery receipt with budget left";
+- › "refuses future native reservation with an edited committed policy receipt hidden from git by skip-worktree".
+
+**One use per attempt.** An interrupted admission resumes, and a completed one
+refuses a replay.
+- › "[P1] resumes after runtime.now throws on its first call inside the lock, before the receipt-staged event is recorded", and the same for [P2], [P3] and [P4];
+- › "[R1] refuses a replayed admission after completion and a later disarm, without re-arming";
+- › "[N1] negative control: an unrelated dirty file alongside a P2-style interrupted receipt still refuses resume, and the receipt stays at one row".
+
+**Serialization holds across same-host linked worktrees.**
+- `recovery-serialization.test.ts` › "stages exactly one competing recovery attempt across two linked worktrees and preserves their immutable claims";
+- `recovery-work-admission.test.ts` › "allows exactly one concurrent linked-worktree pre-launch reservation at the shared final recovery slot".
+
+## The trust model, stated exactly
+
+- **Owner proof is a native transcript record, not authentication.** A
+  same-account Jira comment, caller-supplied JSON and local records are not
+  owner proof. Nothing here is cryptographic, and nothing defends against a
+  hostile controller with full operating-system access.
+- **Serialization is same-host only.** It uses a lock under the shared Git
+  common directory. Two hosts, or unpushed work on another machine, are not
+  serialized.
+- **The flag the library arms is the runtime's.** What a recovered attempt may
+  edit is decided by RP-599's mapping onto `unattended-flag.mjs`, not here.
+
+## Operator playbook
+
+For a stopped item whose claim succeeded and whose original attempt cannot
+legitimately continue:
+
+1. **Leave the history alone.** Do not move the ticket back to To Do. Do not
+   delete, rewrite or re-run its claim, and do not backfill a missed check.
+2. **Classify the case** with the table above. Only case (b), or an exactly
+   authorized CHANGED in case (c), goes further.
+3. **Write the request.** It names the stopped run, its terminal stop
+   sequence and journal digests, the HOLD or `run-end` it answers, the new
+   attempt's branch and head, the cumulative budget, and the expected scope
+   binding.
+4. **Get the owner's directive.** The owner types the directive envelope as a
+   plain message in the native session. The envelope is JSON with exactly
+   these fields: `schemaVersion` 1, `directiveId`, `ticket`, `authority`
+   (`owner` or `delegated`), `requestSha256` and `capability: "work-only"`.
+5. **Reserve, then run, the cold review.** Its report must carry the evidence
+   lines `recovery-request-sha256:…`, `native-directive-record-sha256:…`,
+   `mechanism-security:clear`, `corrective-scope-security:clear` and
+   `historical-integration-holds:preserve`.
+6. **Admit.** Then do the corrective work on the attempt branch. The old HOLD
+   still gates SHIP. Merge needs fresh independent reviews and CI on the
+   current source.
+7. **If admission was interrupted,** run the identical request again; it
+   resumes. A different request, a stray dirty file or an extra commit is
+   refused. A completed admission refuses a second run.
+
+Steps 3 to 6 need the RP-599 entrypoint. Until it merges, stop at step 2 and
+leave the item escalated.
