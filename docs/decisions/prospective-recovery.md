@@ -107,9 +107,13 @@ the history committed at the attempt head.
 - › "refuses current CI evidence when the CI snapshot head differs from the source head".
 
 **The cumulative budget follows the registry, not the tree or the journal.**
-The admitted run stays under it; a branch its admission names is refused to
-any other run; editing, removing or appending to the committed receipt, a
-forged second admission event, or another branch name does not release it.
+The admitted run stays under it; a reservation on a branch its admission
+names is refused from any other run directory, compared by real path, and the
+registry is shared by every linked worktree; editing, removing or appending to
+the committed receipt, a forged second admission event, or a new branch name
+used by the admitted run does not release it.
+- › "[R4-same-leaf] refuses a run directory elsewhere that shares the admitted run's leaf name";
+- › "[R4-registry-across-worktrees] refuses an admission from the main checkout over a stopped run already registered from a linked worktree";
 - › "refuses a future gate round naming the exhausted cumulative recovery budget, from a real admitted recovery receipt, and leaves the counter untouched";
 - › "reserves a future gate round on the attempt branch from a real admitted recovery receipt with budget left";
 - › "[A1] refuses a future reservation from the admitted run when a later commit removes the committed recovery receipt from the head tree";
@@ -146,9 +150,11 @@ refuses a replay.
   shared Git common directory. Two hosts, or unpushed work on another machine,
   are not serialized, and a second host can admit the same stopped run again.
 - **A new branch name in a new run is ordinary work.** A run on a branch no
-  registered admission names is indistinguishable from unrelated work and
+  registered admission names, including a renamed copy of the admitted branch
+  reserved from another run, is indistinguishable from unrelated work and
   gets the ordinary cap; the owner accepted this limit
-  (`recovery-work-admission.test.ts` › "[R3-limit] allows an ordinary reservation on a brand-new branch that names no registered admission at all (an accepted, documented limit)").
+  (`recovery-work-admission.test.ts` › "[R3-limit] allows an ordinary reservation on a brand-new branch that names no registered admission at all (an accepted, documented limit)"
+  and › "[R4-renamed-branch-limit] gives a renamed copy of the admitted branch, reserved from another run, the ordinary cap (owner-accepted limit)").
 - **The cold review's evidence is written by the session.** The report file
   and its dispatch events are journal entries the session records. The check
   is only as strong as the session copying the reviewer's answer faithfully.
@@ -177,13 +183,15 @@ legitimately continue:
    `mechanism-security:clear`, `corrective-scope-security:clear` and
    `historical-integration-holds:preserve`.
 6. **Admit.** Then do the corrective work on the attempt branch, in the
-   admitted run: a gate round on that branch reserved from any other run is
-   refused, whatever later commits do to the receipt
-   (`recovery-work-admission.test.ts` › "refuses future native reservation budget reset through a different run" and › "[R3-other-run-removed] refuses a reservation from a different run on the admitted branch once a later commit removes the committed recovery receipt from the head tree").
+   admitted run: a gate round on that branch reserved from any other run
+   directory is refused, whatever later commits do to the receipt
+   (`recovery-work-admission.test.ts` › "refuses future native reservation budget reset through a different run", › "[R3-other-run-removed] refuses a reservation from a different run on the admitted branch once a later commit removes the committed recovery receipt from the head tree" and › "[R4-same-leaf] refuses a run directory elsewhere that shares the admitted run's leaf name").
    Merge needs fresh independent reviews and CI on the current
    source, as for any PR.
 7. **If admission was interrupted,** run the identical request again; it
-   resumes. A different request, a stray dirty file or an extra commit is
+   resumes, including after a registry write left a short file
+   (› "[P3] resumes after runtime.now throws on the admitted-event call, after the transport is already committed and verified" and › "[R4-resume-short-registry] completes an interrupted admission whose registry file was left empty or short").
+   A different request, a stray dirty file or an extra commit is
    refused. A completed admission refuses a second run.
 
 Steps 3 to 6 need the RP-599 entrypoint. Until it merges, stop at step 2 and
