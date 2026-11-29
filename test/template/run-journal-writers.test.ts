@@ -229,9 +229,8 @@ const holdJournalLock = (
 /**
  * A PID no process can hold: inside the signed 32-bit range `process.kill`
  * accepts, a multiple of 4 (Windows ignores an ID's two low bits) and far above
- * every OS's PID ceiling. A just-exited child's PID can be recycled while a
- * long race runs — Windows does so quickly — and a recycled owner is, by
- * design, never reclaimed, which leaves every writer busy (RP-598).
+ * every OS's PID ceiling. RP-598: this removes the leading, unconfirmed
+ * hypothesis for the Windows flake (a sampled dead PID being reused).
  */
 const NEVER_ASSIGNED_PID = '2147483644';
 
@@ -464,8 +463,6 @@ describe('a stale lock reclaimed by two writers at once must not double-admit', 
     // not the budget.
     const iterations = 10;
     const failures: string[] = [];
-    // Not a just-exited child's PID: one of the 80 writers this test launches
-    // can be handed that PID again, and a live owner is never reclaimed.
     const ownerPid = NEVER_ASSIGNED_PID;
 
     for (let iteration = 0; iteration < iterations; iteration += 1) {
