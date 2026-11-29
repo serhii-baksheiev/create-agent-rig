@@ -111,7 +111,8 @@ The admitted run stays under it; a reservation on a branch its admission
 names is refused from any other run directory, compared by real path, and the
 registry is shared by every linked worktree; editing, removing or appending to
 the committed receipt, a forged second admission event, a new branch name
-used by the admitted run, or a damaged registry file does not release it.
+used by the admitted run, or a registry file that no longer parses does not
+release it.
 - › "[R4-same-leaf] refuses a run directory elsewhere that shares the admitted run's leaf name";
 - › "[R5-damaged-registry] refuses a reservation from another run on the admitted branch when the registry file is damaged, instead of reading it as no admission";
 - › "[R4-registry-across-worktrees] refuses an admission from the main checkout over a stopped run already registered from a linked worktree";
