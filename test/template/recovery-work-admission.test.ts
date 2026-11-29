@@ -7,6 +7,7 @@ import {
   cp,
   mkdir,
   mkdtemp,
+  readdir,
   readFile,
   realpath,
   unlink,
@@ -2069,6 +2070,130 @@ describe('recovery admission', () => {
     } finally {
       await removeFixture(elsewhere);
     }
+  });
+
+  it('[R5-damaged-registry] refuses a reservation from another run on the admitted branch when the registry file is damaged, instead of reading it as no admission', async () => {
+    // RP-553 (R5, security-scanner and code-reviewer R4): registration links a
+    // complete file, so a registry file that no longer parses is damage, not an
+    // interrupted write. Emptied, cut in half or with a byte appended, it must
+    // keep the budget closed to another run, as the intact file does.
+    const fixture = await newWorkFixture({ prelaunchScopeReview: 'before-dispatch' });
+    const result = await fixture.admission.admitRecovery!(fixture.input, fixture.runtime);
+    expect(result).toMatchObject({ status: 'WORK_ADMITTED' });
+    const registryDir = path.join(
+      git(fixture.projectRoot, ['rev-parse', '--path-format=absolute', '--git-common-dir']),
+      'rig-recoveries',
+    );
+    const names = (await readdir(registryDir)).filter((name) => name.endsWith('.json'));
+    expect(names).toHaveLength(1);
+    const registryPath = path.join(registryDir, names[0]!);
+    const intact = await readFile(registryPath);
+    await mkdir(fixture.otherRunDir, { recursive: true });
+
+    const reserveFromOtherRun = () =>
+      fixture.rounds.reserveGateRound({
+        projectRoot: fixture.projectRoot,
+        branch: fixture.branch,
+        max: 100,
+        reservation: {
+          branch: fixture.branch,
+          head: result.transportCommit,
+          runDir: fixture.otherRunDir,
+          seqFloor: 0,
+          token: randomUUID(),
+          ticket: null,
+          authorizationHead: null,
+        },
+      });
+
+    expect(reserveFromOtherRun().reserved).toBe(false);
+    for (const [label, damaged] of [
+      ['empty', Buffer.alloc(0)],
+      ['half', intact.subarray(0, Math.floor(intact.byteLength / 2))],
+      ['appended', Buffer.concat([intact, Buffer.from('x')])],
+    ] as const) {
+      await writeFile(registryPath, damaged);
+      const before = await readFile(fixture.counterPath);
+      const reservation = reserveFromOtherRun();
+      expect.soft(reservation.reserved, `${label}: ${String(reservation.why)}`).toBe(false);
+      await expect(readFile(fixture.counterPath)).resolves.toEqual(before);
+      await writeFile(registryPath, intact);
+    }
+  });
+
+  it('[R5-no-prefix-completion] refuses to register over an existing empty registry file instead of completing it', async () => {
+    // RP-553 (R5, security-scanner R4 B2): an empty file is a prefix of every
+    // entry, so completing it would hand the stopped run to whichever run
+    // registers next. Registration is create-only; an existing file that is
+    // not byte-identical is a conflict and stays as it was.
+    const fixture = await newWorkFixture({ prelaunchScopeReview: 'before-dispatch' });
+    const sourceIdentitySha256 = 'e'.repeat(64);
+    const registryDir = path.join(
+      git(fixture.projectRoot, ['rev-parse', '--path-format=absolute', '--git-common-dir']),
+      'rig-recoveries',
+    );
+    await mkdir(registryDir, { recursive: true });
+    const registryPath = path.join(registryDir, `${fixture.ticketId}.${sourceIdentitySha256}.json`);
+    await writeFile(registryPath, '');
+
+    expect(() =>
+      fixture.rounds.registerRecoveryAdmission({
+        projectRoot: fixture.projectRoot,
+        entry: {
+          schemaVersion: 1,
+          ticket: fixture.ticketId,
+          sourceIdentitySha256,
+          runId: 'rp598-next-run',
+          branches: [fixture.branch],
+          maxTotal: 3,
+          transportCommit: fixture.sourceHead,
+          receiptSha256: 'f'.repeat(64),
+        },
+      }),
+    ).toThrow(/already admitted from another run/i);
+    await expect(readFile(registryPath, 'utf8')).resolves.toBe('');
+  });
+
+  it('[R5-same-run-id-elsewhere] refuses an admission over a stopped run registered to the same run id at another real path', async () => {
+    // RP-553 (R5, code-reviewer R4): the admission pre-check compares run ids,
+    // so a run directory elsewhere with the same leaf passes it; only the
+    // create-only registration refuses it. The identity is re-derived
+    // independently, as [R3-one-use] does.
+    const fixture = await newWorkFixture({ prelaunchScopeReview: 'before-dispatch' });
+    const sourceIdentitySha256 = createHash('sha256')
+      .update(fixture.claimBytes)
+      .update('\0')
+      .update(String((fixture.request.source as Record<string, unknown>).runId))
+      .update('\0')
+      .update(String((fixture.request.source as Record<string, unknown>).stopSeq))
+      .update('\0')
+      .update(String((fixture.request.source as Record<string, unknown>).headSha))
+      .digest('hex');
+    fixture.rounds.registerRecoveryAdmission({
+      projectRoot: fixture.projectRoot,
+      entry: {
+        schemaVersion: 1,
+        ticket: fixture.ticketId,
+        sourceIdentitySha256,
+        runId: fixture.runId,
+        branches: [fixture.branch],
+        maxTotal: (fixture.request.budget as { maxTotal: number }).maxTotal,
+        transportCommit: fixture.sourceHead,
+        receiptSha256: 'f'.repeat(64),
+        runPath: path.join(tmpdir(), 'rp553-elsewhere', fixture.runId),
+      },
+    });
+    const registryPath = path.join(
+      git(fixture.projectRoot, ['rev-parse', '--path-format=absolute', '--git-common-dir']),
+      'rig-recoveries',
+      `${fixture.ticketId}.${sourceIdentitySha256}.json`,
+    );
+    const before = await readFile(registryPath);
+
+    await expect(fixture.admission.admitRecovery!(fixture.input, fixture.runtime)).rejects.toThrow(
+      /already admitted from another run/i,
+    );
+    await expect(readFile(registryPath)).resolves.toEqual(before);
   });
 
   it('[R4-registry-across-worktrees] refuses an admission from the main checkout over a stopped run already registered from a linked worktree', async () => {
@@ -5409,20 +5534,14 @@ describe('recovery admission: idempotent resume after an interrupted admission (
     });
   });
 
-  it('[R4-resume-short-registry] completes an interrupted admission whose registry file was left empty or short', async () => {
-    // RP-553 (R4, code-reviewer R3 blocker 1): registerRecoveryAdmission
-    // writes the registry entry with a plain writeFileSync(..., {flag:
-    // 'wx'}) -- an exclusive open followed by a SEPARATE write, so a crash
-    // in between leaves a short or empty registry file on disk. A P3-style
-    // interruption (admitRecovery's own transport is already committed and
-    // verified; only the registry write and the admitted event are still to
-    // come) leaves the registry file whole, so this directly simulates the
-    // crash window itself by truncating the already-written registry file
-    // to a proper prefix of its bytes afterwards, then resumes with the
-    // IDENTICAL request. A fresh fixture per truncation length, both run
-    // before any assertion, so a regression in either length is visible in
-    // the same report.
-    const runCase = async (truncateTo: 'empty' | 'half') => {
+  it('[R5-resume-leftover-temp] resumes an interrupted admission whose registration left only a temp file', async () => {
+    // RP-553 (R5): registration writes a temp file and links it into place, so
+    // a crash during registration leaves the temp file and no registry entry.
+    // After a P3-style interruption this removes the registry entry and plants
+    // such a leftover temp file (whole and cut short), then resumes with the
+    // IDENTICAL request. A damaged registry entry itself is refused instead:
+    // [R5-damaged-registry].
+    const runCase = async (leftover: 'whole' | 'half') => {
       const fixture = await newWorkFixture({ prelaunchScopeReview: 'before-dispatch' });
       const originalNow = fixture.runtime.now;
       let nowCalls = 0;
@@ -5463,8 +5582,12 @@ describe('recovery admission: idempotent resume after an interrupted admission (
       );
       const fullBytes = await readFile(registryPath);
       expect(fullBytes.byteLength).toBeGreaterThan(0);
-      const truncatedLength = truncateTo === 'empty' ? 0 : Math.floor(fullBytes.byteLength / 2);
-      await writeFile(registryPath, fullBytes.subarray(0, truncatedLength));
+      await unlink(registryPath);
+      const leftoverBytes =
+        leftover === 'whole'
+          ? fullBytes
+          : fullBytes.subarray(0, Math.floor(fullBytes.byteLength / 2));
+      await writeFile(`${registryPath}.4242.1.tmp`, leftoverBytes);
 
       let result: WorkResult | null = null;
       let error: unknown = null;
@@ -5474,19 +5597,16 @@ describe('recovery admission: idempotent resume after an interrupted admission (
         error = caught;
       }
       const finalBytes = await readFile(registryPath).catch(() => null);
-      return { truncateTo, result, error, fullBytes, finalBytes };
+      return { leftover, result, error, fullBytes, finalBytes };
     };
 
-    const empty = await runCase('empty');
+    const whole = await runCase('whole');
     const half = await runCase('half');
 
-    // expect.soft: both lengths are checked and reported even if the
-    // shorter one fails first, so a regression in either is visible in the
-    // same run rather than hiding the second behind the first failure.
-    for (const outcome of [empty, half]) {
-      expect.soft(outcome.error, `${outcome.truncateTo}: ${String(outcome.error)}`).toBeNull();
-      expect.soft(outcome.result, outcome.truncateTo).toMatchObject({ status: 'WORK_ADMITTED' });
-      expect.soft(outcome.finalBytes, outcome.truncateTo).toEqual(outcome.fullBytes);
+    for (const outcome of [whole, half]) {
+      expect.soft(outcome.error, `${outcome.leftover}: ${String(outcome.error)}`).toBeNull();
+      expect.soft(outcome.result, outcome.leftover).toMatchObject({ status: 'WORK_ADMITTED' });
+      expect.soft(outcome.finalBytes, outcome.leftover).toEqual(outcome.fullBytes);
     }
   });
 

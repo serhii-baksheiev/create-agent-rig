@@ -110,9 +110,10 @@ the history committed at the attempt head.
 The admitted run stays under it; a reservation on a branch its admission
 names is refused from any other run directory, compared by real path, and the
 registry is shared by every linked worktree; editing, removing or appending to
-the committed receipt, a forged second admission event, or a new branch name
-used by the admitted run does not release it.
+the committed receipt, a forged second admission event, a new branch name
+used by the admitted run, or a damaged registry file does not release it.
 - › "[R4-same-leaf] refuses a run directory elsewhere that shares the admitted run's leaf name";
+- › "[R5-damaged-registry] refuses a reservation from another run on the admitted branch when the registry file is damaged, instead of reading it as no admission";
 - › "[R4-registry-across-worktrees] refuses an admission from the main checkout over a stopped run already registered from a linked worktree";
 - › "refuses a future gate round naming the exhausted cumulative recovery budget, from a real admitted recovery receipt, and leaves the counter untouched";
 - › "reserves a future gate round on the attempt branch from a real admitted recovery receipt with budget left";
@@ -128,8 +129,12 @@ used by the admitted run does not release it.
 - › "[D2] reserves from the admitted run when the reservation names it by realpath but admission recorded a symlinked spelling".
 
 **One admission per stopped run on this host.** A second admission of the
-same stopped run from another run is refused.
-- › "[R3-one-use] refuses a real admission over a stopped source whose identity is already registered under another run".
+same stopped run from another run is refused, including one from a directory
+elsewhere with the same run id; registration is create-only and never
+overwrites or completes an existing file.
+- › "[R3-one-use] refuses a real admission over a stopped source whose identity is already registered under another run";
+- › "[R5-same-run-id-elsewhere] refuses an admission over a stopped run registered to the same run id at another real path";
+- › "[R5-no-prefix-completion] refuses to register over an existing empty registry file instead of completing it".
 
 **One use per attempt.** An interrupted admission resumes, and a completed one
 refuses a replay.
@@ -189,8 +194,8 @@ legitimately continue:
    Merge needs fresh independent reviews and CI on the current
    source, as for any PR.
 7. **If admission was interrupted,** run the identical request again; it
-   resumes, including after a registry write left a short file
-   (› "[P3] resumes after runtime.now throws on the admitted-event call, after the transport is already committed and verified" and › "[R4-resume-short-registry] completes an interrupted admission whose registry file was left empty or short").
+   resumes, including after a crash during registration left only a temp file
+   (› "[P3] resumes after runtime.now throws on the admitted-event call, after the transport is already committed and verified" and › "[R5-resume-leftover-temp] resumes an interrupted admission whose registration left only a temp file").
    A different request, a stray dirty file or an extra commit is
    refused. A completed admission refuses a second run.
 

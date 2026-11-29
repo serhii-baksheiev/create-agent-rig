@@ -343,8 +343,7 @@ export const RECOVERY_ADMISSION_CONFLICT = 'RECOVERY_ADMISSION_CONFLICT';
 /**
  * Record one admission, create-only: a link of a complete temp file is the
  * compare-and-append across same-host worktrees. Repeating the identical entry
- * is a no-op; a file holding a proper prefix of it is completed; any other
- * entry for the same stopped run is refused.
+ * is a no-op; any other existing file for the same stopped run is refused.
  */
 export const registerRecoveryAdmission = ({ projectRoot, entry } = {}) => {
   if (!isRegistryEntry(entry)) throw new Error('recovery admission registry entry is malformed.');
@@ -361,12 +360,7 @@ export const registerRecoveryAdmission = ({ projectRoot, entry } = {}) => {
     } catch (error) {
       if (error?.code !== 'EEXIST') throw error;
     }
-    const existing = readFileSync(file);
-    if (existing.equals(bytes)) return { registered: false };
-    if (existing.length < bytes.length && bytes.subarray(0, existing.length).equals(existing)) {
-      renameSync(temp, file);
-      return { registered: true };
-    }
+    if (readFileSync(file).equals(bytes)) return { registered: false };
     const conflict = new Error('this stopped run is already admitted from another run.');
     conflict.code = RECOVERY_ADMISSION_CONFLICT;
     throw conflict;
@@ -375,7 +369,7 @@ export const registerRecoveryAdmission = ({ projectRoot, entry } = {}) => {
   }
 };
 
-/** Every registered admission; a file that parses but is malformed fails closed. */
+/** Every registered admission; a malformed or unparsable registry file fails closed. */
 export const recoveryAdmissionsFor = ({ projectRoot } = {}) => {
   const dir = recoveryRegistryDir(projectRoot);
   let names;
@@ -391,9 +385,8 @@ export const recoveryAdmissionsFor = ({ projectRoot } = {}) => {
     try {
       entry = JSON.parse(readFileSync(join(dir, name), 'utf8'));
     } catch (error) {
-      // An interrupted registration: no admission yet; its own resume completes it.
-      if (error instanceof SyntaxError) continue;
-      throw error;
+      if (!(error instanceof SyntaxError)) throw error;
+      entry = null;
     }
     if (!isRegistryEntry(entry) || name !== `${entry.ticket}.${entry.sourceIdentitySha256}.json`) {
       throw new Error(`recovery admission registry file ${name} is malformed.`);
