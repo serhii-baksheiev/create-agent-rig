@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { symlinkSync } from 'node:fs';
 import {
   appendFile,
+  chmod,
   cp,
   mkdir,
   mkdtemp,
@@ -16,6 +17,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
+import { modeBitsDeny, skipUnless } from '../helpers/env.js';
 import { removeFixture } from '../helpers/remove-fixture.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -1674,6 +1676,38 @@ describe('recovery admission', () => {
     await fixture.assertNoAdmissionEffects();
   });
 
+  it("[R4-registry-error-cause] reports a registry write failure by its own cause, not as another run's admission", async (ctx) => {
+    // RP-553 (R4, code-reviewer R3 blocker 2): a registry write failure
+    // with nothing to do with a conflicting admission (a permission error,
+    // a full disk, a failed git invocation) must be reported by its own
+    // cause, never conflated with "this stopped run is already admitted
+    // from another run". An unwritable registry directory is the smallest
+    // such cause this test can produce without faking the filesystem.
+    skipUnless(ctx, modeBitsDeny().ok, modeBitsDeny().reason);
+    const fixture = await newWorkFixture({ prelaunchScopeReview: 'before-dispatch' });
+    const commonGitDir = git(fixture.projectRoot, [
+      'rev-parse',
+      '--path-format=absolute',
+      '--git-common-dir',
+    ]);
+    const registryDir = path.join(commonGitDir, 'rig-recoveries');
+    await mkdir(registryDir, { recursive: true });
+    await chmod(registryDir, 0o500);
+    try {
+      let caught: Error | null = null;
+      try {
+        await fixture.admission.admitRecovery!(fixture.input, fixture.runtime);
+      } catch (error) {
+        caught = error as Error;
+      }
+      expect(caught).not.toBeNull();
+      expect(caught!.message).toMatch(/registry/i);
+      expect(caught!.message).not.toMatch(/already admitted from another run/i);
+    } finally {
+      await chmod(registryDir, 0o700);
+    }
+  });
+
   it('[R3-other-run-removed] refuses a reservation from a different run on the admitted branch once a later commit removes the committed recovery receipt from the head tree', async () => {
     // RP-553 (R3): with budget left (a generous ordinary cap, so nothing but
     // the registry's own branch binding can refuse this), a run that never
@@ -1985,6 +2019,108 @@ describe('recovery admission', () => {
     await expect(readFile(fixture.counterPath)).resolves.toEqual(before);
   });
 
+  it("[R4-same-leaf] refuses a run directory elsewhere that shares the admitted run's leaf name", async () => {
+    // RP-553 (R4, security-scanner R3 blocker B1): a run directory with the
+    // same LEAF NAME as the admitted run, anywhere else on disk, carrying a
+    // copy of the one real recovery-admitted event, must not inherit the
+    // admission -- the run binding must be by the directory's real path,
+    // not by its bare basename. [R3-run-binding] only proves a DIFFERENTLY
+    // named copy is refused; this is the complementary same-leaf case.
+    const fixture = await newWorkFixture({ prelaunchScopeReview: 'before-dispatch' });
+    const result = await fixture.admission.admitRecovery!(fixture.input, fixture.runtime);
+    expect(result).toMatchObject({ status: 'WORK_ADMITTED' });
+
+    const admittedRun = fixture.journal.readRun({ runDir: fixture.runDir });
+    const admittedEvent = admittedRun.events.find(
+      (event: { kind: string }) => event.kind === 'recovery-admitted',
+    );
+    expect(admittedEvent).toBeDefined();
+
+    const elsewhere = await mkdtemp(path.join(tmpdir(), 'recovery-work-elsewhere-'));
+    try {
+      const sameLeafDir = path.join(elsewhere, path.basename(fixture.runDir));
+      await mkdir(sameLeafDir, { recursive: true });
+      fixture.journal.recordEvent({
+        runDir: sameLeafDir,
+        kind: admittedEvent.kind,
+        data: admittedEvent.data,
+        now: new Date().toISOString(),
+      });
+
+      const before = await readFile(fixture.counterPath);
+      const reservation = fixture.rounds.reserveGateRound({
+        projectRoot: fixture.projectRoot,
+        branch: fixture.branch,
+        max: 100,
+        reservation: {
+          branch: fixture.branch,
+          head: result.transportCommit,
+          runDir: sameLeafDir,
+          seqFloor: 0,
+          token: randomUUID(),
+          ticket: null,
+          authorizationHead: null,
+        },
+      });
+
+      expect(reservation.reserved, String(reservation.why)).toBe(false);
+      expect(reservation.why).toMatch(/belongs to another run/i);
+      await expect(readFile(fixture.counterPath)).resolves.toEqual(before);
+    } finally {
+      await removeFixture(elsewhere);
+    }
+  });
+
+  it('[R4-registry-across-worktrees] refuses an admission from the main checkout over a stopped run already registered from a linked worktree', async () => {
+    // RP-553 (R4, code-reviewer R3 blocker 4): the registry's whole point is
+    // that it is shared across every same-host worktree of this repository.
+    // Every existing registry test registers AND admits from the SAME
+    // checkout, so a wrong location would agree with itself. This registers
+    // from a linked worktree, built OUTSIDE projectRoot, and admits from the
+    // main checkout -- otherwise identical to [R3-one-use], whose
+    // sourceIdentitySha256 derivation this reuses.
+    const fixture = await newWorkFixture({ prelaunchScopeReview: 'before-dispatch' });
+    const sourceIdentitySha256 = createHash('sha256')
+      .update(fixture.claimBytes)
+      .update('\0')
+      .update(String((fixture.request.source as Record<string, unknown>).runId))
+      .update('\0')
+      .update(String((fixture.request.source as Record<string, unknown>).stopSeq))
+      .update('\0')
+      .update(String((fixture.request.source as Record<string, unknown>).headSha))
+      .digest('hex');
+
+    const linkedParent = await mkdtemp(path.join(tmpdir(), 'recovery-work-linked-'));
+    try {
+      const linkedWorktree = path.join(linkedParent, 'wt');
+      git(fixture.projectRoot, ['worktree', 'add', '--detach', linkedWorktree, fixture.sourceHead]);
+      try {
+        fixture.rounds.registerRecoveryAdmission({
+          projectRoot: linkedWorktree,
+          entry: {
+            schemaVersion: 1,
+            ticket: fixture.ticketId,
+            sourceIdentitySha256,
+            runId: 'rp598-linked-worktree-run',
+            branches: [fixture.branch],
+            maxTotal: (fixture.request.budget as { maxTotal: number }).maxTotal,
+            transportCommit: fixture.sourceHead,
+            receiptSha256: 'f'.repeat(64),
+          },
+        });
+
+        await expect(
+          fixture.admission.admitRecovery!(fixture.input, fixture.runtime),
+        ).rejects.toThrow(/already admitted from another run/i);
+        await fixture.assertNoAdmissionEffects();
+      } finally {
+        git(fixture.projectRoot, ['worktree', 'remove', '--force', linkedWorktree]);
+      }
+    } finally {
+      await removeFixture(linkedParent);
+    }
+  });
+
   it('[R3-shared-branch] refuses the admitted run on a branch that a second registered admission also names', async () => {
     const fixture = await newWorkFixture({ prelaunchScopeReview: 'before-dispatch' });
     const result = await fixture.admission.admitRecovery!(fixture.input, fixture.runtime);
@@ -2043,6 +2179,38 @@ describe('recovery admission', () => {
       reservation: {
         branch: freshBranch,
         head: freshHead,
+        runDir: fixture.otherRunDir,
+        seqFloor: 0,
+        token: randomUUID(),
+        ticket: null,
+        authorizationHead: null,
+      },
+    });
+
+    expect(reservation.reserved, String(reservation.why)).toBe(true);
+  });
+
+  it('[R4-renamed-branch-limit] gives a renamed copy of the admitted branch, reserved from another run, the ordinary cap (owner-accepted limit)', async () => {
+    // RP-553 (R4): unlike [R3-limit], a registry entry exists here (a real
+    // admission on fixture.branch), so this exercises the byBranch/byRun
+    // fallthrough rather than an empty registry. A renamed copy of the
+    // admitted branch, checked out at the exact transport commit and
+    // reserved from an unrelated run, still gets the ordinary cap.
+    const fixture = await newWorkFixture({ prelaunchScopeReview: 'before-dispatch' });
+    const result = await fixture.admission.admitRecovery!(fixture.input, fixture.runtime);
+    expect(result).toMatchObject({ status: 'WORK_ADMITTED' });
+
+    const renamedBranch = 'fix/rp598-recovery-renamed-copy';
+    git(fixture.projectRoot, ['checkout', '-q', '-b', renamedBranch, result.transportCommit]);
+
+    await mkdir(fixture.otherRunDir, { recursive: true });
+    const reservation = fixture.rounds.reserveGateRound({
+      projectRoot: fixture.projectRoot,
+      branch: renamedBranch,
+      max: 4,
+      reservation: {
+        branch: renamedBranch,
+        head: result.transportCommit,
         runDir: fixture.otherRunDir,
         seqFloor: 0,
         token: randomUUID(),
@@ -5239,6 +5407,87 @@ describe('recovery admission: idempotent resume after an interrupted admission (
       receiptSha256: result.receiptSha256,
       transportCommit: result.transportCommit,
     });
+  });
+
+  it('[R4-resume-short-registry] completes an interrupted admission whose registry file was left empty or short', async () => {
+    // RP-553 (R4, code-reviewer R3 blocker 1): registerRecoveryAdmission
+    // writes the registry entry with a plain writeFileSync(..., {flag:
+    // 'wx'}) -- an exclusive open followed by a SEPARATE write, so a crash
+    // in between leaves a short or empty registry file on disk. A P3-style
+    // interruption (admitRecovery's own transport is already committed and
+    // verified; only the registry write and the admitted event are still to
+    // come) leaves the registry file whole, so this directly simulates the
+    // crash window itself by truncating the already-written registry file
+    // to a proper prefix of its bytes afterwards, then resumes with the
+    // IDENTICAL request. A fresh fixture per truncation length, both run
+    // before any assertion, so a regression in either length is visible in
+    // the same report.
+    const runCase = async (truncateTo: 'empty' | 'half') => {
+      const fixture = await newWorkFixture({ prelaunchScopeReview: 'before-dispatch' });
+      const originalNow = fixture.runtime.now;
+      let nowCalls = 0;
+      fixture.runtime.now = () => {
+        nowCalls += 1;
+        if (nowCalls === 2) {
+          throw new Error(
+            'synthetic P3 interruption: runtime.now failed before the admitted event',
+          );
+        }
+        return originalNow();
+      };
+
+      await expect(
+        fixture.admission.admitRecovery!(fixture.input, fixture.runtime),
+      ).rejects.toThrow(/synthetic P3 interruption/);
+
+      // sourceIdentitySha256 re-derived independently, by the same formula
+      // admitRecovery's own candidate uses -- see [R3-one-use].
+      const sourceIdentitySha256 = createHash('sha256')
+        .update(fixture.claimBytes)
+        .update('\0')
+        .update(String((fixture.request.source as Record<string, unknown>).runId))
+        .update('\0')
+        .update(String((fixture.request.source as Record<string, unknown>).stopSeq))
+        .update('\0')
+        .update(String((fixture.request.source as Record<string, unknown>).headSha))
+        .digest('hex');
+      const commonGitDir = git(fixture.projectRoot, [
+        'rev-parse',
+        '--path-format=absolute',
+        '--git-common-dir',
+      ]);
+      const registryPath = path.join(
+        commonGitDir,
+        'rig-recoveries',
+        `${fixture.ticketId}.${sourceIdentitySha256}.json`,
+      );
+      const fullBytes = await readFile(registryPath);
+      expect(fullBytes.byteLength).toBeGreaterThan(0);
+      const truncatedLength = truncateTo === 'empty' ? 0 : Math.floor(fullBytes.byteLength / 2);
+      await writeFile(registryPath, fullBytes.subarray(0, truncatedLength));
+
+      let result: WorkResult | null = null;
+      let error: unknown = null;
+      try {
+        result = await fixture.admission.admitRecovery!(fixture.input, fixture.runtime);
+      } catch (caught) {
+        error = caught;
+      }
+      const finalBytes = await readFile(registryPath).catch(() => null);
+      return { truncateTo, result, error, fullBytes, finalBytes };
+    };
+
+    const empty = await runCase('empty');
+    const half = await runCase('half');
+
+    // expect.soft: both lengths are checked and reported even if the
+    // shorter one fails first, so a regression in either is visible in the
+    // same run rather than hiding the second behind the first failure.
+    for (const outcome of [empty, half]) {
+      expect.soft(outcome.error, `${outcome.truncateTo}: ${String(outcome.error)}`).toBeNull();
+      expect.soft(outcome.result, outcome.truncateTo).toMatchObject({ status: 'WORK_ADMITTED' });
+      expect.soft(outcome.finalBytes, outcome.truncateTo).toEqual(outcome.fullBytes);
+    }
   });
 
   it('[P4] resumes after runtime.flags.arm throws once, after the admitted event is already recorded', async () => {

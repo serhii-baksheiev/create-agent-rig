@@ -45,6 +45,7 @@
 import { execFileSync } from 'node:child_process';
 import {
   closeSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -55,7 +56,7 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
-import { basename, join } from 'node:path';
+import { basename, isAbsolute, join } from 'node:path';
 
 import { mainCheckoutRoot } from './checkout.mjs';
 import { withoutGitLocation } from '../git-env.mjs';
@@ -301,23 +302,32 @@ const REGISTRY_FIELDS = [
   'receiptSha256',
 ];
 
-const isRegistryEntry = (entry) =>
-  entry !== null &&
-  typeof entry === 'object' &&
-  !Array.isArray(entry) &&
-  Object.keys(entry).length === REGISTRY_FIELDS.length &&
-  REGISTRY_FIELDS.every((field) => Object.hasOwn(entry, field)) &&
-  entry.schemaVersion === 1 &&
-  SAFE_NAME.test(entry.ticket) &&
-  SHA256_HEX.test(entry.sourceIdentitySha256) &&
-  SAFE_NAME.test(entry.runId) &&
-  Array.isArray(entry.branches) &&
-  entry.branches.length > 0 &&
-  entry.branches.every((branch) => typeof branch === 'string' && branch !== '') &&
-  Number.isInteger(entry.maxTotal) &&
-  entry.maxTotal > 0 &&
-  COMMIT_SHA.test(entry.transportCommit) &&
-  SHA256_HEX.test(entry.receiptSha256);
+// `admitRecovery` records `runPath`, the run directory's real path; an entry
+// without it is matched by `runId` alone.
+const OPTIONAL_REGISTRY_FIELDS = ['runPath'];
+const isRunPath = (value) => typeof value === 'string' && value !== '' && isAbsolute(value);
+
+const isRegistryEntry = (entry) => {
+  if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) return false;
+  const hasRunPath = Object.hasOwn(entry, 'runPath');
+  const expectedKeys = REGISTRY_FIELDS.length + (hasRunPath ? OPTIONAL_REGISTRY_FIELDS.length : 0);
+  return (
+    Object.keys(entry).length === expectedKeys &&
+    REGISTRY_FIELDS.every((field) => Object.hasOwn(entry, field)) &&
+    (!hasRunPath || isRunPath(entry.runPath)) &&
+    entry.schemaVersion === 1 &&
+    SAFE_NAME.test(entry.ticket) &&
+    SHA256_HEX.test(entry.sourceIdentitySha256) &&
+    SAFE_NAME.test(entry.runId) &&
+    Array.isArray(entry.branches) &&
+    entry.branches.length > 0 &&
+    entry.branches.every((branch) => typeof branch === 'string' && branch !== '') &&
+    Number.isInteger(entry.maxTotal) &&
+    entry.maxTotal > 0 &&
+    COMMIT_SHA.test(entry.transportCommit) &&
+    SHA256_HEX.test(entry.receiptSha256)
+  );
+};
 
 const recoveryRegistryDir = (projectRoot) =>
   join(
@@ -328,31 +338,44 @@ const recoveryRegistryDir = (projectRoot) =>
     'rig-recoveries',
   );
 
+export const RECOVERY_ADMISSION_CONFLICT = 'RECOVERY_ADMISSION_CONFLICT';
+
 /**
- * Record one admission, create-only: the exclusive create is the
+ * Record one admission, create-only: a link of a complete temp file is the
  * compare-and-append across same-host worktrees. Repeating the identical entry
- * is a no-op, so an interrupted admission can resume; any other entry for the
- * same stopped run is refused.
+ * is a no-op; a file holding a proper prefix of it is completed; any other
+ * entry for the same stopped run is refused.
  */
 export const registerRecoveryAdmission = ({ projectRoot, entry } = {}) => {
   if (!isRegistryEntry(entry)) throw new Error('recovery admission registry entry is malformed.');
   const dir = recoveryRegistryDir(projectRoot);
   mkdirSync(dir, { recursive: true });
   const file = join(dir, `${entry.ticket}.${entry.sourceIdentitySha256}.json`);
-  const text = `${JSON.stringify(entry)}\n`;
+  const bytes = Buffer.from(`${JSON.stringify(entry)}\n`);
+  const temp = `${file}.${process.pid}.${Date.now()}.tmp`;
   try {
-    writeFileSync(file, text, { flag: 'wx' });
-    return { registered: true };
-  } catch (error) {
-    if (error?.code !== 'EEXIST') throw error;
+    writeFileSync(temp, bytes, { flag: 'wx' });
+    try {
+      linkSync(temp, file);
+      return { registered: true };
+    } catch (error) {
+      if (error?.code !== 'EEXIST') throw error;
+    }
+    const existing = readFileSync(file);
+    if (existing.equals(bytes)) return { registered: false };
+    if (existing.length < bytes.length && bytes.subarray(0, existing.length).equals(existing)) {
+      renameSync(temp, file);
+      return { registered: true };
+    }
+    const conflict = new Error('this stopped run is already admitted from another run.');
+    conflict.code = RECOVERY_ADMISSION_CONFLICT;
+    throw conflict;
+  } finally {
+    rmSync(temp, { force: true });
   }
-  if (readFileSync(file, 'utf8') !== text) {
-    throw new Error('this stopped run is already admitted from another run.');
-  }
-  return { registered: false };
 };
 
-/** Every registered admission; a malformed registry file fails closed. */
+/** Every registered admission; a file that parses but is malformed fails closed. */
 export const recoveryAdmissionsFor = ({ projectRoot } = {}) => {
   const dir = recoveryRegistryDir(projectRoot);
   let names;
@@ -362,15 +385,22 @@ export const recoveryAdmissionsFor = ({ projectRoot } = {}) => {
     if (error?.code === 'ENOENT') return [];
     throw error;
   }
-  return names
-    .filter((name) => name.endsWith('.json'))
-    .map((name) => {
-      const entry = JSON.parse(readFileSync(join(dir, name), 'utf8'));
-      if (!isRegistryEntry(entry) || name !== `${entry.ticket}.${entry.sourceIdentitySha256}.json`) {
-        throw new Error(`recovery admission registry file ${name} is malformed.`);
-      }
-      return entry;
-    });
+  const entries = [];
+  for (const name of names.filter((candidate) => candidate.endsWith('.json'))) {
+    let entry;
+    try {
+      entry = JSON.parse(readFileSync(join(dir, name), 'utf8'));
+    } catch (error) {
+      // An interrupted registration: no admission yet; its own resume completes it.
+      if (error instanceof SyntaxError) continue;
+      throw error;
+    }
+    if (!isRegistryEntry(entry) || name !== `${entry.ticket}.${entry.sourceIdentitySha256}.json`) {
+      throw new Error(`recovery admission registry file ${name} is malformed.`);
+    }
+    entries.push(entry);
+  }
+  return entries;
 };
 
 const recoveryBudgetFor = ({ projectRoot, reservation, rounds, reservations }) => {
@@ -378,10 +408,12 @@ const recoveryBudgetFor = ({ projectRoot, reservation, rounds, reservations }) =
   try {
     const entries = recoveryAdmissionsFor({ projectRoot });
     if (entries.length === 0) return null;
-    const runId =
-      typeof reservation.runDir === 'string' ? basename(realpathSync(reservation.runDir)) : null;
+    const runPath = typeof reservation.runDir === 'string' ? realpathSync(reservation.runDir) : null;
+    const runId = runPath === null ? null : basename(runPath);
     const byBranch = entries.filter((entry) => entry.branches.includes(reservation.branch));
-    const byRun = entries.filter((entry) => entry.runId === runId);
+    const byRun = entries.filter(
+      (entry) => entry.runId === runId && (!Object.hasOwn(entry, 'runPath') || entry.runPath === runPath),
+    );
     if (byBranch.length === 0 && byRun.length === 0) return null;
     // A branch some admission names belongs to that admission's run alone, and
     // an admitted run may reserve only on the branches its admission names.

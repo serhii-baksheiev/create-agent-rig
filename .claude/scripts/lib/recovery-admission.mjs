@@ -11,6 +11,7 @@ import {
   completedGateRoundReservationFor,
   gateRoundEvidenceRecorded,
   gateRoundStateFor,
+  RECOVERY_ADMISSION_CONFLICT,
   recoveryAdmissionsFor,
   registerRecoveryAdmission,
   reserveGateRound,
@@ -804,10 +805,16 @@ export const admitRecovery = async (
           maxTotal: request.budget.maxTotal,
           transportCommit: transport.transportCommit,
           receiptSha256,
+          runPath: realpathSync(runDir),
         },
       });
-    } catch {
-      recoveryRequestFailure('this stopped run is already admitted from another run.');
+    } catch (error) {
+      if (error?.code === RECOVERY_ADMISSION_CONFLICT) {
+        recoveryRequestFailure('this stopped run is already admitted from another run.');
+      }
+      throw new Error(`recovery admission registry could not be written: ${error?.message ?? error}`, {
+        cause: error,
+      });
     }
     const priorAdmissions = attemptEvents('recovery-admitted');
     if (
