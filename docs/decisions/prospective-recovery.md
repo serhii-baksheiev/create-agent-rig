@@ -65,17 +65,19 @@ is the ordinary PR flow's decision.
    budget, current ownership, dependencies, revalidation and CI. It then runs
    a fresh duplicate-work check and requires its durable receipt. It writes
    one receipt row to `.rig/recoveries/<ticket>.jsonl`, committed alone above
-   the attempt head, and arms the WORK flag.
-5. **Enforce the budget on later rounds.** `gate-rounds.mjs` holds every later
-   gate round reserved by the admitted run to the receipt's cumulative budget.
-   The admitted run is what binds the budget, not the head tree.
+   the attempt head. It records the admission in a same-host registry under
+   the Git common directory (`gate-rounds.mjs` › `registerRecoveryAdmission`),
+   where no commit and no run journal can reach it, and arms the WORK flag.
+5. **Enforce the budget on later rounds.** `gate-rounds.mjs` decides from that
+   registry which run owns a branch's recovery budget, and holds that run's
+   later gate rounds to it. The committed receipt stays a tripwire.
 
 The full positive path is pinned by
 `recovery-work-admission.test.ts` › "grants one synthetic work-only transition only after source, directive, cold review, shared budget, duplicate, transport, and physical run bindings agree".
 
 ## What it guarantees, and where that is tested
 
-**History is immutable, and forgery is refused.**
+**The stopped run's history is immutable, and a forgery of it is refused.**
 - `recovery-work-admission.test.ts` › "pilot: synthetic SMB-58 pattern — a successful claim whose pre-claim duplicate check was missed is admitted for WORK only, with history immutable and integration still recorded as HOLD";
 - › "pilot: a pre-claim duplicate-work receipt backfilled into the stopped run's history is refused";
 - `recovery-source.test.ts` › "refuses a requested events digest that differs from the raw native journal bytes".
@@ -104,16 +106,26 @@ the history committed at the attempt head.
 - › "refuses provider eligibility when the current ticket has an unresolved dependency";
 - › "refuses current CI evidence when the CI snapshot head differs from the source head".
 
-**The admitted run stays under the cumulative budget.** Removing or editing
-the committed receipt, or moving the work to another branch name, does not
-release it.
+**The cumulative budget follows the registry, not the tree or the journal.**
+The admitted run stays under it; a branch its admission names is refused to
+any other run; editing, removing or appending to the committed receipt, a
+forged second admission event, or another branch name does not release it.
 - › "refuses a future gate round naming the exhausted cumulative recovery budget, from a real admitted recovery receipt, and leaves the counter untouched";
 - › "reserves a future gate round on the attempt branch from a real admitted recovery receipt with budget left";
 - › "[A1] refuses a future reservation from the admitted run when a later commit removes the committed recovery receipt from the head tree";
 - › "[A2] refuses a future reservation from the admitted run when a later commit drops its branch from the committed budget policy";
 - › "[A3] refuses a future reservation from the admitted run when its transport commit is checked out under a new branch name absent from the committed budget policy";
+- › "[R3-other-run-removed] refuses a reservation from a different run on the admitted branch once a later commit removes the committed recovery receipt from the head tree";
+- › "[R3-other-run-appended] refuses a reservation from a different run on the admitted branch once a later commit appends a decoy row whose own budget excludes that branch";
+- › "[R3-forged-admission] refuses a reservation from the admitted run itself when it forges a budget-boosting receipt row and a matching second recovery-admitted event";
+- › "[R3-ancestor] refuses a reservation at a sibling commit that carries a byte-identical committed receipt but does not descend from the transport commit";
+- › "[R3-shared-branch] refuses the admitted run on a branch that a second registered admission also names";
 - › "refuses future native reservation with an edited committed policy receipt hidden from git by skip-worktree";
 - › "[D2] reserves from the admitted run when the reservation names it by realpath but admission recorded a symlinked spelling".
+
+**One admission per stopped run on this host.** A second admission of the
+same stopped run from another run is refused.
+- › "[R3-one-use] refuses a real admission over a stopped source whose identity is already registered under another run".
 
 **One use per attempt.** An interrupted admission resumes, and a completed one
 refuses a replay.
@@ -130,16 +142,13 @@ refuses a replay.
   same-account Jira comment, caller-supplied JSON and local records are not
   owner proof. Nothing here is cryptographic, and nothing defends against a
   hostile controller with full operating-system access.
-- **Serialization is same-host only.** It uses a lock under the shared Git
-  common directory. Two hosts, or unpushed work on another machine, are not
-  serialized.
-- **One stopped run is not limited to one admission.** `admitRecovery` does
-  not look for another worktree's receipt over the same stopped run. Two
-  worktrees can each be admitted over it, and each needs its own owner
-  directive, because the directive binds the hash of a request that names its
-  own attempt and run.
-- **The budget binds the admitted run only.** A different run, on a branch
-  that no receipt at its head names, is ordinary work under the ordinary cap.
+- **Serialization and the registry are same-host only.** Both live under the
+  shared Git common directory. Two hosts, or unpushed work on another machine,
+  are not serialized, and a second host can admit the same stopped run again.
+- **A new branch name in a new run is ordinary work.** A run on a branch no
+  registered admission names is indistinguishable from unrelated work and
+  gets the ordinary cap; the owner accepted this limit
+  (`recovery-work-admission.test.ts` › "[R3-limit] allows an ordinary reservation on a brand-new branch that names no registered admission at all (an accepted, documented limit)").
 - **The cold review's evidence is written by the session.** The report file
   and its dispatch events are journal entries the session records. The check
   is only as strong as the session copying the reviewer's answer faithfully.
@@ -169,7 +178,8 @@ legitimately continue:
    `historical-integration-holds:preserve`.
 6. **Admit.** Then do the corrective work on the attempt branch, in the
    admitted run: a gate round on that branch reserved from any other run is
-   refused (`recovery-work-admission.test.ts` › "refuses future native reservation budget reset through a different run").
+   refused, whatever later commits do to the receipt
+   (`recovery-work-admission.test.ts` › "refuses future native reservation budget reset through a different run" and › "[R3-other-run-removed] refuses a reservation from a different run on the admitted branch once a later commit removes the committed recovery receipt from the head tree").
    Merge needs fresh independent reviews and CI on the current
    source, as for any PR.
 7. **If admission was interrupted,** run the identical request again; it

@@ -43,7 +43,6 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import {
   closeSync,
   lstatSync,
@@ -463,13 +462,6 @@ const recoveryBudgetFor = ({ projectRoot, reservation, rounds, reservations }) =
     }
     if (!prior.equals(committedReceiptAt(projectRoot, candidate.attempt.sourceHead, pointer) ?? Buffer.alloc(0))) {
       return { refused: true, why: 'committed recovery policy prefix does not match its source.' };
-    }
-    // The committed receipt is still a tripwire: it must be the one admitted.
-    if (
-      createHash('sha256').update(currentBytes).digest('hex') !== entry.receiptSha256 ||
-      candidate.authorization?.run?.id !== entry.runId
-    ) {
-      return { refused: true, why: 'committed recovery policy receipt changed or is missing.' };
     }
     const branches = entry.branches;
     const spent = branches.reduce((total, branch) => total + (rounds[branch] ?? 0), 0);

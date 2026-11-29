@@ -1985,6 +1985,46 @@ describe('recovery admission', () => {
     await expect(readFile(fixture.counterPath)).resolves.toEqual(before);
   });
 
+  it('[R3-shared-branch] refuses the admitted run on a branch that a second registered admission also names', async () => {
+    const fixture = await newWorkFixture({ prelaunchScopeReview: 'before-dispatch' });
+    const result = await fixture.admission.admitRecovery!(fixture.input, fixture.runtime);
+    expect(result).toMatchObject({ status: 'WORK_ADMITTED' });
+    // A second admission, of another stopped run by another run, naming the same branch.
+    fixture.rounds.registerRecoveryAdmission({
+      projectRoot: fixture.projectRoot,
+      entry: {
+        schemaVersion: 1,
+        ticket: fixture.ticketId,
+        sourceIdentitySha256: 'd'.repeat(64),
+        runId: 'rp598-another-admitted-run',
+        branches: [fixture.branch],
+        maxTotal: 100,
+        transportCommit: result.transportCommit,
+        receiptSha256: result.receiptSha256,
+      },
+    });
+
+    const before = await readFile(fixture.counterPath);
+    const reservation = fixture.rounds.reserveGateRound({
+      projectRoot: fixture.projectRoot,
+      branch: fixture.branch,
+      max: 100,
+      reservation: {
+        branch: fixture.branch,
+        head: result.transportCommit,
+        runDir: fixture.runDir,
+        seqFloor: 0,
+        token: randomUUID(),
+        ticket: null,
+        authorizationHead: null,
+      },
+    });
+
+    expect(reservation.reserved, String(reservation.why)).toBe(false);
+    expect(reservation.why).toMatch(/ambiguous or belongs to another run/i);
+    await expect(readFile(fixture.counterPath)).resolves.toEqual(before);
+  });
+
   it('[R3-limit] allows an ordinary reservation on a brand-new branch that names no registered admission at all (an accepted, documented limit)', async () => {
     // RP-553 (R3): a fresh branch cut from the attempt head, with nothing
     // ever registered or committed for it, is an ordinary reservation --
