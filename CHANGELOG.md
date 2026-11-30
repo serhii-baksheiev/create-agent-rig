@@ -32,13 +32,15 @@ hook ships as it was in 1.7.1.
 
 - **`gate-round --branch <b>` no longer counts a round on its own.** A round is
   reserved with `--reserve` before the reviewer fan-out and consumed with
-  `--reservation <token>` once the fan-out is recorded; the plain 1.7.1 form
-  now exits 1 and counts nothing. The generated `pr-ship` and `loop` skills use
-  the new flow; a locally edited copy of either, or a project script that calls
-  the 1.7.1 form, must be updated (RP-521).
-- **A run-journal lock is reclaimed only when its owner is confirmed dead** on
-  this host, no longer on age alone. A lock whose owner is alive, unverifiable
-  or on another host keeps journal appends busy until it is removed by hand
+  `--reservation <token>` once the fan-out is recorded; under the cap the
+  plain 1.7.1 form, and its delegated `--ticket … --authorized` variant, now
+  exit 1 and count nothing. The generated `pr-ship` skill uses the new flow;
+  a locally edited copy of it, or a project script that calls the 1.7.1 form,
+  must be updated (RP-521).
+- **A run-journal lock is reclaimed only when its owner's PID is confirmed
+  absent on this host,** no longer on age alone. A lock whose owner is alive or
+  cannot be verified stays busy until the owner releases it or it is removed by
+  hand. The check assumes every writer shares one host and PID namespace
   (RP-521).
 
 ### Fixed
@@ -55,17 +57,21 @@ hook ships as it was in 1.7.1.
 - **Probity skips edits that are provably outside the project, and a required
   control that cannot run denies the edit.** Mixed, uncertain and unreadable
   targets are still audited, and a completed provider decision is preserved.
-  How the hook treats a declaration it cannot use changed (RP-522, first
+  How the hook treats a declaration it cannot fully use changed (RP-522, first
   part); an entry is optional unless declared `required`:
-  - a `.rig/integrations.json` that cannot be read or parsed, or whose shape
-    is invalid, blocks the edit in an unattended session and warns in an
-    attended one (1.7.1 ignored an invalid shape);
-  - a required entry whose harness metadata is malformed, unknown or
-    duplicated, or that conflicts with another entry, blocks in every session;
-  - **Relaxed:** in an attended session an optional entry whose launcher is
-    missing, or whose harness list is invalid, now warns and allows the edit,
-    where 1.7.1 enforced it; the same entry in an unattended session still
-    blocks.
+  - a declaration it cannot use — unreadable, unparsable, an invalid shape or
+    field, or an optional entry whose launcher is missing — warns and allows
+    in an attended session and blocks in an unattended one;
+  - a required entry whose launcher is missing, or whose harness metadata is
+    malformed or conflicts with another entry, blocks in every session.
+
+  Against 1.7.1 this relaxes some cases and tightens others. **Relaxed:** an
+  optional entry with a missing launcher, a non-boolean `required`, or a
+  harness list that still names this harness but is otherwise invalid was
+  enforced, and now warns and allows in an attended session. **Tightened:** an
+  invalid shape, or a harness list that does not name this harness, was
+  ignored, and now blocks in an unattended session.
+
 - **Review evidence converges.** Reviewers report every instance of a blocker
   class in one round and may give each blocker a stable id; the evidence rule
   separates normative, security, refusal, limit and cost claims, which need a
