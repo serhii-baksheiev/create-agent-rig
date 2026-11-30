@@ -69,8 +69,9 @@ is the ordinary PR flow's decision.
    the Git common directory (`gate-rounds.mjs` › `registerRecoveryAdmission`),
    where no commit and no run journal can reach it, and arms the WORK flag.
 5. **Enforce the budget on later rounds.** `gate-rounds.mjs` decides from that
-   registry which run owns a branch's recovery budget, and holds that run's
-   later gate rounds to it. The committed receipt stays a tripwire.
+   registry which run owns a branch's recovery budget, and counts that run's
+   later gate rounds against it from the round counter, within the limits
+   below. The committed receipt stays a tripwire.
 
 The full positive path is pinned by
 `recovery-work-admission.test.ts` › "grants one synthetic work-only transition only after source, directive, cold review, shared budget, duplicate, transport, and physical run bindings agree".
@@ -106,9 +107,9 @@ the history committed at the attempt head.
 - › "refuses provider eligibility when the current ticket has an unresolved dependency";
 - › "refuses current CI evidence when the CI snapshot head differs from the source head".
 
-**The cumulative budget follows the registry, not the tree or the journal.**
-While its registry entry is present and unedited, the admitted run stays
-under it, and a reservation on a branch its admission names is refused
+**The cumulative budget follows the registry and the round counter, not the
+tree or the journal.** While its registry entry and the round counter are
+present and unedited, the admitted run stays under it, and a reservation on a branch its admission names is refused
 from any other run directory, compared by real path, and the registry is shared by every linked
 worktree; editing, removing or appending to
 the committed receipt, a forged second admission event, a new branch name
@@ -157,12 +158,14 @@ refuses a replay.
 - **Serialization and the registry are same-host only.** Both live under the
   shared Git common directory. Two hosts, or unpushed work on another machine,
   are not serialized, and a second host can admit the same stopped run again.
-- **The registry is uncommitted same-host state, and nothing guards it
-  against local edits.** Removing an admission's registry entry, or editing it
-  so that it still parses, removes the protection it gives: the admitted run's
-  cumulative budget, the branch binding to that run, and the one-admission
-  rule; the owner accepted this limit
-  (`recovery-work-admission.test.ts` › "[R7-removed-registry-limit] lets another run reserve on the admitted branch once the admission registry entry is removed (owner-accepted trust-model limit)").
+- **The registry and the round counter are uncommitted same-host state, and
+  nothing guards them against local edits;** the owner accepted this limit.
+  The guarantees above hold only while both are present and unedited. Two
+  cases are pinned: removing the admission's registry entry lets another run
+  reserve on the admitted branch
+  (`recovery-work-admission.test.ts` › "[R7-removed-registry-limit] lets another run reserve on the admitted branch once the admission registry entry is removed (owner-accepted trust-model limit)"),
+  and removing the round counter resets the rounds counted against the budget
+  (› "[R8-removed-counter-limit] resets the rounds counted against the recovery budget once the round counter is removed (owner-accepted trust-model limit)").
 - **A new branch name in a new run is ordinary work.** A run on a branch no
   registered admission names, including a renamed copy of the admitted branch
   reserved from another run, is indistinguishable from unrelated work and

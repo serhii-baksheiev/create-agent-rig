@@ -2231,6 +2231,40 @@ describe('recovery admission', () => {
     expect(reserveFromOtherRun().reserved).toBe(true);
   });
 
+  it('[R8-removed-counter-limit] resets the rounds counted against the recovery budget once the round counter is removed (owner-accepted trust-model limit)', async () => {
+    // RP-553 (R8): the budget's spent rounds come from the gitignored round
+    // counter, uncommitted same-host state like the registry. Owner-accepted
+    // limit, stated in docs/decisions/prospective-recovery.md.
+    const fixture = await newWorkFixture({
+      prelaunchScopeReview: 'before-dispatch',
+      mutateRequest: (request) => {
+        (request.budget as Record<string, unknown>).maxTotal = 3;
+      },
+    });
+    const result = await fixture.admission.admitRecovery!(fixture.input, fixture.runtime);
+    expect(result).toMatchObject({ status: 'WORK_ADMITTED' });
+    fixture.rounds.recordGateRound({ branch: fixture.branch, projectRoot: fixture.projectRoot });
+    const reserveFromAdmittedRun = () =>
+      fixture.rounds.reserveGateRound({
+        projectRoot: fixture.projectRoot,
+        branch: fixture.branch,
+        max: 100,
+        reservation: {
+          branch: fixture.branch,
+          head: result.transportCommit,
+          runDir: fixture.runDir,
+          seqFloor: 0,
+          token: randomUUID(),
+          ticket: null,
+          authorizationHead: null,
+        },
+      });
+
+    expect(reserveFromAdmittedRun().reserved).toBe(false);
+    await unlink(fixture.counterPath);
+    expect(reserveFromAdmittedRun().reserved).toBe(true);
+  });
+
   it('[R4-registry-across-worktrees] refuses an admission from the main checkout over a stopped run already registered from a linked worktree', async () => {
     // RP-553 (R4, code-reviewer R3 blocker 4): the registry's whole point is
     // that it is shared across every same-host worktree of this repository.
