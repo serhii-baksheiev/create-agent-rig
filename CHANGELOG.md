@@ -18,9 +18,10 @@ third, recorded the same way.
 ## 1.7.2 (release candidate)
 
 **1.7.2 is the stabilization release the owner directed for the 1.7 line.** It
-also carries additive surface — command contract 1.1, `verdict.mjs findings`,
-`revalidate outcome --detection` and a `cumulativeUsageRepeated` usage field —
-as an owner-directed exception to the additive-is-a-minor convention, as 1.7.1
+also carries additive surface — command contract 1.1, the `gate-round`
+reservation options (`--check`, `--reserve`, `--reservation`, `--release`,
+`--reconcile`), `verdict.mjs findings`, `revalidate outcome --detection` and a
+`cumulativeUsageRepeated` usage field — as an owner-directed exception to the additive-is-a-minor convention, as 1.7.1
 did. The `block-no-verify` precision work planned for it (the second half of
 RP-522) moves to 1.7.3; the hook ships as it was in 1.7.1.
 
