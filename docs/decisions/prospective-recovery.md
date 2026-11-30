@@ -107,9 +107,10 @@ the history committed at the attempt head.
 - › "refuses current CI evidence when the CI snapshot head differs from the source head".
 
 **The cumulative budget follows the registry, not the tree or the journal.**
-The admitted run stays under it; a reservation on a branch its admission
-names is refused from any other run directory, compared by real path, and the
-registry is shared by every linked worktree; editing, removing or appending to
+The admitted run stays under it; while its registry entry is present, a
+reservation on a branch its admission names is refused from any other run
+directory, compared by real path, and the registry is shared by every linked
+worktree; editing, removing or appending to
 the committed receipt, a forged second admission event, a new branch name
 used by the admitted run, or a registry file that no longer parses does not
 release it.
@@ -189,8 +190,9 @@ legitimately continue:
    `mechanism-security:clear`, `corrective-scope-security:clear` and
    `historical-integration-holds:preserve`.
 6. **Admit.** Then do the corrective work on the attempt branch, in the
-   admitted run: a gate round on that branch reserved from any other run
-   directory is refused, whatever later commits do to the receipt
+   admitted run: while its registry entry is present, a gate round on that
+   branch reserved from any other run directory is refused, whatever later
+   commits do to the receipt
    (`recovery-work-admission.test.ts` › "refuses future native reservation budget reset through a different run", › "[R3-other-run-removed] refuses a reservation from a different run on the admitted branch once a later commit removes the committed recovery receipt from the head tree" and › "[R4-same-leaf] refuses a run directory elsewhere that shares the admitted run's leaf name").
    Merge needs fresh independent reviews and CI on the current
    source, as for any PR.
