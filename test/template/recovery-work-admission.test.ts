@@ -2196,6 +2196,41 @@ describe('recovery admission', () => {
     await expect(readFile(registryPath)).resolves.toEqual(before);
   });
 
+  it('[R7-removed-registry-limit] lets another run reserve on the admitted branch once the admission registry entry is removed (owner-accepted trust-model limit)', async () => {
+    // RP-553 (R7): the registry is uncommitted same-host state; removing an
+    // admission's entry removes the protection it gives. Owner-accepted limit,
+    // stated in docs/decisions/prospective-recovery.md.
+    const fixture = await newWorkFixture({ prelaunchScopeReview: 'before-dispatch' });
+    const result = await fixture.admission.admitRecovery!(fixture.input, fixture.runtime);
+    expect(result).toMatchObject({ status: 'WORK_ADMITTED' });
+    const registryDir = path.join(
+      git(fixture.projectRoot, ['rev-parse', '--path-format=absolute', '--git-common-dir']),
+      'rig-recoveries',
+    );
+    const names = (await readdir(registryDir)).filter((name) => name.endsWith('.json'));
+    expect(names).toHaveLength(1);
+    await mkdir(fixture.otherRunDir, { recursive: true });
+    const reserveFromOtherRun = () =>
+      fixture.rounds.reserveGateRound({
+        projectRoot: fixture.projectRoot,
+        branch: fixture.branch,
+        max: 100,
+        reservation: {
+          branch: fixture.branch,
+          head: result.transportCommit,
+          runDir: fixture.otherRunDir,
+          seqFloor: 0,
+          token: randomUUID(),
+          ticket: null,
+          authorizationHead: null,
+        },
+      });
+
+    expect(reserveFromOtherRun().reserved).toBe(false);
+    await unlink(path.join(registryDir, names[0]!));
+    expect(reserveFromOtherRun().reserved).toBe(true);
+  });
+
   it('[R4-registry-across-worktrees] refuses an admission from the main checkout over a stopped run already registered from a linked worktree', async () => {
     // RP-553 (R4, code-reviewer R3 blocker 4): the registry's whole point is
     // that it is shared across every same-host worktree of this repository.

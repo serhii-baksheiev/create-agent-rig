@@ -107,9 +107,9 @@ the history committed at the attempt head.
 - › "refuses current CI evidence when the CI snapshot head differs from the source head".
 
 **The cumulative budget follows the registry, not the tree or the journal.**
-The admitted run stays under it; while its registry entry is present, a
-reservation on a branch its admission names is refused from any other run
-directory, compared by real path, and the registry is shared by every linked
+While its registry entry is present and unedited, the admitted run stays
+under it, and a reservation on a branch its admission names is refused
+from any other run directory, compared by real path, and the registry is shared by every linked
 worktree; editing, removing or appending to
 the committed receipt, a forged second admission event, a new branch name
 used by the admitted run, or a registry file that no longer parses does not
@@ -130,8 +130,9 @@ release it.
 - › "refuses future native reservation with an edited committed policy receipt hidden from git by skip-worktree";
 - › "[D2] reserves from the admitted run when the reservation names it by realpath but admission recorded a symlinked spelling".
 
-**One admission per stopped run on this host.** A second admission of the
-same stopped run from another run is refused, including one from a directory
+**One admission per stopped run on this host.** While the first admission's
+registry entry is present and unedited, a second admission of the same
+stopped run from another run is refused, including one from a directory
 elsewhere with the same run id; registration is create-only and never
 overwrites or completes an existing file.
 - › "[R3-one-use] refuses a real admission over a stopped source whose identity is already registered under another run";
@@ -156,6 +157,12 @@ refuses a replay.
 - **Serialization and the registry are same-host only.** Both live under the
   shared Git common directory. Two hosts, or unpushed work on another machine,
   are not serialized, and a second host can admit the same stopped run again.
+- **The registry is uncommitted same-host state, and nothing guards it
+  against local edits.** Removing an admission's registry entry, or editing it
+  so that it still parses, removes the protection it gives: the admitted run's
+  cumulative budget, the branch binding to that run, and the one-admission
+  rule; the owner accepted this limit
+  (`recovery-work-admission.test.ts` › "[R7-removed-registry-limit] lets another run reserve on the admitted branch once the admission registry entry is removed (owner-accepted trust-model limit)").
 - **A new branch name in a new run is ordinary work.** A run on a branch no
   registered admission names, including a renamed copy of the admitted branch
   reserved from another run, is indistinguishable from unrelated work and
@@ -190,7 +197,7 @@ legitimately continue:
    `mechanism-security:clear`, `corrective-scope-security:clear` and
    `historical-integration-holds:preserve`.
 6. **Admit.** Then do the corrective work on the attempt branch, in the
-   admitted run: while its registry entry is present, a gate round on that
+   admitted run: while its registry entry is present and unedited, a gate round on that
    branch reserved from any other run directory is refused, whatever later
    commits do to the receipt
    (`recovery-work-admission.test.ts` › "refuses future native reservation budget reset through a different run", › "[R3-other-run-removed] refuses a reservation from a different run on the admitted branch once a later commit removes the committed recovery receipt from the head tree" and › "[R4-same-leaf] refuses a run directory elsewhere that shares the admitted run's leaf name").
