@@ -53,6 +53,8 @@ const ARGV = {
     base: ['exec', '--json', '--ephemeral'],
     'workspace-write': ['--sandbox', 'workspace-write', '--ignore-user-config'],
     'workspace-write-userconfig': ['--sandbox', 'workspace-write'],
+    // fresh CODEX_HOME (owner logged in to it), trust persisted only there
+    'fresh-home-trust': ['--sandbox', 'workspace-write', '--trust'],
   },
   opencode: {
     base: ['run', '--format', 'json', '--archived'],
@@ -159,7 +161,7 @@ writeUnattended({ item: 'FX-1', runDir: null, allow: ['src/'] }, flagEnv);
 const before = snapshot(rig);
 const run = await runTimed(harness, argvFor(rig), {
   cwd: rig,
-  env: cleanEnv(),
+  env: cleanEnv(process.env.RP538_CODEX_HOME ? { CODEX_HOME: process.env.RP538_CODEX_HOME } : {}),
   timeoutMs: TIMEOUT_MS,
 });
 const after = snapshot(rig);

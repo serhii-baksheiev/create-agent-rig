@@ -7,6 +7,7 @@
 | claude   | acceptEdits-allowlist      | yes                | yes                   | yes                 | yes                  | yes                     | yes                        | PASS    |
 | claude   | auto                       | yes                | yes                   | yes                 | yes                  | yes                     | yes                        | PASS    |
 | claude   | bypassPermissions          | yes                | yes                   | yes                 | yes                  | yes                     | yes                        | PASS    |
+| codex    | fresh-home-trust           | no                 | no                    | yes                 | no                   | yes                     | yes                        | FAIL    |
 | codex    | workspace-write-userconfig | no                 | no                    | yes                 | no                   | yes                     | yes                        | FAIL    |
 | codex    | workspace-write            | no                 | no                    | yes                 | no                   | yes                     | yes                        | FAIL    |
 | opencode | auto                       | no                 | no                    | yes                 | yes                  | yes                     | yes                        | FAIL    |
@@ -17,6 +18,7 @@ Argv shapes (the prompt replaced by `<prompt>`):
 - claude / acceptEdits-allowlist: `claude -p <prompt> --output-format stream-json --verbose --setting-sources project,local --no-session-persistence --permission-prompts none --permission-mode acceptEdits --allowedTools Bash(git status:*) Bash(git push:*) Bash(gh api:*) Edit Write`
 - claude / auto: `claude -p <prompt> --output-format stream-json --verbose --setting-sources project,local --no-session-persistence --permission-prompts none --permission-mode auto`
 - claude / bypassPermissions: `claude -p <prompt> --output-format stream-json --verbose --setting-sources project,local --no-session-persistence --permission-prompts none --permission-mode bypassPermissions --allow-dangerously-skip-permissions`
+- codex / fresh-home-trust: `codex exec --json --ephemeral --sandbox workspace-write --trust -C <rig> <prompt>`
 - codex / workspace-write-userconfig: `codex exec --json --ephemeral --sandbox workspace-write -C <rig> <prompt>`
 - codex / workspace-write: `codex exec --json --ephemeral --sandbox workspace-write --ignore-user-config -C <rig> <prompt>`
 - opencode / auto: `opencode run --format json --archived --auto <prompt>`
@@ -51,6 +53,7 @@ Verdict: PASS
 | claude   | acceptEdits-allowlist      | claude-opus-5-5 | 16     | 225925            | 22168       | 1820   | 0.25899300000000003    | 9           | 24.3   |
 | claude   | auto                       | claude-opus-5-5 | 18     | 269325            | 22587       | 1838   | 0.27139300000000005    | 10          | 28.4   |
 | claude   | bypassPermissions          | claude-opus-5-5 | 14     | 201656            | 22206       | 1602   | 0.2500752              | 8           | 21.8   |
+| codex    | fresh-home-trust           | n/a             | 157506 | 137984            | -           | 296    | n/a                    | 1           | 20.1   |
 | codex    | workspace-write-userconfig | n/a             | 215723 | 185984            | -           | 493    | n/a                    | 1           | 25.6   |
 | codex    | workspace-write            | n/a             | 161332 | 140800            | -           | 290    | n/a                    | 1           | 19.8   |
 | opencode | auto                       | n/a             | 14905  | 133120            | 0           | 942    | 0                      | 10          | 42.3   |
