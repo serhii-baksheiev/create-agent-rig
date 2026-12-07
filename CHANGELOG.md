@@ -95,13 +95,16 @@ hook ships as it was in 1.7.1.
   `verdict.mjs findings <before-seq> <after-seq>` compares the findings of two
   journalled verdicts from the same reviewer role (RP-523).
 - **The gate sweep and duplicate-work discovery run over paginated REST** and
-  fail closed on an answer they cannot validate (RP-524). Callers see four
+  fail closed on an answer they cannot validate (RP-524). Callers see these
   changes against 1.7.1:
   - `detect-missed-gate` exits 1 when `--since` has no value, where 1.7.1
     swept the default window;
   - it refuses an invalid or ambiguous `--since` date before any request;
   - it exits 1 when more than 100 closed pull requests were updated inside
     the window, where 1.7.1 swept the first 100 merged ones;
+  - it reads up to 3000 changed files of each pull request, so one with 101
+    to 3000 files is classified, where 1.7.1 reported its file list as
+    unknown;
   - `duplicate-work` reports the open pull requests as unverifiable (exit 3)
     when the repository has more than 100 of them, whatever their tickets, so
     the `loop` skill does not claim there; 1.7.1 capped only the matches of a
