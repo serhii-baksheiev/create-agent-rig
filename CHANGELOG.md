@@ -85,7 +85,7 @@ hook ships as it was in 1.7.1.
   session when the launcher was missing. A declaration the two procedures
   treat differently changes outcome in either direction: for example, an
   optional entry whose launcher is missing now warns and allows in an
-  attended session, and a required entry with an empty harness list now
+  attended session, and a selected required entry with an empty harness list now
   blocks in every session.
 
 - **Review evidence converges.** Reviewers report every instance of a blocker
@@ -95,7 +95,17 @@ hook ships as it was in 1.7.1.
   `verdict.mjs findings <before-seq> <after-seq>` compares the findings of two
   journalled verdicts from the same reviewer role (RP-523).
 - **The gate sweep and duplicate-work discovery run over paginated REST** and
-  fail closed on an answer they cannot validate (RP-524).
+  fail closed on an answer they cannot validate (RP-524). Callers see four
+  changes against 1.7.1:
+  - `detect-missed-gate` exits 1 when `--since` has no value, where 1.7.1
+    swept the default window;
+  - it refuses an invalid or ambiguous `--since` date before any request;
+  - it exits 1 when more than 100 closed pull requests were updated inside
+    the window, where 1.7.1 swept the first 100 merged ones;
+  - `duplicate-work` reports the open pull requests as unverifiable (exit 3)
+    when the repository has more than 100 of them, whatever their tickets, so
+    the `loop` skill does not claim there; 1.7.1 capped only the matches of a
+    ticket search. RP-607 tracks lifting this.
 - **Windows credential-path guards normalize trailing dots and spaces and
   inspect existing aliases** of a credential filename's directory (RP-541).
 - **Usage reports mark repeated cumulative group attribution** with a
