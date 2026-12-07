@@ -109,7 +109,7 @@ the history committed at the attempt head.
 
 **The cumulative budget follows the registry and the round counter, not the
 tree or the journal.** While its registry entry and the round counter are
-present and unedited, the admitted run stays under it, and a reservation on a branch its admission names is refused
+present and unedited, and its reservations read that counter, the admitted run stays under it, and a reservation on a branch its admission names is refused
 from any other run directory, compared by real path, and the registry is shared by every linked
 worktree; editing, removing or appending to
 the committed receipt, a forged second admission event, a new branch name
@@ -160,12 +160,15 @@ refuses a replay.
   are not serialized, and a second host can admit the same stopped run again.
 - **The registry and the round counter are uncommitted same-host state, and
   nothing guards them against local edits;** the owner accepted this limit.
-  The guarantees above hold only while both are present and unedited. Two
-  cases are pinned: removing the admission's registry entry lets another run
-  reserve on the admitted branch
+  The guarantees above hold only while both are present and unedited and
+  reservations read that round counter. Three cases are pinned: removing the
+  admission's registry entry lets another run reserve on the admitted branch
   (`recovery-work-admission.test.ts` › "[R7-removed-registry-limit] lets another run reserve on the admitted branch once the admission registry entry is removed (owner-accepted trust-model limit)"),
-  and removing the round counter resets the rounds counted against the budget
-  (› "[R8-removed-counter-limit] resets the rounds counted against the recovery budget once the round counter is removed (owner-accepted trust-model limit)").
+  removing the round counter resets the rounds counted against the budget
+  (› "[R8-removed-counter-limit] resets the rounds counted against the recovery budget once the round counter is removed (owner-accepted trust-model limit)"),
+  and a reservation that names another round counter starts from zero
+  while the default counter stays unchanged
+  (› "[R9-relocated-counter-limit] resets the rounds counted against the recovery budget when a reservation reads another round counter (owner-accepted trust-model limit)").
 - **A new branch name in a new run is ordinary work.** A run on a branch no
   registered admission names, including a renamed copy of the admitted branch
   reserved from another run, is indistinguishable from unrelated work and

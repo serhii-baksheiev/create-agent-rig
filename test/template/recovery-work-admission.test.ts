@@ -2265,6 +2265,48 @@ describe('recovery admission', () => {
     expect(reserveFromAdmittedRun().reserved).toBe(true);
   });
 
+  it('[R9-relocated-counter-limit] resets the rounds counted against the recovery budget when a reservation reads another round counter (owner-accepted trust-model limit)', async () => {
+    // RP-553 (R9): the budget's spent rounds come from whichever round counter
+    // the reservation names; a relocated counter starts from zero while the
+    // default one stays byte-identical. Owner-accepted limit, stated in
+    // docs/decisions/prospective-recovery.md.
+    const fixture = await newWorkFixture({
+      prelaunchScopeReview: 'before-dispatch',
+      mutateRequest: (request) => {
+        (request.budget as Record<string, unknown>).maxTotal = 3;
+      },
+    });
+    const result = await fixture.admission.admitRecovery!(fixture.input, fixture.runtime);
+    expect(result).toMatchObject({ status: 'WORK_ADMITTED' });
+    fixture.rounds.recordGateRound({ branch: fixture.branch, projectRoot: fixture.projectRoot });
+    const reserveFromAdmittedRun = (roundsPath?: string) =>
+      fixture.rounds.reserveGateRound({
+        projectRoot: fixture.projectRoot,
+        branch: fixture.branch,
+        roundsPath,
+        max: 100,
+        reservation: {
+          branch: fixture.branch,
+          head: result.transportCommit,
+          runDir: fixture.runDir,
+          seqFloor: 0,
+          token: randomUUID(),
+          ticket: null,
+          authorizationHead: null,
+        },
+      });
+
+    expect(reserveFromAdmittedRun()).toMatchObject({
+      reserved: false,
+      recoveryRefused: true,
+      why: expect.stringMatching(/cumulative recovery budget is exhausted/),
+    });
+    const counterBefore = await readFile(fixture.counterPath);
+    const relocated = path.join(path.dirname(fixture.runDir), 'relocated-gate-rounds.json');
+    expect(reserveFromAdmittedRun(relocated)).toMatchObject({ reserved: true, spent: 0 });
+    expect(await readFile(fixture.counterPath)).toEqual(counterBefore);
+  });
+
   it('[R4-registry-across-worktrees] refuses an admission from the main checkout over a stopped run already registered from a linked worktree', async () => {
     // RP-553 (R4, code-reviewer R3 blocker 4): the registry's whole point is
     // that it is shared across every same-host worktree of this repository.
