@@ -57,20 +57,36 @@ hook ships as it was in 1.7.1.
 - **Probity skips edits that are provably outside the project, and a required
   control that cannot run denies the edit.** Mixed, uncertain and unreadable
   targets are still audited, and a completed provider decision is preserved.
-  How the hook treats a declaration it cannot fully use changed (RP-522, first
-  part); an entry is optional unless declared `required`:
-  - a declaration it cannot use — unreadable, unparsable, an invalid shape or
-    field, or an optional entry whose launcher is missing — warns and allows
-    in an attended session and blocks in an unattended one;
-  - a required entry whose launcher is missing, or whose harness metadata is
-    malformed or conflicts with another entry, blocks in every session.
+  How the hook reads `.rig/integrations.json` changed (RP-522, first part).
+  It now considers every `probity` entry whose `selected` is `true`, calls a
+  harness list valid when it is a non-empty array of known harness ids with
+  no repeats, and takes the first case that applies:
+  1. no declaration file: allow;
+  2. the file cannot be read or parsed, is not a JSON object, or its
+     `integrations` is not an array: warn and allow in an attended session,
+     block in an unattended one;
+  3. a selected entry with `required: true` has an invalid harness list:
+     block in every session;
+  4. a selected entry with a valid harness list naming this harness has
+     `required: true`: block in every session when another selected entry
+     with a valid list also names this harness or the launcher is missing;
+     otherwise run Probity;
+  5. any selected entry has an invalid harness list, or a selected entry with
+     a valid list naming this harness has a `required` that is not a boolean:
+     warn and allow in an attended session, block in an unattended one;
+  6. no selected entry has a valid list naming this harness: allow;
+  7. otherwise run Probity; a missing launcher warns and allows in an
+     attended session and blocks in an unattended one.
 
-  Against 1.7.1 this relaxes some cases and tightens others. **Relaxed:** an
-  optional entry with a missing launcher, a non-boolean `required`, or a
-  harness list that still names this harness but is otherwise invalid was
-  enforced, and now warns and allows in an attended session. **Tightened:** an
-  invalid shape, or a harness list that does not name this harness, was
-  ignored, and now blocks in an unattended session.
+  1.7.1 judged only the first `probity` entry and ignored `required`. It
+  allowed when the file was missing, unreadable or unparsable, when that
+  entry was absent or not selected, or when its harness list was not an array
+  containing this harness; otherwise it ran Probity, and blocked in every
+  session when the launcher was missing. A declaration the two procedures
+  treat differently changes outcome in either direction: for example, an
+  optional entry whose launcher is missing now warns and allows in an
+  attended session, and a required entry with an empty harness list now
+  blocks in every session.
 
 - **Review evidence converges.** Reviewers report every instance of a blocker
   class in one round and may give each blocker a stable id; the evidence rule
