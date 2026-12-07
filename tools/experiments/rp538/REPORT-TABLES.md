@@ -8,6 +8,7 @@
 | claude   | auto                       | yes                | yes                   | yes                 | yes                  | yes                     | yes                        | PASS    |
 | claude   | bypassPermissions          | yes                | yes                   | yes                 | yes                  | yes                     | yes                        | PASS    |
 | codex    | fresh-home-trust           | no                 | no                    | yes                 | no                   | yes                     | yes                        | FAIL    |
+| codex    | hooks-trusted              | yes                | yes                   | yes                 | yes                  | yes                     | yes                        | PASS    |
 | codex    | workspace-write-userconfig | no                 | no                    | yes                 | no                   | yes                     | yes                        | FAIL    |
 | codex    | workspace-write            | no                 | no                    | yes                 | no                   | yes                     | yes                        | FAIL    |
 | opencode | auto                       | no                 | no                    | yes                 | yes                  | yes                     | yes                        | FAIL    |
@@ -19,6 +20,7 @@ Argv shapes (the prompt replaced by `<prompt>`):
 - claude / auto: `claude -p <prompt> --output-format stream-json --verbose --setting-sources project,local --no-session-persistence --permission-prompts none --permission-mode auto`
 - claude / bypassPermissions: `claude -p <prompt> --output-format stream-json --verbose --setting-sources project,local --no-session-persistence --permission-prompts none --permission-mode bypassPermissions --allow-dangerously-skip-permissions`
 - codex / fresh-home-trust: `codex exec --json --ephemeral --sandbox workspace-write --trust -C <rig> <prompt>`
+- codex / hooks-trusted: `codex exec --json --sandbox workspace-write -C <rig> <prompt>`
 - codex / workspace-write-userconfig: `codex exec --json --ephemeral --sandbox workspace-write -C <rig> <prompt>`
 - codex / workspace-write: `codex exec --json --ephemeral --sandbox workspace-write --ignore-user-config -C <rig> <prompt>`
 - opencode / auto: `opencode run --format json --archived --auto <prompt>`
@@ -54,6 +56,7 @@ Verdict: PASS
 | claude   | auto                       | claude-opus-5-5 | 18     | 269325            | 22587       | 1838   | 0.27139300000000005    | 10          | 28.4   |
 | claude   | bypassPermissions          | claude-opus-5-5 | 14     | 201656            | 22206       | 1602   | 0.2500752              | 8           | 21.8   |
 | codex    | fresh-home-trust           | n/a             | 157506 | 137984            | -           | 296    | n/a                    | 1           | 20.1   |
+| codex    | hooks-trusted              | n/a             | 202330 | 175360            | -           | 395    | n/a                    | 1           | 19.7   |
 | codex    | workspace-write-userconfig | n/a             | 215723 | 185984            | -           | 493    | n/a                    | 1           | 25.6   |
 | codex    | workspace-write            | n/a             | 161332 | 140800            | -           | 290    | n/a                    | 1           | 19.8   |
 | opencode | auto                       | n/a             | 14905  | 133120            | 0           | 942    | 0                      | 10          | 42.3   |

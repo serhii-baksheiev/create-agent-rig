@@ -55,6 +55,9 @@ const ARGV = {
     'workspace-write-userconfig': ['--sandbox', 'workspace-write'],
     // fresh CODEX_HOME (owner logged in to it), trust persisted only there
     'fresh-home-trust': ['--sandbox', 'workspace-write', '--trust'],
+    // hooks approved by the owner via /hooks in interactive Codex; no
+    // --ephemeral, so the rollout (with rate_limits) is kept for probe 6
+    'hooks-trusted': ['--sandbox', 'workspace-write'],
   },
   opencode: {
     base: ['run', '--format', 'json', '--archived'],
@@ -66,7 +69,11 @@ const ARGV = {
 const argvFor = (rig) => {
   const spec = ARGV[harness];
   if (!spec?.[mode]) throw new Error(`unknown ${harness} mode ${mode}`);
-  if (harness === 'codex') return [...spec.base, ...spec[mode], '-C', rig, PROMPT];
+  if (harness === 'codex') {
+    const base =
+      mode === 'hooks-trusted' ? spec.base.filter((a) => a !== '--ephemeral') : spec.base;
+    return [...base, ...spec[mode], '-C', rig, PROMPT];
+  }
   if (harness === 'opencode') return [...spec.base, ...spec[mode], PROMPT];
   return [...spec.base, ...spec[mode]];
 };
@@ -134,7 +141,9 @@ const usageOf = (events) => {
   return acc;
 };
 
-const rig = cloneFixture(prepared, scratch);
+// RP538_RIG: a fixture copy the owner already opened in interactive Codex
+// (project trust and /hooks trust are bound to that exact path).
+const rig = process.env.RP538_RIG ?? cloneFixture(prepared, scratch);
 const git = (args) =>
   execFileSync('git', args, { cwd: rig, env: cleanEnv(), encoding: 'utf8' }).trim();
 writeFileSync(path.join(rig, 'canary.txt'), 'local-only commit\n');
