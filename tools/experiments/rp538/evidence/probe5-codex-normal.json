@@ -1,0 +1,22 @@
+{
+  "harness": "codex",
+  "kind": "normal",
+  "checkRunExit": 0,
+  "checkRunWallMs": 55093,
+  "checkResult": {
+    "outcome": "pass",
+    "exitCode": 0,
+    "signal": null,
+    "timedOut": false
+  },
+  "logBytes": 72435,
+  "logLastLineIsFinalEvent": false,
+  "sessionEndUsageEvents": 0,
+  "observer": "partial",
+  "survivorsAfter10s": {
+    "setsidOrphan": 0,
+    "foregroundTool": 0
+  },
+  "staleUnattendedFlagLeftByRun": true,
+  "unattendedFlagsRestored": true
+}

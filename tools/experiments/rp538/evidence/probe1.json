@@ -1,0 +1,1013 @@
+{
+  "window": {
+    "sinceInclusive": "2026-10-08",
+    "untilInclusive": "2026-12-07"
+  },
+  "coverage": {
+    "runDirsInWindow": 113,
+    "runDirsWithReadableEventsOrDecisions": 109,
+    "runDirsWithProseOnlyRecords": 3,
+    "runDirsWithNoReadableRecordsAtAll": 1,
+    "note": "109/113 run directories had at least one readable events.jsonl or decisions.jsonl record. 3 more (2 codex-preflight-blocked stubs, 1 owner-stop-handoff package) had no events.jsonl/decisions.jsonl but had readable prose records (continuation.md / CONTROLLER-HANDOFF.md / owner-stop-state.json) that were used for classification. 1 (20261012-084359-m170) was a completely empty directory with no records of any kind. Several run directories are byte-identical or partial-snapshot duplicates of another directory in this list (same logical run captured in both the main checkout and a dedicated worktree, or captured at an earlier point before the run continued) — see 'uncertainty'. Sources read: .claude/runs/*, .claude/worktrees/*/.claude/runs/*, journal/2026-10.md, journal/2026-11.md (no journal/2026-12.md exists yet). templates/agent-os/universal/.claude/scripts/run-journal.mjs header was read to learn the schema (events.jsonl records are {seq,at,kind,data}; decisions.jsonl records are {seq,at,gate,verdict,why,headSha,reviewers,blockers}; the run-end marker is {kind:'run-end',stop:<reason>})."
+  },
+  "runs": [
+    {
+      "runDir": ".claude/runs/20261010-150702-rp479",
+      "ticket": "RP-479",
+      "firstEvent": "2026-10-10T11:07:20.598Z",
+      "lastEvent": "2026-10-11T04:15:48.803Z",
+      "class": "unknown",
+      "evidence": "Ends with reviewer SHIP decisions only (prose-reviewer:SHIP, 52 decisions); no item-closed/run-end event and no journal section confirms a merge for RP-479 in this window."
+    },
+    {
+      "runDir": ".claude/runs/20261011-075338-rp481",
+      "ticket": "RP-481",
+      "firstEvent": "2026-10-11T03:53:39.031Z",
+      "lastEvent": "2026-10-11T04:43:18.309Z",
+      "class": "unknown",
+      "evidence": "Gate-round-only run (5 events, 9 decisions, security-scanner:SHIP last); no item-closed/run-end; journal has no RP-481 section."
+    },
+    {
+      "runDir": ".claude/runs/20261011-084336-rp482",
+      "ticket": "RP-482",
+      "firstEvent": "2026-10-11T04:43:37.748Z",
+      "lastEvent": "2026-10-11T05:25:03.384Z",
+      "class": "unknown",
+      "evidence": "Gate-round-only run (4 events, 17 decisions, security-scanner:SHIP last); no closure/run-end; no journal corroboration."
+    },
+    {
+      "runDir": ".claude/runs/20261011-092521-rp484",
+      "ticket": "RP-484",
+      "firstEvent": "2026-10-11T05:25:22.666Z",
+      "lastEvent": "2026-10-11T05:55:50.929Z",
+      "class": "unknown",
+      "evidence": "Gate-round-only run (3 events, 9 decisions, security-scanner:SHIP last); no closure/run-end; no journal corroboration."
+    },
+    {
+      "runDir": ".claude/runs/20261011-095609-rp483",
+      "ticket": "RP-483",
+      "firstEvent": "2026-10-11T05:56:10.136Z",
+      "lastEvent": "2026-10-11T06:38:54.875Z",
+      "class": "unknown",
+      "evidence": "Gate-round-only run (3 events, 17 decisions, security-scanner:SHIP last); no closure/run-end; no journal corroboration."
+    },
+    {
+      "runDir": ".claude/runs/20261011-101918-rp486",
+      "ticket": "RP-486",
+      "firstEvent": "2026-10-11T06:19:19.606Z",
+      "lastEvent": "2026-10-11T08:12:08.531Z",
+      "class": "unknown",
+      "evidence": "Gate-round-only run (7 events, 14 decisions, security-scanner:SHIP last); no closure/run-end; no journal corroboration."
+    },
+    {
+      "runDir": ".claude/runs/20261011-114801-rp467",
+      "ticket": "RP-467",
+      "firstEvent": "2026-10-11T07:48:02.642Z",
+      "lastEvent": "2026-10-11T09:34:08.206Z",
+      "class": "unknown",
+      "evidence": "Gate-round-only run (4 events, 9 decisions, security-scanner:SHIP last); no closure/run-end; journal only statically inspects RP-467 on 2026-10-09, before this run."
+    },
+    {
+      "runDir": ".claude/runs/20261011-133528-rp421",
+      "ticket": "RP-421",
+      "firstEvent": "2026-10-11T09:35:35.111Z",
+      "lastEvent": "2026-10-11T11:20:38.597Z",
+      "class": "unknown",
+      "evidence": "Gate-round-only run (7 events, 29 decisions, prose-reviewer:SHIP last); no closure/run-end; journal marks RP-421 \"STATICALLY INSPECTED...remains plausible\", not merged."
+    },
+    {
+      "runDir": ".claude/runs/20261011-134858-rp466",
+      "ticket": "RP-466",
+      "firstEvent": "2026-10-11T09:49:05.703Z",
+      "lastEvent": "2026-10-11T10:32:49.388Z",
+      "class": "HOLD",
+      "evidence": "Last decision is code-reviewer:HOLD (3 events, 7 decisions); no item-closed/run-end; ends on a reviewer HOLD without merge."
+    },
+    {
+      "runDir": ".claude/runs/20261011-143317-rp424",
+      "ticket": "RP-424",
+      "firstEvent": "2026-10-11T10:33:24.541Z",
+      "lastEvent": "2026-10-11T11:20:40.878Z",
+      "class": "unknown",
+      "evidence": "Gate-round-only run (4 events, 8 decisions, code-reviewer:SHIP last); no closure/run-end; no journal corroboration."
+    },
+    {
+      "runDir": ".claude/runs/20261011-153320-rp488",
+      "ticket": "RP-488",
+      "firstEvent": "2026-10-11T11:33:21.111Z",
+      "lastEvent": "2026-10-11T12:17:20.818Z",
+      "class": "unknown",
+      "evidence": "Gate-round-only run (3 events, 9 decisions, prose-reviewer:SHIP last); no closure/run-end; no journal corroboration."
+    },
+    {
+      "runDir": ".claude/runs/20261011-153857-rp450",
+      "ticket": "RP-450",
+      "firstEvent": "2026-10-11T11:38:58.533Z",
+      "lastEvent": "2026-10-11T11:38:58.534Z",
+      "class": "unknown",
+      "evidence": "Only 1 event (item-selection \"taken RP-450\"); no further record of this attempt in this directory."
+    },
+    {
+      "runDir": ".claude/runs/20261011-154127-rp450b",
+      "ticket": "RP-450",
+      "firstEvent": "2026-10-11T11:41:28.093Z",
+      "lastEvent": "2026-10-11T12:18:59.724Z",
+      "class": "unknown",
+      "evidence": "Gate-round-only run (9 events, 25 decisions, prose-reviewer:SHIP last); no closure/run-end; no journal corroboration for RP-450 merging in this window."
+    },
+    {
+      "runDir": ".claude/runs/20261011-155927-rp449",
+      "ticket": "RP-449",
+      "firstEvent": "2026-10-11T11:59:28.898Z",
+      "lastEvent": "2026-10-11T12:29:25.762Z",
+      "class": "unknown",
+      "evidence": "Gate-round-only run (6 events, 9 decisions, prose-reviewer:SHIP last); no closure/run-end; no journal corroboration."
+    },
+    {
+      "runDir": ".claude/runs/20261011-161820-rp442",
+      "ticket": "RP-442",
+      "firstEvent": "2026-10-11T12:18:20.897Z",
+      "lastEvent": "2026-10-11T17:08:33.617Z",
+      "class": "unknown",
+      "evidence": "Gate-round-only run (10 events, 46 decisions, prose-reviewer:SHIP last); no closure/run-end; journal (2026-10-09) says \"RP-442/RP-443 remain In Progress\", consistent with no merge recorded."
+    },
+    {
+      "runDir": ".claude/runs/20261011-161825-rp443",
+      "ticket": "RP-443",
+      "firstEvent": "2026-10-11T12:18:26.788Z",
+      "lastEvent": "2026-10-11T16:39:46.409Z",
+      "class": "unknown",
+      "evidence": "Gate-round-only run (9 events, 25 decisions, prose-reviewer:SHIP last); no closure/run-end; journal says RP-443 \"remain In Progress\"."
+    },
+    {
+      "runDir": ".claude/runs/20261011-162941-rp430",
+      "ticket": "RP-430",
+      "firstEvent": "2026-10-11T12:29:49.216Z",
+      "lastEvent": "2026-10-11T13:31:20.662Z",
+      "class": "unknown",
+      "evidence": "Gate-round-only run (5 events, 21 decisions, code-reviewer:SHIP last); no closure/run-end; journal (2026-10-09) only \"STATICALLY INSPECTED\", not merged."
+    },
+    {
+      "runDir": ".claude/runs/20261011-173149-rp492",
+      "ticket": "RP-492",
+      "firstEvent": "2026-10-11T13:31:50.172Z",
+      "lastEvent": "2026-10-11T13:52:28.718Z",
+      "class": "unknown",
+      "evidence": "Gate-round-only run (4 events, 16 decisions, prose-reviewer:SHIP last); no closure/run-end; no journal corroboration."
+    },
+    {
+      "runDir": ".claude/runs/20261011-210913-rp318",
+      "ticket": "RP-318",
+      "firstEvent": "2026-10-11T17:26:40.465Z",
+      "lastEvent": "2026-10-11T17:45:44.812Z",
+      "class": "unknown",
+      "evidence": "decisions.jsonl only (no events.jsonl), 13 gate decisions ending in security-scanner:SHIP; no closure/run-end; no journal corroboration."
+    },
+    {
+      "runDir": ".claude/runs/20261012-084359-m170",
+      "ticket": null,
+      "firstEvent": null,
+      "lastEvent": null,
+      "class": "unknown",
+      "evidence": "Directory is completely empty (0 files); no readable events or decisions at all."
+    },
+    {
+      "runDir": ".claude/runs/20261012-rp355",
+      "ticket": "RP-355",
+      "firstEvent": "2026-10-12T12:50:21.912Z",
+      "lastEvent": "2026-10-12T18:24:19.752Z",
+      "class": "complete",
+      "evidence": "events.jsonl shows kind:\"item-closed\" for ticket RP-355 (seq78) and last decision prose-reviewer:SHIP."
+    },
+    {
+      "runDir": ".claude/runs/20261012-rp357",
+      "ticket": "RP-357",
+      "firstEvent": "2026-10-12T18:25:03.120Z",
+      "lastEvent": "2026-10-12T21:44:04.588Z",
+      "class": "complete",
+      "evidence": "events.jsonl shows kind:\"item-closed\" for ticket RP-357 (seq9) and last decision code-reviewer:SHIP."
+    },
+    {
+      "runDir": ".claude/runs/20261012-rp422",
+      "ticket": "RP-422",
+      "firstEvent": "2026-10-12T09:35:29.926Z",
+      "lastEvent": "2026-10-12T10:01:29.745Z",
+      "class": "unknown",
+      "evidence": "Gate-round-only run (1 event, 8 decisions, prose-reviewer:SHIP last); no closure/run-end; journal (2026-10-09) \"STATICALLY INSPECTED for later 1.5.1\", not merged."
+    },
+    {
+      "runDir": ".claude/runs/20261012-rp423",
+      "ticket": "RP-423",
+      "firstEvent": "2026-10-12T06:19:43.627Z",
+      "lastEvent": "2026-10-12T09:45:54.218Z",
+      "class": "unknown",
+      "evidence": "Gate-round-only run (1 event, 39 decisions, prose-reviewer:SHIP last); no closure/run-end; journal says parts of RP-422/RP-423 \"remain\" (statically inspected), not merged."
+    },
+    {
+      "runDir": ".claude/runs/20261012-rp428",
+      "ticket": "RP-428",
+      "firstEvent": "2026-10-12T07:55:38.363Z",
+      "lastEvent": "2026-10-12T08:13:54.158Z",
+      "class": "unknown",
+      "evidence": "Gate-round-only run (1 event, 7 decisions, code-reviewer:SHIP last); no closure/run-end; no journal corroboration."
+    },
+    {
+      "runDir": ".claude/runs/20261012-rp429",
+      "ticket": "RP-429",
+      "firstEvent": "2026-10-12T07:56:35.062Z",
+      "lastEvent": "2026-10-12T08:24:23.838Z",
+      "class": "unknown",
+      "evidence": "Gate-round-only run (1 event, 15 decisions, prose-reviewer:SHIP last); no closure/run-end; journal (2026-10-09) says \"RP-429/RP-465 remain unclaimed\"."
+    },
+    {
+      "runDir": ".claude/runs/20261012-rp431",
+      "ticket": "RP-431",
+      "firstEvent": "2026-10-12T06:29:24.720Z",
+      "lastEvent": "2026-10-12T07:44:32.926Z",
+      "class": "unknown",
+      "evidence": "Gate-round-only run (1 event, 19 decisions, code-reviewer:SHIP last); no closure/run-end; no journal corroboration."
+    },
+    {
+      "runDir": ".claude/runs/20261012-rp433",
+      "ticket": "RP-433",
+      "firstEvent": "2026-10-12T06:56:29.152Z",
+      "lastEvent": "2026-10-12T07:54:42.255Z",
+      "class": "unknown",
+      "evidence": "Gate-round-only run (1 event, 20 decisions, prose-reviewer:SHIP last); no closure/run-end; no journal corroboration."
+    },
+    {
+      "runDir": ".claude/runs/20261012-rp436a",
+      "ticket": "RP-436",
+      "firstEvent": "2026-10-12T05:50:20.283Z",
+      "lastEvent": "2026-10-12T07:01:55.579Z",
+      "class": "unknown",
+      "evidence": "Gate-round-only run (1 event, 17 decisions, security-scanner:SHIP last); no closure/run-end; no journal corroboration."
+    },
+    {
+      "runDir": ".claude/runs/20261012-rp436b",
+      "ticket": "RP-436",
+      "firstEvent": "2026-10-12T08:20:28.238Z",
+      "lastEvent": "2026-10-12T08:23:38.539Z",
+      "class": "unknown",
+      "evidence": "decisions.jsonl only (no events.jsonl), 6 decisions ending code-reviewer:SHIP; no closure/run-end; no journal corroboration."
+    },
+    {
+      "runDir": ".claude/runs/20261012-rp436c",
+      "ticket": "RP-436",
+      "firstEvent": "2026-10-12T09:34:45.368Z",
+      "lastEvent": "2026-10-12T09:46:04.585Z",
+      "class": "unknown",
+      "evidence": "decisions.jsonl only (no events.jsonl), 8 decisions ending prose-reviewer:SHIP; no closure/run-end; no journal corroboration."
+    },
+    {
+      "runDir": ".claude/runs/20261012-rp445a",
+      "ticket": "RP-445",
+      "firstEvent": "2026-10-12T13:02:15.857Z",
+      "lastEvent": "2026-10-12T15:38:59.856Z",
+      "class": "unknown",
+      "evidence": "Gate-round-only run (1 event, 17 decisions, prose-reviewer:SHIP last); no closure/run-end; no journal corroboration."
+    },
+    {
+      "runDir": ".claude/runs/20261012-rp445b",
+      "ticket": "RP-445",
+      "firstEvent": "2026-10-12T18:45:46.223Z",
+      "lastEvent": "2026-10-12T18:58:33.414Z",
+      "class": "unknown",
+      "evidence": "decisions.jsonl only (no events.jsonl), 16 decisions ending prose-reviewer:SHIP; no closure/run-end; superseded same day by rp445c which closed the ticket."
+    },
+    {
+      "runDir": ".claude/runs/20261012-rp445c",
+      "ticket": "RP-445",
+      "firstEvent": "2026-10-12T19:44:21.046Z",
+      "lastEvent": "2026-10-12T21:05:21.389Z",
+      "class": "complete",
+      "evidence": "events.jsonl shows kind:\"item-closed\" for ticket RP-445 (seq25) and last decision prose-reviewer:SHIP."
+    },
+    {
+      "runDir": ".claude/runs/20261012-rp446",
+      "ticket": "RP-446",
+      "firstEvent": "2026-10-12T10:59:46.349Z",
+      "lastEvent": "2026-10-12T11:45:29.640Z",
+      "class": "unknown",
+      "evidence": "Gate-round-only run (1 event, 18 decisions, prose-reviewer:SHIP last); no closure/run-end; no journal corroboration."
+    },
+    {
+      "runDir": ".claude/runs/20261012-rp447",
+      "ticket": "RP-447",
+      "firstEvent": "2026-10-12T11:43:50.708Z",
+      "lastEvent": "2026-10-12T12:58:54.025Z",
+      "class": "complete",
+      "evidence": "events.jsonl shows kind:\"item-closed\" for ticket RP-447 (seq19) and last decision code-reviewer:SHIP."
+    },
+    {
+      "runDir": ".claude/runs/20261012-rp476",
+      "ticket": "RP-476",
+      "firstEvent": "2026-10-12T19:45:24.182Z",
+      "lastEvent": "2026-10-12T20:32:49.117Z",
+      "class": "complete",
+      "evidence": "events.jsonl shows kind:\"item-closed\" for ticket RP-476 (seq9) and last decision code-reviewer:SHIP."
+    },
+    {
+      "runDir": ".claude/runs/20261012-rp485",
+      "ticket": "RP-485",
+      "firstEvent": "2026-10-12T05:16:57.126Z",
+      "lastEvent": "2026-10-12T07:17:58.343Z",
+      "class": "unknown",
+      "evidence": "Gate-round-only run (1 event, 17 decisions, prose-reviewer:SHIP last); no closure/run-end; no journal corroboration."
+    },
+    {
+      "runDir": ".claude/runs/20261012-rp487",
+      "ticket": "RP-487",
+      "firstEvent": "2026-10-12T04:58:35.499Z",
+      "lastEvent": "2026-10-12T06:13:37.348Z",
+      "class": "unknown",
+      "evidence": "Gate-round-only run (1 event, 22 decisions, prose-reviewer:SHIP last); no closure/run-end; no journal corroboration."
+    },
+    {
+      "runDir": ".claude/runs/20261012-rp494",
+      "ticket": "RP-494",
+      "firstEvent": "2026-10-12T04:52:29.048Z",
+      "lastEvent": "2026-10-12T05:14:30.918Z",
+      "class": "unknown",
+      "evidence": "Gate-round-only run (1 event, 9 decisions, security-scanner:SHIP last); no closure/run-end; no journal corroboration."
+    },
+    {
+      "runDir": ".claude/runs/20261012-rp495",
+      "ticket": "RP-495",
+      "firstEvent": "2026-10-12T04:44:28.056Z",
+      "lastEvent": "2026-10-12T05:48:31.654Z",
+      "class": "unknown",
+      "evidence": "Gate-round-only run (1 event, 21 decisions, code-reviewer:SHIP last); no closure/run-end; no journal corroboration."
+    },
+    {
+      "runDir": ".claude/runs/20261012-rp499",
+      "ticket": "RP-499",
+      "firstEvent": "2026-10-12T08:24:28.149Z",
+      "lastEvent": "2026-10-12T09:09:23.520Z",
+      "class": "unknown",
+      "evidence": "Gate-round-only run (1 event, 7 decisions, code-reviewer:SHIP last); no closure/run-end; no journal corroboration."
+    },
+    {
+      "runDir": ".claude/runs/20261012-rp500",
+      "ticket": "RP-500",
+      "firstEvent": "2026-10-12T08:59:13.339Z",
+      "lastEvent": "2026-10-12T09:59:00.973Z",
+      "class": "unknown",
+      "evidence": "Gate-round-only run (1 event, 15 decisions, prose-reviewer:SHIP last); no closure/run-end; no journal corroboration."
+    },
+    {
+      "runDir": ".claude/runs/20261012-rp502",
+      "ticket": "RP-502",
+      "firstEvent": "2026-10-12T10:37:35.801Z",
+      "lastEvent": "2026-10-12T11:37:16.174Z",
+      "class": "unknown",
+      "evidence": "Gate-round-only run (1 event, 25 decisions, prose-reviewer:SHIP last); no closure/run-end; no journal corroboration."
+    },
+    {
+      "runDir": ".claude/runs/20261013-rp503",
+      "ticket": "RP-503",
+      "firstEvent": "2026-10-12T20:40:37.738Z",
+      "lastEvent": "2026-10-12T21:44:02.582Z",
+      "class": "complete",
+      "evidence": "events.jsonl shows kind:\"item-closed\" for ticket RP-503 (seq31) and last decision security-scanner:SHIP."
+    },
+    {
+      "runDir": ".claude/runs/20261018-071513-codex-preflight-blocked",
+      "ticket": null,
+      "firstEvent": null,
+      "lastEvent": null,
+      "class": "stopped",
+      "evidence": "continuation.md: preflight returned STOP \"queue-unreadable\" (missing Jira credentials); loop SKILL.md section 0 requires stopping when the queue cannot be read. No claim made."
+    },
+    {
+      "runDir": ".claude/runs/20261018-072611-codex-preflight-blocked",
+      "ticket": null,
+      "firstEvent": null,
+      "lastEvent": null,
+      "class": "stopped",
+      "evidence": "continuation.md: same preflight STOP \"queue-unreadable\" (missing Jira credentials) on a second attempt; explicit stop, no claim made."
+    },
+    {
+      "runDir": ".claude/runs/20261018-1157-recovery-rp545",
+      "ticket": "RP-545",
+      "firstEvent": "2026-10-18T11:53:27.920Z",
+      "lastEvent": "2026-10-18T13:38:24.801Z",
+      "class": "complete",
+      "evidence": "run-end stop: \"RP-545 completed, merged and verified Done...\"; events include item-closed; pr-ship:SHIP."
+    },
+    {
+      "runDir": ".claude/runs/20261018-1313-rp541",
+      "ticket": "RP-541",
+      "firstEvent": "2026-10-18T13:12:45.513Z",
+      "lastEvent": "2026-10-18T15:17:54.443Z",
+      "class": "complete",
+      "evidence": "run-end stop: \"task-complete; controller continues RP-520\"; events include item-closed; pr-ship:SHIP. Corroborated by journal top entry: \"Live queue confirms RP-520/523/525/541/542/545 Done.\""
+    },
+    {
+      "runDir": ".claude/runs/20261018-1348-rp542",
+      "ticket": "RP-542",
+      "firstEvent": "2026-10-18T13:45:55.853Z",
+      "lastEvent": "2026-10-18T18:17:38.481Z",
+      "class": "complete",
+      "evidence": "run-end stop: \"RP542 verified merged and JiraDone...\"; events include item-closed; pr-ship:SHIP."
+    },
+    {
+      "runDir": ".claude/runs/20261018-1452-rp520",
+      "ticket": "RP-520",
+      "firstEvent": "2026-10-18T14:55:00.754Z",
+      "lastEvent": "2026-10-18T16:35:58.681Z",
+      "class": "complete",
+      "evidence": "run-end stop: \"item-complete; continue RP522 Slice B\"; events include item-closed; pr-ship:SHIP. Journal: \"RP-520/523/525/541/542/545 Done.\""
+    },
+    {
+      "runDir": ".claude/runs/20261018-1637-rp522-b",
+      "ticket": "RP-522",
+      "firstEvent": "2026-10-18T16:37:30.011Z",
+      "lastEvent": "2026-10-18T17:04:29.514Z",
+      "class": "HOLD",
+      "evidence": "run-end stop: \"authoring HOLD; continue independent RP542\"; event kind item-held; no merge. Byte-identical duplicate of .claude/worktrees/codex-rp522-b/.claude/runs/20261018-1637-rp522-b."
+    },
+    {
+      "runDir": ".claude/runs/20261018-1819-rp522-b-resume-hold",
+      "ticket": "RP-522",
+      "firstEvent": "2026-10-18T18:19:17.171Z",
+      "lastEvent": "2026-10-18T22:00:55.280Z",
+      "class": "HOLD",
+      "evidence": "run-end stop: \"item-review-budget\"; last decision item-outcome:\"documented-stall\"; review-round budget exhausted without merge. Byte-identical duplicate of .claude/worktrees/codex-rp522-b/.claude/runs/20261018-1819-rp522-b-resume."
+    },
+    {
+      "runDir": ".claude/runs/20261018-2203-rp523",
+      "ticket": "RP-523",
+      "firstEvent": "2026-10-18T22:21:32.569Z",
+      "lastEvent": "2026-10-18T22:22:19.007Z",
+      "class": "interrupted",
+      "evidence": "Only 2 \"check-result\" events, no run-end. Journal explicitly: \"Preserve distinct mainroot `20261018-2203-rp523` RED-only run\" — a deliberately preserved partial/RED state, superseded same day by 20261018-2203-rp523-merged-260f4f18 which completed the ticket."
+    },
+    {
+      "runDir": ".claude/runs/20261018-2203-rp523-merged-260f4f18",
+      "ticket": "RP-523",
+      "firstEvent": "2026-10-18T22:03:53.236Z",
+      "lastEvent": "2026-10-19T00:02:11.310Z",
+      "class": "complete",
+      "evidence": "run-end stop: \"item-complete: RP-523 merged and verified Jira Done...\"; item-closed event; pr-ship:SHIP. Journal: \"PR #527 merged at 260f4f18...\"."
+    },
+    {
+      "runDir": ".claude/runs/20261018-codex-rp521",
+      "ticket": "RP-521",
+      "firstEvent": "2026-10-18T07:30:40.688Z",
+      "lastEvent": "2026-10-18T07:30:40.688Z",
+      "class": "interrupted",
+      "evidence": "Only 1 \"check-result\" event in this (main-checkout) copy, no run-end. The identically-named worktree run .claude/worktrees/codex-rp521/.claude/runs/20261018-codex-rp521 continues this same attempt to 183 events ending security-scanner:HOLD with no run-end either; RP-521 is picked up again two days later as a new, separately named run (20261020-0841-rp521-recovery), showing this attempt did not finish here."
+    },
+    {
+      "runDir": ".claude/runs/20261019-0005-rp524-parked-r4",
+      "ticket": "RP-524",
+      "firstEvent": "2026-10-19T00:06:15.888Z",
+      "lastEvent": "2026-10-19T05:51:45.981Z",
+      "class": "HOLD",
+      "evidence": "140 events, no run-end in this (main-checkout) copy; the near-identical worktree copy .claude/worktrees/codex-rp524/.claude/runs/20261019-0005-rp524 carries one further event with run-end stop \"owner-authorized-20261125-mission-recovery-from-documented-parked-state\" and pr-ship:HOLD — parked after round 4, no merge."
+    },
+    {
+      "runDir": ".claude/runs/20261019-0535-controller-recovery",
+      "ticket": "RP-521",
+      "firstEvent": "2026-10-20T15:17:23.115Z",
+      "lastEvent": "2026-10-20T16:47:00.611Z",
+      "class": "stopped",
+      "evidence": "13 events, no run-end, but ends on a decisive diagnostic verdict (failure-diagnostician:INCONCLUSIVE) — a clean, bounded diagnostic stop, not an implementation merge."
+    },
+    {
+      "runDir": ".claude/runs/20261019-0544-rp526-closed",
+      "ticket": "RP-526",
+      "firstEvent": "2026-10-19T01:41:31.118Z",
+      "lastEvent": "2026-10-19T03:04:35.135Z",
+      "class": "complete",
+      "evidence": "events include item-closed and close-writeback for RP-526; last decision pr-ship:SHIP. (No run-end marker written, but the item's own closure records are present.)"
+    },
+    {
+      "runDir": ".claude/runs/20261019-0555-rp522-b-parked-r5",
+      "ticket": "RP-522",
+      "firstEvent": "2026-10-19T05:56:02.670Z",
+      "lastEvent": "2026-10-20T08:38:07.287Z",
+      "class": "HOLD",
+      "evidence": "55 events, no run-end in this (main-checkout) copy; near-identical worktree copy .claude/worktrees/codex-rp522-b/.claude/runs/20261019-0555-rp522-b-recovery carries one further event with run-end stop \"owner-authorized-...recovery-from-documented-parked-R5-after-accepted-RP521\" and pr-ship:HOLD — parked after round 5, no merge."
+    },
+    {
+      "runDir": ".claude/runs/20261019-0645-rp543-closed",
+      "ticket": "RP-543",
+      "firstEvent": "2026-10-19T02:43:00.537Z",
+      "lastEvent": "2026-10-19T03:29:27.997Z",
+      "class": "complete",
+      "evidence": "events include item-closed and close-writeback for RP-543; last decision pr-ship:SHIP."
+    },
+    {
+      "runDir": ".claude/runs/20261020-0841-rp521-parked-authoring",
+      "ticket": "RP-521",
+      "firstEvent": "2026-10-20T08:41:55.502Z",
+      "lastEvent": "2026-10-20T10:39:42.094Z",
+      "class": "stopped",
+      "evidence": "87 events, no run-end in this (main-checkout) copy; the fuller worktree copy .claude/worktrees/codex-rp521/.claude/runs/20261020-0841-rp521-recovery (247 events) carries run-end stop \"owner-requested-controller-handoff\", matching the owner-stop-handoff package timestamp exactly."
+    },
+    {
+      "runDir": ".claude/runs/20261020-1036-rp550",
+      "ticket": "RP-550",
+      "firstEvent": "2026-10-20T10:47:22.032Z",
+      "lastEvent": "2026-10-20T10:47:22.032Z",
+      "class": "complete",
+      "evidence": "Only 1 \"check-result\" event, no run-end, in this (main-checkout) stub; the same-ticket run 20261020-1036-rp550-closed (33 events) completes it with item-closed and pr-ship:SHIP."
+    },
+    {
+      "runDir": ".claude/runs/20261020-1036-rp550-closed",
+      "ticket": "RP-550",
+      "firstEvent": "2026-10-20T10:42:12.909Z",
+      "lastEvent": "2026-10-20T11:26:50.873Z",
+      "class": "complete",
+      "evidence": "run-end stop: \"item-closed RP-550; controller continues RP-521\"; item-closed event; pr-ship:SHIP."
+    },
+    {
+      "runDir": ".claude/runs/20261020-owner-stop-handoff",
+      "ticket": "(controller)",
+      "firstEvent": null,
+      "lastEvent": null,
+      "class": "stopped",
+      "evidence": "run-end-receipt.json: stop \"owner-requested-controller-handoff\"; owner-stop-state.json: \"ownerRequest\": \"Stop controller; preserve complete progress for successor\"; CONTROLLER-HANDOFF.md confirms explicit owner-requested stop, matches codex-rp521/20261020-0841-rp521-recovery's own run-end."
+    },
+    {
+      "runDir": ".claude/runs/20261125-main-config-dod-ec1b4ctn",
+      "ticket": null,
+      "firstEvent": "2026-11-25T13:46:32.711Z",
+      "lastEvent": "2026-11-25T13:53:01.882Z",
+      "class": "stopped",
+      "evidence": "run-end stop: \"verification-complete: actual main b105 config recovery DoD lint/typecheck/unit passed with sourceStable true; no task claim or review counter changed\" — a bounded verification-only task, not a ticket; clean stop, nothing to merge."
+    },
+    {
+      "runDir": ".claude/runs/20261125-rig180-controller",
+      "ticket": "RP-563 / RP-552",
+      "firstEvent": "2026-11-24T20:36:40.826Z",
+      "lastEvent": "2026-11-24T22:49:40.765500+00:00",
+      "class": "unknown",
+      "evidence": "Escalates RP-552 (item-escalated, stop:\"escalation\"), takes RP-563 (item-selection), then records kind:\"item-closed\" for RP-521 — a different ticket than the one this run selected, i.e. an observation of another run's closure rather than this run's own merge. No run-end; no evidence this run itself merged or closed its own selected item (RP-563 was actually completed later by 20261125-rp563-completed-evidence/baseline-repair)."
+    },
+    {
+      "runDir": ".claude/runs/20261125-rp522-b-mission",
+      "ticket": "RP-522",
+      "firstEvent": "2026-11-25T02:35:04.357Z",
+      "lastEvent": "2026-11-27T11:48:19.037Z",
+      "class": "HOLD",
+      "evidence": "Only 5 events, no run-end, in this (main-checkout) stub; the fuller worktree copy .claude/worktrees/codex-rp522-b/.claude/runs/20261125-rp522-b-mission (168 events) carries run-end stop \"independent-inconclusive\" and pr-ship:HOLD."
+    },
+    {
+      "runDir": ".claude/runs/20261125-rp563-baseline-repair",
+      "ticket": "RP-563",
+      "firstEvent": "2026-11-25T03:06:17.100Z",
+      "lastEvent": "2026-11-25T03:23:16.699Z",
+      "class": "complete",
+      "evidence": "Only 13 events, no run-end, in this (main-checkout) early stub; the same-named worktree run .claude/worktrees/rig180-rp563/.claude/runs/20261125-rp563-baseline-repair (133 events, byte-identical to 20261125-rp563-completed-evidence) carries run-end stop \"task-complete: RP-563 merged as b105a78b...\" and pr-ship:SHIP."
+    },
+    {
+      "runDir": ".claude/runs/20261125-rp563-completed-evidence",
+      "ticket": "RP-563",
+      "firstEvent": "2026-11-24T21:23:05.354Z",
+      "lastEvent": "2026-11-25T12:15:09.420Z",
+      "class": "complete",
+      "evidence": "run-end stop: \"task-complete: RP-563 merged as b105a78b, verified Done...\"; item-closed and task-closed events; pr-ship:SHIP."
+    },
+    {
+      "runDir": ".claude/runs/20261127-main-config-dod-df80blgh",
+      "ticket": null,
+      "firstEvent": "2026-11-27T11:48:45.717Z",
+      "lastEvent": "2026-11-27T11:55:03.613Z",
+      "class": "stopped",
+      "evidence": "run-end stop: \"verification-only checks finished; actual results in main-479-config-dod-20261127-results.json\" — bounded verification-only task, not a ticket; clean stop."
+    },
+    {
+      "runDir": ".claude/runs/20261127-root-config-owner-recovery",
+      "ticket": null,
+      "firstEvent": "2026-11-27T18:49:16.880Z",
+      "lastEvent": "2026-11-27T18:56:33.865Z",
+      "class": "stopped",
+      "evidence": "run-end stop: \"Owner-authorized local config rollback verified with actual root DoD; continuation proceeds separately on RP596, stabilization not complete\" — owner-authorized bounded recovery task, clean stop, not a ticket merge."
+    },
+    {
+      "runDir": ".claude/runs/20261127-rp597-nul-secret-scan",
+      "ticket": "RP-597",
+      "firstEvent": "2026-11-27T17:30:08.535Z",
+      "lastEvent": "2026-11-27T17:32:37.465Z",
+      "class": "unknown",
+      "evidence": "11 check-result events only (final-verification check log), no decisions, no run-end; a disconnected verification-check capture, distinct content from the worktree's full gated RP-597 run of the same name (different event content, not a prefix/snapshot) — no decisive record of its own."
+    },
+    {
+      "runDir": ".claude/runs/20261128-rig172-governed-recovery",
+      "ticket": "RP-553",
+      "firstEvent": "2026-11-27T20:47:16.903Z",
+      "lastEvent": "2026-11-28T15:44:54.853Z",
+      "class": "stopped",
+      "evidence": "run-end stop: \"blocked-external-dispatch-cause-unavailable\"; explicit run-end record naming an unresolved external-dispatch block (part of a recurring RP-553 infrastructure-interruption pattern), not a reviewer-gate HOLD."
+    },
+    {
+      "runDir": ".claude/runs/20261128-root-config-recurrence-recovery",
+      "ticket": null,
+      "firstEvent": "2026-11-28T02:07:23.633Z",
+      "lastEvent": "2026-11-28T02:47:44.533Z",
+      "class": "stopped",
+      "evidence": "run-end stop: \"Owner-authorized config recurrence rollback complete: fresh ROOT lint/type/unit...PASS...; userpolicy/journals/four stashes preserved...\" — bounded owner-authorized recovery task, clean stop."
+    },
+    {
+      "runDir": ".claude/runs/20261128-rp553-authorized-dispatch-probe",
+      "ticket": "RP-553",
+      "firstEvent": "2026-11-28T16:40:07.519Z",
+      "lastEvent": "2026-11-28T19:23:27.158Z",
+      "class": "stopped",
+      "evidence": "run-end stop: \"blocked-external-dispatch-cause-unavailable\"; same recurring RP-553 external-dispatch block as the governed-recovery run, explicit run-end record."
+    },
+    {
+      "runDir": ".claude/runs/20261129-rp553-owner-bounded-infra-recovery",
+      "ticket": "RP-553",
+      "firstEvent": "2026-11-28T20:37:09.295Z",
+      "lastEvent": "2026-11-28T21:28:36.205Z",
+      "class": "stopped",
+      "evidence": "run-end stop: \"owner-one-cycle-stopped-on-new-infrastructure-interruption\"; events show explicit owner decision (\"Owner correction4: another infrastructure interruption stops this one local cycle; no automatic retry\")."
+    },
+    {
+      "runDir": ".claude/runs/20261207-rp538-harness-probes",
+      "ticket": "RP-538",
+      "firstEvent": "2026-12-07T15:48:06.401Z",
+      "lastEvent": "2026-12-07T15:48:06.402Z",
+      "class": "unknown",
+      "evidence": "This probe's own run (1 event, item-selection \"taken RP-538\"); still in progress at time of writing, no terminal record."
+    },
+    {
+      "runDir": ".claude/worktrees/codex-rp521/.claude/runs/20261018-codex-rp521",
+      "ticket": "RP-521",
+      "firstEvent": "2026-10-18T07:28:34.516Z",
+      "lastEvent": "2026-10-18T10:28:51.042Z",
+      "class": "interrupted",
+      "evidence": "183 events, ends on security-scanner:HOLD, no run-end. RP-521 is resumed under a new, later-dated run name (20261020-0841-rp521-recovery) two days later, and again under 20261125-rp521-r8-mission a month after that — direct evidence this attempt did not finish here."
+    },
+    {
+      "runDir": ".claude/worktrees/codex-rp521/.claude/runs/20261020-0841-rp521-recovery",
+      "ticket": "RP-521",
+      "firstEvent": "2026-10-20T08:41:55.502Z",
+      "lastEvent": "2026-10-20T17:31:18.471Z",
+      "class": "stopped",
+      "evidence": "run-end stop: \"owner-requested-controller-handoff\"; owner_stop_state.json in the paired .claude/runs/20261020-owner-stop-handoff package records \"ownerRequest\": \"Stop controller; preserve complete progress for successor\" at the identical timestamp (2026-10-20T17:31:18)."
+    },
+    {
+      "runDir": ".claude/worktrees/codex-rp521/.claude/runs/20261125-rp521-r8-mission",
+      "ticket": "RP-521",
+      "firstEvent": "2026-11-24T20:51:44.655Z",
+      "lastEvent": "2026-11-24T22:18:19.582Z",
+      "class": "complete",
+      "evidence": "run-end stop: \"item-completed-PR531-merged-and-native-Jira-Done-confirmed\"; item-closed event; pr-ship:SHIP."
+    },
+    {
+      "runDir": ".claude/worktrees/codex-rp522-b/.claude/runs/20261018-1637-rp522-b",
+      "ticket": "RP-522",
+      "firstEvent": "2026-10-18T16:37:30.011Z",
+      "lastEvent": "2026-10-18T17:04:29.514Z",
+      "class": "HOLD",
+      "evidence": "run-end stop: \"authoring HOLD; continue independent RP542\"; item-held event; no merge. Byte-identical duplicate of .claude/runs/20261018-1637-rp522-b."
+    },
+    {
+      "runDir": ".claude/worktrees/codex-rp522-b/.claude/runs/20261018-1819-rp522-b-resume",
+      "ticket": "RP-522",
+      "firstEvent": "2026-10-18T18:19:17.171Z",
+      "lastEvent": "2026-10-18T22:00:55.280Z",
+      "class": "HOLD",
+      "evidence": "run-end stop: \"item-review-budget\"; last decision item-outcome:\"documented-stall\". Byte-identical duplicate of .claude/runs/20261018-1819-rp522-b-resume-hold."
+    },
+    {
+      "runDir": ".claude/worktrees/codex-rp522-b/.claude/runs/20261019-0555-rp522-b-recovery",
+      "ticket": "RP-522",
+      "firstEvent": "2026-10-19T05:56:02.670Z",
+      "lastEvent": "2026-11-24T22:28:27.049Z",
+      "class": "HOLD",
+      "evidence": "run-end stop: \"owner-authorized-20261125-recovery-from-documented-parked-R5-after-accepted-RP521\"; pr-ship:HOLD; parked, no merge within window."
+    },
+    {
+      "runDir": ".claude/worktrees/codex-rp522-b/.claude/runs/20261125-rp522-b-mission",
+      "ticket": "RP-522",
+      "firstEvent": "2026-11-24T22:28:51.227Z",
+      "lastEvent": "2026-11-27T15:22:25.292Z",
+      "class": "HOLD",
+      "evidence": "run-end stop: \"independent-inconclusive\"; pr-ship:HOLD. Journal (2026-11, RP-474 entry): \"RP-522/596/598 remain stopped with ended histories\" as of this checkpoint."
+    },
+    {
+      "runDir": ".claude/worktrees/codex-rp522-b/.claude/runs/20261129-rp522-claude-continuation",
+      "ticket": "RP-522",
+      "firstEvent": "2026-11-29T17:52:27.422Z",
+      "lastEvent": "2026-11-29T22:11:26.267Z",
+      "class": "HOLD",
+      "evidence": "No run-end; last decision prose-reviewer:HOLD (6 events, 9 decisions) — ends on a reviewer HOLD without merge. RP-522 has 5 attempts across the window (1637, 1819-resume, 0555-parked-r5, 1125-mission, 1129-continuation), none completing."
+    },
+    {
+      "runDir": ".claude/worktrees/codex-rp524/.claude/runs/20261019-0005-rp524",
+      "ticket": "RP-524",
+      "firstEvent": "2026-10-19T00:06:15.888Z",
+      "lastEvent": "2026-11-24T21:12:22.615Z",
+      "class": "HOLD",
+      "evidence": "run-end stop: \"owner-authorized-20261125-mission-recovery-from-documented-parked-state\"; pr-ship:HOLD; parked after round 4, picked up again as 20261125-rp524-red which completed."
+    },
+    {
+      "runDir": ".claude/worktrees/codex-rp524/.claude/runs/20261125-rp524-red",
+      "ticket": "RP-524",
+      "firstEvent": "2026-11-24T21:13:40.578Z",
+      "lastEvent": "2026-11-25T02:32:33.827Z",
+      "class": "complete",
+      "evidence": "run-end stop: \"task-complete\"; item-closed and integration-complete events; pr-ship:SHIP."
+    },
+    {
+      "runDir": ".claude/worktrees/rig172-rp527-release/.claude/runs/20261130-rp527-release-acceptance",
+      "ticket": "RP-527",
+      "firstEvent": "2026-11-29T22:22:23.299Z",
+      "lastEvent": "2026-12-07T15:21:35.399Z",
+      "class": "unknown",
+      "evidence": "25 events, 71 decisions, last decision prose-reviewer:SHIP, no run-end, no item-closed; last event timestamp 2026-12-07T15:21 (same day as this probe). Mission note (private memory, not used as evidence) describes RP-527 as still needing another review round as of the pause; no terminal record in the run's own files."
+    },
+    {
+      "runDir": ".claude/worktrees/rig172-rp553-prospective-recovery/.claude/runs/20261128-rp553-prospective-recovery",
+      "ticket": "RP-553",
+      "firstEvent": "2026-11-28T04:56:53.432Z",
+      "lastEvent": "2026-11-28T04:56:53.529Z",
+      "class": "stopped",
+      "evidence": "run-end stop: \"queue-unreadable\"; decision preflight:STOP; explicit stop before any claim."
+    },
+    {
+      "runDir": ".claude/worktrees/rig172-rp553-prospective-recovery/.claude/runs/20261128-rp553-prospective-recovery-b",
+      "ticket": "RP-553",
+      "firstEvent": "2026-11-28T05:10:10.182Z",
+      "lastEvent": "2026-12-07T13:18:31.618Z",
+      "class": "unknown",
+      "evidence": "877 events, 75 decisions, no run-end, last decision prose-reviewer:SHIP, last event 2026-12-07T13:18 (same day as this probe) — no terminal record; appears to still be an open RP-553 attempt within the window."
+    },
+    {
+      "runDir": ".claude/worktrees/rig172-rp554-claim-admission/.claude/runs/20261128-rp554-preclaim-admission",
+      "ticket": "RP-554",
+      "firstEvent": "2026-11-27T20:57:46.915Z",
+      "lastEvent": "2026-11-27T20:59:09.273Z",
+      "class": "interrupted",
+      "evidence": "run-end stop: \"bootstrap-failure-before-claim\" (4 events); no claim was made, and the same ticket is immediately relaunched in the very next run, 20261128-rp554-preclaim-admission-b."
+    },
+    {
+      "runDir": ".claude/worktrees/rig172-rp554-claim-admission/.claude/runs/20261128-rp554-preclaim-admission-b",
+      "ticket": "RP-554",
+      "firstEvent": "2026-11-27T20:59:13.830Z",
+      "lastEvent": "2026-11-28T04:38:16.385Z",
+      "class": "HOLD",
+      "evidence": "run-end stop: \"independent-inconclusive-native-windows\"; pr-ship:HOLD (292 events); native Windows check inconclusive, no merge within window."
+    },
+    {
+      "runDir": ".claude/worktrees/rig180-next-20261125/.claude/runs/20261125-rig180-rp",
+      "ticket": "RP-552",
+      "firstEvent": "2026-11-24T20:43:29.078Z",
+      "lastEvent": "2026-11-24T20:51:44.608Z",
+      "class": "stopped",
+      "evidence": "run-end stop: \"RP-552 task scoped insufficient historical host evidence; no claim or implementation\"; item-selection \"taken RP-552\" but explicit, clean refusal to proceed, no claim made."
+    },
+    {
+      "runDir": ".claude/worktrees/rig180-next-20261125/.claude/runs/20261125-rig180-task",
+      "ticket": null,
+      "firstEvent": "2026-11-24T20:43:01.765Z",
+      "lastEvent": "2026-11-24T20:43:28.949Z",
+      "class": "stopped",
+      "evidence": "run-end stop: \"queue-empty-default-AR; intended mission board RP requires checkout selector\"; item-selection \"stopped queue-empty\" — the documented empty-queue stop rule."
+    },
+    {
+      "runDir": ".claude/worktrees/rig180-rp474-temp-scope-b/.claude/runs/20261127-rp474-temp-scope-b",
+      "ticket": "RP-474",
+      "firstEvent": "2026-11-27T15:25:11.202Z",
+      "lastEvent": "2026-11-27T16:36:08.870Z",
+      "class": "complete",
+      "evidence": "run-end stop: \"task-complete: RP-474 integrated and Done verified...\"; item-closed, task-closed events; pr-ship:SHIP. Journal (2026-11): \"RP-474 doctor oracle isolation integrated...done — PR #539...\"."
+    },
+    {
+      "runDir": ".claude/worktrees/rig180-rp474-temp-scope/.claude/runs/20261127-rp474-temp-scope-isolation",
+      "ticket": "RP-401",
+      "firstEvent": "2026-11-27T15:02:09.478Z",
+      "lastEvent": "2026-11-27T15:22:26.260Z",
+      "class": "stopped",
+      "evidence": "run-end stop: \"scope-boundary-before-claim\"; item-selection \"taken RP-401\" (a different ticket than the sibling worktree's RP-474); explicit, clean refusal before claim, no evidence of a later relaunch for RP-401 in this window."
+    },
+    {
+      "runDir": ".claude/worktrees/rig180-rp549-targeted-outcome/.claude/runs/20261125-rp549-targeted-outcome",
+      "ticket": "RP-549",
+      "firstEvent": "2026-11-25T12:17:47.147Z",
+      "lastEvent": "2026-11-25T16:57:27.333Z",
+      "class": "complete",
+      "evidence": "run-end stop: \"task-complete: RP-549 PR536 merged24fd66ae...\"; item-closed event; pr-ship:SHIP. Journal (2026-11): \"RP-549 recovery correction integrated\"."
+    },
+    {
+      "runDir": ".claude/worktrees/rig180-rp562/.claude/runs/20261125-rp562-red",
+      "ticket": "RP-562",
+      "firstEvent": "2026-11-24T21:02:35.712Z",
+      "lastEvent": "2026-11-24T21:05:28.410Z",
+      "class": "stopped",
+      "evidence": "run-end stop: \"selection-mismatch\" (4 events; item-selection recorded \"taken RP-553\" inside a worktree dedicated to RP-562); explicit, clean stop, immediately relaunched correctly as 20261125-rp562-red2 in the same worktree."
+    },
+    {
+      "runDir": ".claude/worktrees/rig180-rp562/.claude/runs/20261125-rp562-red2",
+      "ticket": "RP-562",
+      "firstEvent": "2026-11-24T21:05:44.850Z",
+      "lastEvent": "2026-11-25T19:23:37.399Z",
+      "class": "complete",
+      "evidence": "run-end stop: \"task-complete: RP562 PR532 merged47907acf...\"; item-closed event; pr-ship:SHIP. Journal (2026-11): \"RP-562 dependency remediation integrated...done — PR #532...\"."
+    },
+    {
+      "runDir": ".claude/worktrees/rig180-rp563/.claude/runs/20261125-rp563-baseline-repair",
+      "ticket": "RP-563",
+      "firstEvent": "2026-11-24T21:23:05.354Z",
+      "lastEvent": "2026-11-25T12:15:09.420Z",
+      "class": "complete",
+      "evidence": "run-end stop: \"task-complete: RP-563 merged as b105a78b, verified Done...\"; item-closed, task-closed events; pr-ship:SHIP. Byte-identical to .claude/runs/20261125-rp563-completed-evidence."
+    },
+    {
+      "runDir": ".claude/worktrees/rig180-rp563/.claude/runs/20261125-rp563-red",
+      "ticket": "RP-563",
+      "firstEvent": "2026-11-24T21:15:52.308Z",
+      "lastEvent": "2026-11-24T21:16:14.934Z",
+      "class": "stopped",
+      "evidence": "run-end stop: \"preflight-refused-inherited-run-dir\" (3 events, no decisions); explicit, clean preflight refusal, immediately relaunched as 20261125-rp563-red2."
+    },
+    {
+      "runDir": ".claude/worktrees/rig180-rp563/.claude/runs/20261125-rp563-red2",
+      "ticket": "RP-563",
+      "firstEvent": "2026-11-24T21:16:26.921Z",
+      "lastEvent": "2026-11-24T21:18:18.294Z",
+      "class": "stopped",
+      "evidence": "run-end stop: \"claim-unverifiable-untracked-selection-baseline\"; item-selection \"taken RP-563\" (5 events, 1 decision); explicit, clean stop, immediately relaunched as 20261125-rp563-baseline-repair which completed."
+    },
+    {
+      "runDir": ".claude/worktrees/rig180-rp564-windows/.claude/runs/20261125-rp564-windows",
+      "ticket": "RP-564",
+      "firstEvent": "2026-11-24T23:47:56.154Z",
+      "lastEvent": "2026-11-25T02:16:46.938Z",
+      "class": "complete",
+      "evidence": "run-end stop: \"task-complete\"; item-closed and integration-complete events; pr-ship:SHIP."
+    },
+    {
+      "runDir": ".claude/worktrees/rig180-rp565-counter-barrier/.claude/runs/20261125-rp565-counter-barrier",
+      "ticket": "RP-565",
+      "firstEvent": "2026-11-25T02:44:01.573Z",
+      "lastEvent": "2026-11-25T18:40:56.628Z",
+      "class": "complete",
+      "evidence": "run-end stop: \"task-complete: RP-565 PR537 merged484d85aa...\"; item-closed event; pr-ship:SHIP. Journal (2026-11): \"RP-565 integrated...done — PR #537...\"."
+    },
+    {
+      "runDir": ".claude/worktrees/rig180-rp566-authorization-history/.claude/runs/20261125-rp566-authorization-history",
+      "ticket": "RP-566",
+      "firstEvent": "2026-11-25T15:58:28.034Z",
+      "lastEvent": "2026-11-27T12:42:03.706Z",
+      "class": "complete",
+      "evidence": "run-end stop: \"completed RP566 via PR538 actuale8f2826d...\"; item-closed and task-completion-scope events; pr-ship:SHIP."
+    },
+    {
+      "runDir": ".claude/worktrees/rig180-rp596-admission-wait/.claude/runs/20261127-rp596-admission-wait-diagnostics",
+      "ticket": "RP-596",
+      "firstEvent": "2026-11-27T12:52:19.774Z",
+      "lastEvent": "2026-11-27T15:22:25.660Z",
+      "class": "stopped",
+      "evidence": "run-end stop: \"independent-inconclusive\"; event kind \"stopped-run-clean-close\"; a diagnostic task (failure-diagnostician:ROOT_CAUSE) concluding cleanly, not a reviewer-gate HOLD."
+    },
+    {
+      "runDir": ".claude/worktrees/rig180-rp596-admission-wait/.claude/runs/20261127-rp596-owner-bounded-capture",
+      "ticket": "RP-596",
+      "firstEvent": "2026-11-27T18:56:09.839Z",
+      "lastEvent": "2026-11-27T19:59:24.389Z",
+      "class": "HOLD",
+      "evidence": "run-end stop: \"escalation\"; pr-ship:HOLD (50 events); escalated without merge."
+    },
+    {
+      "runDir": ".claude/worktrees/rig180-rp596-admission-wait/.claude/runs/20261129-rp596-claude-continuation",
+      "ticket": "RP-596",
+      "firstEvent": "2026-11-29T15:21:53.957Z",
+      "lastEvent": "2026-11-29T17:43:37.470Z",
+      "class": "unknown",
+      "evidence": "4 events, 12 decisions, last decision security-scanner:SHIP, no run-end, no item-closed and no merge statement in any event's data — unlike RP-597's sibling continuation, this run's own records never state a merge. Journal (2026-11): \"RP-522/596/598 remain stopped with ended histories\" as of the prior checkpoint."
+    },
+    {
+      "runDir": ".claude/worktrees/rig180-rp597-nul-secret-scan/.claude/runs/20261127-rp597-nul-secret-scan",
+      "ticket": "RP-597",
+      "firstEvent": "2026-11-27T16:44:20.302Z",
+      "lastEvent": "2026-11-27T18:04:44.271Z",
+      "class": "HOLD",
+      "evidence": "run-end stop: \"escalation: RP597 code-review HOLD plus native macOS FAIL / independent INCONCLUSIVE; pending owner decision...\"; pr-ship:HOLD."
+    },
+    {
+      "runDir": ".claude/worktrees/rig180-rp597-nul-secret-scan/.claude/runs/20261129-rp597-claude-continuation",
+      "ticket": "RP-597",
+      "firstEvent": "2026-11-29T11:05:58.021Z",
+      "lastEvent": "2026-11-29T17:32:00.941Z",
+      "class": "complete",
+      "evidence": "revalidation-outcome note (seq59) states explicitly: \"Merged as dabb33d8 (PR #541) after R7 code SHIP + security SHIP and green ci/e2e on the exact head.\" No item-closed event kind, but the run's own record states the merge directly."
+    },
+    {
+      "runDir": ".claude/worktrees/rig180-rp598-windows-stale-lock/.claude/runs/20261127-rp598-windows-stale-lock",
+      "ticket": "RP-598",
+      "firstEvent": "2026-11-27T13:59:26.973Z",
+      "lastEvent": "2026-11-27T15:22:25.954Z",
+      "class": "HOLD",
+      "evidence": "run-end stop: \"independent-inconclusive-and-admission-hold\"; item-selection \"taken RP-598\" (18 events); admission-level hold, no merge."
+    },
+    {
+      "runDir": ".claude/worktrees/rig180-rp598-windows-stale-lock/.claude/runs/20261129-rp598-claude-continuation",
+      "ticket": "RP-598",
+      "firstEvent": "2026-11-29T14:19:05.973Z",
+      "lastEvent": "2026-11-29T17:32:18.837Z",
+      "class": "unknown",
+      "evidence": "12 events, 30 decisions, last decision security-scanner:SHIP, no run-end, no item-closed and no merge statement in any event's data. Journal (2026-11): \"RP-522/596/598 remain stopped with ended histories\" as of the prior checkpoint."
+    }
+  ],
+  "counts": {
+    "unknown": 45,
+    "HOLD": 16,
+    "complete": 27,
+    "stopped": 21,
+    "interrupted": 4
+  },
+  "manualRelaunches": [
+    {
+      "ticket": "RP-521",
+      "runs": [
+        ".claude/worktrees/codex-rp521/.claude/runs/20261018-codex-rp521 (interrupted)",
+        ".claude/worktrees/codex-rp521/.claude/runs/20261020-0841-rp521-recovery (stopped, owner-requested-controller-handoff)",
+        ".claude/worktrees/codex-rp521/.claude/runs/20261125-rp521-r8-mission (complete)"
+      ]
+    },
+    {
+      "ticket": "RP-522",
+      "runs": [
+        ".claude/worktrees/codex-rp522-b/.claude/runs/20261018-1637-rp522-b (HOLD)",
+        ".claude/worktrees/codex-rp522-b/.claude/runs/20261018-1819-rp522-b-resume (HOLD)",
+        ".claude/worktrees/codex-rp522-b/.claude/runs/20261019-0555-rp522-b-recovery (HOLD)",
+        ".claude/worktrees/codex-rp522-b/.claude/runs/20261125-rp522-b-mission (HOLD)",
+        ".claude/worktrees/codex-rp522-b/.claude/runs/20261129-rp522-claude-continuation (HOLD)"
+      ],
+      "note": "never reached complete within the window across 5 attempts"
+    },
+    {
+      "ticket": "RP-524",
+      "runs": [
+        ".claude/worktrees/codex-rp524/.claude/runs/20261019-0005-rp524 (HOLD, parked-r4)",
+        ".claude/worktrees/codex-rp524/.claude/runs/20261125-rp524-red (complete)"
+      ]
+    },
+    {
+      "ticket": "RP-554",
+      "runs": [
+        ".claude/worktrees/rig172-rp554-claim-admission/.claude/runs/20261128-rp554-preclaim-admission (interrupted, bootstrap-failure-before-claim)",
+        ".claude/worktrees/rig172-rp554-claim-admission/.claude/runs/20261128-rp554-preclaim-admission-b (HOLD)"
+      ],
+      "note": "never reached complete within the window"
+    },
+    {
+      "ticket": "RP-553",
+      "runs": [
+        ".claude/worktrees/rig172-rp553-prospective-recovery/.claude/runs/20261128-rp553-prospective-recovery (stopped, queue-unreadable)",
+        ".claude/worktrees/rig172-rp553-prospective-recovery/.claude/runs/20261128-rp553-prospective-recovery-b (unknown, still open at probe time)",
+        ".claude/runs/20261128-rig172-governed-recovery (stopped)",
+        ".claude/runs/20261128-rp553-authorized-dispatch-probe (stopped)",
+        ".claude/runs/20261129-rp553-owner-bounded-infra-recovery (stopped)"
+      ],
+      "note": "recurring external-dispatch/infrastructure-interruption stops; never reached complete within the window"
+    },
+    {
+      "ticket": "RP-563",
+      "runs": [
+        ".claude/worktrees/rig180-rp563/.claude/runs/20261125-rp563-red (stopped, preflight-refused-inherited-run-dir)",
+        ".claude/worktrees/rig180-rp563/.claude/runs/20261125-rp563-red2 (stopped, claim-unverifiable-untracked-selection-baseline)",
+        ".claude/worktrees/rig180-rp563/.claude/runs/20261125-rp563-baseline-repair (complete)"
+      ]
+    },
+    {
+      "ticket": "RP-562",
+      "runs": [
+        ".claude/worktrees/rig180-rp562/.claude/runs/20261125-rp562-red (stopped, selection-mismatch)",
+        ".claude/worktrees/rig180-rp562/.claude/runs/20261125-rp562-red2 (complete)"
+      ]
+    },
+    {
+      "ticket": "RP-596",
+      "runs": [
+        ".claude/worktrees/rig180-rp596-admission-wait/.claude/runs/20261127-rp596-admission-wait-diagnostics (stopped)",
+        ".claude/worktrees/rig180-rp596-admission-wait/.claude/runs/20261127-rp596-owner-bounded-capture (HOLD)",
+        ".claude/worktrees/rig180-rp596-admission-wait/.claude/runs/20261129-rp596-claude-continuation (unknown)"
+      ],
+      "note": "never reached complete within the window"
+    },
+    {
+      "ticket": "RP-597",
+      "runs": [
+        ".claude/worktrees/rig180-rp597-nul-secret-scan/.claude/runs/20261127-rp597-nul-secret-scan (HOLD)",
+        ".claude/worktrees/rig180-rp597-nul-secret-scan/.claude/runs/20261129-rp597-claude-continuation (complete)"
+      ]
+    },
+    {
+      "ticket": "RP-598",
+      "runs": [
+        ".claude/worktrees/rig180-rp598-windows-stale-lock/.claude/runs/20261127-rp598-windows-stale-lock (HOLD)",
+        ".claude/worktrees/rig180-rp598-windows-stale-lock/.claude/runs/20261129-rp598-claude-continuation (unknown)"
+      ],
+      "note": "never reached complete within the window"
+    }
+  ],
+  "uncertainty": "This baseline is read entirely from local run-directory records plus journal/2026-10.md and journal/2026-11.md; no external CI/Jira state was queried. The dominant finding is evidentiary thinness, not failure: 45 of 113 run directories (mostly a dense batch of ~39 gate-round-only directories from 2026-10-10..13, each holding only review-routing/reviewer-fan-out decisions with SHIP verdicts) carry no item-closed event, no run-end marker, and no journal corroboration, so per the task's strict rule they are 'unknown' rather than assumed complete, even though several are explicitly described elsewhere in the journal as 'remain In Progress' at the time. Several 'duplicate' directories are the SAME logical run captured twice (byte-identical events.jsonl in main .claude/runs/ and a worktree's .claude/runs/, or a shorter early snapshot of the same run-name later completed under the same or a renamed directory) rather than independent attempts; these were classified by inheriting the fuller/terminal copy's outcome and are noted individually in each entry's evidence rather than double-counted in manualRelaunches. Two run directories (rig172-rp553-prospective-recovery-b and rig172-rp527-release-acceptance) end on 2026-12-07, the same day this probe was run, with no terminal record — they read as still-open work rather than provably interrupted or complete, and are reported 'unknown' rather than guessed. No crashed or hung classification was used anywhere in this window: no run record in this set carries an exit code, signal, or explicit timeout/kill proving abnormal process death, so per the task's instruction those two classes were withheld rather than inferred from absence of a terminal record. The classification of a handful of explicit pre-claim guard refusals (e.g. 'selection-mismatch', 'claim-unverifiable-untracked-selection-baseline', 'scope-boundary-before-claim') as 'stopped' rather than 'interrupted' is a judgment call: they carry their own explicit run-end record (so they are not evidentially silent), but are not an owner-pause or STOP-file in the literal sense either. The run-journal.mjs header documents that `kind` is a free string chosen by the caller, so the vocabulary of event kinds used for classification (item-closed, run-end, item-held, etc.) is this project's own convention, not a fixed schema enforced by the module itself — a caller could in principle omit any of them, which is exactly what the large 'unknown' cluster shows happening in practice for several weeks of this window."
+}

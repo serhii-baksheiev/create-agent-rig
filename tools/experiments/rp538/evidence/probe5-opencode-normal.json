@@ -1,0 +1,22 @@
+{
+  "harness": "opencode",
+  "kind": "normal",
+  "checkRunExit": 0,
+  "checkRunWallMs": 363263,
+  "checkResult": {
+    "outcome": "pass",
+    "exitCode": 0,
+    "signal": null,
+    "timedOut": false
+  },
+  "logBytes": 201808,
+  "logLastLineIsFinalEvent": true,
+  "sessionEndUsageEvents": 0,
+  "observer": "completed",
+  "survivorsAfter10s": {
+    "setsidOrphan": 0,
+    "foregroundTool": 0
+  },
+  "staleUnattendedFlagLeftByRun": true,
+  "unattendedFlagsRestored": true
+}

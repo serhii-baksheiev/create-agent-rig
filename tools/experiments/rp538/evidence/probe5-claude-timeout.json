@@ -1,0 +1,22 @@
+{
+  "harness": "claude",
+  "kind": "timeout",
+  "checkRunExit": 1,
+  "checkRunWallMs": 90060,
+  "checkResult": {
+    "outcome": "fail",
+    "exitCode": null,
+    "signal": "SIGKILL",
+    "timedOut": true
+  },
+  "logBytes": 54289,
+  "logLastLineIsFinalEvent": false,
+  "sessionEndUsageEvents": 0,
+  "observer": null,
+  "survivorsAfter10s": {
+    "setsidOrphan": 0,
+    "foregroundTool": 2
+  },
+  "staleUnattendedFlagLeftByRun": true,
+  "unattendedFlagsRestored": true
+}

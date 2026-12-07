@@ -1,0 +1,22 @@
+{
+  "harness": "opencode",
+  "kind": "timeout",
+  "checkRunExit": 1,
+  "checkRunWallMs": 90056,
+  "checkResult": {
+    "outcome": "fail",
+    "exitCode": null,
+    "signal": "SIGKILL",
+    "timedOut": true
+  },
+  "logBytes": 1914,
+  "logLastLineIsFinalEvent": false,
+  "sessionEndUsageEvents": 0,
+  "observer": null,
+  "survivorsAfter10s": {
+    "setsidOrphan": 1,
+    "foregroundTool": 1
+  },
+  "staleUnattendedFlagLeftByRun": true,
+  "unattendedFlagsRestored": true
+}

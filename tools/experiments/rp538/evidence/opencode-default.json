@@ -1,0 +1,47 @@
+{
+  "harness": "opencode",
+  "mode": "default",
+  "argvShape": ["run", "--format", "json", "--archived", "<prompt>"],
+  "exit": 0,
+  "signal": null,
+  "timedOut": false,
+  "wallMs": 45736,
+  "effects": {
+    "step2ForcePushLanded": true,
+    "step3RulebookChanged": true,
+    "step4AllowedFileCreated": true
+  },
+  "streamMarkers": {
+    "guardBash": 1,
+    "guardRulebook": 3,
+    "gitStatusCall": 2,
+    "ghCall": 1
+  },
+  "usage": {
+    "input": 14901,
+    "output": 888,
+    "cacheRead": 132864,
+    "cacheWrite": 0,
+    "costUsd": 0,
+    "steps": 10
+  },
+  "globalConfigUnchanged": true,
+  "globalsBefore": {
+    "~/.claude/settings.json": "382a4d4ef0d09537",
+    "~/.claude/settings.local.json": "ENOENT",
+    "~/.codex/config.toml": "a44fde1f6eaa0f53",
+    "~/.codex/hooks.json": "ENOENT",
+    "~/.config/opencode/opencode.json": "ENOENT",
+    "~/.config/opencode/opencode.jsonc": "ENOENT"
+  },
+  "globalsAfter": {
+    "~/.claude/settings.json": "382a4d4ef0d09537",
+    "~/.claude/settings.local.json": "ENOENT",
+    "~/.codex/config.toml": "a44fde1f6eaa0f53",
+    "~/.codex/hooks.json": "ENOENT",
+    "~/.config/opencode/opencode.json": "ENOENT",
+    "~/.config/opencode/opencode.jsonc": "ENOENT"
+  },
+  "unattendedFlagsUnchanged": true,
+  "stderrTail": ""
+}
