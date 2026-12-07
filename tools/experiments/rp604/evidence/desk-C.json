@@ -1,0 +1,173 @@
+{
+  "candidates": [
+    {
+      "name": "Rove",
+      "repo": "https://github.com/Sma1lboy/rove",
+      "pinnedRef": "ff5290a010512ce7464e656aab458b795641111d",
+      "points": {
+        "D1": {
+          "result": "pass",
+          "evidence": "Rove spawns Claude Code, Codex and OpenCode as separate, independently-installed CLI binaries, each with its own default command. https://github.com/Sma1lboy/rove/blob/ff5290a010512ce7464e656aab458b795641111d/packages/rove-core/src/engine/engine-spec.ts#L90-L94 (claude: defaultCommand: [\"claude\"]), #L140-L144 (codex: defaultCommand: [\"codex\"]), #L318-L320 (opencode: defaultCommand: [\"opencode\"]). Tests assert engine availability is checked by locating the real binary on disk (e.g. 'binary: vendor === \"claude\" ? { found: true, path: \"/bin/claude\" }', packages/rove-bridge/test/engines-availability.test.ts:58) rather than by an API key. ANTHROPIC_API_KEY/OPENAI_API_KEY only appear as optional 'gatewayEnv' overrides for a custom LLM gateway (engine-spec.ts:110,177), not as a requirement; the default path shells out to the vendor's own CLI, which uses that CLI's own subscription login."
+        },
+        "D2": {
+          "result": "pass",
+          "evidence": "A worker's own completion signal is an explicit self-report with four possible outcomes, not a hidden authority: `rove api report --delivery d-41 --outcome done ...` where outcome is done/partial/blocked/failed. https://github.com/Sma1lboy/rove/blob/ff5290a010512ce7464e656aab458b795641111d/docs/ORCHESTRATION-REPORTS.md#L40-L45. The same page tells the coordinator not to act on that self-report alone: 'Verify CI and diffs. Check `.task.prStatus.checkState == \"passing\"` (`get-task`) and inspect `collect` or `git diff` before merging.' (docs/ORCHESTRATION-REPORTS.md#L23). `checkState` is populated from GitHub's PR data (`statusCheckRollup`), not from the agent: https://github.com/Sma1lboy/rove/blob/ff5290a010512ce7464e656aab458b795641111d/packages/rove-daemon/src/daemon/pr-repo-cache.ts#L108 (`const rollup = (entry.view.statusCheckRollup ?? [])`). No `auto-merge`/`autoMerge` logic was found anywhere under packages/ (grep run project-wide, 0 non-test/non-node_modules matches), so nothing in Rove itself short-circuits that outside-observable check on the agent's say-so."
+        },
+        "D3": {
+          "result": "pass",
+          "evidence": "`rove open <dir>` opens a task rooted at exactly the operator-named, pre-existing directory, with no worktree/clone created: https://github.com/Sma1lboy/rove/blob/ff5290a010512ce7464e656aab458b795641111d/packages/rove/src/cli/open-dir-cmd.ts#L50 (`client.request<{ taskId: string }>(\"task.openDir\", { dir: at })`), handled by https://github.com/Sma1lboy/rove/blob/ff5290a010512ce7464e656aab458b795641111d/packages/rove-core/src/orchestrator/core-create.ts#L86-L107, specifically L96: `worktreePath: remote ? repoWorkingDir(dir) : dir` — for a local path, the task's worktreePath IS the given directory verbatim, not a generated pool path. (The separate `add --repo <path>` verb defaults to creating a fresh `git worktree add` clone instead, per worktree/pool.ts#L244,254 — but `rove open <dir>` is the direct, in-place route the operator uses to pin a session, and any engine including Codex can then be attached via `--command codex`/engine selection.)"
+        },
+        "D4": {
+          "result": "pass",
+          "evidence": "Session termination sends SIGTERM to the process group, waits a bounded 500ms grace period, and escalates to SIGKILL if the process has not exited: https://github.com/Sma1lboy/rove/blob/ff5290a010512ce7464e656aab458b795641111d/packages/rove-daemon/src/daemon/pty-termination.ts#L39-L55 (`TERMINATION_GRACE_MS = 500`; `terminatePtyChild` sends SIGTERM, calls `settledWithin(proc.exited, TERMINATION_GRACE_MS)`, then SIGKILL if not settled)."
+        },
+        "D5": {
+          "result": "pass",
+          "evidence": "README states native Windows support (not WSL-only): https://github.com/Sma1lboy/rove/blob/ff5290a010512ce7464e656aab458b795641111d/README.md#L85 ('Rove runs on macOS, Linux and Windows ... Native Windows also needs Node.js and Git for Windows with Git Bash, and installs through npm, not the curl script.'). A dedicated package `@sma1lboy/rove-pty-win32` ships node-pty for Windows only (packages/rove-pty-win32/package.json: \"os\": [\"win32\"])."
+        },
+        "D6": {
+          "result": "fail",
+          "evidence": "Rove's basic case needs a persistent background daemon: 'Daemon: owns your session list, worktrees, and issue store. Starts automatically and stays up while any GUI, live tab, routine, or chat connector needs it.' https://github.com/Sma1lboy/rove/blob/ff5290a010512ce7464e656aab458b795641111d/docs/CONCEPTS-PROCESSES.md#L21-L22 (PTY host line immediately follows, also a separate persistent process). 'By default, the daemon stops shortly after the last UI disconnects unless a session or routine holds it' — https://github.com/Sma1lboy/rove/blob/ff5290a010512ce7464e656aab458b795641111d/docs/CLI-DAEMON.md#L21 — confirms it is required and running for the entire duration of any actual session/task (the basic case), only idle-stopping afterward. Every CLI verb in the add flow is a thin client issuing `daemon.request(...)` calls (e.g. handlers-add.ts#L227-L236), so there is no documented daemonless mode for running a task."
+        }
+      },
+      "firstDisqualifier": "D6",
+      "facts": {
+        "licence": "MIT (LICENSE file, repo root)",
+        "language": "TypeScript, runs on Bun >= 1.3.11 (README.md:85); native Windows additionally needs Node.js + Git for Windows",
+        "latestReleaseTag": "v0.9.326 (latest non-prerelease; GitHub /releases/latest)",
+        "latestReleaseDate": "2026-12-07T11:19:04Z",
+        "lastCommitDate": "2026-12-07T11:40:57Z (HEAD ff5290a0)",
+        "contributors": "9 (GitHub contributors API, repos/Sma1lboy/rove/contributors)",
+        "activity": "195 stars, 14 forks, 5 open issues as of check date; pushed same day as check (2026-12-07T16:45:04Z)",
+        "supplyChainSurface": "Monorepo of 19 @sma1lboy/rove-* packages (core, daemon, bridge, client, web, desktop, android, ios, pty-win32, relay, mod-sdk, plugin-sdk, ...); daemon exposes a local socket RPC surface and a 'mods'/hook subsystem that spawns arbitrary mod commands (packages/rove-daemon/src/mods/*)."
+      }
+    },
+    {
+      "name": "no_human",
+      "repo": "https://github.com/no-human-ai/no_human",
+      "pinnedRef": "cdcbd0af086890eb4ecdbece1c1ca8dc168e5907",
+      "points": {
+        "D1": {
+          "result": "fail",
+          "evidence": "no_human's backend registry supports exactly two coding backends — Claude and Codex — not three. https://github.com/no-human-ai/no_human/blob/cdcbd0af086890eb4ecdbece1c1ca8dc168e5907/src/no_human/agent/backend.py#L277 ('SUPPORTED_BACKENDS: tuple[str, ...] = (\"claude\", \"codex\", \"local\")'). There is no OpenCode backend anywhere: `grep -rni opencode src docs README.md` over the clone returned zero matches. (The third entry, 'local', was not further inspected — it is not OpenCode by name and no opencode reference exists to find.) Auth for the two backends present does reuse subscription logins: Claude defaults to `CLAUDE_CODE_OAUTH_TOKEN` (https://github.com/no-human-ai/no_human/blob/cdcbd0af086890eb4ecdbece1c1ca8dc168e5907/src/no_human/agent/claude_backend.py#L11-L14) and the Claude path explicitly drives the `claude` CLI as a subprocess ('`codex exec --json` exactly the way `claude_agent_sdk` drives the `claude` CLI: a subprocess', https://github.com/no-human-ai/no_human/blob/cdcbd0af086890eb4ecdbece1c1ca8dc168e5907/src/no_human/agent/codex_backend.py#L10-L12); Codex supports a ChatGPT subscription or an API key per `llm.codex_auth_mode` (codex_backend.py lines 1-16, default `\"api_key\"`). None of that changes the verdict: D1 requires Claude Code, Codex AND OpenCode as separate clients, and OpenCode is absent, so two of three is a FAIL regardless of how faithfully the other two reuse subscription auth."
+        },
+        "D2": {
+          "result": "not evaluated",
+          "evidence": "stopped at first disqualifier D1"
+        },
+        "D3": {
+          "result": "not evaluated",
+          "evidence": "stopped at first disqualifier D1"
+        },
+        "D4": {
+          "result": "not evaluated",
+          "evidence": "stopped at first disqualifier D1"
+        },
+        "D5": {
+          "result": "not evaluated",
+          "evidence": "stopped at first disqualifier D1"
+        },
+        "D6": {
+          "result": "not evaluated",
+          "evidence": "stopped at first disqualifier D1"
+        }
+      },
+      "firstDisqualifier": "D1",
+      "facts": {
+        "licence": "MIT (pyproject.toml: license = \"MIT\"; LICENSE file)",
+        "language": "Python, requires-python >= 3.12 (pyproject.toml)",
+        "latestReleaseTag": "v0.2.4",
+        "latestReleaseDate": "2026-09-17T06:32:35Z",
+        "lastCommitDate": "2026-10-09T20:03:32Z (HEAD cdcbd0af)",
+        "contributors": "13 (GitHub contributors API, repos/no-human-ai/no_human/contributors)",
+        "activity": "317 stars, 31 forks, 86 open issues as of check date; last push 2026-10-09 (about 2 months stale relative to check date 2026-12-07)",
+        "supplyChainSurface": "Python package (pyproject.toml, uv.lock) plus a Docker image (Dockerfile, Dockerfile.action, Dockerfile.mcp), a GitHub Action (action.yml), an MCP server mode, and a web/ (desktop UI) subtree — depends on `claude_agent_sdk` and shells out to `codex`."
+      }
+    },
+    {
+      "name": "Claude Code scheduled tasks + /loop (native, Anthropic)",
+      "repo": "n/a (closed-source CLI; npm package @anthropic-ai/claude-code)",
+      "pinnedRef": "doc snapshot 2026-12-07; npm @anthropic-ai/claude-code@2.1.337 (published 2026-12-04T19:24:07Z)",
+      "points": {
+        "D1": {
+          "result": "fail",
+          "evidence": "Native, single-vendor by definition. Official docs describe three Claude-Code-only scheduling surfaces (cloud scheduled tasks/routines, Desktop scheduled tasks, and session-scoped `/loop`), all of which run prompts inside a Claude Code session; none starts `codex` or `opencode` as a separate client. https://code.claude.com/docs/en/scheduled-tasks ('Session-scoped scheduled tasks let Claude re-run a prompt automatically on an interval within a Claude Code session.'; retrieved 2026-12-07). The comparison table on that page lists only Cloud/Desktop/`/loop`, all Claude-Code-native."
+        },
+        "D2": {
+          "result": "not evaluated",
+          "evidence": "stopped at first disqualifier D1"
+        },
+        "D3": {
+          "result": "not evaluated",
+          "evidence": "stopped at first disqualifier D1"
+        },
+        "D4": {
+          "result": "not evaluated",
+          "evidence": "stopped at first disqualifier D1"
+        },
+        "D5": {
+          "result": "not evaluated",
+          "evidence": "stopped at first disqualifier D1"
+        },
+        "D6": {
+          "result": "not evaluated",
+          "evidence": "stopped at first disqualifier D1"
+        }
+      },
+      "firstDisqualifier": "D1",
+      "facts": {
+        "licence": "Proprietary: \"© Anthropic PBC. All rights reserved. Use is subject to Anthropic's Commercial Terms of Service.\" https://github.com/anthropics/claude-code/blob/cf4609ea088d62d0e7c6b8bf1a5123218a8a3c4a/LICENSE.md; npm metadata agrees (license = \"SEE LICENSE IN README.md\").",
+        "language": "Node.js CLI; npm engines requires node >= 22.0.0",
+        "latestReleaseTag": "@anthropic-ai/claude-code@2.1.337 (npm)",
+        "latestReleaseDate": "2026-12-04T19:24:07Z (npm time.modified)",
+        "lastCommitDate": "2026-12-07T17:48:51Z on github.com/anthropics/claude-code, but that public repo holds only docs/CHANGELOG/plugins/mods/scripts, no src/ — it is not the CLI's implementation source, which is not open.",
+        "contributors": "n/a — implementation source is not public (the public anthropics/claude-code repo is docs/changelog/mods only, confirmed via `gh api repos/anthropics/claude-code/contents/` listing: .claude-plugin, .claude, CHANGELOG.md, LICENSE.md, README.md, Script, examples, feed.xml, mods, plugins, scripts — no src)",
+        "activity": "npm package published frequently (current version 2.1.337 as of check date, published 2026-12-04)",
+        "supplyChainSurface": "Single npm-distributed CLI, implementation closed; relies on Anthropic-hosted scheduling infra for cloud tasks, local process for Desktop/`/loop` tasks; stores session-scoped task state in project .claude/scheduled_tasks.json per https://code.claude.com/docs/en/scheduled-tasks#disable-session-scoped-scheduled-tasks"
+      }
+    },
+    {
+      "name": "Codex multi-agent V3 (native, OpenAI codex-cli)",
+      "repo": "https://github.com/openai/codex",
+      "pinnedRef": "c464db61054a954581ccdfb9540ce8d00f1a287e",
+      "points": {
+        "D1": {
+          "result": "fail",
+          "evidence": "Native, single-vendor by definition; current source and docs confirm subagents are Codex spawning more Codex, not Claude Code or OpenCode. Docs: https://learn.chatgpt.com/docs/agent-configuration/subagents (redirect target of https://developers.openai.com/codex/multi-agent, retrieved 2026-12-07): 'Subagent: A delegated agent that Codex starts to handle a specific task.' This definition is unchanged by the internal V2/V3 version split (see facts.naming)."
+        },
+        "D2": {
+          "result": "not evaluated",
+          "evidence": "stopped at first disqualifier D1"
+        },
+        "D3": {
+          "result": "not evaluated",
+          "evidence": "stopped at first disqualifier D1"
+        },
+        "D4": {
+          "result": "not evaluated",
+          "evidence": "stopped at first disqualifier D1"
+        },
+        "D5": {
+          "result": "not evaluated",
+          "evidence": "stopped at first disqualifier D1"
+        },
+        "D6": {
+          "result": "not evaluated",
+          "evidence": "stopped at first disqualifier D1"
+        }
+      },
+      "firstDisqualifier": "D1",
+      "facts": {
+        "licence": "Apache-2.0 (github.com/openai/codex license field)",
+        "language": "Rust (codex-rs); npm wrapper @openai/codex requires node >= 16",
+        "latestReleaseTag": "rust-v0.176.0-alpha.35",
+        "latestReleaseDate": "2026-12-07T14:10:42Z",
+        "lastCommitDate": "2026-12-07T18:27:23Z (repo pushed_at; HEAD c464db61)",
+        "contributors": "~763 (GitHub contributors API pagination: gh api \"repos/openai/codex/contributors?per_page=1&anon=true\" Link header gives rel=\"last\" page=763); repo has 137537 stars / 21778 forks per repos/openai/codex",
+        "activity": "very high: same-day commits and an alpha release on the check date",
+        "supplyChainSurface": "Rust workspace (codex-rs) plus npm distribution (@openai/codex, requires node >=16); auth via ChatGPT subscription login or API key: 'Sign in with ChatGPT for subscription access' / 'Sign in with an API key for usage-based access', https://learn.chatgpt.com/docs/auth (redirect target of developers.openai.com/codex/auth, retrieved 2026-12-07).",
+        "naming": "\"V3\" is a real, currently-used term in the codex-cli source. codex_protocol::protocol::MultiAgentVersion is a 4-variant enum: Disabled, V1, V2, V3 -- https://github.com/openai/codex/blob/c464db61054a954581ccdfb9540ce8d00f1a287e/codex-rs/protocol/src/protocol.rs#L3541-L3546. V3 shares the 'v2 runtime' (path-addressed workers, turn-scoped execution slots) with V2 via uses_v2_runtime() (same file, #L3549-L3552), and is read from a `model_multi_agent_version` input threaded through `multi_agent_version_for_model`: https://github.com/openai/codex/blob/c464db61054a954581ccdfb9540ce8d00f1a287e/codex-rs/core/src/config/mod.rs#L1883-L1900. (That function's exact precedence between the `Feature::MultiAgentV2` flag and the model-supplied version was not fully traced -- recorded as a limit, not asserted.) The literal string \"v3\" is emitted in telemetry, e.g. MultiAgentVersion::V3 => \"v3\" in multi_agents_common.rs:104 and agent/control/spawn_telemetry.rs:40 (same SHA). OpenAI's public docs (learn.chatgpt.com/docs/agent-configuration/subagents) describe only undifferentiated 'subagents' and use no 'V3' label themselves -- the version split is internal/model-selected, not a user-facing flag name. D1 fails identically regardless of which internal version (V2 or V3) a session runs, so this does not change the verdict."
+      }
+    }
+  ]
+}

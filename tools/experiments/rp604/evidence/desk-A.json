@@ -1,0 +1,140 @@
+{
+  "candidates": [
+    {
+      "name": "claude-squad",
+      "repo": "smtg-ai/claude-squad",
+      "pinnedRef": "070eb9387cda2be2e64aa1a32ee81be160c457a1",
+      "points": {
+        "D1": {
+          "result": "pass",
+          "evidence": "README: manages Claude Code, Codex, Gemini and other local agents (Aider) as separate program invocations; `-p, --program string` launches any CLI, each using its own login/key (e.g. Codex via `export OPENAI_API_KEY=...` or its own subscription login, unrelated to Claude's). https://github.com/smtg-ai/claude-squad/blob/070eb9387cda2be2e64aa1a32ee81be160c457a1/README.md#L3 and #L59-L88 and #L117-L141 (profiles config: `{\"name\":\"codex\",\"program\":\"codex\"}`). No vendor is proxied through another client."
+        },
+        "D2": {
+          "result": "pass",
+          "evidence": "Completion/merge is never decided by claude-squad itself: the only states are Running/Ready/Paused (interactivity, not a merge verdict) and the user explicitly commits/pushes ('s') or checks out ('c'); nothing auto-merges. https://github.com/smtg-ai/claude-squad/blob/070eb9387cda2be2e64aa1a32ee81be160c457a1/session/instance.go#L18-L29 ; README menu: https://github.com/smtg-ai/claude-squad/blob/070eb9387cda2be2e64aa1a32ee81be160c457a1/README.md#L100-L106"
+        },
+        "D3": {
+          "result": "fail",
+          "evidence": "`resolveWorktreePaths` always generates a fresh, timestamp-suffixed worktree path under `~/.claude-squad/worktrees/` on every call, including `NewGitWorktreeFromBranch` (existing branch reuse still gets a brand-new worktree path). No parameter or config lets the operator point a session at a fixed, pre-existing checkout path. https://github.com/smtg-ai/claude-squad/blob/070eb9387cda2be2e64aa1a32ee81be160c457a1/session/git/worktree.go#L48-L70"
+        },
+        "D4": { "result": "not evaluated", "evidence": "" },
+        "D5": { "result": "not evaluated", "evidence": "" },
+        "D6": { "result": "not evaluated", "evidence": "" }
+      },
+      "firstDisqualifier": "D3",
+      "facts": {
+        "licence": "AGPL-3.0 (LICENSE.md)",
+        "runtime": "Go 1.23.0 (toolchain go1.25.8)",
+        "latestRelease": "v1.0.20, published 2026-08-20 (https://github.com/smtg-ai/claude-squad/releases/tag/v1.0.20)",
+        "lastCommit": "2026-11-13T13:13:10Z (main)",
+        "activity": "21 contributors (GitHub contributors API); release cadence has slowed (~3.5 months since last commit as of 2026-12-07) relative to the other candidates, all pushed within the last month",
+        "supplyChain": "13 direct Go module deps (go.mod): charmbracelet/bubbletea, charmbracelet/bubbles, charmbracelet/lipgloss, spf13/cobra, creack/pty, atotto/clipboard, mattn/go-runewidth, muesli/{ansi,reflow,termenv}, stretchr/testify, golang.org/x/{sys,term}; no CVE found in a quick search"
+      }
+    },
+    {
+      "name": "claw-orchestrator",
+      "repo": "Enderfga/claw-orchestrator",
+      "pinnedRef": "155da20004da883dd7c461386197491ee32757cc",
+      "points": {
+        "D1": {
+          "result": "pass",
+          "evidence": "Engine compatibility table lists Claude Code (`claude`), Codex (`codex`) and OpenCode (`opencode`) as separately tested, separately installed/logged-in CLIs among others; Quick Start: 'Requires Node 22+ and at least one engine CLI installed and logged in (claude, codex, agy, grok or opencode)'. No vendor is routed through another's client. https://github.com/Enderfga/claw-orchestrator/blob/155da20004da883dd7c461386197491ee32757cc/README.md#L85-L92 and #L146-L158"
+        },
+        "D2": {
+          "result": "pass",
+          "evidence": "'Verdicts the agent cannot write': acceptance contracts (shell commands, HTTP probes, screenshots, diff policy, file assertions, metrics vs. the base commit) run by the runtime itself; a run ends verified/refuted/unverified, and editing the tests the contract runs refutes it. Quick Start example passes `--check \"npm test\"` flags directly. https://github.com/Enderfga/claw-orchestrator/blob/155da20004da883dd7c461386197491ee32757cc/README.md#L67-L70 and #L94-L99"
+        },
+        "D3": {
+          "result": "pass",
+          "evidence": "Sessions take an explicit, operator-supplied `cwd` (e.g. `cwd: '/repo'`), and running in an isolated git worktree is an opt-in session option (`worktree: true`) documented specifically for Claude Code (and Grok); it is not forced on every engine, so a Codex session given a fixed `cwd` runs there directly on every invocation. https://github.com/Enderfga/claw-orchestrator/blob/155da20004da883dd7c461386197491ee32757cc/skills/references/sessions.md#L14-L18 and #L41 and #L281"
+        },
+        "D4": {
+          "result": "pass",
+          "evidence": "SIGTERM is sent first, with a bounded grace period before SIGKILL: `STOP_SIGKILL_DELAY_MS = 3_000` ('Delay before SIGKILL after initial SIGTERM on stop()'), applied in session-manager.ts's graceful-shutdown path ('Graceful shutdown: SIGTERM first' ... 'Give process time to shut down, then SIGKILL') and in engine-spawn.ts/persistent-session.ts for individual engine processes. https://github.com/Enderfga/claw-orchestrator/blob/155da20004da883dd7c461386197491ee32757cc/src/constants.ts#L31-L32 and session-manager.ts#L6663-L6689"
+        },
+        "D5": {
+          "result": "pass",
+          "evidence": "Source has explicit native-Windows branches (not WSL): Codex/OpenCode's npm `.cmd` shims are launched via cross-spawn with cmd.exe argument escaping, a timed-out turn tree is ended with `taskkill /T /F`, and macOS vs. Windows config paths are both documented (`~/Library/Application Support/...` vs `%APPDATA%\\...`). https://github.com/Enderfga/claw-orchestrator/blob/155da20004da883dd7c461386197491ee32757cc/skills/references/multi-engine.md#L257-L263 and #L1370-L1374 ; mcp.md#L124. Caveat: CI (.github/workflows/ci.yml) only runs `ubuntu-latest` — Windows support is evidenced by source/docs, not by a passing Windows CI job."
+        },
+        "D6": {
+          "result": "fail",
+          "evidence": "Basic/quick-start operation requires a long-running local server: 'clawo serve &    # local runtime + dashboard on 127.0.0.1:18796' is run before any `clawo solve`/session command, and the server issues an access token from `~/.openclaw/server-token` that the CLI depends on. It also keeps its own per-turn run ledger and verification verdicts (`clawo runs`, `clawo verify <runId>`) that would stand as a second authority over run outcomes alongside a project's own tracker/claims. https://github.com/Enderfga/claw-orchestrator/blob/155da20004da883dd7c461386197491ee32757cc/README.md#L85-L99"
+        }
+      },
+      "firstDisqualifier": "D6",
+      "facts": {
+        "licence": "MIT",
+        "runtime": "Node.js >=22.0.0, TypeScript",
+        "latestRelease": "v8.5.0, published 2026-12-07 (https://github.com/Enderfga/claw-orchestrator/releases/tag/v8.5.0)",
+        "lastCommit": "2026-12-07T06:58:12Z (main)",
+        "activity": "16 contributors (GitHub contributors API); very active release cadence (v8.0.0-v8.5.0 within weeks per README News section)",
+        "supplyChain": "6 direct npm runtime deps: @agentclientprotocol/sdk, @modelcontextprotocol/sdk, commander, cross-spawn, diff, re2js. Known advisories (per web search of aggregator sites, not independently reproduced): CVE-2026-10281, a missing authentication check on an API endpoint, fixed in v3.5.6; a separate ReDoS advisory reported up to v3.7.0. Both predate the evaluated v8.5.0 tag; not independently verified against the advisory database here."
+      }
+    },
+    {
+      "name": "ralphex",
+      "repo": "umputun/ralphex",
+      "pinnedRef": "68d26f59e77da1076b1f433391456dae3464baf3",
+      "points": {
+        "D1": {
+          "result": "fail",
+          "evidence": "ralphex's own first-class executors are only Claude Code (default, via `claude --print`/compatible wrapper) and codex (`--codex` flag, native codex CLI) -- 'Autonomous plan execution with Claude Code and codex'; 'orchestrates Claude Code or codex'. OpenCode is not started as its own separate client: it is reachable only through an unofficial, unbundled community wrapper, `scripts/opencode/opencode-as-claude.sh`, which 'wraps OpenCode CLI for the implementation slot' by translating OpenCode's output into Claude's own stream-json event format so ralphex treats the OpenCode process as if it were the Claude executor. The README states such wrappers 'ship in the source tree but are not bundled with the binary' and are 'unofficial and may break'. This is the same anti-pattern D1 names in reverse (disguising one vendor's CLI as another vendor's client protocol rather than running it as its own separate client). https://github.com/umputun/ralphex/blob/68d26f59e77da1076b1f433391456dae3464baf3/README.md#L11-L17 and #L1151 and #L1206-L1208"
+        },
+        "D2": { "result": "not evaluated", "evidence": "" },
+        "D3": { "result": "not evaluated", "evidence": "" },
+        "D4": { "result": "not evaluated", "evidence": "" },
+        "D5": { "result": "not evaluated", "evidence": "" },
+        "D6": { "result": "not evaluated", "evidence": "" }
+      },
+      "firstDisqualifier": "D1",
+      "facts": {
+        "licence": "MIT",
+        "runtime": "Go 1.26.0",
+        "latestRelease": "v1.7.0, published 2026-09-07 (https://github.com/umputun/ralphex/releases/tag/v1.7.0)",
+        "lastCommit": "2026-12-07T10:08:14Z (master)",
+        "activity": "30 contributors (GitHub contributors API); actively maintained (commit same day as this check)",
+        "supplyChain": "13 direct Go module deps (go.mod): charmbracelet/glamour, fatih/color, fsnotify/fsnotify, go-pkgz/notify, jessevdk/go-flags, mxschmitt/playwright-go (headless-browser automation, used for its web dashboard/notifications -- a notably heavier dependency for a CLI tool), pmezard/go-difflib, stretchr/testify, tmaxmax/go-sse, golang.org/x/{sys,term}, gopkg.in/ini.v1, gopkg.in/yaml.v3"
+      }
+    },
+    {
+      "name": "Archon",
+      "repo": "coleam00/Archon",
+      "pinnedRef": "ae80bc45d78043bfc3601b358b587ced838eaa77",
+      "points": {
+        "D1": {
+          "result": "pass",
+          "evidence": "'Your agents, your subscriptions. Archon is not another coding agent. It runs Claude Code, Codex and Pi through their own CLIs and SDKs, with the accounts and project guidance you already have.' Provider plugin table lists Claude Code, Codex and Pi as separately maintained provider plugins (each its own CLI/SDK integration, not a proxy of one vendor through another). OpenCode has no bundled provider plugin, but nothing routes one vendor's subscription through another's client. https://github.com/coleam00/Archon/blob/ae80bc45d78043bfc3601b358b587ced838eaa77/README.md#L37 and #L115-L122 and #L126-L133"
+        },
+        "D2": {
+          "result": "pass",
+          "evidence": "The workflow engine's own notion of a step being 'done' is an externally observable bash/exit-code check the operator supplies, not agent self-report: `until_bash: \"bun run test\"  # your test command; code decides when it is done`. The bundled SDLC merge-gate ('archon-merge-queue') is itself just an ordinary, user-editable/replaceable YAML workflow in `.archon/workflows/`, not hardcoded engine logic, and telemetry docs describe failure classes as 'engine-detected causes' (timeout, exec_failed, output_contract, etc.), i.e. decided by the runtime from repo/process state. https://github.com/coleam00/Archon/blob/ae80bc45d78043bfc3601b358b587ced838eaa77/README.md#L52-L59 and #L97-L101 and #L189"
+        },
+        "D3": {
+          "result": "pass",
+          "evidence": "The Workflow-level `worktree.enabled` field: 'false always runs in the live checkout, and --branch or --from is an error... Omit it to let the caller decide; the default is a worktree.' So an operator can set `worktree: { enabled: false }` on a workflow to force every run (any provider, including Codex) into the fixed, pre-existing live checkout rather than a fresh worktree per task. https://github.com/coleam00/Archon/blob/ae80bc45d78043bfc3601b358b587ced838eaa77/packages/docs-web/src/content/docs/reference/workflow-language.md#L73 ; corroborated by README: 'Repository runs get their own git worktree by default' (implying the non-default override exists), #L91"
+        },
+        "D4": {
+          "result": "pass",
+          "evidence": "Explicit bounded-grace stop sequence with separate POSIX and Windows paths: `TERMINATION_GRACE_MS = 5_000` ('how long the owner's process group has to exit after SIGTERM'), `TERMINATION_CONFIRM_MS = 1_000` ('how long the group has to disappear after SIGKILL'), `WINDOWS_RUN_JOB_STOP_MAX_MS = 10_000` for Windows job-object termination; subprocess.ts sends SIGTERM to the group and only SIGKILLs a root that 'ignores SIGTERM' once its deadline passes. https://github.com/coleam00/Archon/blob/ae80bc45d78043bfc3601b358b587ced838eaa77/packages/core/src/services/run-stop-bounds.ts#L8-L26 ; packages/workflows/src/subprocess.ts#L634-L651"
+        },
+        "D5": {
+          "result": "pass",
+          "evidence": "Native Windows install path (`irm https://archon.diy/install.ps1 | iex` for PowerShell, no WSL mentioned) alongside the macOS/Linux installer, plus Windows-specific process-termination code (job objects, `WINDOWS_RUN_JOB_STOP_MAX_MS`) distinct from the POSIX process-group path. https://github.com/coleam00/Archon/blob/ae80bc45d78043bfc3601b358b587ced838eaa77/README.md#L129-L133 ; run-stop-bounds.ts#L12-L26"
+        },
+        "D6": {
+          "result": "fail",
+          "evidence": "Archon explicitly ships its own persistent tracker/queue/verdict system that duplicates what a project's own tracker and claims mechanism does: 'Governance built in. Approval gates, a full event log and transcript for every run, and the cost of every run, all stored in your own database... SQLite by default, PostgreSQL if you want it.' The bundled SDLC pack adds its own intake, build and merge queues with their own ready/attention/approval state (`archon-intake`, `archon-build-queue`, `archon-merge-queue`, `archon-discoveries`) that decide readiness and merge eligibility independently of -- and would compete with -- a project's existing tracker/claims/verdict files. This is a second authority over claims and verdicts, not merely an implementation detail hidden behind external checks. https://github.com/coleam00/Archon/blob/ae80bc45d78043bfc3601b358b587ced838eaa77/README.md#L36-L38 and #L97-L101"
+        }
+      },
+      "firstDisqualifier": "D6",
+      "facts": {
+        "licence": "MIT",
+        "runtime": "TypeScript on Bun 1.4.5 (root package.json `engines`); Node-compatible CLI/server packages",
+        "latestRelease": "Archon CLI v0.18.0, published 2026-12-02 (https://github.com/coleam00/Archon/releases/tag/v0.18.0)",
+        "lastCommit": "2026-12-07T18:43:32Z (main)",
+        "activity": "30+ contributors (GitHub contributors API, first page); by far the most active of the four by stars (24,080) and self-reported velocity ('of the 524 pull requests merged into this repository between 1 and 19 October 2026, Archon runs built 363')",
+        "supplyChain": "Monorepo of ~20 internal @archon/* packages; the `cli` package alone has 15 direct deps (8 internal @archon/* workspace packages + @clack/prompts, @hono/zod-openapi, dotenv, yaml), `core` adds @octokit/{auth-app,rest}, pg, zod, and `server` adds better-auth, hono, web-push -- a notably larger supply-chain surface than the three single-binary CLI tools in this group"
+      }
+    }
+  ]
+}

@@ -1,0 +1,171 @@
+{
+  "candidates": [
+    {
+      "name": "kandev",
+      "repo": "https://github.com/kdlbs/kandev",
+      "pinnedRef": "d73f292345cf10aae1c63b090c8646bf5bef718e",
+      "points": {
+        "D1": {
+          "result": "pass",
+          "evidence": "https://github.com/kdlbs/kandev/blob/d73f292345cf10aae1c63b090c8646bf5bef718e/docs/public/executors.md#L377 — separate subscription credential paths: Claude Code via `claude setup-token` -> `CLAUDE_CODE_OAUTH_TOKEN` secret, Codex via `~/.codex/auth.json`, independent of the separate `ANTHROPIC_API_KEY` route ('Both Claude routes can be saved independently'); https://github.com/kdlbs/kandev/blob/d73f292345cf10aae1c63b090c8646bf5bef718e/README.md#L90-L97 lists Claude Code (`@agentclientprotocol/claude-agent-acp`), Codex (`@agentclientprotocol/codex-acp`), and OpenCode (`@opencode/cli`/`opencode-ai`) as distinct ACP-driven CLI integrations, each keeping its own provider sign-in."
+        },
+        "D2": {
+          "result": "pass",
+          "evidence": "https://github.com/kdlbs/kandev/blob/d73f292345cf10aae1c63b090c8646bf5bef718e/docs/public/tasks-and-workflows.md#L22 'The task carries the outcome through the workflow ... while review remains an explicit human gate.'; https://github.com/kdlbs/kandev/blob/d73f292345cf10aae1c63b090c8646bf5bef718e/docs/public/integrations.md#L474 'Auto-merge' is an optional, disable-able automation switch that submits only through GitHub's own queue-aware merge action and GitHub's merge-readiness verdict — the actual merge decision is external (GitHub/ref state), not an un-replaceable Kandev verdict."
+        },
+        "D3": {
+          "result": "pass",
+          "evidence": "https://github.com/kdlbs/kandev/blob/d73f292345cf10aae1c63b090c8646bf5bef718e/docs/public/executors.md#L32 executor table row: 'Local | Supported | The selected checkout, or an explicit folder for a repository-free task | One controlled task must work in that exact folder' — an operator-chosen, pre-existing, fixed path, available to any configured agent profile including Codex (not restricted to the Worktree/fresh-clone executor)."
+        },
+        "D4": {
+          "result": "pass",
+          "evidence": "https://github.com/kdlbs/kandev/blob/d73f292345cf10aae1c63b090c8646bf5bef718e/apps/backend/internal/agentctl/PROCESS-CLEANUP.md#L18-L24 — on shutdown, 'process.Manager.killProcessGroupIfRequired ... sends SIGKILL to the whole pgid'; the agent process is first asked to stop via the signal-driven teardown ('Stop(ctx)') and a pgid SIGKILL fallback only re-runs 'If Stop(ctx) times out' — TERM-then-bounded-grace-then-kill."
+        },
+        "D5": {
+          "result": "pass",
+          "evidence": "https://github.com/kdlbs/kandev/blob/d73f292345cf10aae1c63b090c8646bf5bef718e/docs/public/windows-support.md#L8 'Kandev has native Windows x64 desktop and npm/npx releases. WSL 2 remains useful when repositories, agents, or setup scripts assume a Linux environment.' This supersedes the older, stale 'docs/windows_support.md' (WSL-only) file, which the public docs tree no longer links from and which predates the native Windows releases documented in docs/public/cli.md#L23 (Windows x64 via Scoop/npm/npx)."
+        },
+        "D6": {
+          "result": "fail",
+          "evidence": "https://github.com/kdlbs/kandev/blob/d73f292345cf10aae1c63b090c8646bf5bef718e/docs/public/cli.md#L8 'It starts the backend and serves the web UI, HTTP API, WebSocket API, and MCP endpoint from one listener. Use it for a browser-based installation or a headless/service process.' — a continuously running backend is required for the basic case (orchestrating a running agent task), and https://github.com/kdlbs/kandev/blob/d73f292345cf10aae1c63b090c8646bf5bef718e/docs/run-as-a-service.md#L3 recommends installing it as a systemd/launchd OS service 'so it auto-starts and stays running'. Separately, https://github.com/kdlbs/kandev/blob/d73f292345cf10aae1c63b090c8646bf5bef718e/README.md#L49 'Kanban task management - Drag-and-drop boards, columns, and workflow automation' plus https://github.com/kdlbs/kandev/blob/d73f292345cf10aae1c63b090c8646bf5bef718e/docs/public/operations.md#L843 (own SQLite/Postgres-backed, process-local task/workflow state) show Kandev keeps its own persistent task-tracking/workflow-state store — a second authority over task status alongside this project's own tracker/queue."
+        }
+      },
+      "firstDisqualifier": "D6",
+      "facts": {
+        "licence": "AGPL-3.0",
+        "runtime": "Go 1.26 (apps/backend/go.mod) native binary + TypeScript/Node web frontend; package.json engines.node '^24' for the npm/npx launcher shim only (not required by the compiled backend)",
+        "latestRelease": "v0.107.0 (published 2026-12-07)",
+        "lastCommit": "2026-12-07 (pushed_at)",
+        "activity": "forks 210, open issues 264, contributors >=100 (GitHub contributors API page-size cap of 100 reached) — large, very active project",
+        "supplyChain": "apps/backend/go.mod: 56 direct + 89 indirect Go module requirements (145 total lines in the require block); separate Node/pnpm web frontend workspace not fully enumerated"
+      }
+    },
+    {
+      "name": "acp-bridge",
+      "repo": "https://github.com/allvegetable/acp-bridge",
+      "pinnedRef": "3541b358da71354924d07c922d02cb7efb2b5847",
+      "notes": "Name ambiguity: at least 3 distinct GitHub repos are literally named 'acp-bridge' (allvegetable/acp-bridge, xiwan/acp-bridge, BlakeHung/acp-bridge), plus aws-samples/sample-acp-bridge. Searched: `gh search repos acp-bridge`, `curl https://registry.npmjs.org/acp-bridge` (confirms the npm package literally named 'acp-bridge' is published from and points at allvegetable/acp-bridge's git remote — chosen as the primary row on that ground), `curl https://pypi.org/pypi/acp-bridge/json` (a THIRD, unrelated project: 'Bridge Feishu to ACP-compatible agents'). BlakeHung/acp-bridge was excluded: it is a reverse-direction ACP *server* adapter that exposes an OpenAI-compatible model AS an ACP agent, not an orchestrator that drives Claude Code/Codex/OpenCode CLIs, so it does not fit 'runner/orchestrator' at all. xiwan/acp-bridge is evaluated as a separate candidate row below because it is similarly named, similarly scoped, and more starred, and the two projects' D1 answers differ materially.",
+      "points": {
+        "D1": {
+          "result": "fail",
+          "evidence": "https://github.com/allvegetable/acp-bridge/blob/3541b358da71354924d07c922d02cb7efb2b5847/src/daemon.ts#L258-L275 `getApiKeyRequirement()` returns `{required: true, message: \"ANTHROPIC_API_KEY is not set...\"}` for type 'claude' (and similarly OPENAI_API_KEY for 'codex', GEMINI_API_KEY for 'gemini'); called from `preflightCheck()` at https://github.com/allvegetable/acp-bridge/blob/3541b358da71354924d07c922d02cb7efb2b5847/src/daemon.ts#L411-L416 `if (keyRequirement.required && !getApiKeyValue(type, env)) throw new HttpError(400, ...)`, itself invoked from `startAgent()` at https://github.com/allvegetable/acp-bridge/blob/3541b358da71354924d07c922d02cb7efb2b5847/src/daemon.ts#L1084 BEFORE the `claude-agent-acp`/`codex-acp` subprocess is spawned. No OAuth/subscription-token code path exists anywhere in `getApiKeyValue`/`getApiKeyRequirement` — Claude and Codex sessions cannot start without a stored API key, matching the FAIL condition verbatim ('only works with API keys')."
+        },
+        "D2": { "result": "not evaluated", "evidence": "not evaluated — stopped at D1" },
+        "D3": { "result": "not evaluated", "evidence": "not evaluated — stopped at D1" },
+        "D4": { "result": "not evaluated", "evidence": "not evaluated — stopped at D1" },
+        "D5": { "result": "not evaluated", "evidence": "not evaluated — stopped at D1" },
+        "D6": { "result": "not evaluated", "evidence": "not evaluated — stopped at D1" }
+      },
+      "firstDisqualifier": "D1",
+      "facts": {
+        "licence": "MIT",
+        "runtime": "Node.js >=18 (package.json engines.node), TypeScript",
+        "latestRelease": "no GitHub Release exists (repos/.../releases/latest -> 404); published to npm as `acp-bridge@0.3.0` on 2026-02-18T13:47:15Z (npm registry `time` field)",
+        "lastCommit": "2026-10-20 (pushed_at)",
+        "activity": "37 stars, 6 forks, 1 open issue, 2 contributors — small, effectively single/dual-maintainer project",
+        "supplyChain": "package.json dependencies: 1 runtime dependency (`@agentclientprotocol/sdk`)"
+      }
+    },
+    {
+      "name": "acp-bridge",
+      "repo": "https://github.com/xiwan/acp-bridge",
+      "pinnedRef": "e9a8192f5ad7ef4ebedb649a8645b5162b4971df",
+      "notes": "Second candidate under the same ambiguous name — see the allvegetable/acp-bridge row for the searches that produced the ambiguity. This project has more stars (98 vs 37) and is explicitly ACP-related ('Multi-agent orchestration platform that exposes local CLI agents ... via ACP'), but its D1 answer differs from allvegetable's.",
+      "points": {
+        "D1": {
+          "result": "inconclusive",
+          "evidence": "https://github.com/xiwan/acp-bridge/blob/e9a8192f5ad7ef4ebedb649a8645b5162b4971df/docs/getting-started.md#L116 'Agent CLIs (Kiro, Claude, Codex) have their own auth state, config files, and runtime dependencies. Mounting from the host keeps a single source of truth.'; https://github.com/xiwan/acp-bridge/blob/e9a8192f5ad7ef4ebedb649a8645b5162b4971df/docs/configuration.md#L91-L104 runs `claude-agent-acp`, `codex` (`codex exec ...`), and `opencode` as separate configured commands/CLIs, each potentially keeping the host CLI's own login. However https://github.com/xiwan/acp-bridge/blob/e9a8192f5ad7ef4ebedb649a8645b5162b4971df/docker/light/.env.example (lines 1-5) shows the maintainer's own production Claude config as `CLAUDE_CODE_USE_BEDROCK=1` / `ANTHROPIC_MODEL=...` (routed through AWS Bedrock) and the Docker volume-mount example at https://github.com/xiwan/acp-bridge/blob/e9a8192f5ad7ef4ebedb649a8645b5162b4971df/docs/getting-started.md#L143-L150 mounts a `~/.codex` auth directory for Codex and a `~/.kiro` directory for Kiro, but only the npm *module* path for Claude — no `~/.claude` credentials directory is shown mounted anywhere. Whether an un-configured, default deployment actually preserves a native Anthropic/ChatGPT subscription login (vs. requiring Bedrock/API-key config) is not settled by the docs read; recorded as inconclusive rather than decided either way."
+        },
+        "D2": {
+          "result": "pass",
+          "evidence": "No built-in 'done'/merge authority found: ACP Bridge is a request/response HTTP gateway over CLI agents (README.md architecture diagram, 'You/Orchestrator -> HTTP -> ACP Bridge Daemon -> JSON-RPC over stdio -> agent CLI'); the caller (OpenClaw, IM integration, HTTP client) reads the agent's result and decides completion itself. Searched README.md, docs/pipelines.md, docs/api-reference.md for 'merge'/'done'/'complete' — no merge/completion decision is made inside ACP Bridge itself."
+        },
+        "D3": {
+          "result": "pass",
+          "evidence": "https://github.com/xiwan/acp-bridge/blob/e9a8192f5ad7ef4ebedb649a8645b5162b4971df/docs/configuration.md#L91-L104 each agent entry (`claude`, `codex`, ...) declares a `working_dir` (example value `/tmp`, operator-editable to any fixed path); no evidence anywhere in docs/ of ACP Bridge auto-creating a fresh git worktree or clone per task — the operator sets the working directory once in `config.yaml`."
+        },
+        "D4": {
+          "result": "pass",
+          "evidence": "https://github.com/xiwan/acp-bridge/blob/e9a8192f5ad7ef4ebedb649a8645b5162b4971df/config.yaml.example#L5 `shutdown_timeout: 30`; https://github.com/xiwan/acp-bridge/blob/e9a8192f5ad7ef4ebedb649a8645b5162b4971df/main.py#L928 passes it as `timeout_graceful_shutdown=shutdown_timeout` to the server; agent child processes escalate to `signal.SIGKILL` on their process group only in cleanup/timeout paths (https://github.com/xiwan/acp-bridge/blob/e9a8192f5ad7ef4ebedb649a8645b5162b4971df/src/acp_client.py#L446 and #L909-L912) — bounded grace, then kill."
+        },
+        "D5": {
+          "result": "fail",
+          "evidence": "https://github.com/xiwan/acp-bridge/blob/e9a8192f5ad7ef4ebedb649a8645b5162b4971df/install.sh (whole file) has no Windows branch and assumes a POSIX shell (`read ... </dev/tty`, bash-only); a repo-wide case-insensitive grep for 'windows' or 'macos' across every `.md`/`.py`/`.sh`/`.yml` file returned zero relevant hits (only an unrelated `uv.lock` string match for 'macos' as a wheel-platform tag); the only service-management tooling shown is systemd/launchd-oriented shell scripts (`bridge-ctl.sh`, `stack-ctl.sh`) with no Windows path documented anywhere — not even WSL is mentioned."
+        },
+        "D6": { "result": "not evaluated", "evidence": "not evaluated — stopped at D5" }
+      },
+      "firstDisqualifier": "D5",
+      "facts": {
+        "licence": "Apache-2.0",
+        "runtime": "Python >=3.12 (pyproject.toml requires-python), managed with `uv`",
+        "latestRelease": "v0.15.17 (published 2026-04-21)",
+        "lastCommit": "2026-09-28 (pushed_at)",
+        "activity": "98 stars, 13 forks, 5 open issues, 6 contributors",
+        "supplyChain": "pyproject.toml core dependencies: 3 (`acp-sdk>=1.0.3`, `boto3>=1.42.93`, `pyyaml>=6.0.3`); optional stack adds LiteLLM as an external proxy process, not a Python dependency"
+      }
+    },
+    {
+      "name": "NEEDLE",
+      "repo": "https://github.com/jedarden/NEEDLE",
+      "pinnedRef": "a5afb97aa8a86aff3c1d81931095bf05d316d7a7",
+      "notes": "README states the project is hosted Forgejo-first: the canonical/authoritative source is https://git.ardenone.com/jedarden/NEEDLE (private-capable Forgejo instance), and github.com/jedarden/NEEDLE is a read-only mirror kept in sync by a server-side push mirror on every push (README.md#L505-L516). Evidence links below use the GitHub mirror at the pinned commit for public verifiability; repo identity in this record names the GitHub mirror because that is the publicly reachable/clonable copy this check actually read.",
+      "points": {
+        "D1": {
+          "result": "pass",
+          "evidence": "https://github.com/jedarden/NEEDLE/blob/a5afb97aa8a86aff3c1d81931095bf05d316d7a7/README.md#L14 built-in adapters: Claude Code, OpenCode, Codex, and Aider, each a separate headless CLI invocation; https://github.com/jedarden/NEEDLE/blob/a5afb97aa8a86aff3c1d81931095bf05d316d7a7/README.md#L378-L380 the `claude-interactive` plugin 'wraps the Claude Code CLI in a PTY so workers run under your Claude subscription instead of consuming programmatic API credits' (explicit subscription-login support); https://github.com/jedarden/NEEDLE/blob/a5afb97aa8a86aff3c1d81931095bf05d316d7a7/README.md#L351-L352 OpenCode (`opencode run ...`) and Codex (`codex exec ...`) are documented as separately installed-and-authenticated CLIs the operator sets up and logs into themselves, not routed through each other."
+        },
+        "D2": {
+          "result": "pass",
+          "evidence": "https://github.com/jedarden/NEEDLE/blob/a5afb97aa8a86aff3c1d81931095bf05d316d7a7/README.md#L72-L86 the default-on 'shipped-work gate' (`worker.enforce_shipped_work: true`) refuses to accept a bead closure unless the dispatch produced a commit on the branch that 'has been pushed to the branch's upstream' — a condition read from git refs; https://github.com/jedarden/NEEDLE/blob/a5afb97aa8a86aff3c1d81931095bf05d316d7a7/README.md#L93-L106 the fallback validation gate runs a detected build/test command (e.g. `cargo test`, `npm test`) inside a clean `git archive HEAD` extraction and judges completion by that command's exit code against committed state — both paths are decidable by an outside observer from repository refs/files, not only from the agent's own say-so, and the gate is explicitly disable-able (`worker.enforce_shipped_work: false`)."
+        },
+        "D3": {
+          "result": "pass",
+          "evidence": "https://github.com/jedarden/NEEDLE/blob/a5afb97aa8a86aff3c1d81931095bf05d316d7a7/README.md#L24-L28 the documented quickstart runs `cd <your-repo> && needle init --backend bead-rs` directly inside the operator's existing checkout (no fresh clone/worktree is created by `init`); https://github.com/jedarden/NEEDLE/blob/a5afb97aa8a86aff3c1d81931095bf05d316d7a7/docs/operations/worker-lifecycle.md#L78 describes 'a checkout shared by several workers', confirming multiple workers operate against one fixed, pre-existing checkout rather than NEEDLE provisioning one per task."
+        },
+        "D4": {
+          "result": "pass",
+          "evidence": "https://github.com/jedarden/NEEDLE/blob/a5afb97aa8a86aff3c1d81931095bf05d316d7a7/docs/operations/worker-lifecycle.md#L118-L120 'The default stop grace period is 10 seconds and can be changed with `stop.grace_period_secs`... If a signalled process remains after the grace period, `stop` prints the PID(s)'; #L136 escalates to a forceful kill 'only if a graceful signal does not work' — bounded TERM-then-kill."
+        },
+        "D5": {
+          "result": "fail",
+          "evidence": "https://github.com/jedarden/NEEDLE/blob/a5afb97aa8a86aff3c1d81931095bf05d316d7a7/install.sh#L191-L194 `detect_os()` recognizes only `Linux*` and `Darwin*`; any other `uname -s` (including Windows/MSYS/Cygwin) hits `error \"Unsupported OS: $(uname -s)\"`. https://github.com/jedarden/NEEDLE/blob/a5afb97aa8a86aff3c1d81931095bf05d316d7a7/README.md#L20 lists `tmux` as a hard prerequisite and #L280 dispatches every agent via `bash -c` — both POSIX-only mechanisms. A repo-wide case-insensitive grep for 'windows' found no shipped Windows/WSL support claim anywhere; the single substantive hit, https://github.com/jedarden/NEEDLE/blob/a5afb97aa8a86aff3c1d81931095bf05d316d7a7/docs/notes/pulse-strand-enablement-2026-08-15.md#L53, lists a 'Windows liveness check' only as an open TODO item, not a shipped capability."
+        },
+        "D6": { "result": "not evaluated", "evidence": "not evaluated — stopped at D5" }
+      },
+      "firstDisqualifier": "D5",
+      "facts": {
+        "licence": "MIT",
+        "runtime": "Rust, toolchain pinned to exactly 1.95.0 (rust-toolchain.toml, [toolchain] channel), targets x86_64-unknown-linux-gnu and aarch64-apple-darwin only",
+        "latestRelease": "v0.6.46 (published 2026-10-17, GitHub mirror Releases) — note newer unreleased commits exist (last commit 2026-12-06), so HEAD is ahead of the latest tagged release",
+        "lastCommit": "2026-12-06 (pushed_at, GitHub mirror)",
+        "activity": "33 stars, 4 forks, 6 open issues on the GitHub mirror; true upstream (Forgejo, git.ardenone.com) contributor/activity count is not visible from the mirror and was not checked (requires Forgejo access)",
+        "supplyChain": "Cargo.toml [dependencies] section: 38 direct crates"
+      }
+    },
+    {
+      "name": "Orbi",
+      "repo": "https://github.com/orbi-build/orbi",
+      "pinnedRef": "709540a626a04b9cbfda54bd297804be4acfefcf",
+      "points": {
+        "D1": {
+          "result": "fail",
+          "evidence": "https://github.com/orbi-build/orbi/blob/709540a626a04b9cbfda54bd297804be4acfefcf/README.md 'What it does' section: 'Pi development: plan -> implement -> test -> verify' — Orbi's only execution engine is the single `pi` CLI ('Ready check': `pi --version`, `pi --print ...`); https://github.com/orbi-build/orbi/blob/709540a626a04b9cbfda54bd297804be4acfefcf/docs/opencode.mdx#L6 and #L16-L18 show 'OpenCode' is Pi's own API-key-based *model provider* (`OPENCODE_API_KEY`, entry in Pi's `auth.json`), never the separate `opencode` CLI/binary; https://github.com/orbi-build/orbi/blob/709540a626a04b9cbfda54bd297804be4acfefcf/docs/providers.mdx#L439-L441 and #L479 'Codex OAuth: use a ChatGPT/Codex subscription ... uses Pi's native `openai-codex` provider' via `/login codex` run *inside the Pi session* — the user's Codex/ChatGPT subscription is consumed through Pi, never by spawning the actual `codex` CLI. A grep of `src/orbi/*.py` for agent/engine invocation found only Pi (`pi --print`, `pi auth check`) ever spawned as the coding agent; 'ENGINE' in that source refers to Orbi's own update channel for itself, not a second coding-agent CLI (e.g. src/orbi/engine_source.py#L27). This matches the FAIL condition exactly: it only drives one vendor/client (Pi), and routes other vendors' subscriptions (Codex/ChatGPT, OpenCode) through that one client rather than starting their own official CLIs."
+        },
+        "D2": { "result": "not evaluated", "evidence": "not evaluated — stopped at D1" },
+        "D3": { "result": "not evaluated", "evidence": "not evaluated — stopped at D1" },
+        "D4": { "result": "not evaluated", "evidence": "not evaluated — stopped at D1" },
+        "D5": { "result": "not evaluated", "evidence": "not evaluated — stopped at D1" },
+        "D6": { "result": "not evaluated", "evidence": "not evaluated — stopped at D1" }
+      },
+      "firstDisqualifier": "D1",
+      "facts": {
+        "licence": "Dual-licensed: GNU AGPL-3.0 OR Sustainable Use License v1.0 (docs/licenses/sustainable-use-license.md) — pick either",
+        "runtime": "Python >=3.14 (pyproject.toml requires-python), installed via `uv`; depends on the external `pi` CLI (not an Orbi dependency) and GitHub CLI `gh` >=2.99",
+        "latestRelease": "v0.7.81 (published 2026-12-07)",
+        "lastCommit": "2026-12-07 (pushed_at)",
+        "activity": "264 stars, 32 forks, 5 open issues, 22 contributors — active",
+        "supplyChain": "requirements.txt: '# Bootstrap intentionally has no third-party runtime dependency.' (zero Python runtime deps declared); relies entirely on externally-installed `pi` and `gh` CLIs plus the GitHub API as its integration surface"
+      }
+    }
+  ]
+}
