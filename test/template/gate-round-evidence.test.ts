@@ -2087,22 +2087,32 @@ syncBuiltinESMExports();
         await writeFile(barrier.resume, 'continue');
       }
       const consumedExit = await barrier.exit;
-      expect(barrier.stderr.join('')).not.toMatch(/counter write barrier timed out/);
-      expect(
-        existsSync(barrier.progress),
-        `journal lock probe did not report progress during ${mode}; stderr: ${barrier.stderr.join('')}`,
-      ).toBe(true);
-      const observedJournalWaits = Number(await readFile(barrier.progress, 'utf8'));
-      expect(Number.isSafeInteger(observedJournalWaits)).toBe(true);
-      expect(observedJournalWaits).toBeGreaterThan(0);
-      expect(observedJournalWaits).toBeLessThanOrEqual(LOCK_MAX_ATTEMPTS);
-      if (boundedInactivityWindow) expect(slowJournalWaits).toBeGreaterThan(0);
+      // RP-596: build the diagnostic before the first assertion below, so a
+      // failure of that very assertion (observed on windows-e2e-node-26)
+      // still prints it. The progress read here is defensive and separate
+      // from the assertions' own read further down — it never throws, and
+      // reports the wait count as absent instead.
+      const diagnosticObservedJournalWaits = existsSync(barrier.progress)
+        ? Number(await readFile(barrier.progress, 'utf8'))
+        : 'absent';
       const diagnostic = await barrierDiagnostic(
         barrier,
-        { mode, observedJournalWaits, slowJournalWaits, consumedExit },
+        {
+          mode,
+          observedJournalWaits: diagnosticObservedJournalWaits,
+          slowJournalWaits,
+          consumedExit,
+        },
         appendFailure,
         (await readFile(path.join(runDir, 'decisions.jsonl'), 'utf8')) !== evidenceBefore,
       );
+      expect(barrier.stderr.join(''), diagnostic).not.toMatch(/counter write barrier timed out/);
+      expect(existsSync(barrier.progress), diagnostic).toBe(true);
+      const observedJournalWaits = Number(await readFile(barrier.progress, 'utf8'));
+      expect(Number.isSafeInteger(observedJournalWaits), diagnostic).toBe(true);
+      expect(observedJournalWaits, diagnostic).toBeGreaterThan(0);
+      expect(observedJournalWaits, diagnostic).toBeLessThanOrEqual(LOCK_MAX_ATTEMPTS);
+      if (boundedInactivityWindow) expect(slowJournalWaits, diagnostic).toBeGreaterThan(0);
       expect((appendFailure as { failure?: string } | undefined)?.failure, diagnostic).toBe('busy');
       expect(consumedExit, barrier.stderr.join('')).toBe(0);
       expect(await readFile(path.join(runDir, 'decisions.jsonl'), 'utf8')).toBe(evidenceBefore);
