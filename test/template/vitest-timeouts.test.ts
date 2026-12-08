@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import config from '../../vitest.config.js';
 
@@ -624,31 +624,62 @@ describe("the createProject test's own git children (RP-248)", () => {
 // `queue/index.mjs next` its own call into `currentActor`. Both call sites are
 // production code, not a test's own child, so they get the same treatment
 // RP-212/RP-248 gave the test-side spawns above: every `execFileSync` call in
-// either module carries its OWN named bound, declared once as an exported
-// constant using the same `_BOUND_MS` / `_CHILD_TIMEOUT_MS` convention, never a
-// bare literal — strictly below this project's testTimeout, so a hung `gh`
-// fails the child closed instead of taking the whole vitest case down with it.
+// either module carries a named bound — strictly below this project's
+// testTimeout — so a hung `gh` fails the child closed instead of taking the
+// whole vitest case down with it. RP-531 moved that bound out of a per-file
+// `export const …_CHILD_TIMEOUT_MS` into one shared module,
+// `templates/agent-os/universal/.claude/scripts/lib/gh.mjs`'s
+// `GH_CHILD_TIMEOUT_MS` — so this now checks the same property against that
+// single source: each file imports the constant (never redeclares its own),
+// passes it on every `execFileSync` call, and the shared module's own runtime
+// value, with no override set, is the positive bound both files inherit.
 //
-// Deliberately structural, not a stub-`gh`-and-wait behavioural test: a
-// behavioural case would have to either guess a wait comfortably below the
-// bound — unsound, since the bound is only checked structurally here, not
-// re-derived — or sit close to the file's own 15 s case budget, which is
-// exactly the load-sensitive shape this whole file exists to avoid
-// reintroducing on a 7 GB, already-contended runner.
-const PRODUCTION_GH_CHILD_BOUND_DECLARATION =
-  /^export const ([A-Z][A-Z0-9_]*(?:_BOUND_MS|_CHILD_TIMEOUT_MS)) = (\d[\d_]*);$/m;
+// Deliberately structural for the import/call-site shape, not a
+// stub-`gh`-and-wait behavioural test: a behavioural case would have to
+// either guess a wait comfortably below the bound — unsound, since the bound
+// is only checked structurally here, not re-derived — or sit close to the
+// file's own 15 s case budget, which is exactly the load-sensitive shape this
+// whole file exists to avoid reintroducing on a 7 GB, already-contended
+// runner. The runtime value itself is read by importing the real module
+// (env override unset), which is the one part that cannot be read from
+// source text alone.
+const SHARED_GH_CHILD_BOUND_NAME = 'GH_CHILD_TIMEOUT_MS';
+const SHARED_GH_CHILD_BOUND_IMPORT =
+  /import\s*\{\s*GH_CHILD_TIMEOUT_MS\s*\}\s*from\s*['"](?:\.\/|\.\.\/)lib\/gh\.mjs['"]/;
 
-function productionGhChildBound(source: string, label: string): { name: string; value: number } {
-  const declared = source.match(PRODUCTION_GH_CHILD_BOUND_DECLARATION);
+function assertImportsSharedGhChildBound(source: string, label: string): void {
   expect(
-    declared,
-    `${label} declares its own exported named gh-child bound (an ` +
-      '`export const NAME_BOUND_MS = <number>;` / `..._CHILD_TIMEOUT_MS`)',
-  ).not.toBeNull();
-  return {
-    name: declared?.[1] ?? '',
-    value: Number((declared?.[2] ?? '').replaceAll('_', '')),
-  };
+    source,
+    `${label} must import the shared GH_CHILD_TIMEOUT_MS from lib/gh.mjs (RP-531), not declare its own bound`,
+  ).toMatch(SHARED_GH_CHILD_BOUND_IMPORT);
+  expect(
+    source,
+    `${label} must not redeclare its own exported gh-child bound now that RP-531 shares one`,
+  ).not.toMatch(/^export const [A-Z][A-Z0-9_]*(?:_BOUND_MS|_CHILD_TIMEOUT_MS) = \d[\d_]*;$/m);
+}
+
+async function readSharedGhChildBound(): Promise<number> {
+  const ghLibPath = path.join(
+    repoRoot,
+    'templates',
+    'agent-os',
+    'universal',
+    '.claude',
+    'scripts',
+    'lib',
+    'gh.mjs',
+  );
+  const previous = process.env.RIG_GH_CHILD_TIMEOUT_MS;
+  delete process.env.RIG_GH_CHILD_TIMEOUT_MS;
+  try {
+    const mod = (await import(`${pathToFileURL(ghLibPath).href}?rp531vt=${Math.random()}`)) as {
+      GH_CHILD_TIMEOUT_MS?: unknown;
+    };
+    return mod.GH_CHILD_TIMEOUT_MS as number;
+  } finally {
+    if (previous === undefined) delete process.env.RIG_GH_CHILD_TIMEOUT_MS;
+    else process.env.RIG_GH_CHILD_TIMEOUT_MS = previous;
+  }
 }
 
 function assertEveryExecFileSyncCallCarriesTheBound(source: string, boundName: string): void {
@@ -698,26 +729,28 @@ async function readPreflightSource(): Promise<string> {
 describe('the gh child processes in github-issues.mjs and preflight.mjs carry a bounded timeout (RP-255)', () => {
   it("github-issues.mjs's gh child (currentActor, and every other execFileSync('gh', …) call) is bounded below this project's test timeout", async () => {
     const source = await readGithubIssuesAdapterSource();
-    const bound = productionGhChildBound(source, 'github-issues.mjs');
+    assertImportsSharedGhChildBound(source, 'github-issues.mjs');
+    assertEveryExecFileSyncCallCarriesTheBound(source, SHARED_GH_CHILD_BOUND_NAME);
+    const boundValue = await readSharedGhChildBound();
     expect(templateProject?.test.testTimeout).toBeDefined();
     expect(
-      bound.value,
-      `${bound.name} must be strictly below this project's testTimeout`,
+      boundValue,
+      `${SHARED_GH_CHILD_BOUND_NAME} must be strictly below this project's testTimeout`,
     ).toBeLessThan(templateProject?.test.testTimeout ?? 15_000);
-    expect(bound.value).toBeGreaterThan(0);
-    assertEveryExecFileSyncCallCarriesTheBound(source, bound.name);
+    expect(boundValue).toBeGreaterThan(0);
   });
 
   it("preflight.mjs's gh child (checkLastDeploy's `gh run list`) is bounded below this project's test timeout", async () => {
     const source = await readPreflightSource();
-    const bound = productionGhChildBound(source, 'preflight.mjs');
+    assertImportsSharedGhChildBound(source, 'preflight.mjs');
+    assertEveryExecFileSyncCallCarriesTheBound(source, SHARED_GH_CHILD_BOUND_NAME);
+    const boundValue = await readSharedGhChildBound();
     expect(templateProject?.test.testTimeout).toBeDefined();
     expect(
-      bound.value,
-      `${bound.name} must be strictly below this project's testTimeout`,
+      boundValue,
+      `${SHARED_GH_CHILD_BOUND_NAME} must be strictly below this project's testTimeout`,
     ).toBeLessThan(templateProject?.test.testTimeout ?? 15_000);
-    expect(bound.value).toBeGreaterThan(0);
-    assertEveryExecFileSyncCallCarriesTheBound(source, bound.name);
+    expect(boundValue).toBeGreaterThan(0);
   });
 });
 

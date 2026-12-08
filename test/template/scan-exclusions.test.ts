@@ -240,6 +240,7 @@ describe('the scanners that can reach .claude/ use the shared list, and the rest
       'e2e-install-network.test.ts',
       'e2e-pack.test.ts',
       'generator-neutrality.test.ts',
+      'gh-child-bound.test.ts', // RP-531: walks the template's own .claude/scripts, not this repo's
       'git-env.test.ts',
       'hash-history.test.ts',
       'invariants.test.ts',

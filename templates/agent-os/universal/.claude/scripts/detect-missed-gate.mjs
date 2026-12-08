@@ -45,6 +45,7 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync, readdirSync, realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
+import { GH_CHILD_TIMEOUT_MS } from './lib/gh.mjs';
 
 /**
  * Read every layer's declaration and union them.
@@ -566,6 +567,7 @@ const restJson = (endpoint) =>
     execFileSync('gh', ['api', endpoint], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: GH_CHILD_TIMEOUT_MS,
     }),
   );
 
