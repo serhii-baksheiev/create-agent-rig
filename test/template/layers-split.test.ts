@@ -145,10 +145,13 @@ describe('layers.json — the core/workflow split (RP-180)', () => {
     expect(Object.keys(await layers()).sort()).toEqual(['process', 'runner', 'workflow']);
   });
 
-  it('ships `runner` as exactly its own two attempt-store files, overlapping neither other layer', async () => {
+  // RP-619 G1: `config.mjs` (`.claude/runner.json` validation) joined the
+  // attempt-store pair.
+  it('ships `runner` as exactly its own three files, overlapping neither other layer', async () => {
     const manifest = await layers();
     expect(manifest.runner).toEqual([
       '.claude/scripts/runner/attempts.mjs',
+      '.claude/scripts/runner/config.mjs',
       '.claude/scripts/runner/runner.mjs',
     ]);
     const process_ = manifest.process ?? [];

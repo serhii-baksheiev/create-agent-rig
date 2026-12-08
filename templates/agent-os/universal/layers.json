@@ -129,6 +129,7 @@
   ],
   "runner": [
     ".claude/scripts/runner/attempts.mjs",
+    ".claude/scripts/runner/config.mjs",
     ".claude/scripts/runner/runner.mjs"
   ]
 }

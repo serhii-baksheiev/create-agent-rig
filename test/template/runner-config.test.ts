@@ -1,0 +1,144 @@
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { describe, expect, it } from 'vitest';
+
+/**
+ * RP-619 group G1 — `runner/config.mjs`'s `loadRunnerConfig(text)` (plan
+ * section 1, "scripts/runner/config.mjs"): validates `.claude/runner.json`
+ * (read from the MAIN checkout only, per the controller's decision) against
+ * a closed set of keys and refuses anything else. This module does not
+ * exist yet; every test here loads it fresh inside the `it`, so one missing
+ * module failure never hides the others.
+ *
+ * Pinned surface this file requires:
+ *   loadRunnerConfig(text: string) ->
+ *     { ok: true, config } | { ok: false, reason }
+ *   `reason` is a short kebab code, one of:
+ *     'invalid-json', 'not-an-object', 'invalid-permission-mode',
+ *     'unknown-key', 'invalid-max-turns'.
+ *
+ * Closed key set (plan section 1): permissionMode, allowedTools, timeoutS,
+ * graceS, maxTurns, maxBudgetUsd, checkTimeoutS, maxAttemptsPerRun,
+ * allowedMcpServers, allow.
+ *
+ * `MINIMAL` is the one valid base every refusal test mutates by exactly one
+ * field, so a refusal can only come from the rule under test.
+ */
+
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+const universal = path.join(repoRoot, 'templates', 'agent-os', 'universal');
+const runnerDir = path.join(universal, '.claude', 'scripts', 'runner');
+const configModuleUrl = pathToFileURL(path.join(runnerDir, 'config.mjs')).href;
+const load = () => import(configModuleUrl);
+
+const MINIMAL = { permissionMode: 'acceptEdits', maxTurns: 10 };
+
+describe('RP-619 G1 — loadRunnerConfig refuses an unsafe or unreadable permission mode', () => {
+  it('refuses permissionMode bypassPermissions, and any mode other than acceptEdits or auto, while accepting both of those', async () => {
+    const { loadRunnerConfig } = await load();
+
+    const bypass = loadRunnerConfig(
+      JSON.stringify({ ...MINIMAL, permissionMode: 'bypassPermissions' }),
+    );
+    expect(bypass).toEqual({ ok: false, reason: 'invalid-permission-mode' });
+
+    const unknownMode = loadRunnerConfig(JSON.stringify({ ...MINIMAL, permissionMode: 'default' }));
+    expect(unknownMode).toEqual({ ok: false, reason: 'invalid-permission-mode' });
+
+    const notAString = loadRunnerConfig(JSON.stringify({ ...MINIMAL, permissionMode: 1 }));
+    expect(notAString).toEqual({ ok: false, reason: 'invalid-permission-mode' });
+
+    // The two modes the spec permits must both pass this one rule (other
+    // rules may still refuse them, but never for this reason).
+    const acceptEdits = loadRunnerConfig(
+      JSON.stringify({ ...MINIMAL, permissionMode: 'acceptEdits' }),
+    );
+    expect(acceptEdits.ok).toBe(true);
+    const auto = loadRunnerConfig(JSON.stringify({ ...MINIMAL, permissionMode: 'auto' }));
+    expect(auto.ok).toBe(true);
+  });
+});
+
+describe('RP-619 G1 — loadRunnerConfig refuses a key outside the closed set', () => {
+  it('refuses an unknown key, and leaves the minimal valid config unaffected', async () => {
+    const { loadRunnerConfig } = await load();
+
+    const withUnknown = loadRunnerConfig(JSON.stringify({ ...MINIMAL, extraKnob: true }));
+    expect(withUnknown).toEqual({ ok: false, reason: 'unknown-key' });
+
+    // Contrast: the same payload minus the unknown key passes this rule —
+    // proves the refusal above is about the EXTRA key, not something else
+    // in the payload.
+    const minimalOnly = loadRunnerConfig(JSON.stringify(MINIMAL));
+    expect(minimalOnly.ok).toBe(true);
+  });
+});
+
+describe('RP-619 G1 — loadRunnerConfig refuses a missing or non-positive-integer maxTurns', () => {
+  it('refuses a missing maxTurns, and every non-positive-integer shape, while a positive integer passes', async () => {
+    const { loadRunnerConfig } = await load();
+
+    const missing = loadRunnerConfig(JSON.stringify({ permissionMode: MINIMAL.permissionMode }));
+    expect(missing).toEqual({ ok: false, reason: 'invalid-max-turns' });
+
+    for (const bad of [0, -1, 1.5, '10', null]) {
+      const result = loadRunnerConfig(JSON.stringify({ ...MINIMAL, maxTurns: bad }));
+      expect(result, `maxTurns: ${JSON.stringify(bad)} must be refused`).toEqual({
+        ok: false,
+        reason: 'invalid-max-turns',
+      });
+    }
+
+    // Contrast: a positive integer passes this rule (same payload shape,
+    // only the value differs).
+    const positive = loadRunnerConfig(JSON.stringify({ ...MINIMAL, maxTurns: 1 }));
+    expect(positive.ok).toBe(true);
+  });
+});
+
+describe('RP-619 G1 — loadRunnerConfig accepts a minimal valid config and fills the documented defaults', () => {
+  // Chosen defaults (not sourced from any existing file — none ships one
+  // yet): empty allow-lists for the three list-shaped keys (an explicit,
+  // narrow allowlist is the spec's own requirement, never an implicit
+  // wide-open one), no spending cap, one attempt per run, and the
+  // timeout/grace numbers `tools/experiments/rp615` already used on this
+  // same fixture (600s session timeout, 20s grace, 300s per outside check).
+  it('accepts { permissionMode, maxTurns } alone and fills every other closed key with its default', async () => {
+    const { loadRunnerConfig } = await load();
+
+    const result = loadRunnerConfig(JSON.stringify(MINIMAL));
+
+    expect(result).toEqual({
+      ok: true,
+      config: {
+        permissionMode: 'acceptEdits',
+        maxTurns: 10,
+        allowedTools: [],
+        allowedMcpServers: [],
+        allow: [],
+        timeoutS: 600,
+        graceS: 20,
+        checkTimeoutS: 300,
+        maxBudgetUsd: null,
+        maxAttemptsPerRun: 1,
+      },
+    });
+  });
+});
+
+describe('RP-619 G1 — loadRunnerConfig refuses text that is not a JSON object', () => {
+  it('refuses invalid JSON and every valid-JSON shape that is not a plain object', async () => {
+    const { loadRunnerConfig } = await load();
+
+    const invalidJson = loadRunnerConfig('{not valid json');
+    expect(invalidJson).toEqual({ ok: false, reason: 'invalid-json' });
+
+    // `null` and an array both pass a naive `typeof x === 'object'` check,
+    // which is exactly why each gets its own case here rather than being
+    // folded into "obviously not an object".
+    for (const text of ['null', '[]', '"a string"', '42']) {
+      const result = loadRunnerConfig(text);
+      expect(result, `${text} must be refused`).toEqual({ ok: false, reason: 'not-an-object' });
+    }
+  });
+});
