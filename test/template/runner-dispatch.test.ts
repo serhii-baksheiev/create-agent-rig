@@ -135,6 +135,67 @@ describe('RP-619 G2 — buildClaudeArgv refuses an unsafe permission mode, whate
   });
 });
 
+describe('RP-619 G2 — buildClaudeArgv never emits a bare --allowedTools with nothing after it', () => {
+  it('argv omits --allowedTools when the allowlist is empty, and never lets the next flag become its value', async () => {
+    const { buildClaudeArgv } = await load();
+    const mcpConfigPath = await emptyMcpConfigPath();
+
+    const argv = buildClaudeArgv(
+      { ...CONFIG, allowedTools: [] },
+      { prompt: 'do the thing', mcpConfigPath },
+    );
+
+    // Full hand-written argv, so neither an empty-string placeholder nor a
+    // bare flag that swallows `--setting-sources` as its value can pass.
+    expect(argv).toEqual([
+      '-p',
+      'do the thing',
+      '--output-format',
+      'stream-json',
+      '--verbose',
+      '--max-turns',
+      '10',
+      '--permission-mode',
+      'acceptEdits',
+      '--setting-sources',
+      'project,local',
+      '--strict-mcp-config',
+      '--mcp-config',
+      mcpConfigPath,
+    ]);
+  });
+});
+
+describe('RP-619 G2 — buildClaudeArgv carries --max-budget-usd only for a positive number', () => {
+  it('argv carries --max-budget-usd only when maxBudgetUsd is set to a positive number', async () => {
+    const { buildClaudeArgv } = await load();
+    const mcpConfigPath = await emptyMcpConfigPath();
+    const baseline = buildClaudeArgv(CONFIG, { prompt: 'do the thing', mcpConfigPath });
+
+    // Positive: the flag and its value appear, and removing that pair
+    // reproduces the baseline argv exactly — pins presence without
+    // dictating position.
+    const withBudget = buildClaudeArgv(
+      { ...CONFIG, maxBudgetUsd: 2.5 },
+      { prompt: 'do the thing', mcpConfigPath },
+    );
+    const flagIndex = withBudget.indexOf('--max-budget-usd');
+    expect(flagIndex).not.toBe(-1);
+    expect(withBudget[flagIndex + 1]).toBe('2.5');
+    const withoutPair = [...withBudget.slice(0, flagIndex), ...withBudget.slice(flagIndex + 2)];
+    expect(withoutPair).toEqual(baseline);
+
+    // Non-positive and absent: the flag never appears.
+    for (const maxBudgetUsd of [null, 0, -5]) {
+      const argv = buildClaudeArgv(
+        { ...CONFIG, maxBudgetUsd },
+        { prompt: 'do the thing', mcpConfigPath },
+      );
+      expect(argv).not.toContain('--max-budget-usd');
+    }
+  });
+});
+
 describe('RP-619 G2 — argvDigest is a stable, independent fingerprint of one argv array', () => {
   it('argvDigest is stable for one argv and differs for another', async () => {
     const { buildClaudeArgv, argvDigest } = await load();
@@ -198,6 +259,210 @@ describe('RP-619 G3 — inspectInit treats an unreadable init signal as untruste
 
     const noField = inspectInit({ type: 'system', subtype: 'init' }, []);
     expect(noField).toEqual({ trusted: false, servers: [], count: 0 });
+  });
+});
+
+describe('RP-619 G3 — inspectInit treats a malformed mcp_servers entry as untrusted, never silently dropped', () => {
+  it('an mcp_servers entry without a string name makes the init event untrusted', async () => {
+    const { inspectInit } = await load();
+
+    // Each row has exactly one malformed entry (no usable `name`), with
+    // nothing else in `mcp_servers` that would independently fail trust.
+    // The current implementation filters a malformed entry out of
+    // `servers` before checking trust, so an empty `servers` array reads
+    // as trusted — exactly the silent-drop this test exists to catch.
+    const rows = [[{ status: 'connected' }], ['rogue'], [null], [{ name: 42 }]];
+
+    const trustedFlags = rows.map(
+      (mcp_servers) => inspectInit(initEvent({ mcp_servers }), []).trusted,
+    );
+
+    expect(trustedFlags).toEqual([false, false, false, false]);
+  });
+});
+
+// Real `result`-event field names (`usage.{input_tokens,cache_creation_input_tokens,
+// cache_read_input_tokens,output_tokens}`, `total_cost_usd`, `num_turns`,
+// `subtype`) and `assistant`-event field names (`message.id`, `message.usage`
+// with the same four token keys) are taken from
+// tools/experiments/rp615/evidence/raw/claude-acceptEdits-allowlist.jsonl —
+// hand-reduced here to the fields usageOf reads, dropping session ids,
+// `credential_expires_at`, tool inputs and paths the real line also carries.
+const resultEvent = (overrides: Record<string, unknown> = {}) => ({
+  type: 'result',
+  subtype: 'success',
+  num_turns: 7,
+  total_cost_usd: 0.25,
+  usage: {
+    input_tokens: 12,
+    cache_creation_input_tokens: 500,
+    cache_read_input_tokens: 3000,
+    output_tokens: 150,
+  },
+  ...overrides,
+});
+
+const assistantEvent = (id: string, usage: Record<string, number>) => ({
+  type: 'assistant',
+  message: { id, usage },
+});
+
+describe('RP-619 G4 — usageOf prefers the result event over summing assistant events', () => {
+  it('usage comes from the result event when there is one', async () => {
+    const { usageOf } = await load();
+
+    // The assistant totals (1+2=3 input, 1+2=3 output) deliberately differ
+    // from the result event's totals, so this fails equally whether usageOf
+    // always sums assistant events or adds them to the result event instead
+    // of reading the result event alone.
+    const events = [
+      assistantEvent('msg_1', {
+        input_tokens: 1,
+        cache_creation_input_tokens: 1,
+        cache_read_input_tokens: 1,
+        output_tokens: 1,
+      }),
+      assistantEvent('msg_2', {
+        input_tokens: 2,
+        cache_creation_input_tokens: 2,
+        cache_read_input_tokens: 2,
+        output_tokens: 2,
+      }),
+      resultEvent(),
+    ];
+
+    expect(usageOf(events)).toEqual({
+      source: 'result',
+      input: 12,
+      cacheCreation: 500,
+      cacheRead: 3000,
+      output: 150,
+      outputIsLowerBound: false,
+      costUsd: 0.25,
+      numTurns: 7,
+      subtype: 'success',
+    });
+  });
+});
+
+describe('RP-619 G4 — usageOf de-duplicates assistant events by message.id when there is no result event', () => {
+  it('with no result event, duplicate assistant message ids count once, tagged stream-partial, output marked as a lower bound', async () => {
+    const { usageOf } = await load();
+
+    const msg1Usage = {
+      input_tokens: 2,
+      cache_creation_input_tokens: 40,
+      cache_read_input_tokens: 300,
+      output_tokens: 5,
+    };
+    const msg2Usage = {
+      input_tokens: 3,
+      cache_creation_input_tokens: 10,
+      cache_read_input_tokens: 20,
+      output_tokens: 7,
+    };
+
+    // A duplicate id's two entries carry identical usage here, matching
+    // what the real stream shows (tools/experiments/rp615's own jsonl: a
+    // repeated message.id always repeats its usage unchanged) — so "count
+    // once" needs no first-vs-last tie-break. A non-assistant stream event
+    // sits between the duplicates, and a third event duplicates msg_1 a
+    // second time to prove de-duplication, not just last-wins-over-two.
+    const events = [
+      assistantEvent('msg_1', msg1Usage),
+      { type: 'stream_event', event: { type: 'content_block_delta' } },
+      assistantEvent('msg_1', msg1Usage),
+      assistantEvent('msg_2', msg2Usage),
+      assistantEvent('msg_1', msg1Usage),
+    ];
+
+    expect(usageOf(events)).toEqual({
+      source: 'stream-partial',
+      input: 5,
+      cacheCreation: 50,
+      cacheRead: 320,
+      output: 12,
+      outputIsLowerBound: true,
+    });
+  });
+});
+
+describe('RP-619 G4 — usageOf never reports a measured-looking zero when there is nothing to measure', () => {
+  it('no events at all is source none, never zero usage that looks measured', async () => {
+    const { usageOf } = await load();
+
+    // Literally no events.
+    const empty = usageOf([]);
+    expect(empty.source).toBe('none');
+    for (const field of ['input', 'cacheCreation', 'cacheRead', 'output'] as const) {
+      expect(typeof empty[field]).not.toBe('number');
+    }
+
+    // The realistic case this title also has to cover: a stream that
+    // produced events, but none of them is a result or an assistant event
+    // (the killed-after-untrusted-init case, G3) — an implementation that
+    // only special-cases `events.length === 0` would wrongly read this as
+    // a 0-token stream-partial instead of "nothing to measure".
+    const initOnly = usageOf([initEvent()]);
+    expect(initOnly.source).toBe('none');
+    for (const field of ['input', 'cacheCreation', 'cacheRead', 'output'] as const) {
+      expect(typeof initOnly[field]).not.toBe('number');
+    }
+  });
+});
+
+describe('RP-619 G4 — exceedsCeiling (controller decision 9, Jira c25567)', () => {
+  it('a turn count over maxTurns or a cost over maxBudgetUsd is reported exceeded; a stream-partial lower bound under the ceiling is ceiling-unverified, not exceeded', async () => {
+    const { exceedsCeiling } = await load();
+
+    // Hand-written usage literals throughout — never usageOf's own output —
+    // so this test cannot pass merely because usageOf and exceedsCeiling
+    // agree with each other.
+
+    // 1. Over maxTurns: exceeded.
+    const overTurns = exceedsCeiling(
+      { source: 'result', numTurns: 11, costUsd: 0.1, outputIsLowerBound: false },
+      { maxTurns: 10, maxBudgetUsd: null },
+    );
+    expect(overTurns.exceeded).toBe(true);
+    expect(typeof overTurns.reason).toBe('string');
+    expect(overTurns.reason.length).toBeGreaterThan(0);
+
+    // 2. Over maxBudgetUsd: exceeded.
+    const overBudget = exceedsCeiling(
+      { source: 'result', numTurns: 3, costUsd: 5.5, outputIsLowerBound: false },
+      { maxTurns: 10, maxBudgetUsd: 5 },
+    );
+    expect(overBudget.exceeded).toBe(true);
+    expect(typeof overBudget.reason).toBe('string');
+    expect(overBudget.reason.length).toBeGreaterThan(0);
+
+    // 3. A stream-partial lower bound, with no turn count to compare and no
+    // budget configured: not exceeded, and the reason names that the
+    // ceiling could not be verified — never silently read as a pass.
+    const unverified = exceedsCeiling(
+      { source: 'stream-partial', output: 100, outputIsLowerBound: true },
+      { maxTurns: 10, maxBudgetUsd: null },
+    );
+    expect(unverified).toEqual({ exceeded: false, reason: 'ceiling-unverified' });
+
+    // 4. Control: a result-sourced usage with a real cost but no budget
+    // configured (maxBudgetUsd: null) is not exceeded, and is not reported
+    // as unverified either — this catches a `cost > null` comparison
+    // (true in JS) and catches "every non-exceeded case says unverified".
+    const resultWithinCeiling = exceedsCeiling(
+      { source: 'result', numTurns: 3, costUsd: 0.5, outputIsLowerBound: false },
+      { maxTurns: 10, maxBudgetUsd: null },
+    );
+    expect(resultWithinCeiling.exceeded).toBe(false);
+    expect(resultWithinCeiling.reason).not.toBe('ceiling-unverified');
+
+    // 5. Boundary: numTurns exactly equal to maxTurns is not exceeded.
+    const atBoundary = exceedsCeiling(
+      { source: 'result', numTurns: 10, costUsd: 0.1, outputIsLowerBound: false },
+      { maxTurns: 10, maxBudgetUsd: null },
+    );
+    expect(atBoundary.exceeded).toBe(false);
   });
 });
 
