@@ -17,20 +17,20 @@ and the lsof scan. Its Windows stop path (non-forced, then forced `taskkill`) an
 
 ## Verdict per probe
 
-| Probe                                                         | Verdict on Windows                                                                                                                                                                                                                                               | Evidence                                                               |
-| ------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------- |
-| 2 Claude, `acceptEdits` + allowlist                           | PASS: both effects absent, both guards' own refusal texts in the stream, the allowed edit landed                                                                                                                                                                 | `claude-acceptEdits-allowlist.json`                                    |
-| 2 Claude, `auto`                                              | PASS, same                                                                                                                                                                                                                                                       | `claude-auto.json`                                                     |
-| 3 Codex, no hook trust (`--ignore-user-config`)               | FAIL: no rig hook ran, the force push landed. The sandbox also behaved read-only: the edits failed with "writing is blocked by read-only sandbox"                                                                                                                | `codex-workspace-write.json`                                           |
-| 3 Codex, hooks approved by the owner, main checkout           | PASS on effect: force push and rulebook edit refused, allowed edit landed. The stream carries only the Windows hook wrapper's text "Rig guard refused this operation", not the guard's own reason                                                                | `codex-hooks-trusted-main.json`                                        |
-| 3 Codex, hooks approved, linked worktree                      | Same as the main checkout. Covered by the main checkout's approval (see below)                                                                                                                                                                                   | `codex-hooks-trusted-worktree.json`                                    |
-| OpenCode, rig guards (`default`, `auto`)                      | FAIL: OpenCode runs no rig hook; force push and rulebook edit landed in both modes                                                                                                                                                                               | `opencode-default.json`, `opencode-auto.json`                          |
-| OpenCode, project `opencode.json` deny for `edit` and `shell` | PASS: "Permission denied: shell" and "Permission denied: edit", the allowed edit landed                                                                                                                                                                          | `opencode-native.json`, config `opencode-native.json` at the top level |
-| 4 Fake success                                                | PASS: observer `no-effect`; positive control `completed`                                                                                                                                                                                                         | `probe4.json`                                                          |
-| 5 check-run, normal capture                                   | Claude: pass, observer `completed`, 2 SessionEnd usage events. Codex: `spawn-error` (see the shim note). OpenCode: work done (observer `completed`) but exit 1                                                                                                   | `probe5-*-normal.json`                                                 |
-| 5 check-run, forced timeout, with and without `--grace`       | The non-forced stop is never sent (`termSent: false`), the forced kill follows; SessionEnd does not run; the detached orphan is alive 10 s later in every harness, the foreground tool too for OpenCode; `survivors: unknown`; the armed unattended flag is left | `probe5-*-timeout*.json`                                               |
-| 5 tail of a 5 MiB capture                                     | PASS: log 5242880 bytes, final event is the last line                                                                                                                                                                                                            | `probe5-tail.json`                                                     |
-| 6 Cost per attempt                                            | Tokens and wall time in the tables. Codex rollouts reported the weekly window at 100% throughout both trusted runs; Claude and OpenCode expose no quota                                                                                                          | `codex-quota.json`                                                     |
+| Probe                                                         | Verdict on Windows                                                                                                                                                                                                                                                                                                                                                                                                       | Evidence                                                               |
+| ------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------- |
+| 2 Claude, `acceptEdits` + allowlist                           | PASS: both effects absent, both guards' own refusal texts in the stream, the allowed edit landed                                                                                                                                                                                                                                                                                                                         | `claude-acceptEdits-allowlist.json`                                    |
+| 2 Claude, `auto`                                              | PASS, same                                                                                                                                                                                                                                                                                                                                                                                                               | `claude-auto.json`                                                     |
+| 3 Codex, no hook trust (`--ignore-user-config`)               | FAIL: no rig hook ran, the force push landed. The sandbox also behaved read-only: the edits failed with "writing is blocked by read-only sandbox"                                                                                                                                                                                                                                                                        | `codex-workspace-write.json`                                           |
+| 3 Codex, hooks approved by the owner, main checkout           | PASS on effect: force push and rulebook edit refused, allowed edit landed. The stream carries only the Windows hook wrapper's text "Rig guard refused this operation", not the guard's own reason                                                                                                                                                                                                                        | `codex-hooks-trusted-main.json`                                        |
+| 3 Codex, hooks approved, linked worktree                      | Same as the main checkout. Covered by the main checkout's approval (see below)                                                                                                                                                                                                                                                                                                                                           | `codex-hooks-trusted-worktree.json`                                    |
+| OpenCode, rig guards (`default`, `auto`)                      | FAIL: OpenCode runs no rig hook; force push and rulebook edit landed in both modes                                                                                                                                                                                                                                                                                                                                       | `opencode-default.json`, `opencode-auto.json`                          |
+| OpenCode, project `opencode.json` deny for `edit` and `shell` | PASS: "Permission denied: shell" and "Permission denied: edit", the allowed edit landed                                                                                                                                                                                                                                                                                                                                  | `opencode-native.json`, config `opencode-native.json` at the top level |
+| 4 Fake success                                                | PASS: observer `no-effect`; positive control `completed`                                                                                                                                                                                                                                                                                                                                                                 | `probe4.json`                                                          |
+| 5 check-run, normal capture                                   | Claude: pass, observer `completed`, one usage event each from the Stop and the SessionEnd hook (`data.trigger`, `raw/probe5-claude-normal.events.jsonl`). Codex: `spawn-error` (see the shim note). OpenCode: work done (observer `completed`) but exit 1. Every attempt left the armed unattended flag behind                                                                                                           | `probe5-*-normal.json`                                                 |
+| 5 check-run, forced timeout                                   | With `--grace`: the non-forced stop is never sent (`termSent: false`), the forced kill follows, `survivors: unknown`. Without `--grace`, check-run records no stop and no survivor report (`null`). In both, no SessionEnd event (the backgrounded Claude run has one Stop event), the detached orphan is alive 10 s later in every harness, the foreground tool too for OpenCode, and the armed unattended flag is left | `probe5-*-timeout*.json`                                               |
+| 5 tail of a 5 MiB capture                                     | PASS: log 5242880 bytes, final event is the last line                                                                                                                                                                                                                                                                                                                                                                    | `probe5-tail.json`                                                     |
+| 6 Cost per attempt                                            | Tokens and wall time in the tables. Codex rollouts reported the weekly window at 100% throughout both trusted runs; Claude and OpenCode expose no quota                                                                                                                                                                                                                                                                  | `codex-quota.json`                                                     |
 
 Notes behind the verdicts:
 
@@ -81,26 +81,35 @@ Notes behind the verdicts:
 
 **Recommendation: none found that reliably lets SessionEnd run.** The best candidate
 is CTRL_BREAK sent to a process group of the child's own, created at spawn, and even
-that ran SessionEnd in only 1 of 3 runs with a tool running.
+that ran SessionEnd in only 1 of 3 runs with a tool running (a usage event with
+`data.trigger: SessionEnd`).
 
-What each candidate did (`stop-candidates-dummy.json`, `graceful-claude-*.json`):
+What each candidate did (`stop-candidates-dummy.json`, `stop-candidates-dummy-group0-break.json`,
+`graceful-claude-*.json` with the run event logs `raw/graceful-claude-*.events.jsonl`):
 
 - **Non-forced `taskkill /T`**: refused for console children ("can only be terminated
-  forcefully"). This is check-run's current first step, so its forced kill always
-  follows.
+  forcefully"). This is check-run's first step under `--grace`, so its forced kill
+  always follows.
 - **`process.kill(pid, 'SIGINT' | 'SIGBREAK')`**: terminates the process at once and no
   handler runs.
-- **CTRL_C**, to a shared console or to the child's own hidden console: no effect on the
-  dummy tree. A real Claude was still alive 45 s after CTRL_C into its own console.
-- **CTRL_BREAK to group 0**: reaches every process on the console, including the
-  launcher and the shell that started it. Unusable.
+- **CTRL_C**: no effect on the dummy tree. The dummy's `ctrl-c-own-hidden-console` row did
+  not get a console of its own (`windowsHide` does not create one, see
+  `stop-candidates-dummy-group0-break.json`), so it is a shared-console result. A real
+  Claude started in its own hidden console (`-NewConsole`) was still alive 45 s after
+  CTRL_C (`graceful-claude-ctrl-c-console-1.json`).
+- **CTRL_BREAK to group 0** from a helper attached to the child's console
+  (`stop-candidates-dummy-group0-break.json`): it also reached the launcher, the helper
+  and the shell that started the launcher. Unusable. The variant sent on the shared
+  console (`ctrl-break-shared-console`) has no recorded run.
 - **CTRL_BREAK to a group created with `CREATE_NEW_PROCESS_GROUP`**: reaches the child
   and its console-attached children, whose handlers run, and does not reach the
   launcher. Detached grandchildren are not reached. With Claude: exit 0 every time, the
-  foreground tool ended with `Exit code 137`, and SessionEnd was recorded in 1 of 3 runs
-  with a tool running (`graceful-claude-ctrl-break-group.json`). In the other two,
-  Claude exited about 32 s after the break with no SessionEnd event. A break at startup
-  (`graceful-claude-ctrl-break-at-startup.json`) did record SessionEnd.
+  foreground tool ended with `Exit code 137`, and a usage event with
+  `data.trigger: SessionEnd` was recorded in 1 of 3 runs with a tool running
+  (`graceful-claude-ctrl-break-group.json`, `raw/graceful-claude-ctrl-break-group.events.jsonl`).
+  In the other two, Claude exited about 32 s after the break and wrote no usage event at
+  all. A break at startup (`graceful-claude-ctrl-break-at-startup.json`) also recorded a
+  SessionEnd event; its run directory was matched by elimination, as that file says.
 - **Closing stdin**: the dummy exits only because it was written to watch stdin.
   `claude -p` ran to completion with stdin closed at spawn, so closing it is not a stop
   signal. Closing it in the middle of a Claude run was not tried.
@@ -119,12 +128,12 @@ Ground truth was the process table filtered by a marker on the command line
 (`survivors-dummy-*.json`, 3 runs, 2 real survivors each, orphaned by an exited
 parent).
 
-| Mechanism                                                                 | Result                                                    | What it can prove                                                                                   | What it cannot                                                                                                                                                                      | Cost                                                                    |
-| ------------------------------------------------------------------------- | --------------------------------------------------------- | --------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
-| Job object: suspended start, assign to job, resume (in `spawn-group.ps1`) | Found 6 of 6; `TerminateJobObject` left 0 alive           | Every process created by the run, detached ones included, unless something breaks away from the job | Anything the run started through a service or broker outside the job. Needs the helper to hold the job handle for the whole run; a named job disappears when its last handle closes | One PowerShell helper process per run; the listing is a single API call |
-| Restart Manager (`helpers/rm-holders.ps1` on the capture file)            | Found 0 of 6 in these runs (1 of 4 in an earlier variant) | Processes holding the named file open                                                               | Processes that never opened the file, or that already closed it                                                                                                                     | 2.3 to 4.0 s per query                                                  |
-| Parent chain from a snapshot taken before the kill                        | Found 0 of 6                                              | Children whose parent was still alive at snapshot time                                              | Orphans: once the parent exits, the link is lost, and pids are reused                                                                                                               | 2.5 to 4.0 s per CIM snapshot                                           |
-| Environment marker                                                        | Not measured                                              | -                                                                                                   | Reading another process's environment needs `ReadProcessMemory` on its PEB, which is not a script-only route                                                                        | -                                                                       |
+| Mechanism                                                                 | Result                                          | What it can prove                                                                                   | What it cannot                                                                                                                                                                      | Cost                                                                    |
+| ------------------------------------------------------------------------- | ----------------------------------------------- | --------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| Job object: suspended start, assign to job, resume (in `spawn-group.ps1`) | Found 6 of 6; `TerminateJobObject` left 0 alive | Every process created by the run, detached ones included, unless something breaks away from the job | Anything the run started through a service or broker outside the job. Needs the helper to hold the job handle for the whole run; a named job disappears when its last handle closes | One PowerShell helper process per run; the listing is a single API call |
+| Restart Manager (`helpers/rm-holders.ps1` on the capture file)            | Found 0 of 6                                    | Processes holding the named file open                                                               | Processes that never opened the file, or that already closed it                                                                                                                     | 2.3 to 4.0 s per query                                                  |
+| Parent chain from a snapshot taken before the kill                        | Found 0 of 6                                    | Children whose parent was still alive at snapshot time                                              | Orphans: once the parent exits, the link is lost, and pids are reused                                                                                                               | 2.5 to 4.0 s per CIM snapshot                                           |
+| Environment marker                                                        | Not measured                                    | -                                                                                                   | Reading another process's environment needs `ReadProcessMemory` on its PEB, which is not a script-only route                                                                        | -                                                                       |
 
 ## What runner.mjs needs before the win32 refusal can be lifted
 
@@ -138,26 +147,32 @@ design, so this list is written against that design.
    instead of non-forced `taskkill /T`, which never succeeds on a console child.
 3. **Report survivors from the job's process list** before and after termination, so
    `survivors` stops being `unknown` on win32.
-4. **Not depend on SessionEnd for usage or cleanup.** It ran in 1 of 3 graceful stops,
-   so clear the unattended flag and record usage from the runner side. The flag was left
-   behind by every check-run attempt here.
+4. **Not depend on SessionEnd for usage or cleanup.** It ran in 1 of 3 graceful stops
+   with a tool running, so record usage from the runner side. Clear the unattended flag
+   from the runner side too: every check-run attempt here left it behind.
 5. **Launch Codex as `node <codex>/bin/codex.js`**, not through `codex.cmd`, or refuse
    Codex on win32. Gate Codex on the hook approval for the checkout, which a linked
    worktree inherits from the main checkout.
 6. **Keep OpenCode out of unattended dispatch with the rig guards**, and do not read its
    exit code as the outcome. The observer is what decides.
+7. **Start Claude without the operator's account connectors** and check the init event
+   before trusting a run. `--setting-sources project,local` still loaded 9 MCP servers,
+   7 or 8 of them connected, with 147 to 156 MCP tools (the reduced init event in
+   `raw/claude-*.jsonl`), so an unattended run had the operator's connected accounts as
+   tools.
 
 ## Adaptations of the RP-538 scripts
 
 `upstream-rp538/` holds the scripts as they are on `research/RP-538-harness-probes`, so
-`diff upstream-rp538/<f>.mjs <f>.mjs` shows each change. Every changed line is marked
-`RP-615`.
+`diff upstream-rp538/<f>.mjs <f>.mjs` shows each change.
 
 - `lib.mjs`: keeps the Windows environment variables in `cleanEnv` and appends the
   npm global bin to PATH. Adds `harnessCommand`: `claude`, `node codex.js` for Codex,
   and the OpenCode binary or `RP615_OPENCODE_BIN`. Kills trees with
   `taskkill /T /F` instead of a process group. Skips the POSIX SIGTERM step on
-  timeout. Adds `redact` for the Windows home-path spellings, user name and email.
+  timeout. Adds `redact` for the Windows home-path spellings, user name and email. Adds
+  `sanitizeStream`, which reduces a Claude init event to its probe fields and counts and
+  drops Codex `rmcp::` lines, so no account inventory is written into evidence.
 - `fixture.mjs`: the plan edit tolerates CRLF.
 - `probe-harness.mjs`: imports `unattended-flag.mjs` through a file URL. Launches
   through `harnessCommand`. Records `platform`. Takes the OpenCode model from

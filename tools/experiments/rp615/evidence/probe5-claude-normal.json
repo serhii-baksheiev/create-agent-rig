@@ -15,7 +15,8 @@
   "checkRunStderrTail": "",
   "logBytes": 84028,
   "logLastLineIsFinalEvent": true,
-  "sessionEndUsageEvents": 2,
+  "usageEventTriggers": ["Stop", "SessionEnd"],
+  "sessionEndEvents": 1,
   "observer": "completed",
   "survivorsAfter10s": {
     "setsidOrphan": 0,
@@ -27,5 +28,6 @@
   },
   "platform": "win32",
   "staleUnattendedFlagLeftByRun": true,
-  "unattendedFlagsRestored": true
+  "unattendedFlagsRestored": true,
+  "usageEventTriggersSource": "RP-615 review fix: data.trigger read from the run's preserved events.jsonl, copied to raw/probe5-claude-normal.events.jsonl"
 }

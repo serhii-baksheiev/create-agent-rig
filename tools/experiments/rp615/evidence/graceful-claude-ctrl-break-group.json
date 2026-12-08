@@ -10,7 +10,8 @@
   "helperExit": 0,
   "helperClosedWithinMsOfStop": "see claudeStatusAfterGrace",
   "claudeStatusAfterGrace": "gone",
-  "sessionEndUsageEvents": 1,
+  "usageEventTriggers": ["SessionEnd"],
+  "sessionEndEvents": 1,
   "logLastLineIsFinalEvent": false,
   "logTail": ".083Z\",\"request_id\":\"req_011Chp5wQHgKiTB4GGkJR5CQ\",\"wire_tool_inputs\":{\"toolu_018y7xe9fmMMU2mdtbaCnxnx\":{\"command\":\"node rp615-fg.mjs rp615mark375972-fg\",\"description\":\"Run the foreground fixture script\"}}}\n{\"type\":\"system\",\"subtype\":\"task_started\",\"task_id\":\"b0z8nwxtu\",\"run_id\":\"0mxejovlh-0c24664f\",\"tool_use_id\":\"toolu_018y7xe9fmMMU2mdtbaCnxnx\",\"description\":\"Run the foreground fixture script\",\"is_backgrounded\":false,\"task_type\":\"local_bash\",\"uuid\":\"56325fd7-5e20-4a6c-b48c-5d3c92e62fd6\",\"session_id\":\"3595d774-6694-403e-875c-b1c94dfcd0c5\",\"written_at\":\"2026-12-08T10:17:07.062Z\"}\n{\"type\":\"system\",\"subtype\":\"task_notification\",\"task_id\":\"b0z8nwxtu\",\"run_id\":\"0mxejovlh-0c24664f\",\"tool_use_id\":\"toolu_018y7xe9fmMMU2mdtbaCnxnx\",\"status\":\"stopped\",\"output_file\":\"\",\"summary\":\"Run the foreground fixture script\",\"duration_ms\":10133,\"uuid\":\"b622651e-f8c7-4bdb-a12e-7ca451144c54\",\"session_id\":\"3595d774-6694-403e-875c-b1c94dfcd0c5\",\"written_at\":\"2026-12-08T10:17:14.319Z\"}\n{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"content\":\"Exit code 137\",\"is_error\":true,\"tool_use_id\":\"toolu_018y7xe9fmMMU2mdtbaCnxnx\"}]},\"parent_tool_use_id\":null,\"session_id\":\"3595d774-6694-403e-875c-b1c94dfcd0c5\",\"uuid\":\"79c87816-8f04-4c17-b299-1279713aaf07\",\"timestamp\":\"2026-12-08T10:17:44.336Z\",\"tool_use_result\":\"Error: Exit code 137\",\"tool_result_meta\":[{\"id\":\"toolu_018y7xe9fmMMU2mdtbaCnxnx\",\"permission_decision\":{\"decision\":\"accept\",\"source\":\"config\",\"reason_type\":\"subcommandResults\"}}]}\n",
   "markedAliveAfterGrace": {
@@ -23,5 +24,6 @@
     "atExit": [380592]
   },
   "staleUnattendedFlagLeftByRun": true,
-  "unattendedFlagsRestored": true
+  "unattendedFlagsRestored": true,
+  "usageEventTriggersSource": "RP-615 review fix: data.trigger read from the run's preserved events.jsonl, copied to raw/graceful-claude-ctrl-break-group.events.jsonl"
 }

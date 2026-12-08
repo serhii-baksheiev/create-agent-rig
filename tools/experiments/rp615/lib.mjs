@@ -191,6 +191,46 @@ export const exists = (file) => {
 };
 // RP-615: on Windows the home directory appears in three spellings (and
 // JSON-escaped in stream-json), and the account name on its own in some paths.
+// RP-615: a claude stream's system/init event lists the operator's own MCP
+// servers, connectors, plugins, skills and agents, and Codex logs its global MCP
+// servers on stderr (rmcp::). That is an account inventory, not probe evidence:
+// the init event keeps its probe-relevant fields and counts, and rmcp lines go.
+const INIT_KEEP = [
+  'type',
+  'subtype',
+  'model',
+  'permissionMode',
+  'claude_code_version',
+  'output_style',
+];
+export const sanitizeStream = (text) =>
+  text
+    .split('\n')
+    .filter((line) => !line.includes('rmcp::'))
+    .map((line) => {
+      let event;
+      try {
+        event = JSON.parse(line);
+      } catch {
+        return line;
+      }
+      if (event?.type !== 'system' || event.subtype !== 'init') return line;
+      const kept = Object.fromEntries(
+        INIT_KEEP.filter((k) => k in event).map((k) => [k, event[k]]),
+      );
+      const servers = Array.isArray(event.mcp_servers) ? event.mcp_servers : [];
+      kept.mcpServerCount = servers.length;
+      kept.mcpServersConnected = servers.filter((s) => s?.status === 'connected').length;
+      kept.toolCount = Array.isArray(event.tools) ? event.tools.length : 0;
+      kept.mcpToolCount = Array.isArray(event.tools)
+        ? event.tools.filter((t) => String(t).startsWith('mcp__')).length
+        : 0;
+      kept.rp615 =
+        'init event reduced: names of tools, MCP servers, plugins, skills, agents and commands removed';
+      return JSON.stringify(kept);
+    })
+    .join('\n');
+
 export const redact = (text) => {
   const home = homedir();
   const forms = [

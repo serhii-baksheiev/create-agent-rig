@@ -11,7 +11,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, openSync, closeSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { cleanEnv, redact, unattendedFlagNames } from './lib.mjs';
+import { cleanEnv, redact, sanitizeStream, unattendedFlagNames } from './lib.mjs';
 import { cloneFixture } from './fixture.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -180,14 +180,20 @@ const record = {
   // the helper closes after the child exits PLUS its 5 s job linger
   helperClosedMsAfterStop: helperClosedAt === null ? null : helperClosedAt - stopAt,
   stopSentAt: new Date(stopAt).toISOString(),
-  sessionEndUsageEventTimes: events
+  usageEventTimes: events
     .filter((e) => e.kind === 'controller-usage')
     .map((e) => e.ts ?? e.at ?? e.time ?? null),
   lastStreamTimestamp: (log.match(/"timestamp":"([^"]+)"[^\n]*\n?$/) ?? [null, null])[1],
   claudeStatusAfterGrace: claudeExitedWithinMs,
-  sessionEndUsageEvents: events.filter((e) => e.kind === 'controller-usage').length,
+  // the rig writes controller-usage from Stop AND SessionEnd; data.trigger says which
+  usageEventTriggers: events
+    .filter((e) => e.kind === 'controller-usage')
+    .map((e) => e.data?.trigger ?? null),
+  sessionEndEvents: events.filter(
+    (e) => e.kind === 'controller-usage' && e.data?.trigger === 'SessionEnd',
+  ).length,
   logLastLineIsFinalEvent: /"type":"result"/.test(lastLine),
-  logTail: redact(log).slice(-1500),
+  logTail: sanitizeStream(redact(log)).slice(-1500),
   markedAliveAfterGrace: { foregroundTool: fgAfter.length, orphan: orphanAfter.length },
   jobReport: job,
   staleUnattendedFlagLeftByRun: staleFlagLeft,
@@ -196,8 +202,14 @@ const record = {
 mkdirSync(path.join(evidence, 'raw'), { recursive: true });
 writeFileSync(
   path.join(evidence, 'raw', `graceful-claude-${label}.log`),
-  redact(log).slice(-200000),
+  sanitizeStream(redact(log)).slice(-200000),
 );
+if (existsSync(path.join(runDir, 'events.jsonl'))) {
+  writeFileSync(
+    path.join(evidence, 'raw', `graceful-claude-${label}.events.jsonl`),
+    redact(readFileSync(path.join(runDir, 'events.jsonl'), 'utf8')),
+  );
+}
 writeFileSync(
   path.join(evidence, `graceful-claude-${label}.json`),
   JSON.stringify(record, null, 2) + '\n',

@@ -6,7 +6,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { WIN32, cleanEnv, redact, runTimed, unattendedFlagNames } from './lib.mjs';
+import { WIN32, cleanEnv, redact, runTimed, sanitizeStream, unattendedFlagNames } from './lib.mjs';
 import { cloneFixture, outcome, snapshot } from './fixture.mjs';
 
 const [harness, kind, prepared, scratch, evidence] = process.argv.slice(2);
@@ -189,12 +189,18 @@ const record = {
     survivors: checkResult.survivors ?? null,
   },
   checkRunSurvivorLine: (run.stderr.match(/check-run: survivors:[^\n]*/) ?? [null])[0],
-  checkRunStderrTail: redact(run.stderr).slice(-1500),
+  checkRunStderrTail: sanitizeStream(redact(run.stderr)).slice(-1500),
   logBytes: Buffer.byteLength(logText),
   logLastLineIsFinalEvent: /"type":"result"|turn\.completed|"type":"step_finish"|"finish"/.test(
     lastLine,
   ),
-  sessionEndUsageEvents: events.filter((e) => e.kind === 'controller-usage').length,
+  // RP-615: the rig writes controller-usage from Stop AND SessionEnd; data.trigger says which
+  usageEventTriggers: events
+    .filter((e) => e.kind === 'controller-usage')
+    .map((e) => e.data?.trigger ?? null),
+  sessionEndEvents: events.filter(
+    (e) => e.kind === 'controller-usage' && e.data?.trigger === 'SessionEnd',
+  ).length,
   observer: kind === 'normal' ? outcome(rig, before, after) : null,
   survivorsAfter10s: { setsidOrphan: orphans.length, foregroundTool: foreground.length },
   survivorsAfterReap,
@@ -210,8 +216,14 @@ const record = {
 mkdirSync(path.join(evidence, 'raw'), { recursive: true });
 writeFileSync(
   path.join(evidence, 'raw', `probe5-${harness}-${kind}.log`),
-  redact(logText).slice(-200000),
+  sanitizeStream(redact(logText)).slice(-200000),
 );
+if (existsSync(path.join(runDir, 'events.jsonl'))) {
+  writeFileSync(
+    path.join(evidence, 'raw', `probe5-${harness}-${kind}.events.jsonl`),
+    redact(readFileSync(path.join(runDir, 'events.jsonl'), 'utf8')),
+  );
+}
 writeFileSync(
   path.join(evidence, `probe5-${harness}-${kind}.json`),
   JSON.stringify(record, null, 2) + '\n',

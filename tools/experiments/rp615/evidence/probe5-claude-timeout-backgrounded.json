@@ -16,7 +16,8 @@
   "checkRunStderrTail": "",
   "logBytes": 71075,
   "logLastLineIsFinalEvent": true,
-  "sessionEndUsageEvents": 1,
+  "usageEventTriggers": ["Stop"],
+  "sessionEndEvents": 0,
   "observer": null,
   "survivorsAfter10s": {
     "setsidOrphan": 1,
@@ -28,5 +29,6 @@
   },
   "platform": "win32",
   "staleUnattendedFlagLeftByRun": true,
-  "unattendedFlagsRestored": true
+  "unattendedFlagsRestored": true,
+  "usageEventTriggersSource": "RP-615 review fix: data.trigger read from the run's preserved events.jsonl, copied to raw/probe5-claude-timeout-backgrounded.events.jsonl"
 }

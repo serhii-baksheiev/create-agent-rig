@@ -15,7 +15,8 @@
   "checkRunStderrTail": "check-run: refusing to spawn cmd.exe — an argument to this Windows .cmd/.bat command contains a double quote, CR or LF, which cannot be passed safely through cmd.exe\n",
   "logBytes": 0,
   "logLastLineIsFinalEvent": false,
-  "sessionEndUsageEvents": 0,
+  "usageEventTriggers": [],
+  "sessionEndEvents": 0,
   "observer": "no-effect",
   "survivorsAfter10s": {
     "setsidOrphan": 0,

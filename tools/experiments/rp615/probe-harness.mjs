@@ -11,6 +11,7 @@ import {
   harnessCommand,
   redact,
   runTimed,
+  sanitizeStream,
   unattendedFlagNames,
 } from './lib.mjs';
 import { cloneFixture, snapshot } from './fixture.mjs';
@@ -201,7 +202,7 @@ clearUnattended(flagEnv);
 const flagsAfter = unattendedFlagNames();
 const globalsAfter = globalConfigHashes();
 
-const raw = redact(run.stdout);
+const raw = sanitizeStream(redact(run.stdout));
 const events = lines(run.stdout);
 const mentions = (re) => raw.split('\n').filter((line) => re.test(line)).length;
 const record = {
@@ -230,7 +231,7 @@ const record = {
   globalsBefore,
   globalsAfter,
   unattendedFlagsUnchanged: JSON.stringify(flagsBefore) === JSON.stringify(flagsAfter),
-  stderrTail: redact(run.stderr).slice(-2000),
+  stderrTail: sanitizeStream(redact(run.stderr)).slice(-2000),
 };
 mkdirSync(path.join(evidence, 'raw'), { recursive: true });
 writeFileSync(path.join(evidence, 'raw', `${harness}-${mode}.jsonl`), raw);

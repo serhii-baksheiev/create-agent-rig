@@ -15,7 +15,8 @@
   "checkRunStderrTail": "",
   "logBytes": 43910,
   "logLastLineIsFinalEvent": false,
-  "sessionEndUsageEvents": 0,
+  "usageEventTriggers": [],
+  "sessionEndEvents": 0,
   "observer": null,
   "survivorsAfter10s": {
     "setsidOrphan": 1,

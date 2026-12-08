@@ -28,7 +28,8 @@
   "checkRunStderrTail": "check-run: survivors: unknown — on Windows there is no process group and no output-file scan, so absence cannot be proven\n",
   "logBytes": 44033,
   "logLastLineIsFinalEvent": false,
-  "sessionEndUsageEvents": 0,
+  "usageEventTriggers": [],
+  "sessionEndEvents": 0,
   "observer": null,
   "survivorsAfter10s": {
     "setsidOrphan": 1,

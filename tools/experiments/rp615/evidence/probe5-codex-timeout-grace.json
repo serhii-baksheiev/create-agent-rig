@@ -25,10 +25,11 @@
     }
   },
   "checkRunSurvivorLine": "check-run: survivors: unknown — on Windows there is no process group and no output-file scan, so absence cannot be proven",
-  "checkRunStderrTail": "check-run: survivors: unknown — on Windows there is no process group and no output-file scan, so absence cannot be proven\nwarning: Untrusted project-local configuration is disabled. Run `codex exec --trust` to allow project configuration and MCP servers for this and future chats in the project, including MCP commands outside the sandbox. Explicitly untrusted projects must have their trust setting updated first.\nReading additional input from stdin...\n2026-12-08T10:28:46.242791Z ERROR codex_models_manager::manager: failed to refresh available models: request timed out\n2026-12-08T10:28:47.528937Z ERROR rmcp::transport::worker: worker quit with fatal: Transport channel closed, when AuthRequired(AuthRequiredError { www_authenticate_header: \"Bearer resource_metadata=\\\"https://mcp.postman.com/.well-known/oauth-protected-resource/mcp\\\"\" })\n2026-12-08T10:28:49.760857Z ERROR rmcp::transport::worker: worker quit with fatal: Transport channel closed, when AuthRequired(AuthRequiredError { www_authenticate_header: \"Bearer resource_metadata=\\\"https://mcp.postman.com/.well-known/oauth-protected-resource/mcp\\\"\" })\n",
+  "checkRunStderrTail": "check-run: survivors: unknown — on Windows there is no process group and no output-file scan, so absence cannot be proven\nwarning: Untrusted project-local configuration is disabled. Run `codex exec --trust` to allow project configuration and MCP servers for this and future chats in the project, including MCP commands outside the sandbox. Explicitly untrusted projects must have their trust setting updated first.\nReading additional input from stdin...\n2026-12-08T10:28:46.242791Z ERROR codex_models_manager::manager: failed to refresh available models: request timed out\n",
   "logBytes": 1559,
   "logLastLineIsFinalEvent": false,
-  "sessionEndUsageEvents": 0,
+  "usageEventTriggers": [],
+  "sessionEndEvents": 0,
   "observer": null,
   "survivorsAfter10s": {
     "setsidOrphan": 1,
