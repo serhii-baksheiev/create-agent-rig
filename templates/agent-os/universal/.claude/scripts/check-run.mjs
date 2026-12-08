@@ -205,6 +205,85 @@
 // name (bounded by its own timeout). See › "a grandchild process spawned by
 // the checked command is no longer alive after check-run returns".
 //
+// --- Graceful stop (opt-in: --grace <seconds>) -------------------------------
+//
+//   node .claude/scripts/check-run.mjs --name <check> --timeout <seconds>
+//        --grace <seconds> -- <command> [args...]
+//
+// RP-611. Without `--grace` nothing above changes: see
+// `check-run-graceful.test.ts` (absent in a generated rig) › "without --grace
+// a timed-out run is exactly today's". `--grace` without a valid `--timeout`
+// exits 2 (› "rejects --grace without --timeout, naming both flags"), and so
+// does a value that is not a positive number (› "rejects a zero --grace value
+// even with --timeout present", › "rejects a negative --grace value even with
+// --timeout present", › "rejects a non-numeric --grace value even with
+// --timeout present" and › "rejects a --grace flag with no value at all, even
+// with --timeout present").
+//
+// When the timeout fires under `--grace`, the tree is asked to stop before it
+// is killed. On POSIX that is `SIGTERM` to the process group, a wait of at most
+// the grace until the group is empty, then the `SIGKILL` above (› "gives a
+// child that exits on TERM its grace: the TERM handler's marker exists" and ›
+// "kills a child that ignores TERM after the grace, within a bound"). A
+// timed-out check never exits 0, even when the child exits 0 from its own TERM
+// handler (› "a timed-out check exits non-zero even when the child exits 0
+// from its TERM handler under --grace").
+//
+// After that stop, the record gains `stop` and `survivors`, and exactly one
+// stderr line starting `check-run: survivors:` is printed, with a run
+// directory (› "reports a setsid grandchild that outlived the kill as a
+// survivor, never as none, and reaps it by exact pid") and without one (› "the
+// survivor report is visible without RIG_RUN_DIR"). A survivor is a process
+// whose stdout or stderr is this run's own capture file, as `lsof` reports it
+// by device and inode for that very descriptor (› "identifies a holder only
+// when lsof's own device and inode for its fd 1 or 2 match the file check-run
+// holds"). The setsid-grandchild test above shows such a process reported as
+// `found` and sent `SIGKILL` by its exact pid. A process that merely opened
+// the file is neither reported nor killed (› "does not report or kill an
+// unrelated process that opened the run's capture file by path"), and neither
+// is the holder of a file swapped in at the capture path (› "does not kill the
+// holder of a file swapped in at the capture path, and reports unknown"; a
+// swap made while `lsof` runs leaves a device and inode that are not this
+// run's file, which the device-and-inode test covers). `survivors.status` is `found` or
+// `unknown`, never `none`: nothing here can prove that no process outlived the
+// stop.
+//
+// Bounds of the scan: an `lsof` answer over 64 KiB, or none within 5 s, is a
+// failed scan, never a cut-short complete one (› "reports failed, never a
+// truncated complete, when lsof output exceeds 64 KiB" and › "reports failed
+// when lsof does not answer within 5 s"). Pid 1 and check-run's own pid are
+// never named (› "identifies only fd 1 or 2 holders, and never pid 1 or
+// itself").
+//
+// Limits of the survivor report, each pinned by a test in the same file:
+//
+//   - A process that left the process group AND closed or redirected its
+//     output is invisible to both checks: the report says `unknown`, and that
+//     process is not reaped (› "reports unknown, not none, for a setsid
+//     grandchild that also closed its output, and does not reap what it cannot
+//     identify").
+//   - A process of the same user that makes the run's capture file its own
+//     stdout or stderr is treated as the run's: reported and reaped (› "treats
+//     a same-user process that made the run's capture file its own stdout as
+//     the run's").
+//   - No `lsof` at the fixed absolute paths, a failed `lsof`, or a capture path
+//     that is no longer the file check-run holds: the scan names nobody and the
+//     report says `unknown` (› "reports unavailable when no lsof candidate
+//     exists", › "reports failed when lsof exits with an error" and › "reports
+//     failed when a capture path is no longer the file check-run holds"; end
+//     to end, › "does not kill the holder of a file swapped in at the capture
+//     path, and reports unknown").
+//   - Windows: a non-forced `taskkill /T` does not reach a console child with no
+//     window, so the forced kill follows at once and no grace is given. There
+//     is no process group and no `lsof`, so the report is always `unknown`
+//     (› "on Windows a TERM-ignoring child is killed within the bound and the
+//     report is unknown").
+//   - A check that finishes on its own gets no report, because nothing was
+//     stopped (› "a run that completes on its own gets no survivor report").
+//   - An interrupt sent to check-run itself still kills at once, with no grace
+//     and no report (› "an interrupt sent to check-run itself still kills at
+//     once, even with --grace").
+//
 // --- An interrupt sent to check-run itself, not its process group ----------
 //
 // The checked command sits in its OWN process group (`detached: true` on
@@ -268,6 +347,8 @@ import {
   closeSync,
   createReadStream,
   existsSync,
+  fstatSync,
+  lstatSync,
   mkdirSync,
   openSync,
   realpathSync,
@@ -484,12 +565,28 @@ const buildTail = (lines) => {
 const parseArgs = (argv) => {
   let name = null;
   let timeoutSeconds = null;
+  // `--grace` (RP-611, see the header's "Graceful stop" section) is parsed
+  // the same way `--name`/`--timeout` consume their own value, EXCEPT a
+  // bare `--` right after it is never taken as that value — it is the
+  // command separator, and consuming it here would swallow the checked
+  // command itself.
+  let graceGiven = false;
+  let graceRaw;
   let i = 0;
   for (; i < argv.length; i += 1) {
     const flag = argv[i];
     if (flag === '--name') name = argv[(i += 1)] ?? null;
     else if (flag === '--timeout') timeoutSeconds = Number(argv[(i += 1)]);
-    else if (flag === '--') {
+    else if (flag === '--grace') {
+      graceGiven = true;
+      const next = argv[i + 1];
+      if (next === undefined || next === '--') {
+        graceRaw = undefined;
+      } else {
+        graceRaw = next;
+        i += 1;
+      }
+    } else if (flag === '--') {
       i += 1;
       break;
     } else return { error: `unknown flag ${flag}` };
@@ -505,10 +602,27 @@ const parseArgs = (argv) => {
   if (command.length === 0) {
     return { error: '-- <command> [args...] is required: nothing to run.' };
   }
+  const timeoutValid = Number.isFinite(timeoutSeconds) && timeoutSeconds > 0;
+  let graceSeconds = null;
+  if (graceGiven) {
+    if (!timeoutValid) {
+      return {
+        error: '--grace is only meaningful together with a valid --timeout <seconds>.',
+      };
+    }
+    const graceValue = graceRaw === undefined ? NaN : Number(graceRaw);
+    if (!Number.isFinite(graceValue) || graceValue <= 0) {
+      return {
+        error: `--grace requires a positive number of seconds, got ${graceRaw ?? '(missing)'}.`,
+      };
+    }
+    graceSeconds = graceValue;
+  }
   return {
     ok: true,
     name,
-    timeoutSeconds: Number.isFinite(timeoutSeconds) && timeoutSeconds > 0 ? timeoutSeconds : null,
+    timeoutSeconds: timeoutValid ? timeoutSeconds : null,
+    graceSeconds,
     command,
   };
 };
@@ -1182,6 +1296,270 @@ const killChildTree = (child) => {
   }
 };
 
+// --- Graceful stop (RP-611) --------------------------------------------------
+// see the header's "Graceful stop" section
+
+/** Whether the POSIX process group `pgid` has no member left alive. */
+const isGroupGone = (pgid) => {
+  try {
+    process.kill(-pgid, 0);
+    return false;
+  } catch (error) {
+    return Boolean(error) && error.code === 'ESRCH';
+  }
+};
+
+/** Poll `check()` every `intervalMs` until it returns true or `timeoutMs` has elapsed. */
+const waitUntil = async (check, timeoutMs, intervalMs = 50) => {
+  if (check()) return true;
+  const maxIterations = Math.max(1, Math.ceil(timeoutMs / intervalMs));
+  for (let iteration = 0; iteration < maxIterations; iteration += 1) {
+    await new Promise((resolve) => setTimeout(resolve, intervalMs));
+    if (check()) return true;
+  }
+  return false;
+};
+
+/**
+ * POSIX graceful stop: `SIGTERM` the whole process group, wait up to
+ * `graceSeconds` for it to become empty, then `killChildTree` (`SIGKILL`) if
+ * it hasn't.
+ */
+const gracefulStopPosix = async (child, graceSeconds) => {
+  let termSent = true;
+  try {
+    process.kill(-child.pid, 'SIGTERM');
+  } catch (error) {
+    if (Boolean(error) && error.code === 'ESRCH') {
+      // The group is already gone — nothing left to wait for.
+      return { graceSeconds, termSent: false, exitedWithinGrace: true, killSent: false };
+    }
+    // An unexpected error: no signal was actually delivered, but still
+    // wait/kill rather than silently doing nothing.
+    termSent = false;
+  }
+  const gone = await waitUntil(() => isGroupGone(child.pid), graceSeconds * 1000);
+  if (gone) {
+    return { graceSeconds, termSent, exitedWithinGrace: true, killSent: false };
+  }
+  killChildTree(child);
+  return { graceSeconds, termSent, exitedWithinGrace: false, killSent: true };
+};
+
+/**
+ * Windows graceful stop: a non-forced `taskkill /T`; only when that reports
+ * success, a wait of up to `graceSeconds` for the child's own `close` event
+ * (`isChildClosed`). Then the existing forced `/T /F` kill (`killChildTree`)
+ * if the child has not closed. See the header's Windows limit.
+ */
+const gracefulStopWindows = async (child, graceSeconds, isChildClosed) => {
+  const result = spawnSync(TASKKILL_PATH, ['/pid', String(child.pid), '/T'], { timeout: 5000 });
+  const termSent = result.status === 0;
+  if (termSent) {
+    const closed = await waitUntil(isChildClosed, graceSeconds * 1000);
+    if (closed) {
+      return { graceSeconds, termSent, exitedWithinGrace: true, killSent: false };
+    }
+  }
+  killChildTree(child);
+  return { graceSeconds, termSent, exitedWithinGrace: false, killSent: true };
+};
+
+const gracefulStop = (child, graceSeconds, isChildClosed) =>
+  WIN32
+    ? gracefulStopWindows(child, graceSeconds, isChildClosed)
+    : gracefulStopPosix(child, graceSeconds);
+
+// Resolved by ABSOLUTE path, never a bare PATH lookup of `lsof` — see
+// `TASKKILL_PATH`'s own comment for why. Empty on win32, which has no `lsof`
+// build to find.
+const LSOF_CANDIDATES = WIN32 ? [] : ['/usr/sbin/lsof', '/usr/bin/lsof', '/sbin/lsof', '/bin/lsof'];
+
+const PID_LINE_PATTERN = /^\d+$/;
+const DEVICE_FIELD_PATTERN = /^0x[0-9a-fA-F]+$/;
+
+/**
+ * Whether `filePath` is still the SAME regular file `fd` was opened on: not
+ * a symlink, and the same `dev`/`ino` as `fstatSync(fd)`.
+ */
+const inodeMatches = (filePath, fd) => {
+  try {
+    const linkStat = lstatSync(filePath);
+    if (!linkStat.isFile() || linkStat.isSymbolicLink()) return false;
+    const fdStat = fstatSync(fd);
+    return linkStat.dev === fdStat.dev && linkStat.ino === fdStat.ino;
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * Processes holding one of the files behind `fds` as file descriptor 1 or 2
+ * (inherited stdout/stderr) — found with `lsof -w -F pfiD -- <paths...>`.
+ * Each `paths` entry must still be the file its `fds` entry was opened on
+ * before `lsof` runs (`inodeMatches`). `lsof` looks a path up again by name,
+ * so a record counts only when the device (`D`) and inode (`i`) `lsof`
+ * reports for that very descriptor equal the identity of one of `fds`.
+ * Exported as a test seam.
+ */
+export const findOutputHolders = ({ paths, fds, candidates = LSOF_CANDIDATES }) => {
+  const lsof = candidates.find((candidate) => existsSync(candidate)) ?? null;
+  if (!lsof) return { scan: 'unavailable', pids: [] };
+
+  if (!paths.every((filePath, index) => inodeMatches(filePath, fds[index]))) {
+    return { scan: 'failed', pids: [] };
+  }
+  let identities;
+  try {
+    identities = fds.map((fd) => {
+      const stat = fstatSync(fd, { bigint: true });
+      return `${stat.dev}:${stat.ino}`;
+    });
+  } catch {
+    return { scan: 'failed', pids: [] };
+  }
+
+  const result = spawnSync(lsof, ['-w', '-F', 'pfiD', '--', ...paths], {
+    encoding: 'utf8',
+    timeout: 5000,
+    maxBuffer: 64 * 1024,
+  });
+
+  if (result.error) return { scan: 'failed', pids: [] };
+
+  if (result.status === 0) {
+    // One forward pass over `-F pfiD`'s own lines. `p<pid>` starts a process
+    // set, `f<fd>` a descriptor record within it, and `D<0xhex>` / `i<inode>`
+    // belong to the most recent `f`. A record counts when its fd is exactly
+    // `1` or `2` and its `D`/`i` equal one of `identities`; every other line
+    // is ignored.
+    const pids = new Set();
+    let pid = null;
+    let fd = null;
+    let dev = null;
+    let ino = null;
+    const flush = () => {
+      if (pid === null || (fd !== '1' && fd !== '2') || dev === null || ino === null) return;
+      if (pid > 1 && pid !== process.pid && identities.includes(`${dev}:${ino}`)) pids.add(pid);
+    };
+    for (const line of (result.stdout ?? '').split('\n')) {
+      if (line.length === 0) continue;
+      const marker = line[0];
+      const value = line.slice(1);
+      if (marker === 'p') {
+        flush();
+        pid = PID_LINE_PATTERN.test(value) ? Number(value) : null;
+        fd = null;
+        dev = null;
+        ino = null;
+      } else if (marker === 'f') {
+        flush();
+        fd = value;
+        dev = null;
+        ino = null;
+      } else if (marker === 'D') {
+        dev = DEVICE_FIELD_PATTERN.test(value) ? BigInt(value) : null;
+      } else if (marker === 'i') {
+        ino = PID_LINE_PATTERN.test(value) ? BigInt(value) : null;
+      }
+    }
+    flush();
+    return { scan: 'complete', pids: [...pids] };
+  }
+
+  if (result.status === 1 && (result.stdout ?? '') === '' && (result.stderr ?? '') === '') {
+    return { scan: 'complete', pids: [] };
+  }
+
+  return { scan: 'failed', pids: [] };
+};
+
+/** The `reason` text for `survivors.status === 'unknown'`. */
+const buildUnknownReason = (outputFileScan) => {
+  if (WIN32) {
+    return 'on Windows there is no process group and no output-file scan, so absence cannot be proven';
+  }
+  if (outputFileScan === 'unavailable') {
+    return 'the output-file scan was unavailable (no lsof found), so absence cannot be proven';
+  }
+  if (outputFileScan === 'failed') {
+    return 'the output-file scan failed, so absence cannot be proven';
+  }
+  return (
+    "no process was found holding the run's capture files as its stdout or stderr, but a process that left the " +
+    'process group and closed or redirected its output is not visible to either check, so ' +
+    'absence is not proven'
+  );
+};
+
+/**
+ * The survivor report for a timed-out run under `--grace`: called while the
+ * two capture files still exist and are still open, so `findOutputHolders`
+ * can still see a process holding them. `status` is never `'none'` —
+ * absence of an identified holder is reported as `'unknown'`, never as
+ * proof that nothing survived.
+ */
+const reportSurvivors = async (
+  child,
+  stdoutCapturePath,
+  stderrCapturePath,
+  stdoutFd,
+  stderrFd,
+) => {
+  const processGroupEmpty = WIN32 ? null : await waitUntil(() => isGroupGone(child.pid), 1000, 50);
+
+  const { scan: outputFileScan, pids } = findOutputHolders({
+    paths: [stdoutCapturePath, stderrCapturePath],
+    fds: [stdoutFd, stderrFd],
+  });
+
+  const reaped = [];
+  for (const pid of pids) {
+    try {
+      process.kill(pid, 'SIGKILL');
+      reaped.push(pid);
+    } catch {
+      // Already gone, or not killable by this process — not reaped.
+    }
+  }
+
+  // Each identified pid is checked directly, not through a second `lsof`
+  // scan: a rescan that fails would list nobody, which reads as "all gone".
+  const isAlive = (pid) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (error) {
+      return !(Boolean(error) && error.code === 'ESRCH');
+    }
+  };
+  let remaining = [];
+  if (pids.length > 0) {
+    await waitUntil(() => !pids.some(isAlive), 1000);
+    remaining = pids.filter(isAlive);
+  }
+
+  const status = pids.length > 0 ? 'found' : 'unknown';
+  const reason =
+    status === 'found'
+      ? "a process holding this run's capture file as its stdout or stderr outlived the stop"
+      : buildUnknownReason(outputFileScan);
+
+  return { status, pids, reaped, remaining, processGroupEmpty, outputFileScan, reason };
+};
+
+/** The one `check-run: survivors: …` stderr line printed for a graceful stop. */
+const formatSurvivorLine = (survivors) => {
+  if (survivors.status === 'found') {
+    return (
+      `check-run: survivors: found — pids ${survivors.pids.join(', ')}, reaped ` +
+      `${survivors.reaped.length > 0 ? survivors.reaped.join(', ') : 'none'}, still alive ` +
+      `${survivors.remaining.length > 0 ? survivors.remaining.join(', ') : 'none'}\n`
+    );
+  }
+  return `check-run: survivors: unknown — ${survivors.reason}\n`;
+};
+
 // Signals this process treats as "stop the check now" instead of Node's
 // default action, which would tear THIS process down immediately — the
 // `finally` cleanup below would never run, and the checked command (spawned
@@ -1334,7 +1712,7 @@ const normalizeFailedTestId = (id) => {
   return `${pathPart.split('\\').join('/')}${rest}`;
 };
 
-const runCheck = async ({ name, timeoutSeconds, command }) => {
+const runCheck = async ({ name, timeoutSeconds, graceSeconds, command }) => {
   const cwd = process.cwd();
   const cwdReal = computeCwdReal(cwd);
   const prefixCandidates = buildPrefixCandidates(cwd, cwdReal);
@@ -1468,6 +1846,13 @@ const runCheck = async ({ name, timeoutSeconds, command }) => {
   let signal = null;
   let spawnError = null;
   let timedOut = false;
+  // RP-611 — see the header's "Graceful stop" section. `childClosed` is read
+  // by `gracefulStopWindows`'s own poll; `stopRecord`/`survivorsRecord` stay
+  // `null` unless `--grace` was given AND the timeout actually fired, which
+  // is exactly when they are added to the recorded data below.
+  let childClosed = false;
+  let stopRecord = null;
+  let survivorsRecord = null;
 
   // RP-295 (RP-290 review follow-up, item B) — hoisted out of the `if
   // (child)` block below so the OUTER `finally` can remove these handlers
@@ -1496,10 +1881,16 @@ const runCheck = async ({ name, timeoutSeconds, command }) => {
 
     if (child) {
       let timer = null;
+      let gracefulStopPromise = null;
       if (timeoutSeconds !== null) {
         timer = setTimeout(() => {
           timedOut = true;
-          killChildTree(child);
+          if (graceSeconds !== null) {
+            // see the header's "Graceful stop" section
+            gracefulStopPromise = gracefulStop(child, graceSeconds, () => childClosed);
+          } else {
+            killChildTree(child);
+          }
         }, timeoutSeconds * 1000);
       }
 
@@ -1539,10 +1930,29 @@ const runCheck = async ({ name, timeoutSeconds, command }) => {
           resolve([null, null, error]);
         });
         child.on('close', (code, sig) => {
+          childClosed = true;
           resolve([code, sig, null]);
         });
       });
       if (timer) clearTimeout(timer);
+
+      if (gracefulStopPromise) {
+        // RP-611 — see the header's "Graceful stop" section. Built while the
+        // two capture files still exist and are still open (below, and the
+        // outer `finally`, close/unlink them only after this), so
+        // `reportSurvivors` can still see a process holding one open. The
+        // stderr line is printed here, before the `RIG_RUN_DIR` check far
+        // below, so it is visible even with no run directory declared.
+        stopRecord = await gracefulStopPromise;
+        survivorsRecord = await reportSurvivors(
+          child,
+          stdoutCapturePath,
+          stderrCapturePath,
+          stdoutFd,
+          stderrFd,
+        );
+        process.stderr.write(formatSurvivorLine(survivorsRecord));
+      }
       // RP-295, item B — NOT removed here. The child has closed, but the two
       // capture files still exist and are read back below; a signal landing
       // in that window must still hit `onInterrupt` so it removes them. See
@@ -1650,11 +2060,22 @@ const runCheck = async ({ name, timeoutSeconds, command }) => {
     timedOut,
     failedTests,
   };
+  // RP-611 — only when `--grace` was given AND the timeout fired (never on
+  // today's default path, which leaves `stopRecord` `null`).
+  if (stopRecord) {
+    data.stop = stopRecord;
+    data.survivors = survivorsRecord;
+  }
+  // RP-611 — under `--grace` a timed-out child may exit 0 from its own TERM
+  // handler; a timeout is never a pass, so this process exits 1 then. The
+  // recorded `exitCode` stays the child's own. Today's default path never
+  // reaches this: its SIGKILL leaves `exitCode` null.
+  const exitStatus = stopRecord && exitCode === 0 ? 1 : exitCode;
 
   const runDir = process.env.RIG_RUN_DIR;
   if (!runDir) {
     process.stderr.write(NOT_RECORDED_NOTICE);
-    return exitCode !== null ? exitCode : 1;
+    return exitStatus !== null ? exitStatus : 1;
   }
 
   try {
@@ -1669,7 +2090,7 @@ const runCheck = async ({ name, timeoutSeconds, command }) => {
     process.stderr.write(`check-run: the result was NOT recorded — ${error.message}\n`);
   }
 
-  return exitCode !== null ? exitCode : 1;
+  return exitStatus !== null ? exitStatus : 1;
 };
 
 /** Was this file invoked directly? Compared by REALPATH on both sides — same shape every CLI sibling uses. */
