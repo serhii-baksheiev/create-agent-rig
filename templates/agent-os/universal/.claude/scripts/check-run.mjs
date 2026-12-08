@@ -259,7 +259,7 @@
 // (› "identifies only fd 1 or 2 holders, and never pid 1 or itself").
 //
 // Limits of the survivor report, each pinned by a test in the same file except
-// where a bullet says why it cannot have one:
+// the pid-reuse bullet, which says why it cannot have one:
 //
 //   - A process that left the process group AND closed or redirected its
 //     output is invisible to both checks: the report says `unknown`, and that
@@ -319,8 +319,7 @@
 //     whose pid is reused by an unrelated process in the same gap would be
 //     signalled; where pids are handed out in sequence (macOS, Linux) that
 //     needs the pid space to wrap within one scan. This cannot be reproduced
-//     deterministically, so it has no test (owner exception to the
-//     delete-or-pointer rule in `.claude/rules/invariants.md`, RP-621).
+//     deterministically, so it has no test.
 //   - An interrupt sent to check-run itself still kills at once, with no grace
 //     and no report (› "an interrupt sent to check-run itself still kills at
 //     once, even with --grace").
