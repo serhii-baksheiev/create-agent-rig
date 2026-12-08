@@ -441,6 +441,67 @@ describe('Node 24 and 26 run beside the Node 22 floor', () => {
   });
 });
 
+describe("the new Node 24/26 jobs inherit their mirrored job's checkout depth", () => {
+  /**
+   * The `actions/checkout@v4` step's `fetch-depth`, defaulting to the
+   * action's own default of 1 when the key is absent (a PRESENCE claim —
+   * see `executable()`'s own note). `undefined` only when the job carries
+   * no checkout step at all.
+   */
+  const checkoutFetchDepth = (jobBody: string): number | undefined => {
+    const text = executable(jobBody);
+    const step = text.match(/^ {6}- uses: actions\/checkout@v4\b([\s\S]*?)(?=^ {6}- |(?![\s\S]))/m);
+    if (!step) return undefined;
+    const depth = step[1]!.match(/fetch-depth:\s*(['"]?)(\d+)\1/);
+    return depth ? Number(depth[2]) : 1;
+  };
+
+  const isNode22Only = (body: string): boolean => {
+    const versions = [...new Set(nodeVersions(body))];
+    return versions.length === 1 && versions[0] === 22;
+  };
+
+  const isNode2426Only = (body: string): boolean => {
+    const versions = [...new Set(nodeVersions(body))];
+    return versions.length === 1 && (versions[0] === 24 || versions[0] === 26);
+  };
+
+  /**
+   * One offender per new Node 24/26 job whose checkout `fetch-depth` does
+   * not match the Node-22-only job it mirrors — same `runs-on`, same
+   * workflow file. The expected value is read from that Node 22 job alone
+   * (never hardcoded to 0), so the rule stays "match your mirror",
+   * independent of the new jobs themselves.
+   */
+  const fetchDepthOffenders = (sources: Source[]): string[] => {
+    const offenders: string[] = [];
+    for (const source of sources) {
+      const jobs = workflowJobs(source.body);
+      const newJobs = jobs.filter((job) => isNode2426Only(job.body));
+      for (const job of newJobs) {
+        const os = runsOn(job.body);
+        const mirror = jobs.find(
+          (candidate) =>
+            candidate !== job && runsOn(candidate.body) === os && isNode22Only(candidate.body),
+        );
+        if (!mirror) continue;
+        const expected = checkoutFetchDepth(mirror.body);
+        const actual = checkoutFetchDepth(job.body);
+        if (actual !== expected) {
+          offenders.push(
+            `${source.name}: ${job.name} checks out with fetch-depth ${String(actual)}, not ${String(expected)} like ${mirror.name}`,
+          );
+        }
+      }
+    }
+    return offenders;
+  };
+
+  it("matches the Node 22 mirror job's checkout fetch-depth in every workflow", async () => {
+    expect(fetchDepthOffenders(await workflows())).toEqual([]);
+  });
+});
+
 describe('the Node floor itself is untouched', () => {
   it('keeps package.json engines.node at >=22 — raising it is explicitly out of scope', async () => {
     const pkg = JSON.parse(await readFile(path.join(repoRoot, 'package.json'), 'utf8')) as {
