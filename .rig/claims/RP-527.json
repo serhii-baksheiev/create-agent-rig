@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "ticket": "RP-527",
+  "fingerprints": {
+    "scope": {
+      "algorithm": "sha256",
+      "value": "de19d9848594deac82c8ce3df116988a38965454689c91b1e8cc287ced1a335d",
+      "targetSha": "d50f95be23c5d51b0a5948c83e4244249b39e7b0"
+    },
+    "commentary": {
+      "algorithm": "sha256",
+      "value": "877c7cf37121cc46c2ec205088c13429d7912d295d40d86669c07939c7cdea0f",
+      "count": 12
+    }
+  }
+}

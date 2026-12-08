@@ -325,7 +325,7 @@ describe('layers — which install-time layer(s) this manifest recorded (RP-180)
   // absent field as "process only" would make the very next `upgrade` on a
   // dogfood repo report every workflow file as `retired` and stop managing
   // it. Absent must mean "both layers", never "core only".
-  it('a manifest with no `layers` key parses as though it recorded every layer', () => {
+  it('a manifest with no `layers` key parses as though it recorded both pre-split layers', () => {
     const withoutLayers: Record<string, unknown> = { ...sample() };
     delete withoutLayers.layers;
     const parsed = parseManifest(JSON.stringify(withoutLayers));
@@ -370,6 +370,20 @@ describe('layers — which install-time layer(s) this manifest recorded (RP-180)
     // entries into a 2-member set must not scale with the input size in any
     // way a reader would notice.
     expect(elapsed).toBeLessThan(200);
+  });
+
+  // RP-617: `runner` is a third opt-in layer; it must not widen this default.
+  it('a manifest with no `layers` key stays at exactly two layers — never widens to include `runner`', () => {
+    const withoutLayers: Record<string, unknown> = { ...sample() };
+    delete withoutLayers.layers;
+    expect(parseManifest(JSON.stringify(withoutLayers))?.layers).toEqual(['process', 'workflow']);
+  });
+
+  it('a manifest naming `runner` alongside the other two layers parses, and keeps it', () => {
+    const withRunner = { ...sample(), layers: ['process', 'workflow', 'runner'] };
+    const parsed = parseManifest(JSON.stringify(withRunner));
+    expect(parsed).not.toBeNull();
+    expect(parsed?.layers.sort()).toEqual(['process', 'runner', 'workflow']);
   });
 });
 

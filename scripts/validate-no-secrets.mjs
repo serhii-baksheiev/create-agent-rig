@@ -34,12 +34,37 @@
 // these in the file, next to the guarantee, because the `clean` line is where a
 // reader forms their belief. Each is pinned by a test:
 //
-//   - A BINARY file is not scanned at all. Any file containing a NUL byte is
-//     skipped, and the summary counts it separately rather than reporting it as
-//     scanned — see validate-no-secrets.test.ts › "reports the files it could
-//     not read, instead of counting them as scanned". A credential inside a
-//     binary blob is invisible here.
-//   - An UNREADABLE file is the same case and is counted the same way.
+//   - Readable content with NUL or non-UTF-8 bytes is scanned. See
+//     validate-no-secrets.test.ts › "rejects tracked credential shapes with NUL
+//     and non-UTF-8 bytes on either side" and › "accepts benign NUL text and
+//     non-UTF-8 binary bytes only after actually inspecting them".
+//   - NUL-bearing content is also read with its NULs removed (› "rejects a
+//     shape split by a NUL inside UTF-8 text on a later line, at its true
+//     line"), as UTF-16LE and UTF-16BE from byte offsets 0 and 1 (› "rejects
+//     tracked UTF-16LE and UTF-16BE files carrying a credential shape", ›
+//     "rejects a UTF-16 credential shape that touches non-ASCII characters on
+//     either side", › "rejects UTF-16 that starts at an odd byte offset with a
+//     non-ASCII character before the shape", › "rejects a staged UTF-16LE
+//     credential shape read from the index"), and as UTF-32LE and UTF-32BE
+//     from byte offsets 0 to 3 (› "rejects UTF-32 shapes beside a
+//     supplementary character whose low word reads as a letter", › "rejects
+//     UTF-32 that starts one, two or three bytes into the file", › "rejects
+//     UTF-32 and big-endian UTF-16 shapes whose neighbouring character only a
+//     matching decode separates", › "reports the true line of a UTF-32LE
+//     credential shape below other lines", › "rejects big-endian UTF-16 and
+//     UTF-32 that start one, two or three bytes into the file", › "rejects
+//     big-endian UTF-32 beside a supplementary character from byte offsets one
+//     to three"). A decoded reading that still carries U+0000 is also read
+//     with it removed (› "rejects a UTF-16 or UTF-32 shape split by a U+0000
+//     beside a non-ASCII character", › "rejects a shape split by a U+0000 in
+//     each other UTF-16 and UTF-32 reading, at every offset"). A shape several readings find at
+//     the same line is reported once: › "reports the true line of a UTF-16
+//     credential shape below other lines, once per finding".
+//   - An UNREADABLE worktree file or index blob is counted as unread and makes
+//     the sweep fail closed rather than report clean. See
+//     validate-no-secrets.test.ts › "RP-597 rejects and reports a tracked file
+//     it cannot actually read" and › "rejects and reports a staged path whose
+//     index blob cannot be read".
 //   - It reads the TRACKED set (or the STAGED set). A credential in a file git
 //     does not track is out of scope on purpose — a local `.env` is the point of
 //     `.gitignore` — see › "leaves an untracked file alone, however loudly it
@@ -181,26 +206,24 @@ const stagedFiles = () =>
     git(['diff', '--cached', '--name-only', '--diff-filter=d', '-z'], { inheritLocation: true }),
   );
 
-/** Text of a file, or `null` when it is binary or unreadable — never a throw. */
+/** The raw bytes of a file, or `null` when it cannot be read — never a throw. */
 const textOf = (read) => {
   try {
-    const text = read();
-    // A NUL byte means binary; scanning it finds nothing and costs the read.
-    return text.includes('\0') ? null : text;
+    return read();
   } catch {
     return null;
   }
 };
 
 const worktreeText = (relativePath) =>
-  textOf(() => readFileSync(path.join(process.cwd(), relativePath), 'utf8'));
+  textOf(() => readFileSync(path.join(process.cwd(), relativePath)));
 
 // 🔴 From the INDEX, not the worktree. `--staged` answers "what would this
 // commit contain", and a file edited after `git add` differs from what is
 // staged — reading the worktree would refuse a commit over text nobody is
 // committing, or wave through text nobody has on disk.
 const indexText = (relativePath) =>
-  textOf(() => git(['show', `:${relativePath}`], { inheritLocation: true }));
+  textOf(() => git(['show', `:${relativePath}`], { inheritLocation: true, encoding: 'buffer' }));
 
 /**
  * The whole file, not the first two megabytes.
@@ -219,13 +242,64 @@ const indexText = (relativePath) =>
 const NO_SCAN_LIMIT = Number.MAX_SAFE_INTEGER;
 
 /** Every finding in one file, path arm first, as data rather than as text. */
+/** One UTF-32 reading from `offset`; a value that is no code point reads as U+FFFD. */
+const utf32Reading = (bytes, offset, littleEndian) => {
+  const characters = [];
+  for (let at = offset; at + 4 <= bytes.length; at += 4) {
+    const point = littleEndian ? bytes.readUInt32LE(at) : bytes.readUInt32BE(at);
+    const valid = point <= 0x10ffff && (point < 0xd800 || point > 0xdfff);
+    characters.push(valid ? String.fromCodePoint(point) : '�');
+  }
+  return characters.join('');
+};
+
+/**
+ * The readings of one file, yielded one at a time so only one is held.
+ * Content without a NUL is read as UTF-8 alone. NUL-bearing content is also
+ * read with its NULs removed (shapes NULs were merely inserted into), as
+ * UTF-16 in both byte orders from offsets 0 and 1 (appended UTF-16 can start
+ * at an odd one), and as UTF-32 in both byte orders from offsets 0 to 3.
+ */
+function* decodedReadingsOf(bytes) {
+  for (const offset of [0, 1]) {
+    const start = Math.min(offset, bytes.length);
+    const pairs = Buffer.from(bytes.subarray(start, bytes.length - ((bytes.length - start) % 2)));
+    // `swap16` reorders `pairs` in place, so the little-endian reading comes first.
+    yield pairs.toString('utf16le');
+    yield pairs.swap16().toString('utf16le');
+  }
+  for (const offset of [0, 1, 2, 3])
+    for (const littleEndian of [true, false]) yield utf32Reading(bytes, offset, littleEndian);
+}
+
+function* viewsOf(bytes, utf8) {
+  yield utf8;
+  if (!bytes.includes(0)) return;
+  yield utf8.replaceAll('\0', '');
+  // A decoded reading can still carry U+0000 inside a shape; it is read both
+  // as decoded and with those removed.
+  for (const reading of decodedReadingsOf(bytes)) {
+    yield reading;
+    if (reading.includes('\0')) yield reading.replaceAll('\0', '');
+  }
+}
+
 const findingsIn = (relativePath, text) => {
   const findings = [];
   if (isCredentialPath(relativePath))
     findings.push({ path: relativePath, id: CREDENTIAL_PATH_ID, line: null });
-  if (text !== null)
-    for (const finding of findSecretValues(text, { limit: NO_SCAN_LIMIT }))
+  if (text === null) return findings;
+  // Readers hand over raw bytes; a caller may still pass a string.
+  const bytes = typeof text === 'string' ? Buffer.from(text, 'utf8') : text;
+  const utf8 = typeof text === 'string' ? text : bytes.toString('utf8');
+  const seen = new Set();
+  for (const view of viewsOf(bytes, utf8))
+    for (const finding of findSecretValues(view, { limit: NO_SCAN_LIMIT })) {
+      const key = `${finding.id}:${finding.line}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
       findings.push({ path: relativePath, id: finding.id, line: finding.line });
+    }
   return findings;
 };
 
@@ -289,7 +363,7 @@ export function sweep(
   ];
 
   const counted = `${files.length} ${label} scanned${unread > 0 ? `, ${unread} unread` : ''}`;
-  if (lines.length === 0) {
+  if (lines.length === 0 && unread === 0) {
     // 🔴 The clean line states the SIZE of the set it read, and how much of it
     // it could not open. "Clean", "I found nothing to look at" and "I counted
     // files I never opened" print identically otherwise — and a wrong cwd, a

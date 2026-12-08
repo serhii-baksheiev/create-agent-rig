@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -137,7 +137,7 @@ async function temporaryRepo(): Promise<string> {
   return dir;
 }
 
-const put = async (dir: string, relative: string, content: string): Promise<void> => {
+const put = async (dir: string, relative: string, content: string | Uint8Array): Promise<void> => {
   const file = path.join(dir, relative);
   await mkdir(path.dirname(file), { recursive: true });
   await writeFile(file, content);
@@ -180,6 +180,23 @@ const run = (dir: string, args: string[] = []): Promise<Run> =>
       },
     );
   });
+
+/**
+ * Credential-shaped RP-597 fixtures use a value assembled in
+ * `secrets-fixtures.ts`. Keep a failed assertion from echoing that value back
+ * into the test report: a rejection must name the finding without printing it,
+ * even in the regression suite that proves it.
+ */
+const expectNoCredentialValueIn = (out: string, value: string): void => {
+  expect([out.includes(value), out.includes(value.slice(0, 12))]).toEqual([false, false]);
+};
+
+const nulWrapped = (value: string, position: 'before' | 'after'): Buffer => {
+  const leading = position === 'before' ? Buffer.from([0xff, 0x00, 0x80]) : Buffer.from([0xff]);
+  const trailing =
+    position === 'after' ? Buffer.from([0x00, 0x80, 0x0a]) : Buffer.from([0x80, 0x0a]);
+  return Buffer.concat([leading, Buffer.from(value, 'ascii'), trailing]);
+};
 
 describe('validate-no-secrets — the default sweep over the tracked set', () => {
   it('exits 0 and says it looked, on a repository with nothing to find', async () => {
@@ -326,6 +343,413 @@ describe('validate-no-secrets --staged — the half a pre-commit hook runs', () 
 
     const result = await run(dir, ['--staged']);
     expect(result.code, result.out).toBe(0);
+  }, 20_000);
+});
+
+describe('RP-597 — NUL-bearing content remains inside the secret-scan contract', () => {
+  it('rejects tracked credential shapes with NUL and non-UTF-8 bytes on either side', async () => {
+    const dir = await temporaryRepo();
+    await put(dir, 'fixtures/nul-before.dat', nulWrapped(CLOUD_ACCESS_KEY, 'before'));
+    await put(dir, 'fixtures/nul-after.dat', nulWrapped(CLOUD_ACCESS_KEY, 'after'));
+    await git(dir, ['add', '--', 'fixtures/nul-before.dat', 'fixtures/nul-after.dat']);
+
+    const result = await run(dir);
+
+    expect(result.code).toBe(1);
+    expect(result.out).toMatch(/^fixtures\/nul-before\.dat:1 — cloud-access-key$/m);
+    expect(result.out).toMatch(/^fixtures\/nul-after\.dat:1 — cloud-access-key$/m);
+    expectNoCredentialValueIn(result.out, CLOUD_ACCESS_KEY);
+  }, 20_000);
+
+  it('rejects staged NUL-bearing content from the index after the worktree is made clean', async () => {
+    const dir = await temporaryRepo();
+    await put(dir, 'seed.txt', 'seed\n');
+    await git(dir, ['add', '--', 'seed.txt']);
+    await commitAll(dir);
+
+    await put(dir, 'deploy/pending.dat', nulWrapped(CLOUD_ACCESS_KEY, 'after'));
+    await git(dir, ['add', '--', 'deploy/pending.dat']);
+    await put(dir, 'deploy/pending.dat', 'the worktree is clean after staging\n');
+
+    const result = await run(dir, ['--staged']);
+
+    expect(result.code).toBe(1);
+    expect(result.out).toMatch(/^deploy\/pending\.dat:1 — cloud-access-key$/m);
+    expectNoCredentialValueIn(result.out, CLOUD_ACCESS_KEY);
+  }, 20_000);
+
+  it('accepts a clean index even when the later worktree content carries NUL and a credential', async () => {
+    const dir = await temporaryRepo();
+    await put(dir, 'seed.txt', 'seed\n');
+    await git(dir, ['add', '--', 'seed.txt']);
+    await commitAll(dir);
+
+    await put(dir, 'deploy/pending.dat', 'the staged content is clean\n');
+    await git(dir, ['add', '--', 'deploy/pending.dat']);
+    await put(dir, 'deploy/pending.dat', nulWrapped(CLOUD_ACCESS_KEY, 'before'));
+
+    const result = await run(dir, ['--staged']);
+
+    expect(result.code).toBe(0);
+    expectNoCredentialValueIn(result.out, CLOUD_ACCESS_KEY);
+  }, 20_000);
+
+  // UTF-16 interleaves a NUL with every ASCII byte, so a credential shape in a
+  // UTF-16 file never appears contiguously in its UTF-8 reading.
+  const utf16 = (text: string, order: 'le' | 'be') => {
+    const bytes = Buffer.from(text, 'utf16le');
+    return order === 'le' ? bytes : bytes.swap16();
+  };
+
+  it('rejects tracked UTF-16LE and UTF-16BE files carrying a credential shape', async () => {
+    const dir = await temporaryRepo();
+    await put(dir, 'fixtures/wide-le.dat', utf16(`${CLOUD_ACCESS_KEY}\n`, 'le'));
+    await put(dir, 'fixtures/wide-be.dat', utf16(`${CLOUD_ACCESS_KEY}\n`, 'be'));
+    await git(dir, ['add', '--', 'fixtures/wide-le.dat', 'fixtures/wide-be.dat']);
+
+    const result = await run(dir);
+
+    expect(result.code).toBe(1);
+    expect(result.out).toMatch(/^fixtures\/wide-le\.dat:1 — cloud-access-key$/m);
+    expect(result.out).toMatch(/^fixtures\/wide-be\.dat:1 — cloud-access-key$/m);
+    expectNoCredentialValueIn(result.out, CLOUD_ACCESS_KEY);
+  }, 20_000);
+
+  it('rejects a UTF-16 credential shape that touches non-ASCII characters on either side', async () => {
+    const dir = await temporaryRepo();
+    // U+30FC before and U+0441 after: each contributes an ASCII byte that,
+    // once the NULs are dropped, would sit against the shape's boundary.
+    const text = `ー${CLOUD_ACCESS_KEY}с\n`;
+    await put(dir, 'fixtures/kana-le.dat', utf16(text, 'le'));
+    await put(dir, 'fixtures/kana-be.dat', utf16(text, 'be'));
+    await git(dir, ['add', '--', 'fixtures/kana-le.dat', 'fixtures/kana-be.dat']);
+
+    const result = await run(dir);
+
+    expect(result.code).toBe(1);
+    expect(result.out).toMatch(/^fixtures\/kana-le\.dat:1 — cloud-access-key$/m);
+    expect(result.out).toMatch(/^fixtures\/kana-be\.dat:1 — cloud-access-key$/m);
+    expectNoCredentialValueIn(result.out, CLOUD_ACCESS_KEY);
+  }, 20_000);
+
+  it('rejects UTF-16 that starts at an odd byte offset with a non-ASCII character before the shape', async () => {
+    const dir = await temporaryRepo();
+    // An odd-length UTF-8 header, then appended UTF-16LE: every pair is out of
+    // step by one byte from the start of the file.
+    const body = Buffer.concat([
+      Buffer.from('notes:\n', 'utf8'),
+      utf16(`\ufeff\u30fc${CLOUD_ACCESS_KEY}\n`, 'le'),
+    ]);
+    await put(dir, 'fixtures/odd-offset.dat', body);
+    await git(dir, ['add', '--', 'fixtures/odd-offset.dat']);
+
+    const result = await run(dir);
+
+    expect(result.code).toBe(1);
+    expect(result.out).toMatch(/^fixtures\/odd-offset\.dat:\d+ — cloud-access-key$/m);
+    expectNoCredentialValueIn(result.out, CLOUD_ACCESS_KEY);
+  }, 20_000);
+
+  const utf32 = (text: string, order: 'le' | 'be') => {
+    const points = [...text].map((character) => character.codePointAt(0)!);
+    const out = Buffer.alloc(points.length * 4);
+    points.forEach((point, index) =>
+      order === 'le' ? out.writeUInt32LE(point, index * 4) : out.writeUInt32BE(point, index * 4),
+    );
+    return out;
+  };
+
+  it('rejects UTF-32 and big-endian UTF-16 shapes whose neighbouring character only a matching decode separates', async () => {
+    const dir = await temporaryRepo();
+    const utf32le = (text: string) => {
+      const out = Buffer.alloc(text.length * 4);
+      for (let index = 0; index < text.length; index += 1)
+        out.writeUInt32LE(text.charCodeAt(index), index * 4);
+      return out;
+    };
+    // U+30FC before the key leaves '0' against it once a UTF-32 file loses its NULs.
+    await put(dir, 'fixtures/kana32.dat', utf32le(`ー${CLOUD_ACCESS_KEY}\n`));
+    // U+4E41 before the key in UTF-16BE: only a big-endian decode keeps 'A' off it.
+    await put(dir, 'fixtures/cjk-be.dat', utf16(`乁${CLOUD_ACCESS_KEY}\n`, 'be'));
+    await git(dir, ['add', '--', 'fixtures/kana32.dat', 'fixtures/cjk-be.dat']);
+
+    const result = await run(dir);
+
+    expect(result.code).toBe(1);
+    expect(result.out).toMatch(/^fixtures\/kana32\.dat:1 — cloud-access-key$/m);
+    expect(result.out).toMatch(/^fixtures\/cjk-be\.dat:1 — cloud-access-key$/m);
+    expectNoCredentialValueIn(result.out, CLOUD_ACCESS_KEY);
+  }, 20_000);
+
+  it('rejects UTF-32 shapes beside a supplementary character whose low word reads as a letter', async () => {
+    const dir = await temporaryRepo();
+    // U+20041's low 16 bits are 0x0041 — 'A'. A naive byte-level NUL strip of a
+    // UTF-32 file recovers that low word as a stray ASCII letter touching the
+    // key, breaking the pattern's trailing `\b`; placed before the key it breaks
+    // the LEADING `\b` instead. Only a real UTF-32 decode treats the character
+    // as one non-ASCII code point and leaves the boundary alone.
+    await put(dir, 'fixtures/supp-le.dat', utf32(`${CLOUD_ACCESS_KEY}\u{20041}\n`, 'le'));
+    await put(dir, 'fixtures/supp-be.dat', utf32(`\u{20041}${CLOUD_ACCESS_KEY}\n`, 'be'));
+    await git(dir, ['add', '--', 'fixtures/supp-le.dat', 'fixtures/supp-be.dat']);
+
+    const result = await run(dir);
+
+    expect(result.code).toBe(1);
+    expect(result.out).toMatch(/^fixtures\/supp-le\.dat:1 — cloud-access-key$/m);
+    expect(result.out).toMatch(/^fixtures\/supp-be\.dat:1 — cloud-access-key$/m);
+    expectNoCredentialValueIn(result.out, CLOUD_ACCESS_KEY);
+  }, 20_000);
+
+  it('rejects UTF-32 that starts one, two or three bytes into the file', async () => {
+    const dir = await temporaryRepo();
+    // Each prefix is NUL-free ASCII, so the real UTF-32 content starts at byte
+    // offset 1, 2 or 3 rather than at a 4-byte boundary — the same shift the
+    // existing odd-byte-offset UTF-16 case drives, one level up. The content
+    // repeats the supplementary-character boundary break from the case above,
+    // so a NUL-stripped UTF-8 reading cannot catch it either: only a UTF-32
+    // decode that starts at the TRUE offset recovers the key.
+    const body = (prefix: string) =>
+      Buffer.concat([Buffer.from(prefix, 'ascii'), utf32(`${CLOUD_ACCESS_KEY}\u{20041}\n`, 'le')]);
+    await put(dir, 'fixtures/offset1.dat', body('x'));
+    await put(dir, 'fixtures/offset2.dat', body('xy'));
+    await put(dir, 'fixtures/offset3.dat', body('xyz'));
+    await git(dir, [
+      'add',
+      '--',
+      'fixtures/offset1.dat',
+      'fixtures/offset2.dat',
+      'fixtures/offset3.dat',
+    ]);
+
+    const result = await run(dir);
+
+    expect(result.code).toBe(1);
+    expect(result.out).toMatch(/^fixtures\/offset1\.dat:\d+ — cloud-access-key$/m);
+    expect(result.out).toMatch(/^fixtures\/offset2\.dat:\d+ — cloud-access-key$/m);
+    expect(result.out).toMatch(/^fixtures\/offset3\.dat:\d+ — cloud-access-key$/m);
+    expectNoCredentialValueIn(result.out, CLOUD_ACCESS_KEY);
+  }, 20_000);
+
+  it('rejects big-endian UTF-16 and UTF-32 that start one, two or three bytes into the file', async () => {
+    const dir = await temporaryRepo();
+    const body = (prefix: string, encoded: Buffer) =>
+      Buffer.concat([Buffer.from(prefix, 'ascii'), encoded]);
+    await put(dir, 'fixtures/be16-offset1.dat', body('x', utf16(`${CLOUD_ACCESS_KEY}\n`, 'be')));
+    await put(dir, 'fixtures/be32-offset1.dat', body('x', utf32(`${CLOUD_ACCESS_KEY}\n`, 'be')));
+    await put(dir, 'fixtures/be32-offset2.dat', body('xy', utf32(`${CLOUD_ACCESS_KEY}\n`, 'be')));
+    await put(dir, 'fixtures/be32-offset3.dat', body('xyz', utf32(`${CLOUD_ACCESS_KEY}\n`, 'be')));
+    await git(dir, [
+      'add',
+      '--',
+      'fixtures/be16-offset1.dat',
+      'fixtures/be32-offset1.dat',
+      'fixtures/be32-offset2.dat',
+      'fixtures/be32-offset3.dat',
+    ]);
+
+    const result = await run(dir);
+
+    expect(result.code).toBe(1);
+    for (const name of ['be16-offset1', 'be32-offset1', 'be32-offset2', 'be32-offset3'])
+      expect(result.out).toMatch(
+        new RegExp(`^fixtures/${name}\\.dat:\\d+ — cloud-access-key$`, 'm'),
+      );
+    expectNoCredentialValueIn(result.out, CLOUD_ACCESS_KEY);
+  }, 20_000);
+
+  it('rejects big-endian UTF-32 beside a supplementary character from byte offsets one to three', async () => {
+    const dir = await temporaryRepo();
+    for (const prefix of ['x', 'xy', 'xyz'])
+      await put(
+        dir,
+        `fixtures/supp-be32-${prefix.length}.dat`,
+        Buffer.concat([
+          Buffer.from(prefix, 'ascii'),
+          utf32(`\u{20041}${CLOUD_ACCESS_KEY}\n`, 'be'),
+        ]),
+      );
+    await git(dir, ['add', '--', 'fixtures']);
+
+    const result = await run(dir);
+
+    expect(result.code).toBe(1);
+    for (const offset of [1, 2, 3])
+      expect(result.out).toMatch(
+        new RegExp(`^fixtures/supp-be32-${offset}\\.dat:\\d+ — cloud-access-key$`, 'm'),
+      );
+    expectNoCredentialValueIn(result.out, CLOUD_ACCESS_KEY);
+  }, 20_000);
+
+  it('rejects a UTF-16 or UTF-32 shape split by a U+0000 beside a non-ASCII character', async () => {
+    const dir = await temporaryRepo();
+    // One U+0000 inserted INSIDE the key (not around it): every decoded
+    // UTF-16/UTF-32 reading carries that NUL literally, splitting the shape in
+    // two, and the NUL-removed UTF-8 reading only ever strips bytes from the
+    // raw file — which here glues the non-ASCII neighbour's own bytes onto the
+    // shape instead of rejoining its two halves.
+    //
+    // U+4E41 before the key in the UTF-16LE file, U+20041 (a supplementary
+    // character, as `supp-be.dat` above uses) before the key in the UTF-32BE
+    // one: U+4E41's low word is ASCII-range and would otherwise let a
+    // same-parity UTF-16-BE reading of the UTF-32BE bytes glue onto the key
+    // the same way the big-endian offset case above does, which would no
+    // longer isolate the UTF-32 reading this file is for.
+    const splitKey = `${CLOUD_ACCESS_KEY.slice(0, 10)}\u0000${CLOUD_ACCESS_KEY.slice(10)}`;
+    await put(dir, 'fixtures/nul-split-16le.dat', utf16(`乁${splitKey}\n`, 'le'));
+    await put(dir, 'fixtures/nul-split-32be.dat', utf32(`\u{20041}${splitKey}\n`, 'be'));
+    await git(dir, ['add', '--', 'fixtures/nul-split-16le.dat', 'fixtures/nul-split-32be.dat']);
+
+    const result = await run(dir);
+
+    expect(result.code, result.out).toBe(1);
+    expect(result.out).toMatch(/^fixtures\/nul-split-16le\.dat:1 — cloud-access-key$/m);
+    expect(result.out).toMatch(/^fixtures\/nul-split-32be\.dat:1 — cloud-access-key$/m);
+    expectNoCredentialValueIn(result.out, CLOUD_ACCESS_KEY);
+  }, 20_000);
+
+  it('rejects a shape split by a U+0000 in each other UTF-16 and UTF-32 reading, at every offset', async () => {
+    const dir = await temporaryRepo();
+    // The test above isolates the UTF-16LE and UTF-32BE readings from offset 0.
+    // Each file here is missed when only its own reading loses the copy with
+    // U+0000 removed: big-endian UTF-16 beside U+4E41, UTF-16 behind one ASCII
+    // byte, UTF-32LE with U+20041 after the key and UTF-32BE with it before.
+    const splitKey = `${CLOUD_ACCESS_KEY.slice(0, 10)}\u0000${CLOUD_ACCESS_KEY.slice(10)}`;
+    const fixtures: Array<[string, Buffer]> = [
+      ['nul-16be-0', utf16(`乁${splitKey}\n`, 'be')],
+      ['nul-16le-1', Buffer.concat([Buffer.from('x'), utf16(`${splitKey}\n`, 'le')])],
+      ['nul-16be-1', Buffer.concat([Buffer.from('x'), utf16(`${splitKey}\n`, 'be')])],
+      ...[0, 1, 2, 3].map((offset): [string, Buffer] => [
+        `nul-32le-${offset}`,
+        Buffer.concat([Buffer.from('xyz'.slice(0, offset)), utf32(`${splitKey}\u{20041}\n`, 'le')]),
+      ]),
+      ...[1, 2, 3].map((offset): [string, Buffer] => [
+        `nul-32be-${offset}`,
+        Buffer.concat([Buffer.from('xyz'.slice(0, offset)), utf32(`\u{20041}${splitKey}\n`, 'be')]),
+      ]),
+    ];
+    for (const [name, bytes] of fixtures) await put(dir, `fixtures/${name}.dat`, bytes);
+    await git(dir, ['add', '--', ...fixtures.map(([name]) => `fixtures/${name}.dat`)]);
+
+    const result = await run(dir);
+
+    expect(result.code, result.out).toBe(1);
+    for (const [name] of fixtures)
+      expect(result.out).toMatch(new RegExp(`^fixtures/${name}\\.dat:1 — cloud-access-key$`, 'm'));
+    expectNoCredentialValueIn(result.out, CLOUD_ACCESS_KEY);
+  }, 20_000);
+
+  it('rejects a shape split by a NUL inside UTF-8 text on a later line, at its true line', async () => {
+    const dir = await temporaryRepo();
+    // One stray NUL inside an otherwise ordinary UTF-8 line — not a UTF-16 or
+    // UTF-32 encoding of anything. Pairing adjacent ASCII bytes as UTF-16, or
+    // grouping them in fours as UTF-32, scrambles this into code points that
+    // do not read back as the key; only decoding it as UTF-8 and dropping the
+    // one NUL recovers it, on the line it actually sits on.
+    const split = Buffer.concat([
+      Buffer.from(CLOUD_ACCESS_KEY.slice(0, 10), 'utf8'),
+      Buffer.from([0x00]),
+      Buffer.from(CLOUD_ACCESS_KEY.slice(10), 'utf8'),
+    ]);
+    const body = Buffer.concat([
+      Buffer.from('first line\n', 'utf8'),
+      split,
+      Buffer.from('\n', 'utf8'),
+    ]);
+    await put(dir, 'fixtures/split-utf8.dat', body);
+    await git(dir, ['add', '--', 'fixtures/split-utf8.dat']);
+
+    const result = await run(dir);
+
+    expect(result.code).toBe(1);
+    expect(result.out).toMatch(/^fixtures\/split-utf8\.dat:2 — cloud-access-key$/m);
+    expectNoCredentialValueIn(result.out, CLOUD_ACCESS_KEY);
+  }, 20_000);
+
+  it('reports the true line of a UTF-16 credential shape below other lines, once per finding', async () => {
+    const dir = await temporaryRepo();
+    await put(dir, 'fixtures/wide-lines.dat', utf16(`first\nsecond\n${CLOUD_ACCESS_KEY}\n`, 'le'));
+    await put(dir, 'fixtures/nul-before.dat', nulWrapped(CLOUD_ACCESS_KEY, 'before'));
+    await git(dir, ['add', '--', 'fixtures/wide-lines.dat', 'fixtures/nul-before.dat']);
+
+    const result = await run(dir);
+
+    expect(result.code).toBe(1);
+    // Several views of one file can find the same shape; each finding is one line.
+    expect(result.out.match(/^fixtures\/wide-lines\.dat:3 — cloud-access-key$/gm)).toHaveLength(1);
+    expect(result.out.match(/^fixtures\/nul-before\.dat:1 — cloud-access-key$/gm)).toHaveLength(1);
+    expect(result.out).toMatch(/\b2 finding\(s\)/);
+    expectNoCredentialValueIn(result.out, CLOUD_ACCESS_KEY);
+  }, 20_000);
+
+  it('reports the true line of a UTF-32LE credential shape below other lines', async () => {
+    const dir = await temporaryRepo();
+    const text = `first\nsecond\n${CLOUD_ACCESS_KEY}\n`;
+    const wide = Buffer.alloc(text.length * 4);
+    for (let index = 0; index < text.length; index += 1)
+      wide.writeUInt32LE(text.charCodeAt(index), index * 4);
+    await put(dir, 'fixtures/wide32.dat', wide);
+    await git(dir, ['add', '--', 'fixtures/wide32.dat']);
+
+    const result = await run(dir);
+
+    expect(result.code).toBe(1);
+    expect(result.out).toMatch(/^fixtures\/wide32\.dat:3 — cloud-access-key$/m);
+    expectNoCredentialValueIn(result.out, CLOUD_ACCESS_KEY);
+  }, 20_000);
+
+  it('rejects a staged UTF-16LE credential shape read from the index', async () => {
+    const dir = await temporaryRepo();
+    await put(dir, 'seed.txt', 'seed\n');
+    await git(dir, ['add', '--', 'seed.txt']);
+    await commitAll(dir);
+
+    await put(dir, 'deploy/wide.dat', utf16(`${CLOUD_ACCESS_KEY}\n`, 'le'));
+    await git(dir, ['add', '--', 'deploy/wide.dat']);
+    await put(dir, 'deploy/wide.dat', 'the worktree is clean after staging\n');
+
+    const result = await run(dir, ['--staged']);
+
+    expect(result.code).toBe(1);
+    expect(result.out).toMatch(/^deploy\/wide\.dat:1 — cloud-access-key$/m);
+    expectNoCredentialValueIn(result.out, CLOUD_ACCESS_KEY);
+  }, 20_000);
+
+  it('accepts benign NUL text and non-UTF-8 binary bytes only after actually inspecting them', async () => {
+    const dir = await temporaryRepo();
+    // Not `nul.txt`: NUL is a reserved device name on Windows whatever the
+    // extension, so `git add` there cannot open it.
+    await put(dir, 'fixtures/nul-bearing.txt', 'ordinary\0text\n');
+    await put(dir, 'fixtures/benign.dat', Buffer.from([0xff, 0x00, 0x80, 0x0a]));
+    await git(dir, ['add', '--', 'fixtures/nul-bearing.txt', 'fixtures/benign.dat']);
+
+    const result = await run(dir);
+
+    expect(result.code).toBe(0);
+    expect(result.out).toMatch(/\b2 tracked file\(s\) scanned\b/i);
+    expect(result.out).not.toMatch(/\bunread\b|\bskipped\b/i);
+  }, 20_000);
+
+  it('rejects and reports a staged path whose index blob cannot be read', async () => {
+    const dir = await temporaryRepo();
+    const missingBlob = '1'.repeat(40);
+    const relativePath = 'fixtures/index-only.dat';
+    await git(dir, [
+      'update-index',
+      '--add',
+      '--info-only',
+      '--cacheinfo',
+      `100644,${missingBlob},${relativePath}`,
+    ]);
+
+    const { stdout } = await git(dir, ['diff', '--cached', '--name-only', '--diff-filter=d', '-z']);
+    expect(stdout.split('\0')).toContain(relativePath);
+    await expect(git(dir, ['show', `:${relativePath}`])).rejects.toThrow();
+
+    const result = await run(dir, ['--staged']);
+
+    expect(result.code).toBe(1);
+    expect(result.out).toMatch(/1 unread/i);
+    expect(result.out).not.toMatch(/^clean\b/im);
   }, 20_000);
 });
 
@@ -618,19 +1042,22 @@ describe('validate-no-secrets — what the sweep cannot see, stated and tested',
     expect(result.out).toMatch(/^data\/blob\.txt:\d+ — cloud-access-key$/m);
   }, 60_000);
 
-  // "clean" and "N scanned" were built to separate a clean tree from an empty
-  // read. They did not separate either from "N counted, some never opened".
-  it('reports the files it could not read, instead of counting them as scanned', async () => {
+  // The old fixture used a NUL-bearing image as a proxy for a file that could
+  // not be opened. RP-597 makes that proxy wrong: readable NUL-bearing bytes
+  // must be scanned. A tracked file removed after `git add` is the actual
+  // unreadable case, and the fail-closed result keeps the reporting invariant
+  // without calling an uninspected file clean.
+  it('RP-597 rejects and reports a tracked file it cannot actually read', async () => {
     const dir = await temporaryRepo();
     await put(dir, 'ok.txt', 'ordinary text\n');
-    await put(dir, 'image.bin', 'PNG\0\0binary\0payload\n');
-    await git(dir, ['add', '--', 'ok.txt', 'image.bin']);
+    await put(dir, 'missing.bin', 'the file will be removed after git records it\n');
+    await git(dir, ['add', '--', 'ok.txt', 'missing.bin']);
+    await unlink(path.join(dir, 'missing.bin'));
 
     const result = await run(dir);
-    expect(result.code, result.out).toBe(0);
-    expect(result.out, 'the summary hides that a file was never opened').toMatch(
-      /1 unread|1 skipped/i,
-    );
+    expect(result.code).toBe(1);
+    expect(result.out).toMatch(/1 unread/i);
+    expect(result.out).not.toMatch(/^clean\b/im);
   }, 20_000);
 
   it('states its limits in its own source, where a reader of the clean line would look', async () => {

@@ -13,7 +13,13 @@ import { isReadableRulebook } from '../lib/elevated-paths.js';
 import { unwiresAnInstalledHook } from '../lib/init-settings.js';
 import { loadHashHistory, presentInEveryRelease } from '../lib/history.js';
 import type { HashHistory } from '../lib/history.js';
-import { ALL_LAYERS, MANIFEST_REL, readManifest, sha256, writeManifest } from '../lib/manifest.js';
+import {
+  LEGACY_LAYERS,
+  MANIFEST_REL,
+  readManifest,
+  sha256,
+  writeManifest,
+} from '../lib/manifest.js';
 import type { Layer, RigManifest, RigProject } from '../lib/manifest.js';
 import { isSafeSubstitutionValue, resolveInside, resolveWritableInside } from '../lib/safe-path.js';
 import { isSeedOncePath, priorSeedHash } from '../lib/seed-once.js';
@@ -302,7 +308,9 @@ export async function detectLayersOnDisk(
 ): Promise<{ layers: Layer[]; notes: LayerInferenceNote[] }> {
   const notes: LayerInferenceNote[] = [];
   const adopted = new Set<Layer>();
-  for (const layer of ALL_LAYERS) {
+  // Only the layers a manifest-less rig can have come from (RP-617): a layer
+  // added after the manifest recorded `layers` is never inferred from disk.
+  for (const layer of LEGACY_LAYERS) {
     if (layer === 'process') continue; // never opt-in; normalised in below regardless of measurement
     const paths = await layerOnlyPaths(layer);
     let present = 0;
@@ -727,9 +735,9 @@ export async function planUpgrade(
   // RP-180: which layer(s) this rig is allowed to have refreshed.
   //
   // - A readable manifest is authoritative, and `parseManifest` already
-  //   resolves its own absence of `layers` to `ALL_LAYERS` (every release
-  //   before RP-180 shipped one payload, so an old manifest with no such
-  //   field installed everything) — so `manifest.layers` is never actually
+  //   resolves its own absence of `layers` to `LEGACY_LAYERS` (every release
+  //   before RP-180 shipped one payload, now split into process + workflow)
+  //   — so `manifest.layers` is never actually
   //   `undefined` here.
   // - No manifest at all (`bootstrapped` — `manifest === null`, which covers
   //   a genuinely missing file AND one `parseManifest` voided over ANY

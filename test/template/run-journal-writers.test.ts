@@ -63,6 +63,54 @@ const newRunDir = (): Promise<string> => mkdtemp(path.join(tmpdir(), 'run-writer
 
 const lockPathFor = (runDir: string): string => path.join(runDir, '.journal.lock');
 
+/**
+ * The native Windows race once reported every writer as `busy`, but its output
+ * did not say whether the planted owner had become live again or which lock
+ * artifact remained.  This is deliberately a categorical, post-race snapshot:
+ * it never prints an owner token, and it cannot prove what happened while the
+ * children were competing.
+ */
+const livenessAfterRace = (
+  pid: string,
+): 'alive' | 'absent' | 'permission-denied' | 'unreadable' => {
+  try {
+    process.kill(Number(pid), 0);
+    return 'alive';
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ESRCH') return 'absent';
+    if (code === 'EPERM') return 'permission-denied';
+    return 'unreadable';
+  }
+};
+
+const lockStateAfterRace = async (
+  lockPath: string,
+  planted: string,
+): Promise<'planted' | 'absent' | 'other-canonical' | 'malformed' | 'unreadable'> => {
+  try {
+    const value = await readFile(lockPath, 'utf8');
+    if (value === planted) return 'planted';
+    if (/^\d+:[0-9a-f]+$/.test(value)) return 'other-canonical';
+    return 'malformed';
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 'absent';
+    return 'unreadable';
+  }
+};
+
+const markerStateAfterRace = async (
+  markerPath: string,
+): Promise<'present' | 'absent' | 'unreadable'> => {
+  try {
+    await readFile(markerPath, 'utf8');
+    return 'present';
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 'absent';
+    return 'unreadable';
+  }
+};
+
 /** The parsed lines of one journal file; an absent file is zero records. */
 const linesIn = async (runDir: string, file: string): Promise<JournalRecord[]> => {
   let raw: string;
@@ -115,7 +163,7 @@ const spawnWriter = (
   now: string,
   gatePath: string,
   readyPath: string,
-): Promise<{ code: number; out: string }> => {
+): Promise<{ code: number; out: string; pid: number | undefined }> => {
   const program = [
     "import { existsSync, writeFileSync } from 'node:fs';",
     `writeFileSync(${JSON.stringify(readyPath)}, '');`,
@@ -124,7 +172,7 @@ const spawnWriter = (
     `await recordEvent({ runDir: ${JSON.stringify(runDir)}, kind: ${JSON.stringify(kind)}, now: ${JSON.stringify(now)} });`,
   ].join('\n');
   return new Promise((resolve) => {
-    execFile(
+    const child = execFile(
       process.execPath,
       ['--input-type=module', '--eval', program],
       { env: process.env },
@@ -132,6 +180,7 @@ const spawnWriter = (
         resolve({
           code: error ? ((error as { code?: number }).code ?? 1) : 0,
           out: stdout + stderr,
+          pid: child.pid,
         });
       },
     );
@@ -176,6 +225,14 @@ const holdJournalLock = (
     }),
   };
 };
+
+/**
+ * A PID no process can hold: inside the signed 32-bit range `process.kill`
+ * accepts, a multiple of 4 (Windows ignores an ID's two low bits) and far above
+ * every OS's PID ceiling. RP-598: this removes the leading, unconfirmed
+ * hypothesis for the Windows flake (a sampled dead PID being reused).
+ */
+const NEVER_ASSIGNED_PID = '2147483644';
 
 /** A real process ID whose owner is confirmed to have exited. */
 const confirmedDeadPid = (): Promise<string> =>
@@ -382,6 +439,16 @@ describe('an old journal lock whose PID probe is permission denied', () => {
 // test in this file for that gap; it is written to make the interleaving
 // likely rather than merely possible.
 describe('a stale lock reclaimed by two writers at once must not double-admit', () => {
+  it('plants a stale-lock owner PID that this host reports as nonexistent', () => {
+    let code: string | undefined;
+    try {
+      process.kill(Number(NEVER_ASSIGNED_PID), 0);
+    } catch (error) {
+      code = (error as NodeJS.ErrnoException).code;
+    }
+    expect(code).toBe('ESRCH');
+  });
+
   it('runs the eight-writer race against a pre-planted stale lock repeatedly, and readRun never breaks', async () => {
     // RP-438: 20 iterations hit this project's testTimeout (15_000) once on
     // the hosted macOS runner (e2e.yml run 37575066233, attempt 1, job
@@ -396,12 +463,13 @@ describe('a stale lock reclaimed by two writers at once must not double-admit', 
     // not the budget.
     const iterations = 10;
     const failures: string[] = [];
-    const ownerPid = await confirmedDeadPid();
+    const ownerPid = NEVER_ASSIGNED_PID;
 
     for (let iteration = 0; iteration < iterations; iteration += 1) {
       const runDir = await newRunDir();
       const lockPath = lockPathFor(runDir);
-      await writeFile(lockPath, `${ownerPid}:${'dead'.repeat(4)}`);
+      const plantedLock = `${ownerPid}:${'dead'.repeat(4)}`;
+      await writeFile(lockPath, plantedLock);
       const staleMtime = new Date(Date.now() - 60_000);
       await utimes(lockPath, staleMtime, staleMtime);
 
@@ -419,8 +487,20 @@ describe('a stale lock reclaimed by two writers at once must not double-admit', 
       const results = await spawned;
 
       if (results.some((result) => result.code !== 0)) {
+        const raceDiagnostic = JSON.stringify({
+          diagnostic: 'rp522-stale-lock-race',
+          iteration,
+          plantedOwnerPid: Number(ownerPid),
+          plantedOwnerLivenessAfterChildren: livenessAfterRace(ownerPid),
+          mainLockAfterChildren: await lockStateAfterRace(lockPath, plantedLock),
+          reclaimMarkerAfterChildren: await markerStateAfterRace(
+            path.join(runDir, '.journal.lock.reclaim'),
+          ),
+          nonzeroWriters: results.filter((result) => result.code !== 0).length,
+          plantedOwnerIsAWriter: results.some((result) => String(result.pid) === ownerPid),
+        });
         failures.push(
-          `iteration ${iteration}: a writer process exited nonzero\n` +
+          `iteration ${iteration}: a writer process exited nonzero\n${raceDiagnostic}\n` +
             results.map((result) => result.out).join('\n---\n'),
         );
         continue;

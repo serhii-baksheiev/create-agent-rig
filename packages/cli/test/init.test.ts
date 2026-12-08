@@ -24,6 +24,7 @@ import {
 import { applyUpgrade, planUpgrade } from '../src/commands/upgrade.js';
 import type { HashHistory } from '../src/lib/history.js';
 import { readManifest, sha256, writeManifest } from '../src/lib/manifest.js';
+import { agentOsUniversalDir } from '../src/templates.js';
 import { fifosAvailable, skipUnless, symlinksAvailable } from '../../../test/helpers/env.js';
 import { removeFixture } from '../../../test/helpers/remove-fixture.js';
 import { REGION_BEGIN } from '../../../test/helpers/agents-md-region.js';
@@ -1084,6 +1085,64 @@ describe('the workflow layer is opt-in (RP-180)', () => {
     expect(result.written).toEqual([]);
     const manifest = await readManifest(repo);
     expect(manifest?.layers).toEqual(['process', 'workflow']);
+  });
+});
+
+// RP-617: `{ withRunner: true }` implies workflow and records all three layers.
+describe('the runner layer is opt-in and implies workflow (RP-617)', () => {
+  /** `layers.json` itself, read directly — the oracle, never `initManifest`'s own derived list. */
+  async function layersJson(): Promise<Record<string, string[]>> {
+    const raw = await readFile(path.join(agentOsUniversalDir(), 'layers.json'), 'utf8');
+    return JSON.parse(raw) as Record<string, string[]>;
+  }
+
+  it('a default (no-flag) init writes exactly the `process` paths plus the fixed extras, byte-for-byte from the templates, and records `layers: ["process"]`', async () => {
+    const layersMap = await layersJson();
+    const copied = [...(layersMap.process ?? []), '.codex/config.toml', 'CLAUDE.md', 'AGENTS.md'];
+    const generated = ['.claude/settings.json', '.codex/hooks.json'];
+    const result = await initProject(repo, {});
+    expect([...result.written].sort()).toEqual([...copied, ...generated].sort());
+    const manifest = await readManifest(repo);
+    expect(manifest?.layers).toEqual(['process']);
+    const projectName = manifest?.project.name ?? '';
+    for (const rel of copied) {
+      const template = await readFile(path.join(agentOsUniversalDir(), rel), 'utf8');
+      expect(await readFile(path.join(repo, rel), 'utf8'), rel).toBe(
+        template.replaceAll('__PROJECT_NAME__', projectName),
+      );
+    }
+  });
+
+  it('`{ withRunner: true }` records all three layers and installs a workflow file', async () => {
+    const result = await initProject(repo, { withRunner: true });
+    expect(result.written).toContain('.claude/queue.json');
+    const manifest = await readManifest(repo);
+    expect(manifest?.layers).toEqual(['process', 'workflow', 'runner']);
+  });
+
+  it('planInit with `{ withRunner: true }` lists a workflow-layer file too', async () => {
+    const withRunner = await planInit(repo, { withRunner: true });
+    expect(withRunner.files.map((f) => f.path)).toContain('.claude/queue.json');
+  });
+
+  it('`{ withWorkflow: true }` alone still records exactly two layers, never `runner`', async () => {
+    await initProject(repo, { withWorkflow: true });
+    const manifest = await readManifest(repo);
+    expect(manifest?.layers).toEqual(['process', 'workflow']);
+  });
+
+  it('a plain re-run on a workflow-only rig stays at exactly two layers', async () => {
+    await initProject(repo, { withWorkflow: true });
+    await initProject(repo, {});
+    const manifest = await readManifest(repo);
+    expect(manifest?.layers).toEqual(['process', 'workflow']);
+  });
+
+  it('a plain re-run on a runner rig keeps all three layers', async () => {
+    await initProject(repo, { withRunner: true });
+    await initProject(repo, {});
+    const manifest = await readManifest(repo);
+    expect(manifest?.layers).toEqual(['process', 'workflow', 'runner']);
   });
 });
 

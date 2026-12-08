@@ -19,10 +19,10 @@ import { hasControlCharacter } from './safe-text.js';
 export const MANIFEST_REL = '.claude/.rig-manifest.json';
 
 /** A key in `templates/agent-os/universal/layers.json` — the layers a rig can install. */
-export type Layer = 'process' | 'workflow';
+export type Layer = 'process' | 'workflow' | 'runner';
 
 /** Every layer this release ships. */
-export const ALL_LAYERS: readonly Layer[] = ['process', 'workflow'];
+export const ALL_LAYERS: readonly Layer[] = ['process', 'workflow', 'runner'];
 
 /** What a fresh `init`/`create` installs when nothing opts into more. */
 export const DEFAULT_LAYERS: readonly Layer[] = ['process'];
@@ -38,14 +38,18 @@ export const DEFAULT_LAYERS: readonly Layer[] = ['process'];
  * `DEFAULT_LAYERS` (core only) would make the very next `upgrade` treat
  * every workflow file a pre-RP-180 rig has on disk as `retired` and stop
  * managing it: exactly the data-loss direction RP-180's acceptance forbids.
- * Pinned in `packages/cli/test/manifest.test.ts` › "a manifest with no
- * `layers` key parses as though it recorded every layer" and
- * `packages/cli/test/upgrade.test.ts` › "a pre-RP-180 manifest with no
- * `layers` field keeps every workflow file it already has".
+ *
+ * It is a fixed list, never {@link ALL_LAYERS} (RP-617): a layer added later
+ * was never part of that single payload, so reading the absence as "every
+ * layer" would install the new one into every legacy rig on its next
+ * `upgrade`. Pinned in `packages/cli/test/manifest.test.ts` › "a manifest
+ * with no `layers` key stays at exactly two layers — never widens to include
+ * `runner`" and `packages/cli/test/upgrade.test.ts` › "a pre-RP-180 manifest
+ * with no `layers` field keeps every workflow file it already has".
  */
-const LEGACY_LAYERS: readonly Layer[] = ALL_LAYERS;
+export const LEGACY_LAYERS: readonly Layer[] = ['process', 'workflow'];
 
-const isLayer = (value: unknown): value is Layer => value === 'process' || value === 'workflow';
+const isLayer = (value: unknown): value is Layer => ALL_LAYERS.includes(value as Layer);
 
 export interface RigProject {
   name: string;
@@ -225,8 +229,8 @@ export function parseManifest(raw: string): RigManifest | null {
     project: { name: project.name, scope: project.scope, region: project.region },
     stacks: [...m.stacks],
     // Deduplicated here, once (RP-180 round 3, security blocker S2): the
-    // closed set has exactly two members, so a valid manifest never needs
-    // more than two entries, but nothing upstream of this reader bounds the
+    // closed set is {@link ALL_LAYERS}, so a valid manifest never needs more
+    // entries than it has, but nothing upstream of this reader bounds the
     // array's length — a committed manifest could otherwise repeat one name
     // thousands of times and make every downstream reader of `.layers` (this
     // module's own callers, `upgrade.ts`, `doctor.mjs`) do unbounded work per

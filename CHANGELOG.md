@@ -15,7 +15,129 @@ and this paragraph deliberately does not restate them — a numbering rule with
 two copies of its exceptions is the shape 0.8.0 exists to remove. 1.2.1 is the
 third, recorded the same way.
 
-## 1.7.2 (unreleased)
+## 1.7.2 (release candidate)
+
+**1.7.2 is the stabilization release the owner directed for the 1.7 line.** It
+also carries additive surface — command contract 1.1, the `gate-round`
+reservation options (`--check`, `--reserve`, `--reservation`, `--release`,
+`--reconcile`), `verdict.mjs findings`, an optional verdict blocker `id`,
+`revalidate outcome --detection` and a `cumulativeUsageRepeated` usage field —
+and, in the experimental opt-in workflow layer, withdraws the plain
+`gate-round --branch` form (see **Changed**), as an owner-directed exception to
+the additive-is-a-minor convention, as 1.7.1 did. The `block-no-verify`
+precision work planned for it (the second half of RP-522) moves to 1.7.3; the
+hook ships as it was in 1.7.1.
+
+### Changed (opt-in workflow layer)
+
+- **`gate-round --branch <b>` no longer counts a round on its own.** A round is
+  reserved with `--reserve` before the reviewer fan-out and consumed with
+  `--reservation <token>` once the fan-out is recorded; under the cap the
+  plain 1.7.1 form, and its delegated `--ticket … --authorized` variant, now
+  exit 1 and count nothing. The generated `pr-ship` skill uses the new flow;
+  a locally edited copy of it, or a project script that calls the 1.7.1 form,
+  must be updated (RP-521).
+- **A run-journal lock is reclaimed only when its owner's PID is confirmed
+  absent on this host,** no longer on age alone. A lock whose owner is alive or
+  cannot be verified stays busy until the owner releases it or it is removed by
+  hand. The check assumes every writer shares one host and PID namespace
+  (RP-521).
+
+### Fixed
+
+- **A queue close reports success only after the tracker confirms it.** The
+  close is journalled once the Done transition is read back, an unconfirmed
+  `PLAN.md` close is rejected, and the Jira adapter finds the Done transition
+  itself when none is given. An adapter `close()` can now answer `ok: false`
+  with `transitioned: true` when the transition landed but a later step did not
+  (RP-520).
+- **Gate rounds count only recorded reviewer fan-out.** A round reserves
+  reviewer capacity for the exact head before launch and is consumed once by
+  the fan-out the run recorded (RP-521).
+- **Probity skips edits that are provably outside the project, and a required
+  control that cannot run denies the edit.** Mixed, uncertain and unreadable
+  targets are still audited, and a completed provider decision is preserved.
+  How the hook reads `.rig/integrations.json` changed (RP-522, first part).
+  It now considers every `probity` entry whose `selected` is `true`, calls a
+  harness list valid when it is a non-empty array of known harness ids with
+  no repeats, and takes the first case that applies:
+  1. no declaration file: allow;
+  2. the file cannot be read or parsed, is not a JSON object, or its
+     `integrations` is not an array: warn and allow in an attended session,
+     block in an unattended one;
+  3. a selected entry with `required: true` has an invalid harness list:
+     block in every session;
+  4. a selected entry with a valid harness list naming this harness has
+     `required: true`: block in every session when another selected entry
+     with a valid list also names this harness or the launcher is missing;
+     otherwise run Probity;
+  5. any selected entry has an invalid harness list, or a selected entry with
+     a valid list naming this harness has a `required` that is not a boolean:
+     warn and allow in an attended session, block in an unattended one;
+  6. no selected entry has a valid list naming this harness: allow;
+  7. otherwise run Probity; a missing launcher warns and allows in an
+     attended session and blocks in an unattended one.
+
+  1.7.1 judged only the first `probity` entry and ignored `required`. It
+  allowed when the file was missing, unreadable or unparsable, when that
+  entry was absent or not selected, or when its harness list was not an array
+  containing this harness; otherwise it ran Probity, and blocked in every
+  session when the launcher was missing. A declaration the two procedures
+  treat differently changes outcome in either direction: for example, an
+  optional entry whose launcher is missing now warns and allows in an
+  attended session, and a selected required entry with an empty harness list now
+  blocks in every session.
+
+- **Review evidence converges.** Reviewers report every instance of a blocker
+  class in one round and may give each blocker a stable id; the evidence rule
+  separates normative, security, refusal, limit and cost claims, which need a
+  test pointer, from descriptive orientation; and
+  `verdict.mjs findings <before-seq> <after-seq>` compares the findings of two
+  journalled verdicts from the same reviewer role (RP-523).
+- **The gate sweep and duplicate-work discovery run over paginated REST** and
+  fail closed on an answer they cannot validate (RP-524). Callers see these
+  changes against 1.7.1:
+  - `detect-missed-gate` exits 1 when `--since` has no value, where 1.7.1
+    swept the default window;
+  - it refuses an invalid or ambiguous `--since` date before any request;
+  - it exits 1 when more than 100 closed pull requests were updated inside
+    the window, where 1.7.1 swept the first 100 merged ones;
+  - it reads up to 3000 changed files of each pull request, so one with 101
+    to 3000 files is classified, where 1.7.1 reported its file list as
+    unknown;
+  - `duplicate-work` reports the open pull requests as unverifiable (exit 3)
+    when the repository has more than 100 of them, whatever their tickets, so
+    the `loop` skill does not claim there; 1.7.1 capped only the matches of a
+    ticket search. RP-607 tracks lifting this.
+- **Windows credential-path guards normalize trailing dots and spaces and
+  inspect existing aliases** of a credential filename's directory (RP-541).
+- **Usage reports mark repeated cumulative group attribution** with a
+  `cumulativeUsageRepeated` field on each group whose cumulative child repeats
+  (RP-542).
+- **The generated Probity configuration covers nested worktrees,** with
+  dependency directories excluded. Command contract 1.1 adds the `doctor`
+  reason `nested-worktree-scope`, which tells an existing rig how to widen its
+  scope and keep its config with `setup add probity --adopt` (RP-545).
+- **`revalidate outcome --detection <id>`** resolves one selected blocking
+  observation in the current run (RP-549).
+- **Repeated authorization-history acquisition is bounded:** history facts are
+  shared within each fresh authorization computation (RP-566).
+
+### Documented
+
+- **Bounded Windows CI failure convergence** — the one evidence-backed rerun a
+  confirmed runner instability allows (RP-526).
+
+### Generator repository
+
+- Measured enforcement boundaries are recorded in `docs/audits/` (RP-525).
+- The commit-time and CI credential sweep reads tracked files that contain NUL
+  bytes in every UTF-8, UTF-16 and UTF-32 reading it supports (RP-597).
+- Development and Probity transitive dependency advisories are remediated; the
+  CLI keeps zero runtime dependencies (RP-562).
+- Test reliability: native Windows reviewer-round fixtures, the counter-write
+  barrier, the stale-lock writer race and the admission barrier diagnostics
+  (RP-564, RP-565, RP-598, RP-596).
 
 ### Documentation corrections
 
@@ -30,7 +152,7 @@ third, recorded the same way.
   digest. The later 1.7.1 freeze decision's archive digest retains its unknown
   original recipe; the frozen candidate commit and tree remain unchanged.
 
-## 1.7.1 (release candidate)
+## 1.7.1
 
 **1.7.1 follows the owner's release plan for published 1.7.0.** This patch
 includes additive usage reporting alongside the corrections below, as an
