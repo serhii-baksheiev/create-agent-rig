@@ -146,11 +146,13 @@ describe('layers.json — the core/workflow split (RP-180)', () => {
   });
 
   // RP-619 G1: `config.mjs` (`.claude/runner.json` validation) joined the
-  // attempt-store pair.
-  it('ships `runner` as exactly its own three files, overlapping neither other layer', async () => {
+  // attempt-store pair. RP-619 G2+G3: `claude-dispatch.mjs` (dispatch argv,
+  // digest, init-event inspection) joined it too.
+  it('ships `runner` as exactly its own four files, overlapping neither other layer', async () => {
     const manifest = await layers();
     expect(manifest.runner).toEqual([
       '.claude/scripts/runner/attempts.mjs',
+      '.claude/scripts/runner/claude-dispatch.mjs',
       '.claude/scripts/runner/config.mjs',
       '.claude/scripts/runner/runner.mjs',
     ]);

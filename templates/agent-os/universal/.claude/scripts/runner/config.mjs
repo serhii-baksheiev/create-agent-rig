@@ -16,7 +16,7 @@
  *     object"
  */
 
-const ALLOWED_PERMISSION_MODES = Object.freeze(['acceptEdits', 'auto']);
+export const ALLOWED_PERMISSION_MODES = Object.freeze(['acceptEdits', 'auto']);
 
 /** The one spelling of each default — nothing else in this module repeats them. */
 export const RUNNER_CONFIG_DEFAULTS = Object.freeze({
