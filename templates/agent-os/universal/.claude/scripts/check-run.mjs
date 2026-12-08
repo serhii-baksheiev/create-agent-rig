@@ -258,7 +258,8 @@
 // when lsof chooses to exit"). Pid 1 and check-run's own pid are never named
 // (› "identifies only fd 1 or 2 holders, and never pid 1 or itself").
 //
-// Limits of the survivor report, each pinned by a test in the same file:
+// Limits of the survivor report, each pinned by a test in the same file except
+// where a bullet says why it cannot have one:
 //
 //   - A process that left the process group AND closed or redirected its
 //     output is invisible to both checks: the report says `unknown`, and that
@@ -302,19 +303,24 @@
 //   - A command that cannot be started gets no report (› "a command that cannot
 //     be started under --grace prints no survivors line and takes no survivor
 //     wait").
-//   - RP-621: an `lsof` stuck in an uninterruptible kernel call (for example a
-//     stat on a dead network mount) cannot be ended even by SIGKILL until that
-//     call returns, and the scan waits with it. `lsof -b` would avoid those
-//     calls, but it also stops `lsof` locating files given by name, which is
-//     how this scan finds the capture files (`man lsof`, "AVOIDING KERNEL
-//     BLOCKS"), so it is not used. No test: reproducing it needs a dead network
-//     mount.
+//   - RP-621: `lsof` makes its blocking stat calls in a helper process it forks
+//     (`man lsof`, "BLOCKS AND TIMEOUTS"). A helper stuck there, for example on
+//     a dead network mount, does not hold the scan: the scan still ends at its
+//     timeout as failed, but that helper can outlive the scan (› "ends the scan
+//     at its timeout even when a helper lsof forked holds its output and is
+//     stuck, and leaves that helper alive"). `lsof -b` would avoid those calls,
+//     but it also stops `lsof` locating files given by name, which is how this
+//     scan finds the capture files (`man lsof`, "AVOIDING KERNEL BLOCKS"), so
+//     it is not used.
 //   - RP-621: a survivor's pid is signalled right after `lsof` names it, with
-//     no await in between, so the gap is at most one `lsof` run (5 s at most).
-//     A process that exits in that gap and whose pid is reused by an unrelated
-//     process in the same gap would be signalled; that needs the system to
-//     cycle through its pid space within one scan. No test: it cannot be
-//     forced deterministically.
+//     no await in between. A scan that names any pid finished within its 5 s
+//     bound (› "reports failed when lsof does not answer within 5 s"), so the
+//     gap is at most one `lsof` run. A process that exits in that gap and
+//     whose pid is reused by an unrelated process in the same gap would be
+//     signalled; where pids are handed out in sequence (macOS, Linux) that
+//     needs the pid space to wrap within one scan. This cannot be reproduced
+//     deterministically, so it has no test (owner exception to the
+//     delete-or-pointer rule in `.claude/rules/invariants.md`, RP-621).
 //   - An interrupt sent to check-run itself still kills at once, with no grace
 //     and no report (› "an interrupt sent to check-run itself still kills at
 //     once, even with --grace").

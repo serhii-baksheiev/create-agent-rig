@@ -1593,6 +1593,13 @@ describe('--grace treats a same-user fd-1 holder of the genuine capture file as 
 // --- RP-611 gate round 1: unit tests of the exported `findOutputHolders` seam
 
 describe('findOutputHolders (exported test seam)', () => {
+  // The independent oracle (`invariants.md`): `findOutputHolders`'s own
+  // `spawnSync` timeout, typed by hand here rather than imported from the
+  // module under test, so every elapsed-time bound below is checked against
+  // a value these tests own, not one the implementation could silently
+  // drift without a test noticing.
+  const LSOF_TIMEOUT_MS = 5_000;
+
   it('reports unavailable when no lsof candidate exists', async (ctx) => {
     skipUnless(ctx, onlyOnPosix().ok, onlyOnPosix().reason);
 
@@ -1710,13 +1717,6 @@ describe('findOutputHolders (exported test seam)', () => {
     async (ctx) => {
       skipUnless(ctx, onlyOnPosix().ok, onlyOnPosix().reason);
 
-      // The independent oracle (`invariants.md`): `findOutputHolders`'s own
-      // `spawnSync` timeout, typed by hand here rather than imported from the
-      // module under test, so the elapsed-time bound below is checked
-      // against a value this test owns, not one the implementation could
-      // silently drift without the test noticing.
-      const LSOF_TIMEOUT_MS = 5_000;
-
       const dir = await freshCwd();
       const pair = openDummyCapturePair(dir);
       const pidFile = path.join(dir, 'fake-lsof-ignore-term.pid');
@@ -1786,6 +1786,103 @@ describe('findOutputHolders (exported test seam)', () => {
           if (pidText !== '') fakePid = Number(pidText);
         }
         killIfAlive(fakePid);
+      }
+    },
+  );
+
+  // RP-621 gate round 1 (stated limit). `lsof` makes its own blocking stat
+  // calls in a helper process it forks (`man lsof`, "BLOCKS AND TIMEOUTS").
+  // The fake below mirrors that shape: it forks a background helper that
+  // inherits its own stdout, then both the helper and the main script trap
+  // TERM to a no-op and loop to their own self-deadlines, rather than
+  // looping forever — so if a regression ever made the scan itself stop
+  // ending at its timeout, this test still comes back instead of hanging
+  // the suite.
+  it(
+    'ends the scan at its timeout even when a helper lsof forked holds its output and is stuck, and leaves that helper alive',
+    { timeout: 60_000 },
+    async (ctx) => {
+      skipUnless(ctx, onlyOnPosix().ok, onlyOnPosix().reason);
+
+      const dir = await freshCwd();
+      const pair = openDummyCapturePair(dir);
+      const helperPidFile = path.join(dir, 'fake-lsof-helper.pid');
+      const mainPidFile = path.join(dir, 'fake-lsof-main.pid');
+      let helperPid: number | null = null;
+      let mainPid: number | null = null;
+      try {
+        const fakeLsof = await writeExecutable(
+          dir,
+          'fake-lsof-stuck-helper.sh',
+          `#!/bin/sh\n` +
+            `( trap '' TERM; end=$(( $(date +%s) + 30 )); while [ $(date +%s) -lt $end ]; do sleep 1; done ) &\n` +
+            `echo $! > '${helperPidFile}'\n` +
+            `echo $$ > '${mainPidFile}'\n` +
+            `trap '' TERM\n` +
+            `end=$(( $(date +%s) + 30 ))\n` +
+            `while [ $(date +%s) -lt $end ]; do sleep 1; done\n`,
+        );
+        const mod = await loadCheckRunModule();
+        expect(mod.findOutputHolders, 'findOutputHolders is not exported yet').toBeTypeOf(
+          'function',
+        );
+
+        const start = Date.now();
+        const result = mod.findOutputHolders!({
+          paths: pair.paths,
+          fds: pair.fds,
+          candidates: [fakeLsof],
+        });
+        const elapsedMs = Date.now() - start;
+
+        const helperPidText = await pollForFile(helperPidFile, 2000);
+        const mainPidText = await pollForFile(mainPidFile, 2000);
+        helperPid = helperPidText === '' ? null : Number(helperPidText);
+        mainPid = mainPidText === '' ? null : Number(mainPidText);
+
+        expect(helperPidText, 'the forked helper never wrote its pid file').not.toBe('');
+        expect(mainPidText, 'the fake lsof never wrote its own pid file').not.toBe('');
+        expect(
+          helperPid !== null && Number.isInteger(helperPid) && helperPid > 1,
+          `the helper pid file did not hold a valid pid: ${helperPidText}`,
+        ).toBe(true);
+        expect(
+          mainPid !== null && Number.isInteger(mainPid) && mainPid > 1,
+          `the main fake-lsof pid file did not hold a valid pid: ${mainPidText}`,
+        ).toBe(true);
+        expect(
+          helperPid,
+          'the helper and the main fake lsof pid files named the same process',
+        ).not.toBe(mainPid);
+
+        expect(result.scan).toBe('failed');
+        expect(result.pids).toEqual([]);
+        expect(
+          elapsedMs,
+          `findOutputHolders took ${elapsedMs}ms against its own ${LSOF_TIMEOUT_MS}ms lsof ` +
+            `timeout`,
+        ).toBeLessThan(LSOF_TIMEOUT_MS * 1.6);
+
+        // The stated limit this test pins: the scan itself ends at its
+        // timeout, but a helper process the main lsof forked and left
+        // behind is never reached by that same timeout.
+        expect(
+          isAlive(helperPid!),
+          `the forked helper (pid ${helperPid}) is no longer alive right after ` +
+            `findOutputHolders returned — the limit this test pins no longer holds`,
+        ).toBe(true);
+      } finally {
+        pair.close();
+        if (helperPid === null) {
+          const pidText = await pollForFile(helperPidFile, 500);
+          if (pidText !== '') helperPid = Number(pidText);
+        }
+        if (mainPid === null) {
+          const pidText = await pollForFile(mainPidFile, 500);
+          if (pidText !== '') mainPid = Number(pidText);
+        }
+        killIfAlive(helperPid);
+        killIfAlive(mainPid);
       }
     },
   );
