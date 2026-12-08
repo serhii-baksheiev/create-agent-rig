@@ -840,6 +840,11 @@ export const revalidateClaim = ({
   mergeCommit = null,
   allowCreate = false,
   isResume = false,
+  // RP-558 (c25511): true when the caller already found that the default
+  // branch's own advance touches none of this item's cited paths. Only
+  // `revalidate.mjs`'s BEFORE_PR (ticketed) call site passes this — see
+  // `scopeTargetIsUnrelatedAdvance` below, the one place it is read.
+  unrelatedMainAdvance = false,
 }) => {
   const path = claimPathFor(projectRoot, ticket);
   const pointer = pointerFor(projectRoot, ticket);
@@ -1021,7 +1026,14 @@ export const revalidateClaim = ({
       current.scope.targetSha,
       mergeCommit,
     );
-  const scopeMoved = scopeContentMoved || (scopeTargetMoved && !scopeTargetIsOwnMerge);
+  // RP-558 (c25511): at BEFORE_PR, a target-SHA advance under no path this
+  // item cites is not scope drift either. Content drift stays
+  // hold-authoritative regardless — the `!scopeContentMoved` conjunct only
+  // ever governs whether THIS exemption applies, never the verdict.
+  const scopeTargetIsUnrelatedAdvance =
+    point === 'BEFORE_PR' && scopeTargetMoved && !scopeContentMoved && unrelatedMainAdvance;
+  const scopeMoved =
+    scopeContentMoved || (scopeTargetMoved && !scopeTargetIsOwnMerge && !scopeTargetIsUnrelatedAdvance);
   const commentaryMoved = claim.fingerprints.commentary.value !== current.commentary.value;
   const movedFingerprintSet = [
     ...(scopeMoved ? ['scope'] : []),
@@ -1040,6 +1052,9 @@ export const revalidateClaim = ({
         ...(commentaryMoved && point !== 'BEFORE_CLOSE' ? { observedFingerprintSet: ['commentary'] } : {}),
         ...(scopeTargetIsOwnMerge
           ? { ownMergeAdvance: { from: claim.fingerprints.scope.targetSha, to: current.scope.targetSha } }
+          : {}),
+        ...(scopeTargetIsUnrelatedAdvance
+          ? { scopeTargetAdvance: { from: claim.fingerprints.scope.targetSha, to: current.scope.targetSha } }
           : {}),
       },
       identity: fingerprintIdentity(current),

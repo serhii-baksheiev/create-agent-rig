@@ -951,6 +951,9 @@ if (invokedDirectly()) {
     point: 'BEFORE_PR',
     claimedState: adapter.claimedState,
     targetSha: targetShaOf(claimRoot, args.base),
+    // RP-558 (c25511): a target-SHA advance under no path this item cites is
+    // not scope drift. `mainChanged` is already the overlap-aware list above.
+    unrelatedMainAdvance: mainChanged.length === 0,
   });
   const aggregate = withAdditionalDrift(
     claim,
