@@ -714,6 +714,18 @@ if (invokedDirectly()) {
       process.exit(1);
     }
   };
+  /**
+   * Write `text` to `stream`, then exit only once that write has drained —
+   * `process.exit()` right after `stream.write()` can truncate a large write
+   * to a pipe (stdout is asynchronous there), so the exit moves into the
+   * write's own callback. See the generator's
+   * `test/template/unattended-flag-cleanup.test.ts` (absent in a generated
+   * rig) › "list prints every flag even when its output exceeds a pipe
+   * buffer (RP-608)".
+   */
+  const writeAndExit = (stream, text, code) => {
+    stream.write(text, () => process.exit(code));
+  };
   if (word === 'on') {
     const item = valueOf('--item');
     if (!item || item.startsWith('--')) {
@@ -736,10 +748,8 @@ if (invokedDirectly()) {
       process.stderr.write(`unattended-flag on: ${error?.message ?? error}\n`);
       process.exit(1);
     }
-    process.stdout.write(`${path}\n`);
-    process.exit(0);
-  }
-  if (word === 'off') {
+    writeAndExit(process.stdout, `${path}\n`, 0);
+  } else if (word === 'off') {
     const legacy = rest.includes('--legacy');
     let removed;
     try {
@@ -759,17 +769,19 @@ if (invokedDirectly()) {
         process.exit(1);
       }
     }
-    process.stdout.write(removed.length === 0 ? 'no unattended flag was set\n' : `${removed.join('\n')}\n`);
-    process.exit(0);
-  }
-  // RP-421: `list` is read-only and takes no `--root` — a worktree's Finish
-  // step removed the checkout without ever running `off --root <worktree>`,
-  // and nothing reported the leftover flag. This enumerates every
-  // checkout-scoped flag this project's trusted homes carry, names each
-  // `active`/`orphaned` by whether its recorded `root` still exists, and
-  // never modifies or deletes anything it finds — an unreadable flag gets a
-  // line saying so, not a crash and not a removal.
-  if (word === 'list') {
+    writeAndExit(
+      process.stdout,
+      removed.length === 0 ? 'no unattended flag was set\n' : `${removed.join('\n')}\n`,
+      0,
+    );
+    // RP-421: `list` is read-only and takes no `--root` — a worktree's Finish
+    // step removed the checkout without ever running `off --root <worktree>`,
+    // and nothing reported the leftover flag. This enumerates every
+    // checkout-scoped flag this project's trusted homes carry, names each
+    // `active`/`orphaned` by whether its recorded `root` still exists, and
+    // never modifies or deletes anything it finds — an unreadable flag gets a
+    // line saying so, not a crash and not a removal.
+  } else if (word === 'list') {
     const lines = [];
     const seenBasenames = new Set();
     for (const home of homesOf(process.env)) {
@@ -843,10 +855,11 @@ if (invokedDirectly()) {
         }
       }
     }
-    process.stdout.write(
+    writeAndExit(
+      process.stdout,
       lines.length === 0 ? 'no unattended flags are armed\n' : `${lines.join('\n')}\n`,
+      0,
     );
-    process.exit(0);
   }
   // 🔴 **The read-back `on` did not have, and the reason it is a subcommand
   // rather than a line in the skill (RP-103).**
@@ -875,7 +888,7 @@ if (invokedDirectly()) {
   // one too". The hook-enforced version would need `guard-rulebook` to tell
   // "attended" from "unattended but unarmed", and it cannot: absence of a flag
   // is all it sees.
-  if (word === 'verify') {
+  else if (word === 'verify') {
     const item = valueOf('--item');
     if (!item || item.startsWith('--')) {
       process.stderr.write(
@@ -915,9 +928,9 @@ if (invokedDirectly()) {
       );
       process.exit(1);
     }
-    process.stdout.write(`${state.path ?? 'armed'}\n`);
-    process.exit(0);
+    writeAndExit(process.stdout, `${state.path ?? 'armed'}\n`, 0);
+  } else {
+    process.stderr.write(`unknown word: ${word ?? '(none)'}. This CLI has four: on, verify, off, list.\n`);
+    process.exit(1);
   }
-  process.stderr.write(`unknown word: ${word ?? '(none)'}. This CLI has four: on, verify, off, list.\n`);
-  process.exit(1);
 }
