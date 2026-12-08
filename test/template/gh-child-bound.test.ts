@@ -1,23 +1,16 @@
 // RP-531 part 1 — "Bound all gh child processes and test hang/timeout
 // behavior." (part 2, the Stop-check diet, is out of scope here — RP-536.)
 //
-// `preflight.mjs` and `queue/github-issues.mjs` already bound their own `gh`
-// child under a `GH_CHILD_TIMEOUT_MS` each (RP-255) — but each file declares
-// its OWN copy of that constant, which is exactly the "two spellings of the
-// same fact disagree eventually" shape `invariants.md` names. Three other
-// spawn sites never bound their `gh` child at all:
-// `duplicate-work.mjs`'s `openPrs`, `detect-missed-gate.mjs`'s `restJson`,
-// and `reconcile-external-prs.mjs`'s `execGh`. A sixth site,
-// `queue/spec-kit-import.mjs`'s `gh()`, hardcodes its own `timeout: 10_000`
-// literal rather than reading the shared constant.
-//
-// This file pins the interface the fix is expected to introduce — a single
-// shared module, `.claude/scripts/lib/gh.mjs`, exporting one
-// `GH_CHILD_TIMEOUT_MS` (default 10_000, overridable for tests only through
-// `RIG_GH_CHILD_TIMEOUT_MS`) — and proves every real spawn site is bounded by
-// it, by running each affected script as a real child process against a
-// `gh` stub that hangs, and insisting the script exits ON ITS OWN within a
-// short bound rather than being killed by this test's own outer safety net.
+// Every `gh` spawn site in the template's scripts reads one shared
+// `GH_CHILD_TIMEOUT_MS` from `.claude/scripts/lib/gh.mjs` (default 10_000,
+// overridable through `RIG_GH_CHILD_TIMEOUT_MS`) — one spelling of the fact,
+// as `invariants.md` asks. This file pins that shape: a scan proves no spawn
+// site declares its own constant or a timeout literal, and the three scripts
+// whose `gh` child had no bound before RP-531 — `duplicate-work.mjs`,
+// `detect-missed-gate.mjs` and `reconcile-external-prs.mjs` — each run as a
+// real child process against a `gh` stub that hangs, and must exit ON THEIR
+// OWN within a short bound rather than be killed by this test's own outer
+// safety net.
 //
 // Independent oracle (`invariants.md`): each hang test's expected outcome
 // (exit code, which source is reported, the stderr wording) is copied from
