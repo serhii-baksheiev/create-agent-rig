@@ -1,0 +1,20 @@
+{
+  "candidate": "ctrl-break-own-hidden-console (child spawned windowsHide: true; ctrl-event.ps1 attaches to the child console and sends CTRL_BREAK to group 0)",
+  "source": "scratch progress.log and marker file of run 2026-12-08T09:45:59Z, copied verbatim",
+  "progressLog": [
+    "2026-12-08T09:45:59.455Z 372732 ctrl-break-own-hidden-console stop pids={\"child\":370384,\"gc-attached\":368448,\"gc-detached\":345472}",
+    "2026-12-08T09:46:00.796Z 372732 ctrl-break-own-hidden-console stop returned 3221225786",
+    "2026-12-08T09:46:00.799Z 372732 launcher saw SIGBREAK",
+    "2026-12-08T09:46:02.852Z 372732 launcher exit 0"
+  ],
+  "marker": [
+    "child 370384 start",
+    "gc-attached 368448 start",
+    "gc-detached 345472 start",
+    "gc-attached 368448 SIGBREAK",
+    "child 370384 SIGBREAK",
+    "child 370384 exit",
+    "gc-attached 368448 exit"
+  ],
+  "reading": "windowsHide did not give the child a console of its own: the launcher received the same SIGBREAK, and so did the helper (exit 0xC000013A, STATUS_CONTROL_C_EXIT). The shell that started the launcher also ended (exit 58 seen by the caller)."
+}

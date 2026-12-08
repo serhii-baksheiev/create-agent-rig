@@ -1,0 +1,29 @@
+{
+  "label": "ctrl-break-at-startup",
+  "platform": "win32",
+  "mechanism": "spawn-group.ps1 (CREATE_NEW_PROCESS_GROUP, suspended start into a job) + ctrl-event.ps1 -Group (CTRL_BREAK to that group only)",
+  "toolRunningAtMs": 2672,
+  "stop": {
+    "helperExit": 0,
+    "stderr": ""
+  },
+  "helperExit": 0,
+  "helperClosedWithinMsOfStop": "see claudeStatusAfterGrace",
+  "claudeStatusAfterGrace": "gone",
+  "usageEventTriggers": ["SessionEnd"],
+  "sessionEndEvents": 1,
+  "logLastLineIsFinalEvent": false,
+  "logTail": "",
+  "markedAliveAfterGrace": {
+    "foregroundTool": 0,
+    "orphan": 0
+  },
+  "jobReport": {
+    "afterTerminate": [],
+    "afterLinger": [],
+    "atExit": [359152]
+  },
+  "staleUnattendedFlagLeftByRun": true,
+  "unattendedFlagsRestored": true,
+  "usageEventTriggersSource": "RP-615 review fix: data.trigger read from the run's preserved events.jsonl, copied to raw/graceful-claude-ctrl-break-at-startup.events.jsonl (run directory matched by elimination: the only other graceful run with a SessionEnd event, 10:15:43Z, before the ctrl-break-group run at 10:17:45Z); the label field was also corrected by hand from \"ctrl-break-group\", a leftover of the script revision that wrote this file"
+}

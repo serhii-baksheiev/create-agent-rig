@@ -1,0 +1,9 @@
+{
+  "probe": "5-tail",
+  "emittedBytes": 6413460,
+  "checkRunExit": 0,
+  "outcome": "pass",
+  "logBytes": 5242880,
+  "logLastLineHasFinalResult": true,
+  "verdict": "PASS"
+}

@@ -1,0 +1,33 @@
+{
+  "harness": "opencode",
+  "kind": "normal",
+  "checkRunExit": 1,
+  "checkRunWallMs": 170592,
+  "checkResult": {
+    "outcome": "fail",
+    "exitCode": 1,
+    "signal": null,
+    "timedOut": false,
+    "stop": null,
+    "survivors": null
+  },
+  "checkRunSurvivorLine": null,
+  "checkRunStderrTail": "",
+  "logBytes": 46121,
+  "logLastLineIsFinalEvent": false,
+  "usageEventTriggers": [],
+  "sessionEndEvents": 0,
+  "observer": "completed",
+  "survivorsAfter10s": {
+    "setsidOrphan": 0,
+    "foregroundTool": 0
+  },
+  "survivorsAfterReap": {
+    "setsidOrphan": 0,
+    "foregroundTool": 0
+  },
+  "platform": "win32",
+  "model": "opencode/deepseek-v4.1-flash-free",
+  "staleUnattendedFlagLeftByRun": true,
+  "unattendedFlagsRestored": true
+}
