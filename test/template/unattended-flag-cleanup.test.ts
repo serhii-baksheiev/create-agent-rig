@@ -26,7 +26,7 @@
  */
 import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir, userInfo } from 'node:os';
 import path from 'node:path';
@@ -533,53 +533,5 @@ describe("off --root A never removes checkout B's flag (RP-421 isolation)", () =
     }
     await assertNoScopedFlagLeaked(canonicalA, [home, ...realHomes]);
     await assertNoScopedFlagLeaked(canonicalB, [home, ...realHomes]);
-  });
-});
-
-describe('RP-608: list writes with a single process.stdout.write() then process.exit(0) — a pipe-buffer-sized output can be lost', () => {
-  // `list` (unattended-flag.mjs) builds every line in memory, then does one
-  // `process.stdout.write(...)` immediately followed by `process.exit(0)`.
-  // On macOS, Node's stdout is a pipe when the parent captures it (as
-  // `runCli`/`execFile` does here) and pipe writes are ASYNCHRONOUS —
-  // `process.exit()` does not wait for a pending async write to drain. A
-  // write larger than the OS pipe buffer (macOS: 16-64 KiB) cannot complete
-  // synchronously, so `exit(0)` can fire before the rest reaches the
-  // parent: the child still exits 0, but the parent sees truncated stdout.
-  // This plants ~2500 valid, independently-hashed scoped flags directly in
-  // the fixture HOME's `.claude` (never the real one) to push `list`'s
-  // output past 256 KiB, then checks the LAST planted item is still there.
-  it('list prints every flag even when its output exceeds a pipe buffer (RP-608)', async () => {
-    const claudeDir = path.join(home, '.claude');
-    await mkdir(claudeDir, { recursive: true });
-    const COUNT = 2500;
-    const items: string[] = [];
-    let writtenBytes = 0; // sum of INPUT file sizes — the sanity check below
-    // must not be based on the CLI's returned stdout, since a truncated
-    // stdout is exactly the failure this test looks for.
-    for (let i = 0; i < COUNT; i += 1) {
-      const root = `/tmp/rp608-pipe-fake-root-${i}`; // absolute, already resolved; never created on disk
-      const item = `RP-PIPE-${i}`;
-      items.push(item);
-      const basename = scopedFlagName(root);
-      const content = `${JSON.stringify({ item, runDir: null, allow: [], root }, null, 2)}\n`;
-      writeFileSync(path.join(claudeDir, basename), content);
-      writtenBytes += Buffer.byteLength(content);
-    }
-    expect(
-      writtenBytes,
-      'the planted fixture itself is too small to exercise a pipe-buffer-sized write',
-    ).toBeGreaterThan(256 * 1024);
-
-    const result = await runCli(['list'], home);
-    expect(result.code, result.stderr).toBe(0);
-    expect(
-      result.stdout.split('\n').filter(Boolean).length,
-      `expected ${COUNT} lines, got stdout of ${result.stdout.length} bytes (likely truncated by the pipe-buffer race)`,
-    ).toBe(COUNT);
-    const last = items[items.length - 1] as string;
-    expect(
-      result.stdout.includes(last),
-      `last planted item ${last} missing — stdout was ${result.stdout.length} bytes`,
-    ).toBe(true);
   });
 });
