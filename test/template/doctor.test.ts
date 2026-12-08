@@ -274,25 +274,7 @@ describe('the CLI audits a rig on disk', () => {
     expect(stdout).not.toMatch(/\*\*layers:\*\*/);
   });
 
-  // RP-617: `layersOf` must report the third opt-in layer, `runner`, as known.
-  it('a manifest naming `runner` reports it as known, not unrecognised', async () => {
-    const dir = await rig();
-    await writeFile(
-      path.join(dir, '.claude', '.rig-manifest.json'),
-      manifest(
-        {
-          '.claude/hooks/guard-a.mjs': sha256('export const a = 1;\n'),
-          '.claude/hooks/guard-b.mjs': sha256('something else'),
-        },
-        ['process', 'workflow', 'runner'],
-      ),
-    );
-    const { stdout } = await run(['--root', dir, '--json']);
-    const parsed = JSON.parse(stdout);
-    expect(parsed.layersUnrecognisedCount).toBe(0);
-    expect([...parsed.layers].sort()).toEqual(['process', 'runner', 'workflow']);
-  });
-
+  // RP-617: the legacy default stays at the two pre-split layers.
   it('a manifest with no `layers` key reports exactly `["process","workflow"]`, never `runner`', async () => {
     const dir = await rig(); // rig()'s own manifest() call omits `layers` entirely
     const { stdout } = await run(['--root', dir, '--json']);

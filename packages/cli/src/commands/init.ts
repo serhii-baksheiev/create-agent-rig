@@ -123,7 +123,9 @@ type Manifest = Record<Layer, string[]>;
  * implies `workflow`.
  */
 function effectiveLayers(previous: RigManifest | null, requested: readonly Layer[]): Layer[] {
-  const wanted = new Set<Layer>([...DEFAULT_LAYERS, ...(previous?.layers ?? []), ...requested]);
+  const wanted = new Set<Layer>([...DEFAULT_LAYERS, ...requested]);
+  if (previous?.layers.includes('workflow')) wanted.add('workflow');
+  if (previous?.layers.includes('runner')) wanted.add('runner');
   if (wanted.has('runner')) wanted.add('workflow');
   return ALL_LAYERS.filter((layer) => wanted.has(layer));
 }

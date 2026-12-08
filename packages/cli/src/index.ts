@@ -85,7 +85,7 @@ Options
                     one JSON object with the name, version and contract version)
   -h, --help        this text
 
-Also: create-agent-rig init [--dry-run] [--layer workflow|runner] [--preset <name>]
+Also: create-agent-rig init [--dry-run] [--layer workflow] [--layer runner] [--preset <name>]
   --preset <name> is one of: ${PRESET_LIST}.
   Install the process layer (rules, gates, stop rules — no architecture
   assumptions) into the CURRENT existing repo. A pre-existing CLAUDE.md is

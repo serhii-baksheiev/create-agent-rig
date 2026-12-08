@@ -1096,17 +1096,21 @@ describe('the runner layer is opt-in and implies workflow (RP-617)', () => {
     return JSON.parse(raw) as Record<string, string[]>;
   }
 
-  it('a default (no-flag) init writes every `process` path and no `workflow` path, and records `layers: ["process"]`', async () => {
+  it('a default (no-flag) init writes exactly the `process` paths plus the fixed extras, byte-for-byte from the templates, and records `layers: ["process"]`', async () => {
     const layersMap = await layersJson();
+    const copied = [...(layersMap.process ?? []), '.codex/config.toml', 'CLAUDE.md', 'AGENTS.md'];
+    const generated = ['.claude/settings.json', '.codex/hooks.json'];
     const result = await initProject(repo, {});
-    for (const rel of layersMap.process ?? []) {
-      expect(result.written, rel).toContain(rel);
-    }
-    for (const rel of layersMap.workflow ?? []) {
-      expect(result.written, rel).not.toContain(rel);
-    }
+    expect([...result.written].sort()).toEqual([...copied, ...generated].sort());
     const manifest = await readManifest(repo);
     expect(manifest?.layers).toEqual(['process']);
+    const projectName = manifest?.project.name ?? '';
+    for (const rel of copied) {
+      const template = await readFile(path.join(agentOsUniversalDir(), rel), 'utf8');
+      expect(await readFile(path.join(repo, rel), 'utf8'), rel).toBe(
+        template.replaceAll('__PROJECT_NAME__', projectName),
+      );
+    }
   });
 
   it('`{ withRunner: true }` records all three layers and installs a workflow file', async () => {
