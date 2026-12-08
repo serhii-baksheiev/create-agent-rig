@@ -465,7 +465,7 @@ describe("unattended-flag.mjs list — read-only inventory of this project's che
 });
 
 describe("off --root A never removes checkout B's flag (RP-421 isolation)", () => {
-  it('disarming A leaves B armed, and B still shows up as active through `list`', async (ctx) => {
+  it("disarming A leaves B armed, and B still shows up as active through `list` (RP-608: a concurrent run's mirrored flags must not satisfy these checks)", async (ctx) => {
     skipUnless(ctx, needsGit(repoRoot).ok, needsGit(repoRoot).reason);
     const checkoutA = path.join(home, 'isolation-checkout-a');
     const checkoutB = path.join(home, 'isolation-checkout-b');
@@ -475,6 +475,32 @@ describe("off --root A never removes checkout B's flag (RP-421 isolation)", () =
     execFileSync('git', ['init', '-q', checkoutB], { env: withoutGitLocation() });
     const canonicalA = realpathSync.native(checkoutA);
     const canonicalB = realpathSync.native(checkoutB);
+
+    // RP-608: `list` reads `homesOf`, which always includes the real
+    // password-database home regardless of `HOME` — so a SIBLING checkout's
+    // `on --root <its own root> --item RP-ISO-A` (same item text as this
+    // test's own, a DIFFERENT root), mirrored there by a concurrent run of
+    // this very suite, shows up in this run's `list` too. Planted here
+    // directly into this test's own fixture HOME (never the real one, and
+    // never via the CLI's `on`, which would mirror there) so the
+    // reproduction is deterministic rather than a race against another
+    // process.
+    const foreignCheckoutA = path.join(home, 'foreign-isolation-checkout-a');
+    const foreignCheckoutB = path.join(home, 'foreign-isolation-checkout-b');
+    await mkdir(foreignCheckoutA, { recursive: true });
+    await mkdir(foreignCheckoutB, { recursive: true });
+    const foreignCanonicalA = realpathSync.native(foreignCheckoutA);
+    const foreignCanonicalB = realpathSync.native(foreignCheckoutB);
+    await mkdir(path.join(home, '.claude'), { recursive: true });
+    await writeFile(
+      path.join(home, '.claude', scopedFlagName(foreignCanonicalA)),
+      `${JSON.stringify({ item: 'RP-ISO-A', runDir: null, allow: [], root: foreignCanonicalA }, null, 2)}\n`,
+    );
+    await writeFile(
+      path.join(home, '.claude', scopedFlagName(foreignCanonicalB)),
+      `${JSON.stringify({ item: 'RP-ISO-B', runDir: null, allow: [], root: foreignCanonicalB }, null, 2)}\n`,
+    );
+
     try {
       expect((await runCli(['on', '--root', checkoutA, '--item', 'RP-ISO-A'], home)).code).toBe(0);
       expect((await runCli(['on', '--root', checkoutB, '--item', 'RP-ISO-B'], home)).code).toBe(0);
@@ -487,10 +513,21 @@ describe("off --root A never removes checkout B's flag (RP-421 isolation)", () =
 
       const listResult = await runCli(['list'], home);
       expect(listResult.code, listResult.stderr).toBe(0);
-      expect(listResult.stdout).not.toContain('RP-ISO-A');
-      const idxB = listResult.stdout.indexOf('RP-ISO-B');
-      expect(idxB, listResult.stdout).toBeGreaterThan(-1);
-      expect(listResult.stdout.slice(idxB, idxB + 400)).toMatch(/active/i);
+      const lines = listResult.stdout.split('\n').filter(Boolean);
+      // This run's own A is gone: no line names ITS canonical root — a
+      // whole-stdout `not.toContain('RP-ISO-A')` would also trip on the
+      // foreign record planted above, which names a different root.
+      expect(
+        lines.some((line) => line.includes(canonicalA)),
+        listResult.stdout,
+      ).toBe(false);
+      // This run's own B is still armed: a line naming BOTH its item and its
+      // own canonical root, marked active — an item-text-only match would
+      // also be satisfied by the foreign RP-ISO-B record above.
+      const lineB = lines.find((line) => line.includes(canonicalB));
+      expect(lineB, listResult.stdout).toBeDefined();
+      expect(lineB).toMatch(/RP-ISO-B/);
+      expect(lineB).toMatch(/active/i);
     } finally {
       await runCli(['off', '--root', checkoutB], home);
     }
