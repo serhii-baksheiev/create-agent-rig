@@ -17,15 +17,16 @@
 // silently. `<<<` here-strings and `$((..<<..))` arithmetic are NOT
 // heredocs. On any doubt the marker is not trusted at all, and the input is
 // kept intact rather than guessed at (.claude/rules/invariants.md, "keep
-// the input intact"): a marker whose own LINE contains a `#` or a
-// backslash is never masked, because this scan cannot tell whether `<<` is
-// really the heredoc operator there (a `#` can put it inside a comment; a
-// backslash can escape it away, or join the next physical line onto it).
-// The same caution applies to an UNQUOTED delimiter's body: a real shell
-// still runs its `$(...)`/backtick substitutions, and rather than try to
-// tell the substitution apart from the inert rest of the body, this scan
-// keeps the WHOLE body visible whenever either marker appears in it at
-// all. None of this turns the file into a real parser: it owns exactly one
+// the input intact"): a marker is masked only when its own LINE is plain
+// text — letters, digits, `_`, spaces/tabs, `.`, `-`, `<`, `>`, and a quote
+// — because any other character (`$ ( ) { }` a backtick, `#`, `;`, `|`,
+// `&`, a backslash, …) can mean `<<` is not really the heredoc operator
+// there, or that the line's own grammar closes before the body does. The
+// same caution applies to an UNQUOTED delimiter's body: a real shell still
+// runs its `$(...)`/backtick substitutions, so this scan keeps the WHOLE
+// body visible whenever it contains a `$` or a backtick anywhere, rather
+// than try to tell the substitution apart from the inert rest of the body.
+// None of this turns the file into a real parser: it owns exactly one
 // invariant and stays readable because of it (see
 // .claude/rules/invariants.md, "One invariant per hook").
 //
@@ -51,18 +52,14 @@ import { readHookInput, refusalText, shellCommandOf } from './lib/hook-input.mjs
 import { SHELL_TOOLS } from '../scripts/lib/shell-tools.mjs';
 
 // RP-522 (owner decision c25558, option (a)): a command long enough to
-// crash the scan below must not read as an allow, for the commands this
-// hook is actually responsible for. `MAX_COMMAND_LENGTH` applies only when
-// the command contains `git` at all — an over-length command with no `git`
-// in it cannot bypass a `git commit`/`push`, so it is not this hook's
-// business. The `try`/`catch` around the scan is a second, independent
-// refusal for anything else that throws while scanning a non-empty
-// command. Both fail CLOSED there — the opposite of this file's usual
-// fail-OPEN default — because a `git` command this scan cannot finish
-// reading is exactly the shape an obfuscated bypass would take
-// (.claude/rules/invariants.md, "A guard that fails open must do provably
-// bounded work"). An empty or absent command never reaches either check
-// and keeps allowing.
+// crash the scan below must not read as an allow. The `try`/`catch` around
+// the scan is a second, independent refusal for anything else that throws
+// while scanning a non-empty command. Both fail CLOSED there — the
+// opposite of this file's usual fail-OPEN default — because a command this
+// scan cannot finish reading is exactly the shape an obfuscated bypass
+// would take (.claude/rules/invariants.md, "A guard that fails open must
+// do provably bounded work"). An empty or absent command never reaches
+// either check and keeps allowing.
 const MAX_COMMAND_LENGTH = 100_000;
 
 const OVERSIZED_MESSAGE =
@@ -79,45 +76,36 @@ const CRASH_MESSAGE =
 // the terminator line only), optional spaces, an optional matching quote
 // pair, then the word. The lookahead requires the word to be cleanly
 // delimited — `<<EOF"X"` concatenates to the marker "EOFX" for the shell,
-// so a bare "EOF" later is not its terminator, and a decoy terminator must
-// still never win over the real one. Bounded to a 64-character window per
-// `<<`, so recognising one costs O(1).
+// so a bare "EOF" later is not its terminator.
 const HEREDOC_MARKER = /^<<(-?)[ \t]*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\2(?=[\s;|&<>()`]|$)/;
 
-// A ceiling on the number of heredocs inspected per command — see
-// HEREDOC_MARKER's own comment: recognising one is O(1), but each one also
-// searches forward for its terminator (and, below, backward/forward across
-// its own LINE for a safety check), and a command built entirely of
-// markers would otherwise multiply that search by the number of markers.
-// Past the budget, `<<` is read as two ordinary characters again, which
-// keeps a heredoc's body visible rather than hidden — the safe direction.
+// A ceiling on the number of heredocs inspected per command. Past the
+// budget, `<<` is read as two ordinary characters, and the text after it
+// is not treated as a heredoc marker at all.
 const HEREDOC_BUDGET = 64;
+
+// A marker's own line is masked only when every character on it is one of
+// these — letters, digits, `_`, space/tab, `.`, `-`, `<`, `>`, a single or
+// double quote. Anything else on that line (`$ ( ) { }` a backtick, `#`,
+// `;`, `|`, `&`, a backslash, …) means the marker is left unmasked instead.
+const PLAIN_MARKER_LINE = /^[A-Za-z0-9_ \t.<>'"-]*$/;
 
 /**
  * One forward pass over the raw command: quoted text is blanked (a commit
  * message that merely mentions the flag is prose, not a bypass) and a
  * heredoc body — quoted or unquoted delimiter alike — is dropped, up to its
  * terminator (data, not a command) — except an UNQUOTED delimiter's body is
- * kept WHOLE instead, visible to the scan below, whenever it contains a
- * `$(` or a backtick anywhere: a real shell still runs that body's command
- * and backtick substitutions, and rather than guess which part of the body
- * is the substitution and which is inert, this keeps the input intact.
+ * kept WHOLE instead, visible to the scan below, whenever it contains a `$`
+ * or a backtick anywhere: a real shell still runs that body's command and
+ * backtick substitutions, and rather than guess which part of the body is
+ * the substitution and which is inert, this keeps the input intact. A
+ * marker is masked only when `PLAIN_MARKER_LINE` matches its own line; on
+ * any other line the marker is left unmasked, same as one that never
+ * matched at all.
  *
- * A marker is trusted only when its own LINE contains no `#` and no
- * backslash — either one means this scan cannot tell whether `<<` is
- * really the heredoc operator (a `#` can put it inside a comment; a
- * backslash can escape it away, or join the next physical line onto it) —
- * so on that doubt the marker is left unmasked and the line stays fully
- * inspected, same as a marker that never matched at all.
- *
- * Never recurses, never rescans: `i` only moves forward, and every inner
- * search (a closing quote, a heredoc terminator, a marker's own line) is
- * itself one linear scan from the current position, so the whole call is
- * bounded by `raw.length` — the per-line safety scan included, because it
- * only ever runs after a successful marker match, which `HEREDOC_BUDGET`
- * already caps. An unterminated quote is left as a literal character
- * rather than swallowing the rest of the command — the old regex this
- * replaces could not match one either.
+ * An unterminated quote is left as a literal character rather than
+ * swallowing the rest of the command — the old regex this replaces could
+ * not match one either.
  */
 function maskedTextOf(raw) {
   let out = '';
@@ -151,7 +139,7 @@ function maskedTextOf(raw) {
           const lineStart = raw.lastIndexOf('\n', i - 1) + 1;
           const nextNewline = raw.indexOf('\n', i);
           const line = raw.slice(lineStart, nextNewline === -1 ? raw.length : nextNewline);
-          if (!line.includes('#') && !line.includes('\\')) {
+          if (PLAIN_MARKER_LINE.test(line)) {
             pendingHeredoc = {
               word: marker[3],
               tabs: marker[1] === '-',
@@ -161,7 +149,7 @@ function maskedTextOf(raw) {
             i += marker[0].length;
             continue;
           }
-          // The marker's own line is not trusted: fall through below and
+          // The marker's own line is not plain text: fall through below and
           // read `<<` as two ordinary characters instead.
         }
       }
@@ -178,7 +166,7 @@ function maskedTextOf(raw) {
       if (found) {
         const body = raw.slice(i + 1, i + found.index);
         out += '\n';
-        if (!quoted && (body.includes('$(') || body.includes('`'))) out += body;
+        if (!quoted && (body.includes('$') || body.includes('`'))) out += body;
         i = i + found.index + found[0].length;
         continue;
       }
@@ -251,10 +239,8 @@ function main() {
   const raw = parsed.command;
   if (raw.length === 0) return 0; // nothing to scan; empty always allows
 
-  // RP-522: refuse before any scanning below runs, but only for the
-  // commands this hook is actually responsible for (see the comment above
-  // `MAX_COMMAND_LENGTH`).
-  if (raw.length > MAX_COMMAND_LENGTH && raw.includes('git')) {
+  // RP-522: refuse before any scanning below runs.
+  if (raw.length > MAX_COMMAND_LENGTH) {
     process.stderr.write(OVERSIZED_MESSAGE);
     return 2;
   }

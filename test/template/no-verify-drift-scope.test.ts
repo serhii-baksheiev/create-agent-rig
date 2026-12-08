@@ -155,6 +155,51 @@ describe('block-no-verify: a heredoc BODY is data, never a command (RP-522)', ()
     }
   });
 
+  // Five more shapes confirmed in a real bash (3.2.57, `bash --version`) with
+  // a `touch`/echo marker swapped in for the flag line: each really executes
+  // that line, while maskedTextOf mistakes `<<WORD` for a heredoc marker (A,
+  // D) or loses track of a nested quote/substitution boundary (B, C, E) and
+  // drops the real line as if it were heredoc body. A sixth shape from the
+  // same brief, `${ git commit --no-verify -m x; }` (bash funsub), needs
+  // bash 5.3 — this environment has only 3.2.57, so it is left unconfirmed
+  // and NOT included below.
+  it('still refuses a real --no-verify when the heredoc marker line or an unquoted body is anything but plain text', async () => {
+    const commands = [
+      // A. `((`/arithmetic-command `1<<n` is a left shift, not `$((...))`
+      // arithmetic substitution — maskedTextOf only recognizes the latter,
+      // so it reads this bare `<<n` as a heredoc marker with delimiter `n`,
+      // and drops the next, really-executed line as that heredoc's body.
+      `(( x = 1<<n ))\ngit commit ${NO_VERIFY} -m x\nn`,
+      `(( x = 1<<n ))\ngit commit ${DASH_N} -m x\nn`,
+      // B. `$(cat <<EOF)` — the heredoc word is cut short by the closing
+      // `)`, and real bash runs the next line as an ordinary command rather
+      // than ever feeding it to `cat` as heredoc body (confirmed with a
+      // `touch` marker, not just echo, to rule out it being heredoc data).
+      `echo $(cat <<EOF)\ngit commit ${NO_VERIFY} -m x\nEOF`,
+      `echo $(cat <<EOF)\ngit commit ${DASH_N} -m x\nEOF`,
+      // C. Same shape through backtick substitution instead of `$(...)`.
+      'echo `cat <<EOF`\ngit commit ' + NO_VERIFY + ' -m x\nEOF',
+      'echo `cat <<EOF`\ngit commit ' + DASH_N + ' -m x\nEOF',
+      // D. `${x:-<<EOF }` is a parameter-expansion default value: `<<EOF ` is
+      // literal text inside `${...}`, never a heredoc operator, so the next
+      // line runs as an ordinary command.
+      `echo \${x:-<<EOF }\ngit commit ${NO_VERIFY} -m x\nEOF`,
+      `echo \${x:-<<EOF }\ngit commit ${DASH_N} -m x\nEOF`,
+      // E. A quoted `<<EOF ` inside an inner `"..."` nested inside `$(...)`
+      // nested inside an outer `"..."` is literal text to real bash (each
+      // quote level is parsed with full grammar), but maskedTextOf's
+      // quote-close search is not nesting-aware: it closes the OUTER quote
+      // at the INNER quote character, then reads the exposed `<<EOF` as a
+      // real heredoc marker and drops the next, really-executed line.
+      `echo "$(echo "<<EOF ")"\ngit commit ${NO_VERIFY} -m x\nEOF`,
+      `echo "$(echo "<<EOF ")"\ngit commit ${DASH_N} -m x\nEOF`,
+    ];
+    for (const command of commands) {
+      const result = await runHook('block-no-verify.mjs', bash(command));
+      expect(result.code, command).toBe(2);
+    }
+  });
+
   // Characterization test: a here-string and an arithmetic left-shift are not
   // heredocs, so they are not expected to trigger heredoc handling at all —
   // pinned so a future heredoc fix does not start treating them as one.
