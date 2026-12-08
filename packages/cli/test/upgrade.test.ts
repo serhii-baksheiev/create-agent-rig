@@ -2179,12 +2179,15 @@ describe('upgrade and the opt-in workflow layer (RP-180)', () => {
   // RP-526 adds the Windows CI convergence decision to the PROCESS layer, so
   // both figures move by one (126→127, 69→70): reducing the manifest must
   // retain this Core decision while still pruning workflow-only paths.
-  it('a clean workflow-layer install hand-edited down to a core-only layers array goes from 127 manifest entries to 70', async () => {
+  // RP-531 adds the shared gh-child timeout bound
+  // (`.claude/scripts/lib/gh.mjs`), WORKFLOW-only (127→128); the core-only
+  // figure stays 70 because that file is workflow-only.
+  it('a clean workflow-layer install hand-edited down to a core-only layers array goes from 128 manifest entries to 70', async () => {
     const WINDOWS_CI_CONVERGENCE = 'docs/decisions/windows-ci-convergence.md';
     await initProject(repo, { withWorkflow: true });
     const before = await readManifest(repo);
     expect(before, 'fixture: no manifest').not.toBeNull();
-    expect(Object.keys(before!.files).length).toBe(127);
+    expect(Object.keys(before!.files).length).toBe(128);
     expect(before!.files).toHaveProperty(WINDOWS_CI_CONVERGENCE);
 
     await writeManifest(repo, { ...before!, layers: ['process'] });
