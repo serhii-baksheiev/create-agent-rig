@@ -6,7 +6,15 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { WIN32, cleanEnv, redact, runTimed, sanitizeStream, unattendedFlagNames } from './lib.mjs';
+import {
+  WIN32,
+  cleanEnv,
+  redact,
+  runTimed,
+  sanitizeEvents,
+  sanitizeStream,
+  unattendedFlagNames,
+} from './lib.mjs';
 import { cloneFixture, outcome, snapshot } from './fixture.mjs';
 
 const [harness, kind, prepared, scratch, evidence] = process.argv.slice(2);
@@ -221,7 +229,7 @@ writeFileSync(
 if (existsSync(path.join(runDir, 'events.jsonl'))) {
   writeFileSync(
     path.join(evidence, 'raw', `probe5-${harness}-${kind}.events.jsonl`),
-    redact(readFileSync(path.join(runDir, 'events.jsonl'), 'utf8')),
+    redact(sanitizeEvents(readFileSync(path.join(runDir, 'events.jsonl'), 'utf8'))),
   );
 }
 writeFileSync(

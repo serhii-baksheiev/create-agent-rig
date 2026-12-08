@@ -25,5 +25,5 @@
   },
   "staleUnattendedFlagLeftByRun": true,
   "unattendedFlagsRestored": true,
-  "usageEventTriggersSource": "RP-615 review fix: data.trigger read from the run's preserved events.jsonl, copied to raw/graceful-claude-ctrl-break-at-startup.events.jsonl (run directory matched by elimination: the only other graceful run with a SessionEnd event, 10:15:43Z, before the ctrl-break-group run at 10:17:45Z)"
+  "usageEventTriggersSource": "RP-615 review fix: data.trigger read from the run's preserved events.jsonl, copied to raw/graceful-claude-ctrl-break-at-startup.events.jsonl (run directory matched by elimination: the only other graceful run with a SessionEnd event, 10:15:43Z, before the ctrl-break-group run at 10:17:45Z); the label field was also corrected by hand from \"ctrl-break-group\", a leftover of the script revision that wrote this file"
 }

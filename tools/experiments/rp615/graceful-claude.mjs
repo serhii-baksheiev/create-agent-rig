@@ -11,7 +11,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, openSync, closeSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { cleanEnv, redact, sanitizeStream, unattendedFlagNames } from './lib.mjs';
+import { cleanEnv, redact, sanitizeEvents, sanitizeStream, unattendedFlagNames } from './lib.mjs';
 import { cloneFixture } from './fixture.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -207,7 +207,7 @@ writeFileSync(
 if (existsSync(path.join(runDir, 'events.jsonl'))) {
   writeFileSync(
     path.join(evidence, 'raw', `graceful-claude-${label}.events.jsonl`),
-    redact(readFileSync(path.join(runDir, 'events.jsonl'), 'utf8')),
+    redact(sanitizeEvents(readFileSync(path.join(runDir, 'events.jsonl'), 'utf8'))),
   );
 }
 writeFileSync(

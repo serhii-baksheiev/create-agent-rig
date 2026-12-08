@@ -189,8 +189,6 @@ export const exists = (file) => {
     return false;
   }
 };
-// RP-615: on Windows the home directory appears in three spellings (and
-// JSON-escaped in stream-json), and the account name on its own in some paths.
 // RP-615: a claude stream's system/init event lists the operator's own MCP
 // servers, connectors, plugins, skills and agents, and Codex logs its global MCP
 // servers on stderr (rmcp::). That is an account inventory, not probe evidence:
@@ -231,6 +229,26 @@ export const sanitizeStream = (text) =>
     })
     .join('\n');
 
+// RP-615: a run's events.jsonl can carry a harness log tail inside one JSON
+// string (check-result data.tail), where line filtering cannot see it; each
+// event's tail goes through sanitizeStream before the copy is redacted.
+export const sanitizeEvents = (text) =>
+  text
+    .split('\n')
+    .map((line) => {
+      let event;
+      try {
+        event = JSON.parse(line);
+      } catch {
+        return sanitizeStream(line);
+      }
+      if (typeof event?.data?.tail === 'string') event.data.tail = sanitizeStream(event.data.tail);
+      return JSON.stringify(event);
+    })
+    .join('\n');
+
+// RP-615: on Windows the home directory appears in three spellings (and
+// JSON-escaped in stream-json), and the account name on its own in some paths.
 export const redact = (text) => {
   const home = homedir();
   const forms = [
