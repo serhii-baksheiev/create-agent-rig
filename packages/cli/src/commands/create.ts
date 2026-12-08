@@ -24,6 +24,8 @@ export interface CreateOptions {
   git?: boolean;
   /** Opt into the experimental workflow layer (RP-180) — see `initProject`. */
   withWorkflow?: boolean;
+  /** Opt into the runner layer (RP-617), which implies workflow — see `initProject`. */
+  withRunner?: boolean;
   /** A composition preset name (RP-314), already validated by the caller — see `initProject`. */
   preset?: string;
   /**
@@ -83,6 +85,7 @@ export async function createProject(dirArg: string, options: CreateOptions): Pro
   await initProject(projectDir, {
     project: { name: projectName, scope: projectName, region: '' },
     withWorkflow: options.withWorkflow,
+    withRunner: options.withRunner,
     ...(options.preset !== undefined ? { preset: options.preset } : {}),
   });
 

@@ -86,7 +86,7 @@ describe('the root manifest is publish-complete', () => {
     expect(compareSemver(root.version, highestReleased)).toBeGreaterThan(0);
   });
 
-  it('puts the 1.7.1 release candidate first and preserves the published 1.7.0, 1.6.1, 1.6.0, 1.5.2, 1.5.1 and 1.5.0 history', async () => {
+  it('puts the 1.7.2 release candidate first and preserves the published 1.7.1, 1.7.0, 1.6.1, 1.6.0, 1.5.2, 1.5.1 and 1.5.0 history', async () => {
     const changelog = await readFile(path.join(repoRoot, 'CHANGELOG.md'), 'utf8');
     // RP-374: the previous form of this regex required the heading's digits
     // to be followed immediately by a newline, so a "(release candidate)"
@@ -96,13 +96,21 @@ describe('the root manifest is publish-complete', () => {
     const first = changelog.match(
       /^## (\d+\.\d+\.\d+)(?: \(release candidate\))?\n([\s\S]*?)(?=^## \d+\.\d+\.\d+)/m,
     );
-    expect(first?.[1]).toBe('1.7.1');
-    expect(first?.[2]).toMatch(/Outcome Evidence/i);
-    expect(first?.[2]).toMatch(/controller and subagent measurements/i);
-    expect(first?.[2]).toMatch(/version provenance/i);
-    expect(first?.[2]).toMatch(/8\.3 aliases/i);
-    expect(first?.[2]).toMatch(/verified published 1\.7\.0 payload/i);
+    expect(first?.[1]).toBe('1.7.2');
+    // The named subjects of THIS release, so an entry copied forward fails.
+    for (const ticket of ['RP-520', 'RP-521', 'RP-523', 'RP-524', 'RP-541', 'RP-542', 'RP-545']) {
+      expect(first?.[2]).toMatch(new RegExp(ticket));
+    }
+    expect(first?.[2]).toMatch(/second half of\s+RP-522\)\s+moves to 1\.7\.3/);
     expect(first?.[2]).toMatch(/owner-directed exception/i);
+
+    const published171 = changelog.match(/^## 1\.7\.1\n([\s\S]*?)(?=^## \d+\.\d+\.\d+)/m);
+    expect(published171?.[1]).toMatch(/Outcome Evidence/i);
+    expect(published171?.[1]).toMatch(/controller and subagent measurements/i);
+    expect(published171?.[1]).toMatch(/version provenance/i);
+    expect(published171?.[1]).toMatch(/8\.3 aliases/i);
+    expect(published171?.[1]).toMatch(/verified published 1\.7\.0 payload/i);
+    expect(published171?.[1]).toMatch(/owner-directed exception/i);
 
     const published170 = changelog.match(/^## 1\.7\.0\n([\s\S]*?)(?=^## \d+\.\d+\.\d+)/m);
     // The named subjects of THIS release, not words any release note would
@@ -411,9 +419,9 @@ describe('the root manifest is publish-complete', () => {
     );
   });
 
-  it('records published 1.7.0 as `latest` and 1.7.1 pending acceptance and freeze', async () => {
+  it('records published 1.7.1 as `latest` and 1.7.2 pending acceptance and freeze', async () => {
     const plan = await readFile(path.join(repoRoot, 'PLAN.md'), 'utf8');
-    // The 16 Oct 2026 published 1.7.0 reconciliation and retained 1.6.x
+    // The 30 Nov 2026 published 1.7.1 reconciliation and retained 1.7.0
     // history keep their registry identities literal.
     // 🔴 This assertion has been wrong in BOTH directions now, one release
     // apart, and it carries a guard for each.
@@ -442,14 +450,17 @@ describe('the root manifest is publish-complete', () => {
     // those would grow a list forever against a shape that cannot recur.
     //
     expect(plan).toMatch(
-      /npm contains published `1\.7\.0`\s*\r?\n>\s*\(`gitHead` `abf675e698dafad3cee26806ec0afffc230af6cc`\); `latest` is `1\.7\.0`\./,
+      /npm contains published `1\.7\.1`\s*\r?\n>\s*\(`gitHead` `3e927da1389f205acc1406f2b431379cedd931fe`\); `latest` is `1\.7\.1`\./,
     );
-    expect(plan).toMatch(/`latest` is `1\.7\.0`/);
-    expect(plan).toMatch(/Current release:\*\* 1\.7\.0/);
+    expect(plan).toMatch(/`latest` is `1\.7\.1`/);
+    expect(plan).toMatch(/Current release:\*\* 1\.7\.1/);
     expect(plan).toMatch(
-      /The preceding reconciliation \(13 Oct 2026\) recorded published `1\.6\.0`\s*\r?\n>\s*\(`gitHead` `536fe59f980d3ee0bea9d53e51f6589453ffb9bb`\) and `1\.6\.1`\s*\r?\n>\s*\(`gitHead` `3c520c5757a060ab3b90f56be9a15ea2879f0907`\); `latest` was `1\.6\.1`\./,
+      /The preceding reconciliation \(16 Oct 2026\) recorded published `1\.7\.0`\s*\r?\n>\s*\(`gitHead` `abf675e698dafad3cee26806ec0afffc230af6cc`\)\./,
     );
-    expect(plan).toMatch(/`1\.7\.1` is being prepared; acceptance and freeze remain pending/);
+    expect(plan).toMatch(/`1\.7\.2` is being prepared; acceptance and freeze remain pending/);
+    expect(plan).not.toMatch(/`latest` is `1\.7\.0`/);
+    expect(plan).not.toMatch(/`?1\.7\.0`? is `latest`/);
+    expect(plan).not.toMatch(/`1\.7\.1` is being prepared/);
     expect(plan).not.toMatch(
       /`?1\.6\.1`? is (?:the [^.`]*)?(?:being )?prepared|`?1\.6\.1`? prepared|`?1\.6\.1`? is the release candidate|1\.6\.1 publish pending|owner publishes `?1\.6\.1`?|`?1\.6\.1`? is waiting on the owner/,
     );
@@ -490,8 +501,9 @@ describe('the root manifest is publish-complete', () => {
     expect(plan).not.toMatch(/`?0\.7\.0`? is `latest`/);
     expect(plan).not.toMatch(/`?0\.6\.2`? is `latest`/);
     expect(plan).not.toMatch(/`1\.7\.0` is the Outcome Evidence minor being prepared/);
-    expect(plan).not.toMatch(/Status \(1\.7\.1 published/);
-    expect(plan).not.toMatch(/`?1\.7\.1`? is `latest`/);
+    expect(plan).not.toMatch(/Status \(1\.7\.2 published/);
+    expect(plan).not.toMatch(/`?1\.7\.2`? is `latest`/);
+    expect(plan).not.toMatch(/`?1\.7\.2`? is frozen|frozen (?:release candidate )?`?1\.7\.2`?/i);
     expect(plan).not.toMatch(/`?1\.7\.1`? is frozen|frozen (?:release candidate )?`?1\.7\.1`?/i);
 
     // 🔴 What is deliberately NOT here any more, so the next reader does not
@@ -540,8 +552,10 @@ describe('the root manifest is publish-complete', () => {
     expect(ledger['1.6.1']).toBe('3c520c5757a060ab3b90f56be9a15ea2879f0907');
     // `npm view create-agent-rig@1.7.0 gitHead`, independently verified on 2026-10-16.
     expect(ledger['1.7.0']).toBe('abf675e698dafad3cee26806ec0afffc230af6cc');
-    // 1.7.1 is being prepared and unpublished, so it has no ledger row.
-    expect(ledger).not.toHaveProperty('1.7.1');
+    // `npm view create-agent-rig@1.7.1 gitHead`, read on 2026-11-30.
+    expect(ledger['1.7.1']).toBe('3e927da1389f205acc1406f2b431379cedd931fe');
+    // 1.7.2 is being prepared and unpublished, so it has no ledger row.
+    expect(ledger).not.toHaveProperty('1.7.2');
     // and every row is a full sha, never an abbreviation
     for (const [version, sha] of Object.entries(ledger)) {
       if (sha !== null) expect(sha, `${version} is not a full sha`).toMatch(/^[0-9a-f]{40}$/);

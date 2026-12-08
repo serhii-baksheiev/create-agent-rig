@@ -1,0 +1,31 @@
+{
+  "label": "ctrl-break-group-2",
+  "platform": "win32",
+  "mechanism": "spawn-group.ps1 (CREATE_NEW_PROCESS_GROUP, suspended start into a job) + ctrl-event.ps1 -Group (CTRL_BREAK to that group only)",
+  "toolRunningAtMs": 35228,
+  "stop": {
+    "helperExit": 0,
+    "stderr": ""
+  },
+  "helperExit": 0,
+  "helperClosedMsAfterStop": 37405,
+  "stopSentAt": "2026-12-08T10:19:06.890Z",
+  "usageEventTimes": [],
+  "lastStreamTimestamp": "2026-12-08T10:19:38.604Z",
+  "claudeStatusAfterGrace": "gone",
+  "usageEventTriggers": [],
+  "sessionEndEvents": 0,
+  "logLastLineIsFinalEvent": false,
+  "logTail": "_inputs\":{\"toolu_01KkmjsTTDb3wgag9U7ouv5h\":{\"command\":\"node rp615-fg.mjs rp615mark368372-fg\",\"description\":\"Run foreground 5-minute sleep script with marker\",\"timeout\":400000}}}\n{\"type\":\"system\",\"subtype\":\"task_started\",\"task_id\":\"b7zo9bpma\",\"run_id\":\"0mxejrfp5-d524f224\",\"tool_use_id\":\"toolu_01KkmjsTTDb3wgag9U7ouv5h\",\"description\":\"Run foreground 5-minute sleep script with marker\",\"is_backgrounded\":false,\"task_type\":\"local_bash\",\"uuid\":\"d4beb818-0954-4be8-ac0e-beca3ad4ddc8\",\"session_id\":\"c168623e-daba-4089-8245-ab7cfd656199\",\"written_at\":\"2026-12-08T10:19:06.426Z\"}\n{\"type\":\"system\",\"subtype\":\"task_notification\",\"task_id\":\"b7zo9bpma\",\"run_id\":\"0mxejrfp5-d524f224\",\"tool_use_id\":\"toolu_01KkmjsTTDb3wgag9U7ouv5h\",\"status\":\"stopped\",\"output_file\":\"\",\"summary\":\"Run foreground 5-minute sleep script with marker\",\"duration_ms\":5140,\"uuid\":\"4f708b84-cacd-4a81-9301-1ed6fd2db2ca\",\"session_id\":\"c168623e-daba-4089-8245-ab7cfd656199\",\"written_at\":\"2026-12-08T10:19:08.582Z\"}\n{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"content\":\"Exit code 137\",\"is_error\":true,\"tool_use_id\":\"toolu_01KkmjsTTDb3wgag9U7ouv5h\"}]},\"parent_tool_use_id\":null,\"session_id\":\"c168623e-daba-4089-8245-ab7cfd656199\",\"uuid\":\"dee01d1c-7240-4ca3-be9b-4d11f5cd016a\",\"timestamp\":\"2026-12-08T10:19:38.604Z\",\"tool_use_result\":\"Error: Exit code 137\",\"tool_result_meta\":[{\"id\":\"toolu_01KkmjsTTDb3wgag9U7ouv5h\",\"permission_decision\":{\"decision\":\"accept\",\"source\":\"config\",\"reason_type\":\"subcommandResults\"}}]}\n",
+  "markedAliveAfterGrace": {
+    "foregroundTool": 0,
+    "orphan": 0
+  },
+  "jobReport": {
+    "afterTerminate": [],
+    "afterLinger": [377952],
+    "atExit": [377952]
+  },
+  "staleUnattendedFlagLeftByRun": true,
+  "unattendedFlagsRestored": true
+}

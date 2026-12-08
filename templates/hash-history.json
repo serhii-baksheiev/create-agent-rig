@@ -31,7 +31,8 @@
     "1.5.2",
     "1.6.0",
     "1.6.1",
-    "1.7.0"
+    "1.7.0",
+    "1.7.1"
   ],
   "files": {
     ".agents/skills/check-premises/SKILL.md": {
@@ -289,7 +290,8 @@
         "5bf2896ec5e5f94fab20b52cd22418a4392778b40744602a087e320eeca3f688",
         "ad0f6ef9d4f7a64806c6a865fa5782722f0062440532e24196b664a14cb985fe",
         "c5904e43ff72017d24f0bbf7ce3157cf50455005f40396512e4e684210d55287",
-        "9d0f2f3fb26f0272876228e743bb2e645e2d56666bd1f4ee291208b4cc41eb85"
+        "9d0f2f3fb26f0272876228e743bb2e645e2d56666bd1f4ee291208b4cc41eb85",
+        "c9f4b86d1aa8dc931c450c960d743cf92f6cd78868d7a9d42260271d29c204a5"
       ]
     },
     ".claude/hooks/guard-subagent-model.mjs": {
@@ -336,7 +338,8 @@
         "1ea233a68fba453b4a2dd3454b9d0ea412a9deafd5c5cd6f8eefa5d5b45b51a4",
         "9366b082ba61a4ffcb9827104706ed70330735dbec0affbbfb3155c80ce78c55",
         "89c8b73bbeb88e21c852452a75c8c79c3dff7ef6fec21e55b239c6f97b3ddf4c",
-        "c51da65680443806ce465a26cc7950e995900305b4f0a515510e2b944ebc7558"
+        "c51da65680443806ce465a26cc7950e995900305b4f0a515510e2b944ebc7558",
+        "3afd1c3ee5e52698c48b19c7de869370695f59f40a35d7fc3c58ca6707cdbcd3"
       ]
     },
     ".claude/hooks/lib/hook-input.mjs": {
@@ -345,6 +348,12 @@
         "c40320d90e9585a52026e074e399b6883a0dfed704115b28e8da4dea284cf85f",
         "3be3d4af4a25536d2a2bac0441a1370be7efafb5f8aa737b195bdce77db0091b",
         "0d9297266b8d6598f80562b547bd22766fc02dd4cb63c5d6b0f1de63ad56d564"
+      ]
+    },
+    ".claude/hooks/lib/usage-readers.mjs": {
+      "since": "1.7.1",
+      "hashes": [
+        "b89cafff89dff4024ad43c62abc9679dff7dbdcd6bcdaf3531c187763bc4ba90"
       ]
     },
     ".claude/hooks/probity-gate.mjs": {
@@ -361,7 +370,14 @@
         "2f61b7bdac796275ff68f0479aa4d49739770266e671476745e8287184837cc7",
         "d0dfca9cfb60365ee0b5904f46da7b96660086cc5d8d893f3bfdf2fa19b539b6",
         "3daf745312d933375d484b934ac30417f1489d1c09d331e96c4388316d4f1c3d",
-        "c003c10e1b09ad0a946b1771bf3b10d14f1b919579fdb837867a49186ef4d6d9"
+        "c003c10e1b09ad0a946b1771bf3b10d14f1b919579fdb837867a49186ef4d6d9",
+        "714e84191afc5cba2d3174a5eee25a4deaeeb739e3191712b39a5d7592165316"
+      ]
+    },
+    ".claude/hooks/record-session-usage.mjs": {
+      "since": "1.7.1",
+      "hashes": [
+        "0de8e0283c7a9c90f5687436913b238c89a36dc3d48c4a5720ab97104b07bd5c"
       ]
     },
     ".claude/hooks/warn-subagent-routing.mjs": {
@@ -534,7 +550,8 @@
     ".claude/scripts/lib/evidence-query.mjs": {
       "since": "1.7.0",
       "hashes": [
-        "b013a49f94124a2b46421f9a814b2335a2e353781e7bc85651c385765763fe98"
+        "b013a49f94124a2b46421f9a814b2335a2e353781e7bc85651c385765763fe98",
+        "01b1fe025813243279671c2d551fb2b109243ed6a1ff8ba0572cac4d3198dc27"
       ]
     },
     ".claude/scripts/lib/gate-coverage.mjs": {
@@ -542,7 +559,8 @@
       "hashes": [
         "1ef7f355071a747d8a8d9cd5e2072a19fe3d8c11a0e2a5f884d95a33fb95f12d",
         "942878c603d789d4bf17deefb764b961f28bc8794e64697ac7e0bf1b98e83ec3",
-        "ae3f4735e3458460c3024925c1b31e6f70a0215a08b3d3de3d93dd8d6bae78cf"
+        "ae3f4735e3458460c3024925c1b31e6f70a0215a08b3d3de3d93dd8d6bae78cf",
+        "4987850083a262b1cf45d9ae15f859df0a1511891e050204abf38b6e5c00f54e"
       ]
     },
     ".claude/scripts/lib/item-records.mjs": {
@@ -556,7 +574,8 @@
       "since": "1.6.0",
       "hashes": [
         "ab4ecb73aa226ec7123091f8ca2d891fc294b376f0ab6d3bba91eaad4ca172f9",
-        "ebc87b5ccf6c30e24ba4bb08897deafcb82c03d2f474ddfd24d73e4585753e29"
+        "ebc87b5ccf6c30e24ba4bb08897deafcb82c03d2f474ddfd24d73e4585753e29",
+        "2bea78aaf0a047efd90cf3347b144d4b20fe24bf3af71b08d0b41215a7110d01"
       ]
     },
     ".claude/scripts/lib/posture.mjs": {
@@ -830,7 +849,8 @@
       "since": "1.1.0",
       "hashes": [
         "9703e553e3b9eaa36830323755d606b7b93fe96ec23cfbdbb319fb75e1595c14",
-        "7573478573730d0c0b03fce0d6945844b1ba9513dfa29e58cf8f88b34d5ca05a"
+        "7573478573730d0c0b03fce0d6945844b1ba9513dfa29e58cf8f88b34d5ca05a",
+        "7a671374280f9e92a3883ed7af5b8804e574b3972b635164c6980a4919735165"
       ]
     },
     ".claude/scripts/unattended-flag.mjs": {
@@ -866,7 +886,8 @@
         "44695f83e445c7da3257556a3decc70e79ef46d19da394d4d5dd4c9268c0b429",
         "a13952579f1752862133a5746f2c0e8696b9548c2c18eb6ff0bb6a54772cea3c",
         "57a4c74b13fc2f2c05b3f075aee38defe320fceb2724f5f980842ef1f955ffd4",
-        "0ef0958d4d4243b39b58f5cea5dbd7880e8c4222bec9b8c0db7c5c840eebb6b2"
+        "0ef0958d4d4243b39b58f5cea5dbd7880e8c4222bec9b8c0db7c5c840eebb6b2",
+        "4f285556dfdc9e798e38522ee465e86566c3a9817f78cd7dbb7581a1a9d0482d"
       ]
     },
     ".claude/skills/check-premises/SKILL.md": {
@@ -1069,7 +1090,8 @@
         "5d8ec9c21abb513b607de933dc6c19d5685149cee887b8fbc16b4ead8f820b1f",
         "83737ea4df3711583839f4f90d60e5c1a4514a9647b7eb3ab1a11b78a5870daa",
         "dd692c79d77ffb54a714d7eb7f3ab56d75ff21fd6941e83315376a4c27ea6aea",
-        "7bf3b68a89e4d0fa74b6e3342e6ff915f0bcc544a277e30019f99f9b63d4db79"
+        "7bf3b68a89e4d0fa74b6e3342e6ff915f0bcc544a277e30019f99f9b63d4db79",
+        "94eafddaa88b139382798e0ec78a8da53436f07aedae7166e728352bb6d293e2"
       ]
     },
     ".rig/revalidation.json": {
@@ -1175,7 +1197,8 @@
       "since": "1.6.0",
       "hashes": [
         "930021db31e809e03f3b072430de490ad91c93cd5d5e4b02c93aa05be97b40d1",
-        "7e02637db20b330a3385dbe55234d9d769e9c32fe48a8bff36c4c1f5cb7176a9"
+        "7e02637db20b330a3385dbe55234d9d769e9c32fe48a8bff36c4c1f5cb7176a9",
+        "fe593d2ed42cdb0c18339a870d3f014540b87f85b9f609797ef79b2d515d298a"
       ]
     },
     "docs/decisions/review-lanes.md": {

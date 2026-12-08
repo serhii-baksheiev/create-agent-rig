@@ -187,6 +187,7 @@ describe('RP-521 — gate-round consumes only recorded reviewer fan-out evidence
   }) => {
     const marker = path.join(value.root, 'counter-write-paused');
     const resume = path.join(value.root, 'counter-write-resume');
+    const throwLog = path.join(value.root, 'counter-write-throw');
     const progress = path.join(value.root, 'journal-lock-progress');
     const preload = path.join(value.root, 'pause-counter-write.mjs');
     await writeFile(
@@ -199,22 +200,28 @@ fs.writeFileSync = function(file, ...args) {
   if (!paused && String(file).startsWith(process.env.RP521_ROUNDS + '.') && String(file).endsWith('.tmp')) {
     paused = true;
     original.call(this, process.env.RP521_MARKER, 'before counter persistence');
-    const progress = process.env.RP521_PROGRESS;
-    const maxJournalWaits = Number(process.env.RP521_MAX_JOURNAL_WAITS ?? '0');
-    let observedJournalWaits = 0;
-    let deadline = Date.now() + ${inactivityDeadlineMs};
-    while (!fs.existsSync(process.env.RP521_RESUME) && Date.now() < deadline) {
-      const journalWaits = progress && fs.existsSync(progress) ? Number(fs.readFileSync(progress, 'utf8')) : 0;
-      if (Number.isSafeInteger(journalWaits) && journalWaits > observedJournalWaits) {
-        if (maxJournalWaits === 0 || journalWaits > maxJournalWaits) {
-          throw new Error('counter write barrier exceeded journal lock bound');
+    try {
+      const progress = process.env.RP521_PROGRESS;
+      const maxJournalWaits = Number(process.env.RP521_MAX_JOURNAL_WAITS ?? '0');
+      let observedJournalWaits = 0;
+      let deadline = Date.now() + ${inactivityDeadlineMs};
+      while (!fs.existsSync(process.env.RP521_RESUME) && Date.now() < deadline) {
+        const journalWaits = progress && fs.existsSync(progress) ? Number(fs.readFileSync(progress, 'utf8')) : 0;
+        if (Number.isSafeInteger(journalWaits) && journalWaits > observedJournalWaits) {
+          if (maxJournalWaits === 0 || journalWaits > maxJournalWaits) {
+            throw new Error('counter write barrier exceeded journal lock bound');
+          }
+          observedJournalWaits = journalWaits;
+          deadline = Date.now() + ${inactivityDeadlineMs};
         }
-        observedJournalWaits = journalWaits;
-        deadline = Date.now() + ${inactivityDeadlineMs};
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
       }
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+      if (!fs.existsSync(process.env.RP521_RESUME)) throw new Error('counter write barrier timed out');
+    } catch (error) {
+      // RP-596: written only on the throw path, after the measured interval.
+      original.call(this, process.env.RP521_THROWLOG, String(error?.message ?? error));
+      throw error;
     }
-    if (!fs.existsSync(process.env.RP521_RESUME)) throw new Error('counter write barrier timed out');
   }
   return original.call(this, file, ...args);
 };
@@ -233,6 +240,7 @@ syncBuiltinESMExports();
           RP521_RESUME: resume,
           RP521_PROGRESS: progress,
           RP521_MAX_JOURNAL_WAITS: String(maxJournalWaits),
+          RP521_THROWLOG: throwLog,
         },
       },
     );
@@ -240,7 +248,43 @@ syncBuiltinESMExports();
     child.stderr.on('data', (chunk) => stderr.push(String(chunk)));
     const exit = new Promise<number | null>((resolve) => child.once('close', resolve));
 
-    return { marker, progress, resume, stderr, exit };
+    return { marker, progress, resume, stderr, exit, throwLog };
+  };
+
+  // RP-596: the facts a failing barrier case needs to tell its candidate
+  // mechanisms apart (lock lost while parked, a non-journal error escaping the
+  // append, a child throw). Read only after the measured interval.
+  const barrierDiagnostic = async (
+    barrier: { stderr: string[]; throwLog: string },
+    facts: Record<string, unknown>,
+    appendFailure: unknown,
+    evidenceChanged: boolean,
+  ): Promise<string> => {
+    const failure = appendFailure as
+      | { name?: string; message?: string; failure?: string; attempts?: number; code?: string }
+      | undefined;
+    let childThrew: string | null;
+    try {
+      childThrew = await readFile(barrier.throwLog, 'utf8');
+    } catch {
+      childThrew = null;
+    }
+    return JSON.stringify({
+      ...facts,
+      childStderr: barrier.stderr.join('').slice(-2000),
+      childThrew,
+      appendFailure:
+        failure === undefined
+          ? null
+          : {
+              name: failure.name,
+              failure: failure.failure,
+              attempts: failure.attempts,
+              code: failure.code,
+              message: String(failure.message ?? '').slice(0, 300),
+            },
+      evidenceChanged,
+    });
   };
 
   it('does not consume a round when the declared run has no reviewer fan-out record', async () => {
@@ -2043,17 +2087,33 @@ syncBuiltinESMExports();
         await writeFile(barrier.resume, 'continue');
       }
       const consumedExit = await barrier.exit;
-      expect(barrier.stderr.join('')).not.toMatch(/counter write barrier timed out/);
-      expect(
-        existsSync(barrier.progress),
-        `journal lock probe did not report progress during ${mode}; stderr: ${barrier.stderr.join('')}`,
-      ).toBe(true);
+      // RP-596: build the diagnostic before the first assertion below, so a
+      // failure of that very assertion (observed on windows-e2e-node-26)
+      // still prints it. The progress read here is defensive and separate
+      // from the assertions' own read further down — it never throws, and
+      // reports the wait count as absent instead.
+      const diagnosticObservedJournalWaits = existsSync(barrier.progress)
+        ? Number(await readFile(barrier.progress, 'utf8'))
+        : 'absent';
+      const diagnostic = await barrierDiagnostic(
+        barrier,
+        {
+          mode,
+          observedJournalWaits: diagnosticObservedJournalWaits,
+          slowJournalWaits,
+          consumedExit,
+        },
+        appendFailure,
+        (await readFile(path.join(runDir, 'decisions.jsonl'), 'utf8')) !== evidenceBefore,
+      );
+      expect(barrier.stderr.join(''), diagnostic).not.toMatch(/counter write barrier timed out/);
+      expect(existsSync(barrier.progress), diagnostic).toBe(true);
       const observedJournalWaits = Number(await readFile(barrier.progress, 'utf8'));
-      expect(Number.isSafeInteger(observedJournalWaits)).toBe(true);
-      expect(observedJournalWaits).toBeGreaterThan(0);
-      expect(observedJournalWaits).toBeLessThanOrEqual(LOCK_MAX_ATTEMPTS);
-      if (boundedInactivityWindow) expect(slowJournalWaits).toBeGreaterThan(0);
-      expect((appendFailure as { failure?: string } | undefined)?.failure).toBe('busy');
+      expect(Number.isSafeInteger(observedJournalWaits), diagnostic).toBe(true);
+      expect(observedJournalWaits, diagnostic).toBeGreaterThan(0);
+      expect(observedJournalWaits, diagnostic).toBeLessThanOrEqual(LOCK_MAX_ATTEMPTS);
+      if (boundedInactivityWindow) expect(slowJournalWaits, diagnostic).toBeGreaterThan(0);
+      expect((appendFailure as { failure?: string } | undefined)?.failure, diagnostic).toBe('busy');
       expect(consumedExit, barrier.stderr.join('')).toBe(0);
       expect(await readFile(path.join(runDir, 'decisions.jsonl'), 'utf8')).toBe(evidenceBefore);
       expect(await counterAt(value.configPath, value.branch)).toBe(mode === 'release' ? 0 : 1);
@@ -2123,13 +2183,23 @@ syncBuiltinESMExports();
       await writeFile(barrier.resume, 'continue');
     }
 
-    expect(Date.now() - startedAt).toBeGreaterThanOrEqual(1_000);
-    expect(journalWaits).toBeGreaterThan(0);
-    expect(journalWaits).toBeLessThanOrEqual(LOCK_MAX_ATTEMPTS);
-    expect((appendFailure as { failure?: string } | undefined)?.failure).toBe('busy');
-    expect(await barrier.exit, barrier.stderr.join('')).toBe(0);
+    // Frozen where it was always measured; the diagnostic reads come after it.
+    const elapsed = Date.now() - startedAt;
+    const childExit = await barrier.exit;
+    const evidenceAfter = await readFile(path.join(runDir, 'decisions.jsonl'), 'utf8');
+    const diagnostic = await barrierDiagnostic(
+      barrier,
+      { elapsed, journalWaits, childExit },
+      appendFailure,
+      evidenceAfter !== evidenceBefore,
+    );
+    expect(elapsed, diagnostic).toBeGreaterThanOrEqual(1_000);
+    expect(journalWaits, diagnostic).toBeGreaterThan(0);
+    expect(journalWaits, diagnostic).toBeLessThanOrEqual(LOCK_MAX_ATTEMPTS);
+    expect((appendFailure as { failure?: string } | undefined)?.failure, diagnostic).toBe('busy');
+    expect(childExit, barrier.stderr.join('')).toBe(0);
     expect(Atomics.wait).toBe(originalWait);
-    expect(await readFile(path.join(runDir, 'decisions.jsonl'), 'utf8')).toBe(evidenceBefore);
+    expect(evidenceAfter).toBe(evidenceBefore);
     expect(await counterAt(value.configPath, value.branch)).toBe(1);
   });
 

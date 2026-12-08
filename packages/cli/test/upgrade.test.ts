@@ -2203,6 +2203,63 @@ describe('upgrade and the opt-in workflow layer (RP-180)', () => {
   });
 });
 
+// RP-617: upgrade must keep whatever layers (including `runner`) a rig recorded.
+describe('upgrade and the runner layer (RP-617)', () => {
+  it('a legacy manifest (no `layers` key) upgrades to exactly two layers, never `runner`', async () => {
+    await installRig();
+    const raw = JSON.parse(await read(MANIFEST_REL)) as Record<string, unknown>;
+    delete raw.layers;
+    await write(MANIFEST_REL, `${JSON.stringify(raw, null, 2)}\n`);
+
+    const plan = await planUpgrade(repo, { history: emptyHistory });
+    await applyUpgrade(repo, plan);
+
+    const layers = (await readManifest(repo))?.layers;
+    expect(layers).toEqual(['process', 'workflow']);
+    expect(layers).not.toContain('runner');
+  });
+
+  it('a rig recording all three layers keeps all three after upgrade', async () => {
+    await installRig();
+    const raw = JSON.parse(await read(MANIFEST_REL)) as Record<string, unknown>;
+    raw.layers = ['process', 'workflow', 'runner'];
+    await write(MANIFEST_REL, `${JSON.stringify(raw, null, 2)}\n`);
+
+    const plan = await planUpgrade(repo, { history: emptyHistory });
+    await applyUpgrade(repo, plan);
+
+    expect((await readManifest(repo))?.layers?.slice().sort()).toEqual([
+      'process',
+      'runner',
+      'workflow',
+    ]);
+  });
+
+  it('a rig recording exactly two layers stays at two after upgrade', async () => {
+    await installRig();
+    const manifest = await readManifest(repo);
+    if (manifest === null) throw new Error('fixture: no manifest');
+    await writeManifest(repo, { ...manifest, layers: ['process', 'workflow'] });
+
+    const plan = await planUpgrade(repo, { history: emptyHistory });
+    await applyUpgrade(repo, plan);
+
+    expect((await readManifest(repo))?.layers).toEqual(['process', 'workflow']);
+  });
+
+  it('detectLayersOnDisk on a workflow rig with no manifest never infers `runner`', async () => {
+    await initProject(repo, { withWorkflow: true });
+    await rm(abs(MANIFEST_REL));
+
+    const plan = await planUpgrade(repo, { history: emptyHistory });
+    expect(plan.bootstrapped).toBe(true);
+    expect(plan.layerInference?.some((n) => n.layer === 'runner')).toBe(false);
+
+    await applyUpgrade(repo, plan);
+    expect((await readManifest(repo))?.layers).not.toContain('runner');
+  });
+});
+
 // RP-180 round 3, security blocker S1: `manifest?.layers ?? ALL_LAYERS`
 // treated EVERY unreadable manifest — deleted, or voided by `parseManifest`
 // for any invalid field, not only a missing `layers` key — as "every layer,

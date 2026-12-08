@@ -1,0 +1,53 @@
+{
+  "node": "v24.18.0",
+  "truth": {
+    "pids": {
+      "child": 371844,
+      "gc-attached": 377744,
+      "mid": 372792,
+      "gc-detached": 377460,
+      "gc-detached-out": 375148
+    },
+    "aliveAfterKill": {
+      "child": false,
+      "gc-attached": false,
+      "mid": false,
+      "gc-detached": true,
+      "gc-detached-out": true
+    }
+  },
+  "mechanisms": {
+    "jobObject": {
+      "report": {
+        "afterTerminate": [],
+        "afterLinger": [377460, 375148],
+        "atExit": [377460, 375148]
+      },
+      "found": [375148, 377460],
+      "missed": [],
+      "extra": []
+    },
+    "restartManager": {
+      "helper": 0,
+      "err": "",
+      "raw": [367116],
+      "ms": 2910,
+      "found": [],
+      "missed": [375148, 377460],
+      "extra": []
+    },
+    "parentChainSnapshot": {
+      "helper": 0,
+      "ms": 2550,
+      "snapshotSize": 460,
+      "found": [],
+      "missed": [375148, 377460],
+      "extra": []
+    }
+  },
+  "reap": {
+    "helperExit": 1,
+    "aliveAfterJobTerminate": [],
+    "finallyAlive": []
+  }
+}
