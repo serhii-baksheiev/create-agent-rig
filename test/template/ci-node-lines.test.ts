@@ -151,7 +151,11 @@ type Lane = {
   readonly version: 24 | 26;
   readonly os: 'ubuntu' | 'windows' | 'macos';
   readonly command: 'test:unit' | 'test';
-  /** 'pr' = must run on every PR; 'schedule' = at least nightly is enough. */
+  /**
+   * 'pr' = must run on every PR; 'schedule' = at least nightly, and NOT also
+   * reachable from an unfiltered pull_request trigger (see `laneOffenders`'s
+   * `reach.pr === false` check) — a lane cannot claim both reaches at once.
+   */
   readonly reach: 'pr' | 'schedule';
 };
 
@@ -160,9 +164,7 @@ const REQUIRED_LANES: readonly Lane[] = [
   // item names explicitly ("run 24 and 26 on Linux for every PR").
   { version: 24, os: 'ubuntu', command: 'test:unit', reach: 'pr' },
   { version: 26, os: 'ubuntu', command: 'test:unit', reach: 'pr' },
-  // The full suite, at least nightly on each OS. Whether the Linux full-suite
-  // lane also runs on every PR (full matrix) or only nightly (fallback) is
-  // left open on purpose — not pinned here.
+  // The full suite, at least nightly on each OS, and off pull requests.
   { version: 24, os: 'ubuntu', command: 'test', reach: 'schedule' },
   { version: 26, os: 'ubuntu', command: 'test', reach: 'schedule' },
   { version: 24, os: 'windows', command: 'test', reach: 'schedule' },
@@ -196,7 +198,7 @@ const laneOffenders = (sources: Source[], lanes: readonly Lane[] = REQUIRED_LANE
         const reach = jobReach(job.body);
         if (!reach) return false; // an unrecognized `if:` is never read as satisfying a lane
         if (lane.reach === 'pr') return job.pr.present && job.pr.unfiltered && reach.pr;
-        return job.schedule && reach.schedule;
+        return job.schedule && reach.schedule && reach.pr === false;
       });
     })
     .map((lane) => `node ${lane.version} ${lane.os} pnpm ${lane.command} (${lane.reach})`);
@@ -363,6 +365,27 @@ describe('Node 24 and 26 run beside the Node 22 floor', () => {
     );
     expect(laneOffenders(scheduleOnly)).toEqual([
       `node ${prLane.version} ${prLane.os} pnpm ${prLane.command} (pr)`,
+    ]);
+  });
+
+  it('does not accept a job with no `if:` at all as satisfying a schedule-reach lane kept off pull requests', () => {
+    // A `schedule`-reach lane must also stay unreachable from an "every PR"
+    // trigger. A job with no `if:` at all runs on both triggers equally
+    // (KNOWN_IF['']), so it must not quietly satisfy a schedule-reach lane
+    // the way the two real workflow comments claim it cannot.
+    const target = REQUIRED_LANES.find(
+      (lane) => lane.reach === 'schedule' && lane.os === 'ubuntu' && lane.version === 24,
+    )!;
+    const lines = jobsYaml(REQUIRED_LANES).map((line, index) =>
+      REQUIRED_LANES[index] === target
+        ? line.replace("    if: github.event_name == 'schedule'\n", '')
+        : line,
+    );
+    const fixture: Source[] = [
+      { name: 'fixture.yml', body: [UNFILTERED_ON, 'jobs:', ...lines].join('\n') },
+    ];
+    expect(laneOffenders(fixture, REQUIRED_LANES)).toEqual([
+      `node ${target.version} ${target.os} pnpm ${target.command} (${target.reach})`,
     ]);
   });
 
@@ -560,7 +583,12 @@ describe("the new Node 24/26 e2e.yml jobs mirror their Node 22 job's release-acc
           (candidate) =>
             candidate !== job && runsOn(candidate.body) === os && isNode22Only(candidate.body),
         );
-        if (!mirror) continue;
+        if (!mirror) {
+          offenders.push(
+            `${source.name}: ${job.name} has no Node 22 job on the same runner to mirror`,
+          );
+          continue;
+        }
 
         const expectedRef = checkoutRef(mirror.body);
         const actualRef = checkoutRef(job.body);
@@ -584,6 +612,17 @@ describe("the new Node 24/26 e2e.yml jobs mirror their Node 22 job's release-acc
 
   it('finds no offender among the real e2e.yml Node 24/26 jobs', async () => {
     expect(releaseAcceptanceOffenders(await workflows())).toEqual([]);
+  });
+
+  it('flags a Node 24/26 job with no Node 22 mirror on the same OS, instead of silently passing the release-acceptance check', () => {
+    const body = [
+      'on:\n  push:\njobs:',
+      '  lane-node-24:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          fetch-depth: 0\n      - uses: actions/setup-node@v4\n        with:\n          node-version: 24\n      - run: pnpm test',
+      '',
+    ].join('\n');
+    expect(releaseAcceptanceOffenders([{ name: 'fixture.yml', body }])).toEqual([
+      'fixture.yml: lane-node-24 has no Node 22 job on the same runner to mirror',
+    ]);
   });
 });
 
