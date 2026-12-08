@@ -870,7 +870,7 @@ describe('`--help` on a subcommand (RP-239 A1)', () => {
     // RP-314: `--preset <name>` joins `--layer workflow` on init's own usage
     // line.
     expect(run.stdout).toContain(
-      'create-agent-rig init [--dry-run] [--layer workflow] [--preset <name>]',
+      'create-agent-rig init [--dry-run] [--layer workflow|runner] [--preset <name>]',
     );
     expect((await readdir(repo)).sort()).toEqual(before);
   });
@@ -1160,7 +1160,7 @@ describe('`--json` present: `--help`/`-h` is inert — never stripped, never sho
     // Never round 1's usage text (pinned above, in "init --help prints usage
     // to stdout" — that pin is for `--help` WITHOUT `--json`).
     expect(run.stdout).not.toContain(
-      'create-agent-rig init [--dry-run] [--layer workflow] [--preset <name>]',
+      'create-agent-rig init [--dry-run] [--layer workflow|runner] [--preset <name>]',
     );
     expect(await snapshot(repo)).toEqual(before);
   });

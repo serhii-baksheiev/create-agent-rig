@@ -70,9 +70,11 @@ Options
                     queue adapter, the loop and pr-ship skills, run-state,
                     journal, revalidation, claim-records, and the PR-lifecycle
                     helpers) — see init below; default is the core layer only.
-                    "workflow" is the only accepted name — process/Core
-                    installs unconditionally and is never named. Repeatable;
-                    repeating the same name is harmless.
+  --layer runner    also install the experimental runner layer, which implies
+                    the workflow layer; it carries no files yet.
+                    "workflow" and "runner" are the accepted names — process/
+                    Core installs unconditionally and is never named.
+                    Repeatable; repeating the same name is harmless.
   --preset <name>   a named composition preset (${PRESET_LIST}):
                     its layers are installed with any --layer given, and its
                     name is recorded in the manifest for doctor. Never
@@ -83,7 +85,7 @@ Options
                     one JSON object with the name, version and contract version)
   -h, --help        this text
 
-Also: create-agent-rig init [--dry-run] [--layer workflow] [--preset <name>]
+Also: create-agent-rig init [--dry-run] [--layer workflow|runner] [--preset <name>]
   --preset <name> is one of: ${PRESET_LIST}.
   Install the process layer (rules, gates, stop rules — no architecture
   assumptions) into the CURRENT existing repo. A pre-existing CLAUDE.md is
@@ -335,9 +337,9 @@ async function runSetup(rawArgs: string[]): Promise<number> {
 
 /**
  * `--layer <name>`, repeatable (RP-180 round 2: the owner's spelling is
- * `--layer workflow`, never `--with-workflow`). `workflow` is the only name a
- * user may opt into today — `process`/Core installs unconditionally and is
- * never something a user names. Repeating the same name is harmless; naming
+ * `--layer workflow`, never `--with-workflow`). `workflow` and `runner`
+ * (RP-617, which implies `workflow`) are the names a user may opt into —
+ * `process`/Core installs unconditionally and is never something a user names. Repeating the same name is harmless; naming
  * anything else is a usage error the caller reports the same way it reports
  * any other bad flag (message to stderr + USAGE, exit 1) — neither `init` nor
  * the top-level `create` accepts `--json` today, so there is no JSON error
@@ -346,15 +348,15 @@ async function runSetup(rawArgs: string[]): Promise<number> {
  */
 function resolveLayerFlag(
   layer: string[] | undefined,
-): { withWorkflow: boolean } | { error: string } {
+): { withWorkflow: boolean; withRunner: boolean } | { error: string } {
   const names = layer ?? [];
-  const unknown = names.find((name) => name !== 'workflow');
+  const unknown = names.find((name) => name !== 'workflow' && name !== 'runner');
   if (unknown !== undefined) {
     return {
-      error: `Unknown --layer "${unknown}" — the only accepted layer name is "workflow" (process/Core installs unconditionally and is never named).`,
+      error: `Unknown --layer "${unknown}" — the accepted layer names are "workflow" and "runner" (process/Core installs unconditionally and is never named).`,
     };
   }
-  return { withWorkflow: names.length > 0 };
+  return { withWorkflow: names.includes('workflow'), withRunner: names.includes('runner') };
 }
 
 /**
@@ -426,6 +428,7 @@ async function runInit(rawArgs: string[]): Promise<number> {
   const cwd = process.cwd();
   const dryRun = values['dry-run'] === true;
   const withWorkflow = layerResult.withWorkflow || (preset?.layers.includes('workflow') ?? false);
+  const { withRunner } = layerResult;
 
   // `init` adopts a repo the rig knows nothing about. Run inside a rig `create`
   // generated — reachable when its CLAUDE.md was deleted — it is the wrong
@@ -440,9 +443,18 @@ async function runInit(rawArgs: string[]): Promise<number> {
   // one alone reads as wider.
   const existing = await readManifest(cwd);
 
-  const plan = await planInit(cwd, { withWorkflow, ...(preset ? { preset: preset.name } : {}) });
+  const plan = await planInit(cwd, {
+    withWorkflow,
+    withRunner,
+    ...(preset ? { preset: preset.name } : {}),
+  });
+  const optIn = withRunner
+    ? ' + the opt-in workflow and runner layers'
+    : withWorkflow
+      ? ' + the opt-in workflow layer'
+      : '';
   process.stdout.write(
-    `agent-rig init — process layer${withWorkflow ? ' + the opt-in workflow layer' : ''} into ${cwd}\n\n` +
+    `agent-rig init — process layer${optIn} into ${cwd}\n\n` +
       plan.files.map((f) => `  + ${f.path}`).join('\n') +
       '\n',
   );
@@ -463,6 +475,7 @@ async function runInit(rawArgs: string[]): Promise<number> {
     dryRun,
     force: values.force === true,
     withWorkflow,
+    withRunner,
     ...(preset ? { preset: preset.name } : {}),
   });
   if (dryRun) {
@@ -1475,6 +1488,7 @@ async function main(): Promise<number> {
     cwd: process.cwd(),
     git: values['no-git'] !== true,
     withWorkflow: layerResult.withWorkflow || (preset?.layers.includes('workflow') ?? false),
+    withRunner: layerResult.withRunner,
     ...(preset ? { preset: preset.name } : {}),
   });
 

@@ -89,8 +89,13 @@ export interface InitOptions {
    */
   withWorkflow?: boolean;
   /**
+   * Opt into the runner layer (RP-617), which implies the workflow layer.
+   * Kept on a plain re-run exactly as `withWorkflow` is.
+   */
+  withRunner?: boolean;
+  /**
    * A composition preset name (RP-314), validated here before anything is
-   * read or written. Its layers are unioned with `withWorkflow`; its name is
+   * read or written. Its layers are unioned with the requested ones; its name is
    * recorded in the manifest for diagnostics only.
    */
   preset?: string;
@@ -104,24 +109,23 @@ export interface InitOptions {
   onAgentsRegionWritePending?: () => Promise<void> | void;
 }
 
-interface Manifest {
-  process: string[];
-  workflow: string[];
-}
+type Manifest = Record<Layer, string[]>;
 
 /**
  * The layers this install writes, given what a previous run (if any)
- * recorded and whether this run opted in.
+ * recorded and which layers this run asked for.
  *
- * Never narrows what a previous run already installed: `--layer workflow` is
- * additive, and a rig that already carries the workflow layer keeps it on a
- * plain re-run with no flag (RP-180's "existing dogfood repositories can
- * explicitly retain the layer" applies to `init` re-runs, not only to
- * `upgrade`).
+ * Never narrows what a previous run already installed: `--layer` is
+ * additive, and a rig keeps every layer it recorded on a plain re-run with no
+ * flag (RP-180's "existing dogfood repositories can explicitly retain the
+ * layer" applies to `init` re-runs, not only to `upgrade`). Never widens past
+ * what was recorded or requested either (RP-617), except that `runner`
+ * implies `workflow`.
  */
-function effectiveLayers(previous: RigManifest | null, withWorkflow: boolean): Layer[] {
-  const wantsWorkflow = withWorkflow || (previous?.layers.includes('workflow') ?? false);
-  return wantsWorkflow ? [...ALL_LAYERS] : [...DEFAULT_LAYERS];
+function effectiveLayers(previous: RigManifest | null, requested: readonly Layer[]): Layer[] {
+  const wanted = new Set<Layer>([...DEFAULT_LAYERS, ...(previous?.layers ?? []), ...requested]);
+  if (wanted.has('runner')) wanted.add('workflow');
+  return ALL_LAYERS.filter((layer) => wanted.has(layer));
 }
 
 /** One installed path, and the template file behind it (`null` = generated here). */
@@ -410,18 +414,26 @@ export async function initInstallSet(
 export interface PlanInitOptions {
   /** Plan as though `--layer workflow` were given (RP-180). */
   withWorkflow?: boolean;
+  /** Plan as though `--layer runner` were given (RP-617). */
+  withRunner?: boolean;
   /** Plan as though `--preset <name>` were given (RP-314). */
   preset?: string;
 }
 
-/** `withWorkflow`, widened by the preset's layers when one is named (RP-314). */
-const wantsWorkflow = (options: { withWorkflow?: boolean; preset?: string }): boolean =>
-  options.withWorkflow === true ||
-  (options.preset !== undefined && resolvePreset(options.preset).layers.includes('workflow'));
+/** The layers a run asked for, widened by the preset's layers when one is named (RP-314). */
+const requestedLayers = (options: {
+  withWorkflow?: boolean;
+  withRunner?: boolean;
+  preset?: string;
+}): Layer[] => [
+  ...(options.withWorkflow === true ? (['workflow'] as const) : []),
+  ...(options.withRunner === true ? (['runner'] as const) : []),
+  ...(options.preset !== undefined ? resolvePreset(options.preset).layers : []),
+];
 
 export async function planInit(repoDir: string, options: PlanInitOptions = {}): Promise<InitPlan> {
   const previous = await readManifest(repoDir);
-  const layers = effectiveLayers(previous, wantsWorkflow(options));
+  const layers = effectiveLayers(previous, requestedLayers(options));
   const placement = await claudeMdPlacementForInstall(repoDir, previous);
   const files = (await initManifest(layers, placement)).map((f) => f.rel);
   const { rewritable } = await rewritableWiring(
@@ -471,7 +483,7 @@ export async function initProject(repoDir: string, options: InitOptions): Promis
   }
 
   const previous = await readManifest(repoDir);
-  const layers = effectiveLayers(previous, wantsWorkflow(options));
+  const layers = effectiveLayers(previous, requestedLayers(options));
   const placement = await claudeMdPlacementForInstall(repoDir, previous);
   const files = (await initManifest(layers, placement)).map((f) => f.rel);
 

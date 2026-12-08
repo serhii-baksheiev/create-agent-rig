@@ -209,7 +209,10 @@ export const manifestFilesOf = (root) => {
 };
 
 /** The closed set `layers.json` names today — the only strings `layersOf` ever echoes back. */
-const KNOWN_LAYERS = ['process', 'workflow'];
+const KNOWN_LAYERS = ['process', 'workflow', 'runner'];
+
+/** What a manifest with no `layers` key installed: the one payload that predates the split. */
+const LEGACY_LAYERS = ['process', 'workflow'];
 
 /**
  * Which `layers.json` layer(s) this rig recorded installing (RP-180), or
@@ -217,22 +220,23 @@ const KNOWN_LAYERS = ['process', 'workflow'];
  * guess: `report()` prints nothing about layers in that case rather than
  * claiming either "Core only" or "every layer".
  *
- * A manifest with no `layers` key (every release before RP-180) means "every
- * layer" — the CLI's own default (`packages/cli/src/lib/manifest.ts`,
- * `LEGACY_LAYERS`), restated here rather than imported: this script ships
- * standalone into a generated rig and has no access to the CLI package.
+ * A manifest with no `layers` key (every release before RP-180) means
+ * process + workflow, never a layer added later — the CLI's own default
+ * (`packages/cli/src/lib/manifest.ts`, `LEGACY_LAYERS`), restated here rather
+ * than imported: this script ships standalone into a generated rig and has
+ * no access to the CLI package.
  *
  * RP-180 round 3 security review: a PRESENT `layers` is filtered down to
  * {@link KNOWN_LAYERS} and deduplicated — never echoed as typed, and never
- * widened to "every layer" just because it failed to parse as a clean array.
+ * widened to the legacy set just because it failed to parse as a clean array.
  * A committed manifest is untrusted input read by a script whose own output
  * lands on a terminal: an unknown or non-string entry is dropped rather than
  * printed, and a `layers` field that is present but not a usable array (the
  * wrong type, or an array with nothing recognisable in it) reports as
  * `[]` — the caller's own "nothing to say" — never silently promoted back to
- * "every layer", which is reserved for the field's TRUE ABSENCE. Bounded
+ * the legacy set, which is reserved for the field's TRUE ABSENCE. Bounded
  * work regardless of the array's length: filter + `Set` is one pass, and the
- * result can never hold more than {@link KNOWN_LAYERS}'s own two entries, so
+ * result can never hold more than {@link KNOWN_LAYERS}'s own entries, so
  * a manifest naming the same layer 100,000 times costs no more render-time
  * output than naming it once.
  *
@@ -249,7 +253,7 @@ export const layersOf = (root) => {
   const parsed = readJson(path.join(root, ...MANIFEST_REL.split('/')));
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
   if (!Object.prototype.hasOwnProperty.call(parsed, 'layers')) {
-    return { known: [...KNOWN_LAYERS], unrecognisedCount: 0 };
+    return { known: [...LEGACY_LAYERS], unrecognisedCount: 0 };
   }
   const { layers } = parsed;
   if (!Array.isArray(layers)) return { known: [], unrecognisedCount: 0 };

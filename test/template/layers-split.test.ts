@@ -138,8 +138,20 @@ const EXPECTED_WORKFLOW = new Set([
 ]);
 
 describe('layers.json — the core/workflow split (RP-180)', () => {
-  it('has exactly `process` and `workflow` as its top-level keys', async () => {
-    expect(Object.keys(await layers()).sort()).toEqual(['process', 'workflow']);
+  // RP-617: `runner` joins as a third, plumbing-only opt-in layer.
+  it('has exactly `process`, `workflow` and `runner` as its top-level keys', async () => {
+    expect(Object.keys(await layers()).sort()).toEqual(['process', 'runner', 'workflow']);
+  });
+
+  it('ships `runner` as an empty list that overlaps neither other layer', async () => {
+    const manifest = await layers();
+    expect(manifest.runner).toEqual([]);
+    const process_ = manifest.process ?? [];
+    const workflow = manifest.workflow ?? [];
+    const overlap = (manifest.runner ?? []).filter(
+      (rel) => process_.includes(rel) || workflow.includes(rel),
+    );
+    expect(overlap).toEqual([]);
   });
 
   it('partitions every entry exactly once — no overlap, and nothing outside the two arrays', async () => {

@@ -226,7 +226,7 @@ describe('create-agent-rig init (into an existing repo)', () => {
 
 // RP-180 round 2: the owner's flag spelling is `--layer <name>`, not
 // `--with-workflow`. `process`/Core installs unconditionally and is never a
-// name a user passes; `workflow` is the only accepted name today.
+// name a user passes; `workflow` and `runner` are the accepted names.
 describe('create-agent-rig init --layer (RP-180)', () => {
   it('installs the workflow layer when given --layer workflow', async () => {
     await writeFile(path.join(repo, 'package.json'), '{"name":"host"}');
@@ -257,6 +257,29 @@ describe('create-agent-rig init --layer (RP-180)', () => {
     expect(result.stderr).toMatch(/bogus/);
     expect(result.stderr).toMatch(/workflow/);
     await expect(readFile(path.join(repo, '.claude', 'rules', 'workflow.md'))).rejects.toThrow();
+  });
+
+  // RP-617: `--layer runner` implies workflow, and records all three layers.
+  it('installs the runner layer (and the workflow layer it implies) when given --layer runner', async () => {
+    await writeFile(path.join(repo, 'package.json'), '{"name":"host"}');
+    const result = await runInit(['--layer', 'runner']);
+    expect(result.code, result.stderr).toBe(0);
+    await expect(
+      readFile(path.join(repo, '.claude', 'skills', 'loop', 'SKILL.md')),
+    ).resolves.toBeTruthy();
+    const manifest = JSON.parse(
+      await readFile(path.join(repo, '.claude', '.rig-manifest.json'), 'utf8'),
+    ) as { layers: string[] };
+    expect(manifest.layers.sort()).toEqual(['process', 'runner', 'workflow']);
+  });
+
+  it('refuses an unknown --layer name naming BOTH accepted values, workflow and runner', async () => {
+    await writeFile(path.join(repo, 'package.json'), '{"name":"host"}');
+    const result = await runInit(['--layer', 'bogus']);
+    expect(result.code).toBe(1);
+    const errorLine = result.stderr.split('\n').find((l) => l.includes('bogus'));
+    expect(errorLine).toMatch(/workflow/);
+    expect(errorLine).toMatch(/runner/);
   });
 
   it('refuses a bare --layer with no value', async () => {
