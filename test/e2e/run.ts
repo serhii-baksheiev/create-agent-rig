@@ -29,7 +29,7 @@ export const withOfflineInstalls = async <T>(fn: () => Promise<T>): Promise<T> =
   }
 };
 
-/** One tarball build per git ref, for the life of the process. */
+/** One tarball build per git ref, until `cleanupOfflineLegacyTarballs` clears it. */
 const legacyTarballs = new Map<string, Promise<string>>();
 
 /** Every `destDir` a build has created, so `cleanupOfflineLegacyTarballs`
@@ -53,7 +53,7 @@ const legacyPackDirs = new Set<string>();
  *
  * The packed tarball outlives this function (later cases reuse it); the
  * caller removes it by calling `cleanupOfflineLegacyTarballs` from its own
- * `afterAll` — see that function's own comment for why.
+ * `afterAll`.
  */
 export function buildOfflineLegacyTarball(ref: string): Promise<string> {
   const cached = legacyTarballs.get(ref);
@@ -65,17 +65,7 @@ export function buildOfflineLegacyTarball(ref: string): Promise<string> {
 
 /**
  * Removes every directory `buildOfflineLegacyTarball` has packed a tarball
- * into so far, and clears its per-ref cache so a later call rebuilds instead
- * of resolving to a path this just deleted.
- *
- * A no-op when nothing has been built yet. The caller's own `afterAll` is
- * what runs this — a `process.once('exit', …)` listener never fires under
- * vitest, which is how the directory used to leak on every run
- * (`test/e2e/agents-md-migration.test.ts` › "installs the legacy rig with
- * the registry unreachable, deterministically" is the case the reviewer
- * reproduced it against). Removal goes through the shared `removeFixture`
- * helper, so a failure is thrown rather than swallowed, and this module adds
- * no removal call site of its own for `fixture-cleanup-audit` to track.
+ * into so far, and clears its per-ref cache.
  */
 export async function cleanupOfflineLegacyTarballs(): Promise<void> {
   const dirs = [...legacyPackDirs];

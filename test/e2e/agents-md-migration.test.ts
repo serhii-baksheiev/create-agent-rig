@@ -43,8 +43,7 @@ afterEach(async () => {
 });
 
 // RP-609: `buildOfflineLegacyTarball` caches its packed tarball per ref for
-// the life of this file's cases; this is the one place that cache's
-// directory is removed (see `cleanupOfflineLegacyTarballs`'s own comment).
+// the life of this file's cases; this removes that cache's directory.
 afterAll(async () => {
   await cleanupOfflineLegacyTarballs();
 });
