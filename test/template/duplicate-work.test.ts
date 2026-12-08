@@ -1111,6 +1111,59 @@ describe('duplicate-work CLI — real git evidence, a stubbed gh', () => {
       gh.restore();
     }
   }, 30_000);
+
+  it('exit 0, verdict clean — a PR closing between page calls can shift the matching row past the read boundary (declared offset-paging limit)', async () => {
+    // Pins the declared limit (controller decision): offset paging is not
+    // fixed in this PR, so this documents current behaviour at this head.
+    const originalPrs = unrelatedPrs(150);
+    originalPrs[4] = {
+      number: 5,
+      title: 'chore: unrelated pr 5 (closes mid-listing)',
+      headRefName: 'chore/unrelated-5',
+      url: 'https://example.invalid/acme/widgets/pull/5',
+      isCrossRepository: false,
+    };
+    originalPrs[100] = {
+      number: 9999,
+      title: 'fix: the real duplicate (RP-9070)',
+      headRefName: 'fix/rp-9070-elsewhere',
+      url: 'https://example.invalid/acme/widgets/pull/9999',
+      isCrossRepository: false,
+    };
+    const newPrs = originalPrs.filter((_, i) => i !== 4);
+    const callsPath = path.join(await mkdtemp(path.join(tmpdir(), 'rp607-pagerace-')), 'calls.txt');
+    await writeFile(callsPath, '');
+    const gh = await stubCommand(
+      'gh',
+      [
+        "if (args[0] !== 'api') return { exitCode: 1 };",
+        "const endpoint = args.find((arg) => /repos\\/.+\\/pulls/.test(arg)) || '';",
+        `require('node:fs').appendFileSync(${JSON.stringify(callsPath)}, endpoint + '\\n');`,
+        "const url = new URL(endpoint, 'https://fixture.invalid');",
+        "const page = Number(url.searchParams.get('page') || 1);",
+        `const originalRows = ${JSON.stringify(originalPrs.map(restRow))};`,
+        `const newRows = ${JSON.stringify(newPrs.map(restRow))};`,
+        'const rows = page === 1 ? originalRows : newRows;',
+        `return { stdout: JSON.stringify(rows.slice((page - 1) * ${REST_PAGE_SIZE}, page * ${REST_PAGE_SIZE})) + '\\n' };`,
+      ].join('\n'),
+    );
+    try {
+      const parsed = await runCliJson(checkout, 'RP-9070', hermeticEnv());
+      const prSource = parsed.sources.find((s) => s.name === 'pr');
+      expect(prSource, JSON.stringify(parsed)).toBeDefined();
+      expect(prSource!.status).toBe('read');
+      expect(parsed.verdict, JSON.stringify(parsed)).toBe('clean');
+      expect(
+        parsed.matches.find((m) => m.source === 'pr'),
+        JSON.stringify(parsed),
+      ).toBeUndefined();
+
+      const text = await runCli(checkout, ['--ticket', 'RP-9070'], hermeticEnv());
+      expect(text.code, text.out).toBe(0);
+    } finally {
+      gh.restore();
+    }
+  }, 30_000);
 });
 
 describe('duplicate-work CLI — a GitHub-looking origin', () => {

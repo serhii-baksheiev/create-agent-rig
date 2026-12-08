@@ -27,11 +27,8 @@
 //                    hit, an unreachable remote) — never read as "no match"
 //   not-applicable — nothing to check: no `origin` remote at all (both
 //                    sources — `git remote get-url origin` answering "No
-//                    such remote", never any other git failure), or (the
-//                    `pr` source only) `gh` itself reporting that none of
-//                    the configured remotes point to a known GitHub host —
-//                    decided by what `gh` answers, never by reading the
-//                    origin URL's text (see Limits)
+//                    such remote", never any other git failure), or, for
+//                    the `pr` source only, the `gh` answer stated in Limits
 //
 // Matching is a token match bounded by non-alphanumerics — `_` counts as a
 // boundary too, which a plain `\b` does not (it treats `_` as a word
@@ -85,13 +82,19 @@
 //   `test/template/duplicate-work.test.ts` (absent in a generated rig) ›
 //   "exit 3, verdict unverifiable — the page bound is reached without a
 //   short page, so the end of the list is unconfirmed".
+// - Pages are read by OFFSET, each in its own separate `gh` call: a PR that
+//   closes between two of those calls can shift a later row past the read
+//   boundary, and the listing is still read as complete —
+//   `test/template/duplicate-work.test.ts` (absent in a generated rig) ›
+//   "exit 0, verdict clean — a PR closing between page calls can shift the
+//   matching row past the read boundary (declared offset-paging limit)".
 // - A bare issue number matches only `#<n>` in a title or a `<type>/<n>-`
 //   branch token, never a loose number in prose —
 //   `test/template/duplicate-work.test.ts` (absent in a generated rig) ›
 //   "matchesTicket — a token match bounded by non-alphanumerics, never
 //   fuzzy" (the bare-issue-number cases).
-// - `gh` missing (a spawn error) or failing for any reason OTHER than "no
-//   known GitHub host among the configured remotes" reports the `pr` source
+// - `gh` missing (a spawn error) or failing for any reason OTHER than the
+//   `not-applicable` answer stated below reports the `pr` source
 //   `unavailable`, never read as "no PR" —
 //   `test/template/duplicate-work.test.ts` (absent in a generated rig) ›
 //   "exit 3, verdict unverifiable — gh is missing/failing on a GitHub
@@ -108,10 +111,12 @@
 // - Otherwise the `pr` source reads the repository `gh` selects among the
 //   configured remotes, by gh's own rules — not necessarily `origin`. Which
 //   repository gh queried is not checked here: an untested design limit.
-// - Any `gh` answer of "no known GitHub host" makes the `pr` source
-//   `not-applicable`, whatever the host —
+// - A `gh` answer of "no known GitHub host" makes the `pr` source
+//   `not-applicable` only on the FIRST page; the exact same answer on any
+//   LATER page makes it `unavailable` instead —
 //   `test/template/duplicate-work.test.ts` (absent in a generated rig) ›
-//   "exit 0, verdict clean — gh answers "not a known GitHub host", so the PR source is not-applicable (decided by gh, not URL text)".
+//   "exit 0, verdict clean — gh answers "not a known GitHub host", so the PR source is not-applicable (decided by gh, not URL text)"
+//   and › "exit 3, verdict unverifiable — a later page failing as not-a-GitHub-remote after page 1 was read is unverifiable, never not-applicable".
 //   A GitHub host gh does not recognise therefore has its PRs read as
 //   `not-applicable`, not `unavailable`.
 // - On a non-GitHub tracker rig, telling "not applicable" apart from "gh
@@ -216,10 +221,9 @@ export const matchesTicket = (id, text) => {
  * (`duplicate-work`), regardless of the other source's status. Failing that,
  * any source left `unavailable` makes the result `unverifiable` — a source
  * that could not be read might have hidden a real duplicate. A source that is
- * `not-applicable` never does that: there is nothing there to hide (no
- * `origin` at all, or no remote gh knows as GitHub), so a checkout with
- * every source `not-applicable` — or a mix of `not-applicable` and `read` —
- * is `clean`, never `unverifiable`.
+ * `not-applicable` never does that: there is nothing there to hide, so a
+ * checkout with every source `not-applicable` — or a mix of `not-applicable`
+ * and `read` — is `clean`, never `unverifiable`.
  */
 export const classify = ({
   ticket,
@@ -354,10 +358,10 @@ const remoteBranches = (cwd, origin) => {
  * placeholders. More than `MAX_PRS` open PRs makes the source `unavailable`
  * rather than reading only part of the full list. A `gh` failure is read from what it reports:
  * `gh` missing entirely (a spawn error, no stderr to read) is `unavailable`;
- * `gh` failing with stderr saying it found no known GitHub host among the
- * configured remotes is `not-applicable` — gh's own answer that no remote
- * of this checkout is one it can query; any other `gh` failure, or a JSON body that is
- * not an array, is `unavailable` — never "no PR".
+ * `gh` failing with stderr saying it found no known GitHub host is
+ * `not-applicable` or `unavailable` — see the module header's Limits
+ * section for which; any other `gh` failure, or a JSON body that is not an
+ * array, is `unavailable` — never "no PR".
  */
 const openPrs = (ticket, cwd, origin) => {
   if (origin.noOrigin) return { status: 'not-applicable', items: [] };
@@ -412,11 +416,7 @@ const openPrs = (ticket, cwd, origin) => {
   } catch (error) {
     const stderr = typeof error?.stderr === 'string' ? error.stderr : '';
     const notAGitHubRemote = GH_NOT_A_GITHUB_REMOTE.some((pattern) => pattern.test(stderr));
-    // Only a page-1 failure is read as "no GitHub remote at all" — gh's own
-    // answer about the checkout's remotes, true regardless of page. A later
-    // page failing the same way is unverifiable, not not-applicable: a page
-    // already read (here, a real match) must never be silently dropped into
-    // a false `not-applicable`/clean verdict.
+    // Page 1 only — see the module header's Limits section.
     return { status: notAGitHubRemote && page === 1 ? 'not-applicable' : 'unavailable', items: [] };
   }
 };
