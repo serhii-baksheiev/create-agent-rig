@@ -212,30 +212,44 @@
 //
 // RP-611. Without `--grace` nothing above changes: see
 // `check-run-graceful.test.ts` (absent in a generated rig) › "without --grace
-// a timed-out run is exactly today's". `--grace` needs a valid `--timeout` and
-// a positive number, or this exits 2 (› "rejects --grace without --timeout,
-// naming both flags").
+// a timed-out run is exactly today's". `--grace` without a valid `--timeout`
+// exits 2 (› "rejects --grace without --timeout, naming both flags"), and so
+// does a value that is not a positive number (› "rejects a zero --grace value
+// even with --timeout present", › "rejects a negative --grace value even with
+// --timeout present", › "rejects a non-numeric --grace value even with
+// --timeout present" and › "rejects a --grace flag with no value at all, even
+// with --timeout present").
 //
 // When the timeout fires under `--grace`, the tree is asked to stop before it
 // is killed. On POSIX that is `SIGTERM` to the process group, a wait of at most
 // the grace until the group is empty, then the `SIGKILL` above (› "gives a
 // child that exits on TERM its grace: the TERM handler's marker exists" and ›
-// "kills a child that ignores TERM after the grace, within a bound"). On
-// Windows it is a non-forced `taskkill /T`, a wait of at most the grace for
-// the child to close, then the forced kill above. A timed-out check never
-// exits 0, even when the child exits 0 from its own TERM handler (› "a
-// timed-out check exits non-zero even when the child exits 0 from its TERM
-// handler under --grace").
+// "kills a child that ignores TERM after the grace, within a bound"). A
+// timed-out check never exits 0, even when the child exits 0 from its own TERM
+// handler (› "a timed-out check exits non-zero even when the child exits 0
+// from its TERM handler under --grace").
 //
-// After that stop, the record gains `stop` and `survivors`, and one stderr
-// line starting `check-run: survivors:` is printed with or without a run
-// directory (› "the survivor report is visible without RIG_RUN_DIR"). A
-// survivor is a process still holding this run's own capture files open,
-// found with `lsof` by absolute path. Each one is sent `SIGKILL` by its exact
-// pid, never by name (› "reports a setsid grandchild that outlived the kill as
-// a survivor, never as none, and reaps it by exact pid"). `survivors.status`
-// is `found` or `unknown`, never `none`: nothing here can prove that no
-// process outlived the stop.
+// After that stop, the record gains `stop` and `survivors`, and exactly one
+// stderr line starting `check-run: survivors:` is printed, with a run
+// directory (› "reports a setsid grandchild that outlived the kill as a
+// survivor, never as none, and reaps it by exact pid") and without one (› "the
+// survivor report is visible without RIG_RUN_DIR"). A survivor is a process
+// that holds this run's own capture file as its stdout or stderr, found with
+// `lsof`; that same test shows it reported as `found` and sent `SIGKILL` by its
+// exact pid. A process that merely opened the file is neither reported nor
+// killed (› "does not report or kill an unrelated process that opened the
+// run's capture file by path"), and neither is the holder of a file swapped in
+// at the capture path (› "does not kill the holder of a file swapped in at the
+// capture path, and reports unknown"). `survivors.status` is `found` or
+// `unknown`, never `none`: nothing here can prove that no process outlived the
+// stop.
+//
+// Bounds of the scan: an `lsof` answer over 64 KiB, or none within 5 s, is a
+// failed scan, never a cut-short complete one (› "reports failed, never a
+// truncated complete, when lsof output exceeds 64 KiB" and › "reports failed
+// when lsof does not answer within 5 s"). Pid 1 and check-run's own pid are
+// never named (› "identifies only fd 1 or 2 holders, and never pid 1 or
+// itself").
 //
 // Limits of the survivor report, each pinned by a test in the same file:
 //
@@ -244,8 +258,20 @@
 //     process is not reaped (› "reports unknown, not none, for a setsid
 //     grandchild that also closed its output, and does not reap what it cannot
 //     identify").
-//   - Windows has no process group and no `lsof`, so the report there is
-//     always `unknown`. This proves the stop order and its bound, not absence
+//   - A process of the same user that makes the run's capture file its own
+//     stdout or stderr is treated as the run's: reported and reaped (› "treats
+//     a same-user process that made the run's capture file its own stdout as
+//     the run's").
+//   - No `lsof` at the fixed absolute paths, a failed `lsof`, or a capture path
+//     that is no longer the file check-run holds: the scan names nobody and the
+//     report says `unknown` (› "reports unavailable when no lsof candidate
+//     exists", › "reports failed when lsof exits with an error" and › "reports
+//     failed when a capture path is no longer the file check-run holds"; end
+//     to end, › "does not kill the holder of a file swapped in at the capture
+//     path, and reports unknown").
+//   - Windows: a non-forced `taskkill /T` does not reach a console child with no
+//     window, so the forced kill follows at once and no grace is given. There
+//     is no process group and no `lsof`, so the report is always `unknown`
 //     (› "on Windows a TERM-ignoring child is killed within the bound and the
 //     report is unknown").
 //   - A check that finishes on its own gets no report, because nothing was
@@ -317,6 +343,8 @@ import {
   closeSync,
   createReadStream,
   existsSync,
+  fstatSync,
+  lstatSync,
   mkdirSync,
   openSync,
   realpathSync,
@@ -1277,11 +1305,7 @@ const isGroupGone = (pgid) => {
   }
 };
 
-/**
- * Poll `check()` every `intervalMs` until it returns true or `timeoutMs` has
- * elapsed. The iteration count is fixed, derived from the time bound — never
- * unbounded (`invariants.md`'s bounded-work rule).
- */
+/** Poll `check()` every `intervalMs` until it returns true or `timeoutMs` has elapsed. */
 const waitUntil = async (check, timeoutMs, intervalMs = 50) => {
   if (check()) return true;
   const maxIterations = Math.max(1, Math.ceil(timeoutMs / intervalMs));
@@ -1346,37 +1370,66 @@ const gracefulStop = (child, graceSeconds, isChildClosed) =>
 // build to find.
 const LSOF_CANDIDATES = WIN32 ? [] : ['/usr/sbin/lsof', '/usr/bin/lsof', '/sbin/lsof', '/bin/lsof'];
 
-const resolveLsof = () => LSOF_CANDIDATES.find((candidate) => existsSync(candidate)) ?? null;
-
 const PID_LINE_PATTERN = /^\d+$/;
 
 /**
- * Processes holding either capture file open, via `lsof -w -t -- <stdout>
- * <stderr>`. Bounded: `lsof` runs with a 5s timeout and a 64 KiB
- * `maxBuffer`, and at most 1000 pids are collected from its output. Excludes
- * `process.pid` and any pid <= 1 — never signal either.
+ * Whether `filePath` is still the SAME regular file `fd` was opened on: not
+ * a symlink, and the same `dev`/`ino` as `fstatSync(fd)`.
  */
-const findOutputHolders = (stdoutCapturePath, stderrCapturePath) => {
-  const lsof = resolveLsof();
+const inodeMatches = (filePath, fd) => {
+  try {
+    const linkStat = lstatSync(filePath);
+    if (!linkStat.isFile() || linkStat.isSymbolicLink()) return false;
+    const fdStat = fstatSync(fd);
+    return linkStat.dev === fdStat.dev && linkStat.ino === fdStat.ino;
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * Processes holding one of `paths` open as file descriptor 1 or 2
+ * (inherited stdout/stderr) specifically — found with `lsof -w -F pf --
+ * <paths...>`. `fds` are the caller's own already-open descriptors on those
+ * paths, compared with each path (`inodeMatches`) around the `lsof` call.
+ * Exported as a test seam.
+ */
+export const findOutputHolders = ({ paths, fds, candidates = LSOF_CANDIDATES }) => {
+  const inodesMatch = () => paths.every((filePath, index) => inodeMatches(filePath, fds[index]));
+
+  const lsof = candidates.find((candidate) => existsSync(candidate)) ?? null;
   if (!lsof) return { scan: 'unavailable', pids: [] };
 
-  const result = spawnSync(lsof, ['-w', '-t', '--', stdoutCapturePath, stderrCapturePath], {
+  if (!inodesMatch()) return { scan: 'failed', pids: [] };
+
+  const result = spawnSync(lsof, ['-w', '-F', 'pf', '--', ...paths], {
     encoding: 'utf8',
     timeout: 5000,
     maxBuffer: 64 * 1024,
   });
 
+  if (!inodesMatch()) return { scan: 'failed', pids: [] };
+
   if (result.error) return { scan: 'failed', pids: [] };
 
   if (result.status === 0) {
-    const pids = [];
+    // One forward pass over `-F pf`'s own lines: a `p<pid>` line sets the
+    // CURRENT pid; an `f<fd>` line marks that current pid only when the fd
+    // is exactly `1` or `2`. Every other line (lsof's own field types this
+    // process never asked for) is ignored.
+    const pids = new Set();
+    let currentPid = null;
     for (const line of (result.stdout ?? '').split('\n')) {
-      if (pids.length >= 1000) break;
-      if (!PID_LINE_PATTERN.test(line)) continue;
-      const pid = Number(line);
-      if (pid > 1 && pid !== process.pid) pids.push(pid);
+      if (line.length === 0) continue;
+      const marker = line[0];
+      const value = line.slice(1);
+      if (marker === 'p') {
+        currentPid = PID_LINE_PATTERN.test(value) ? Number(value) : null;
+      } else if (marker === 'f' && currentPid !== null && (value === '1' || value === '2')) {
+        if (currentPid > 1 && currentPid !== process.pid) pids.add(currentPid);
+      }
     }
-    return { scan: 'complete', pids };
+    return { scan: 'complete', pids: [...pids] };
   }
 
   if (result.status === 1 && (result.stdout ?? '') === '' && (result.stderr ?? '') === '') {
@@ -1398,7 +1451,7 @@ const buildUnknownReason = (outputFileScan) => {
     return 'the output-file scan failed, so absence cannot be proven';
   }
   return (
-    "no process was found holding the run's output files, but a process that left the " +
+    "no process was found holding the run's capture files as its stdout or stderr, but a process that left the " +
     'process group and closed or redirected its output is not visible to either check, so ' +
     'absence is not proven'
   );
@@ -1411,10 +1464,19 @@ const buildUnknownReason = (outputFileScan) => {
  * absence of an identified holder is reported as `'unknown'`, never as
  * proof that nothing survived.
  */
-const reportSurvivors = async (child, stdoutCapturePath, stderrCapturePath) => {
+const reportSurvivors = async (
+  child,
+  stdoutCapturePath,
+  stderrCapturePath,
+  stdoutFd,
+  stderrFd,
+) => {
   const processGroupEmpty = WIN32 ? null : await waitUntil(() => isGroupGone(child.pid), 1000, 50);
 
-  const { scan: outputFileScan, pids } = findOutputHolders(stdoutCapturePath, stderrCapturePath);
+  const { scan: outputFileScan, pids } = findOutputHolders({
+    paths: [stdoutCapturePath, stderrCapturePath],
+    fds: [stdoutFd, stderrFd],
+  });
 
   const reaped = [];
   for (const pid of pids) {
@@ -1445,7 +1507,7 @@ const reportSurvivors = async (child, stdoutCapturePath, stderrCapturePath) => {
   const status = pids.length > 0 ? 'found' : 'unknown';
   const reason =
     status === 'found'
-      ? 'some process the run started outlived the stop'
+      ? "a process holding this run's capture file as its stdout or stderr outlived the stop"
       : buildUnknownReason(outputFileScan);
 
   return { status, pids, reaped, remaining, processGroupEmpty, outputFileScan, reason };
@@ -1847,7 +1909,13 @@ const runCheck = async ({ name, timeoutSeconds, graceSeconds, command }) => {
         // stderr line is printed here, before the `RIG_RUN_DIR` check far
         // below, so it is visible even with no run directory declared.
         stopRecord = await gracefulStopPromise;
-        survivorsRecord = await reportSurvivors(child, stdoutCapturePath, stderrCapturePath);
+        survivorsRecord = await reportSurvivors(
+          child,
+          stdoutCapturePath,
+          stderrCapturePath,
+          stdoutFd,
+          stderrFd,
+        );
         process.stderr.write(formatSurvivorLine(survivorsRecord));
       }
       // RP-295, item B — NOT removed here. The child has closed, but the two
