@@ -229,7 +229,8 @@
 // handler (› "a timed-out check exits non-zero even when the child exits 0
 // from its TERM handler under --grace").
 //
-// After that stop, the record gains `stop` and `survivors`, and exactly one
+// After that stop, the record gains `stop` and `survivors`
+// (`survivors.after` is `timeout`), and exactly one
 // stderr line starting `check-run: survivors:` is printed, with a run
 // directory (› "reports a setsid grandchild that outlived the kill as a
 // survivor, never as none, and reaps it by exact pid") and without one (› "the
@@ -278,8 +279,18 @@
 //     is no process group and no `lsof`, so the report is always `unknown`
 //     (› "on Windows a TERM-ignoring child is killed within the bound and the
 //     report is unknown").
-//   - A check that finishes on its own gets no report, because nothing was
-//     stopped (› "a run that completes on its own gets no survivor report").
+//   - RP-616: a check that finishes on its own under `--grace` gets the same
+//     report with `survivors.after` `exit` and no `stop` record, because
+//     nothing was stopped; its exit code stays the child's own (› "a run that
+//     completes on its own under --grace gets a survivor report after the
+//     exit", › "reports a setsid grandchild left behind by a run that exits on
+//     its own as found, and reaps it by exact pid" and › "a run that exits
+//     with a failing code under --grace keeps its own exit code and still gets
+//     the report"). On Windows that report is always `unknown` (› "on Windows
+//     a run that exits on its own under --grace is reported unknown").
+//     Without `--grace` a check that finishes on its own records exactly what
+//     it did before (› "without --grace a run that completes on its own
+//     records exactly today's keys and prints no survivors line").
 //   - An interrupt sent to check-run itself still kills at once, with no grace
 //     and no report (› "an interrupt sent to check-run itself still kills at
 //     once, even with --grace").
@@ -1505,6 +1516,7 @@ const reportSurvivors = async (
   stderrCapturePath,
   stdoutFd,
   stderrFd,
+  after,
 ) => {
   const processGroupEmpty = WIN32 ? null : await waitUntil(() => isGroupGone(child.pid), 1000, 50);
 
@@ -1542,10 +1554,12 @@ const reportSurvivors = async (
   const status = pids.length > 0 ? 'found' : 'unknown';
   const reason =
     status === 'found'
-      ? "a process holding this run's capture file as its stdout or stderr outlived the stop"
+      ? after === 'exit'
+        ? "a process holding this run's capture file as its stdout or stderr outlived the check's own exit"
+        : "a process holding this run's capture file as its stdout or stderr outlived the stop"
       : buildUnknownReason(outputFileScan);
 
-  return { status, pids, reaped, remaining, processGroupEmpty, outputFileScan, reason };
+  return { after, status, pids, reaped, remaining, processGroupEmpty, outputFileScan, reason };
 };
 
 /** The one `check-run: survivors: …` stderr line printed for a graceful stop. */
@@ -1936,20 +1950,23 @@ const runCheck = async ({ name, timeoutSeconds, graceSeconds, command }) => {
       });
       if (timer) clearTimeout(timer);
 
-      if (gracefulStopPromise) {
-        // RP-611 — see the header's "Graceful stop" section. Built while the
-        // two capture files still exist and are still open (below, and the
-        // outer `finally`, close/unlink them only after this), so
-        // `reportSurvivors` can still see a process holding one open. The
-        // stderr line is printed here, before the `RIG_RUN_DIR` check far
-        // below, so it is visible even with no run directory declared.
-        stopRecord = await gracefulStopPromise;
+      if (graceSeconds !== null) {
+        // RP-611/RP-616 — see the header's "Graceful stop" section. Under
+        // `--grace` the report follows a timeout's graceful stop AND a normal
+        // exit (`after`). Built while the two capture files still exist and
+        // are still open (below, and the outer `finally`, close/unlink them
+        // only after this), so `reportSurvivors` can still see a process
+        // holding one open. The stderr line is printed here, before the
+        // `RIG_RUN_DIR` check far below, so it is visible even with no run
+        // directory declared.
+        if (gracefulStopPromise) stopRecord = await gracefulStopPromise;
         survivorsRecord = await reportSurvivors(
           child,
           stdoutCapturePath,
           stderrCapturePath,
           stdoutFd,
           stderrFd,
+          gracefulStopPromise ? 'timeout' : 'exit',
         );
         process.stderr.write(formatSurvivorLine(survivorsRecord));
       }
@@ -2060,12 +2077,11 @@ const runCheck = async ({ name, timeoutSeconds, graceSeconds, command }) => {
     timedOut,
     failedTests,
   };
-  // RP-611 — only when `--grace` was given AND the timeout fired (never on
-  // today's default path, which leaves `stopRecord` `null`).
-  if (stopRecord) {
-    data.stop = stopRecord;
-    data.survivors = survivorsRecord;
-  }
+  // RP-611 — `stop` only when the timeout fired under `--grace`; RP-616 —
+  // `survivors` whenever `--grace` was given and the child closed. Today's
+  // default path (no `--grace`) leaves both `null`.
+  if (stopRecord) data.stop = stopRecord;
+  if (survivorsRecord) data.survivors = survivorsRecord;
   // RP-611 — under `--grace` a timed-out child may exit 0 from its own TERM
   // handler; a timeout is never a pass, so this process exits 1 then. The
   // recorded `exitCode` stays the child's own. Today's default path never
