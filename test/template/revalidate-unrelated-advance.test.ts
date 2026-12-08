@@ -452,6 +452,22 @@ describe('BEFORE_PR (ticketed) — security: the exemption must not fire on doub
 
   const claimPath = (f: Fixture) => path.join(f.clone, '.rig', 'claims', 'RP-558.json');
 
+  /**
+   * Records a check-premises citation for `path` in `f.runDir`, satisfying
+   * the exemption's own non-empty-cited-set precondition so a test's HOLD
+   * cannot pass merely because no citation was recorded at all — the row's
+   * targeted condition has to be what causes it instead.
+   */
+  const citePremise = (f: Fixture, path: string): void => {
+    journal.recordDecision({
+      runDir: f.runDir,
+      gate: 'check-premises',
+      verdict: 'UNVERIFIABLE',
+      blockers: [{ file: path, rule: 'r', note: 'n' }],
+      now: '2026-01-01T00:00:00.000Z',
+    });
+  };
+
   /** Overwrites the tracked claim's recorded baseline target SHA and commits it. */
   const forgeRecordedTarget = async (f: Fixture, targetSha: string | null): Promise<void> => {
     const file = claimPath(f);
@@ -490,6 +506,7 @@ describe('BEFORE_PR (ticketed) — security: the exemption must not fire on doub
       [
         'branch merged main after main changed the cited a.txt',
         async (f) => {
+          citePremise(f, 'a.txt'); // a recorded citation, not an empty cited set
           await f.moveMain(['a.txt']);
           // `-X ours` keeps the branch's own a.txt edit in the merge result, so
           // the branch's net diff still carries it (unlike `-X theirs`, which
@@ -500,6 +517,7 @@ describe('BEFORE_PR (ticketed) — security: the exemption must not fire on doub
       [
         'branch rebased onto main after main changed the cited a.txt',
         async (f) => {
+          citePremise(f, 'a.txt'); // a recorded citation, not an empty cited set
           await f.moveMain(['a.txt']);
           await git(['rebase', '-X', 'theirs', 'origin/master'], f.clone);
         },
@@ -513,6 +531,9 @@ describe('BEFORE_PR (ticketed) — security: the exemption must not fire on doub
       [
         '--base HEAD',
         async (f) => {
+          // Disjoint from everything this row changes, so only the wrong
+          // base can be the reason to hold.
+          citePremise(f, 'c.txt');
           await f.moveMain(['a.txt']);
         },
         ['--base', 'HEAD'],
@@ -520,6 +541,7 @@ describe('BEFORE_PR (ticketed) — security: the exemption must not fire on doub
       [
         `--base ${branch}`,
         async (f) => {
+          citePremise(f, 'c.txt'); // same reasoning as the --base HEAD row above
           await f.moveMain(['a.txt']);
         },
         ['--base', branch],
@@ -532,6 +554,9 @@ describe('BEFORE_PR (ticketed) — security: the exemption must not fire on doub
       [
         'main force-pushed to a sibling of the recorded target',
         async (f) => {
+          // Disjoint from everything this row changes, so only the broken
+          // ancestry can be the reason to hold.
+          citePremise(f, 'a.txt');
           await f.moveMain(['b.txt']); // origin/master: T0 -> T1
           const t1 = await git(['rev-parse', 'origin/master'], f.clone);
           await forgeRecordedTarget(f, t1);
@@ -548,6 +573,7 @@ describe('BEFORE_PR (ticketed) — security: the exemption must not fire on doub
       [
         'main reset backward off the recorded target',
         async (f) => {
+          citePremise(f, 'a.txt'); // same reasoning as the force-pushed row above
           await f.moveMain(['b.txt']); // origin/master: T0 -> T1
           const t1 = await git(['rev-parse', 'origin/master'], f.clone);
           await forgeRecordedTarget(f, t1);
@@ -563,6 +589,7 @@ describe('BEFORE_PR (ticketed) — security: the exemption must not fire on doub
 
   it('holds when the claim recorded no target sha', async () => {
     const f = await fixture();
+    citePremise(f, 'a.txt'); // a recorded citation, not an empty cited set
     await forgeRecordedTarget(f, null);
     await f.moveMain(['b.txt']); // an uncited advance — exempt only once a real range is measured
 
@@ -574,6 +601,7 @@ describe('BEFORE_PR (ticketed) — security: the exemption must not fire on doub
 
   it('holds when the default branch renamed a cited path away', async () => {
     const renameTo = async (f: Fixture, dest: string): Promise<void> => {
+      citePremise(f, 'a.txt'); // a recorded citation, not an empty cited set
       const side = await sideClone(f);
       if (dest.toLowerCase() === 'a.txt') {
         // Two hops through a throwaway name: a direct `git mv a.txt A.txt`
