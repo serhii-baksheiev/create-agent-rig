@@ -25,11 +25,14 @@
  *   › "usage comes from the result event when there is one"
  *   › "with no result event, duplicate assistant message ids count once,
  *     tagged stream-partial, output marked as a lower bound"
+ *   › "an assistant event with an id but no usage is skipped, not thrown on"
  *   › "no events at all is source none, never zero usage that looks
  *     measured"
+ *   › "missing token fields count as absent, never NaN"
  *   › "a turn count over maxTurns or a cost over maxBudgetUsd is reported
  *     exceeded; a stream-partial lower bound under the ceiling is
  *     ceiling-unverified, not exceeded"
+ *   › "usage with source none is never read as within the ceiling"
  */
 
 import { createHash } from 'node:crypto';
@@ -121,16 +124,18 @@ export function inspectInit(event, allowedServers) {
   };
 }
 
+const finiteOrZero = (value) => (typeof value === 'number' && Number.isFinite(value) ? value : 0);
+
 /**
  * @param {Record<string, number>} usage
  * @returns {{ input: number, cacheCreation: number, cacheRead: number, output: number }}
  */
 function tokenCounts(usage) {
   return {
-    input: usage.input_tokens,
-    cacheCreation: usage.cache_creation_input_tokens,
-    cacheRead: usage.cache_read_input_tokens,
-    output: usage.output_tokens,
+    input: finiteOrZero(usage.input_tokens),
+    cacheCreation: finiteOrZero(usage.cache_creation_input_tokens),
+    cacheRead: finiteOrZero(usage.cache_read_input_tokens),
+    output: finiteOrZero(usage.output_tokens),
   };
 }
 
@@ -159,7 +164,9 @@ export function usageOf(events) {
       event.type === 'assistant' &&
       typeof event.message === 'object' &&
       event.message !== null &&
-      typeof event.message.id === 'string'
+      typeof event.message.id === 'string' &&
+      typeof event.message.usage === 'object' &&
+      event.message.usage !== null
     ) {
       assistantUsageById.set(event.message.id, event.message.usage);
     }
@@ -198,13 +205,18 @@ export function usageOf(events) {
 
 /**
  * Controller decision 9 (Jira c25567): a stream-partial lower bound under
- * the ceiling is reported `ceiling-unverified`, not exceeded.
+ * the ceiling is reported `ceiling-unverified`, not exceeded; `usageOf`'s
+ * `source: 'none'` is reported `usage-unknown`, never read as within it.
  *
- * @param {{ outputIsLowerBound: boolean, numTurns?: number, costUsd?: number }} usage
+ * @param {{ source: string, outputIsLowerBound?: boolean, numTurns?: number, costUsd?: number }} usage
  * @param {{ maxTurns: number, maxBudgetUsd: number | null }} config
  * @returns {{ exceeded: boolean, reason: string | null }}
  */
 export function exceedsCeiling(usage, config) {
+  if (usage.source === 'none') {
+    return { exceeded: true, reason: 'usage-unknown' };
+  }
+
   if (typeof usage.numTurns === 'number' && usage.numTurns > config.maxTurns) {
     return { exceeded: true, reason: 'max-turns-exceeded' };
   }

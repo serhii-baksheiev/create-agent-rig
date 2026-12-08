@@ -387,6 +387,37 @@ describe('RP-619 G4 — usageOf de-duplicates assistant events by message.id whe
   });
 });
 
+describe('RP-619 G4 — usageOf skips an assistant event with an id but no usage, rather than throwing on it', () => {
+  it('an assistant event with an id but no usage is skipped, not thrown on', async () => {
+    const { usageOf } = await load();
+
+    // `message.usage` is absent on the first event (a real stream can carry
+    // an assistant event mid-turn before usage is attached) and present on
+    // the second, with no result event, so usageOf must fall into the
+    // stream-partial summation path and get past the first entry without
+    // throwing.
+    const events = [
+      { type: 'assistant', message: { id: 'msg_1' } },
+      assistantEvent('msg_2', {
+        input_tokens: 3,
+        cache_creation_input_tokens: 10,
+        cache_read_input_tokens: 20,
+        output_tokens: 7,
+      }),
+    ];
+
+    expect(() => usageOf(events)).not.toThrow();
+    expect(usageOf(events)).toEqual({
+      source: 'stream-partial',
+      input: 3,
+      cacheCreation: 10,
+      cacheRead: 20,
+      output: 7,
+      outputIsLowerBound: true,
+    });
+  });
+});
+
 describe('RP-619 G4 — usageOf never reports a measured-looking zero when there is nothing to measure', () => {
   it('no events at all is source none, never zero usage that looks measured', async () => {
     const { usageOf } = await load();
@@ -407,6 +438,37 @@ describe('RP-619 G4 — usageOf never reports a measured-looking zero when there
     expect(initOnly.source).toBe('none');
     for (const field of ['input', 'cacheCreation', 'cacheRead', 'output'] as const) {
       expect(typeof initOnly[field]).not.toBe('number');
+    }
+  });
+});
+
+describe('RP-619 G4 — usageOf never turns a missing token field into NaN', () => {
+  it('missing token fields count as absent, never NaN', async () => {
+    const { usageOf } = await load();
+
+    // Two assistant events, each missing a DIFFERENT token field from its
+    // usage object (never the same one), with no result event — so the
+    // stream-partial summation has to combine two partial usage objects
+    // without `undefined + number` ever reaching a returned field.
+    const events = [
+      assistantEvent('msg_1', {
+        cache_creation_input_tokens: 10,
+        cache_read_input_tokens: 20,
+        output_tokens: 5,
+        // input_tokens missing
+      }),
+      assistantEvent('msg_2', {
+        input_tokens: 3,
+        cache_read_input_tokens: 7,
+        output_tokens: 2,
+        // cache_creation_input_tokens missing
+      }),
+    ];
+
+    const result = usageOf(events);
+    expect(result.source).toBe('stream-partial');
+    for (const field of ['input', 'cacheCreation', 'cacheRead', 'output'] as const) {
+      expect(Number.isFinite(result[field])).toBe(true);
     }
   });
 });
@@ -463,6 +525,20 @@ describe('RP-619 G4 — exceedsCeiling (controller decision 9, Jira c25567)', ()
       { maxTurns: 10, maxBudgetUsd: null },
     );
     expect(atBoundary.exceeded).toBe(false);
+  });
+});
+
+describe('RP-619 G4 — exceedsCeiling never reads a usage digest it could not identify as within the ceiling (controller decision 9, Jira c25567)', () => {
+  it('usage with source none is never read as within the ceiling', async () => {
+    const { exceedsCeiling } = await load();
+
+    // source: 'none' carries no numTurns, no costUsd and no
+    // outputIsLowerBound — a missing or unreadable usage digest. Decision 9
+    // says this STOPS the runner, so it must never fall through to the
+    // "not exceeded, reason: null" default an absent-field reading would hit.
+    const result = exceedsCeiling({ source: 'none' }, { maxTurns: 10, maxBudgetUsd: null });
+
+    expect(result).toEqual({ exceeded: true, reason: 'usage-unknown' });
   });
 });
 
