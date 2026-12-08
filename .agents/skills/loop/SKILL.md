@@ -1361,8 +1361,11 @@ three poisons the only channel by which this project learns.
   native duplicate-work read", › "refuses a Jira claim when its selected
   baseline disappears during the native duplicate-work read", › "binds created
   and commentary-tolerant current SELECTs to the original stored baseline
-  object", and › "refuses a Jira claim when a tracked selected baseline scope
-  value changes after SELECT"; GitHub's matching gate is pinned by
+  object", › "refuses a Jira claim when a tracked selected baseline scope
+  value changes after SELECT", › "refuses a Jira claim from an enclosing
+  checkout when a nested worktree selected the same ticket", and › "refuses
+  a Jira claim from an enclosing checkout when caller Git configuration names
+  that checkout as the worktree"; GitHub's matching gate is pinned by
   `test/template/queue-claim-verified.test.ts` (absent in a generated rig) ›
   "refuses a GitHub claim without native SELECT admission before adding the
   in-progress label" and › "permits a GitHub claim after a native SELECT

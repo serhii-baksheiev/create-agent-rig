@@ -331,8 +331,9 @@ const rebaseline = (ticket) => {
  * two apart in `detail`, never by repeating a login),
  * `claim-contended` (mutated, but the read-back could not attribute the label
  * to this call) or `claim-unverifiable` (no selection snapshot, refused with
- * no request; a request failed; or the events page came back full enough that
- * truncation cannot be ruled out). The two assignee-gate details are pinned
+ * no request; a request failed; the events page came back full enough that
+ * truncation cannot be ruled out; or the pre-claim admission refuses — see
+ * lib/claim-admission.mjs). The two assignee-gate details are pinned
  * in `test/template/queue-assignee.test.ts` (absent in a generated rig) ›
  * every case under "github-issues claim() refusal detail tells a genuine
  * mismatch apart from an unresolved actor (RP-221 round 2)".
