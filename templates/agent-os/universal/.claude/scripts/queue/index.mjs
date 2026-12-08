@@ -16,7 +16,7 @@
 // that silently reads the wrong queue is worse than one that refuses to start.
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { basename, dirname, join } from 'node:path';
 import {
@@ -35,7 +35,12 @@ import { changedSinceOf, headShaOf } from './as-of.mjs';
 // about which checkout they are in is the whole of the worktree defect. It lives
 // apart from `state.mjs` so the read path does not drag the tier computation —
 // and `detect-missed-gate.mjs` behind it — into a CLI that never calls either.
-import { checkoutIsShippable, commonDirOf, mainCheckoutRoot } from './checkout.mjs';
+import {
+  attemptRecordPathOf,
+  checkoutIsShippable,
+  commonDirOf,
+  mainCheckoutRoot,
+} from './checkout.mjs';
 import { revalidateClaim, targetShaOf, unverifiableResult } from '../lib/claim-records.mjs';
 import { withoutGitLocation } from '../git-env.mjs';
 
@@ -1167,21 +1172,54 @@ if (invokedDirectly()) {
   // than selecting and claiming it").
   if (args.command === 'next') {
     const heldByAttempt = [];
+    // RP-618 gate-round-1 blocker fix: an id the runner's own validated
+    // record-path builder (`attemptRecordPathOf`, `queue/checkout.mjs`) rejects
+    // is never joined into a store path at all — it is skipped with a
+    // recognised cause, exactly like a held attempt record, and selection
+    // continues rather than crashing on `claim-records.mjs`'s own
+    // `ticketIdOf` further below. `attemptRecordPathOf` is imported — the one
+    // validated builder, not a second copy of its regex — so this check and
+    // `runner/attempts.mjs`'s own acquire path stay the same decision.
+    const heldByInvalidId = [];
     let storeFailureReason = null;
     while (result.ticket && storeFailureReason === null) {
+      let attemptPath;
+      try {
+        attemptPath = attemptRecordPathOf(commonDirOf(claimRoot), result.ticket.id);
+      } catch {
+        heldByInvalidId.push(result.ticket.id);
+        result = selectNextOrDie(
+          tickets.filter(
+            (ticket) =>
+              !heldByAttempt.includes(ticket.id) && !heldByInvalidId.includes(ticket.id),
+          ),
+        );
+        continue;
+      }
       let hasAttemptRecord;
       try {
-        const commonDir = commonDirOf(claimRoot);
-        hasAttemptRecord = existsSync(
-          join(commonDir, 'rig-runner', 'attempts', `${result.ticket.id}.json`),
-        );
+        // `statSync` rather than `existsSync`: a failure to even LOOK (EACCES
+        // on the attempts directory, a git too old for `--path-format`) is
+        // never read as "no record" — only ENOENT/ENOTDIR (the record, or the
+        // store itself, genuinely absent) is. Any other error HOLDS `next`
+        // (controller decision D2).
+        statSync(attemptPath);
+        hasAttemptRecord = true;
       } catch (error) {
-        storeFailureReason = `the runner attempt store could not be resolved: ${error.message}`;
-        break;
+        if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') {
+          hasAttemptRecord = false;
+        } else {
+          storeFailureReason = `the runner attempt store could not be resolved: ${error.message}`;
+          break;
+        }
       }
       if (!hasAttemptRecord) break;
       heldByAttempt.push(result.ticket.id);
-      result = selectNextOrDie(tickets.filter((ticket) => !heldByAttempt.includes(ticket.id)));
+      result = selectNextOrDie(
+        tickets.filter(
+          (ticket) => !heldByAttempt.includes(ticket.id) && !heldByInvalidId.includes(ticket.id),
+        ),
+      );
     }
     const attemptSkips = heldByAttempt.map((id) => ({
       id,
@@ -1189,12 +1227,18 @@ if (invokedDirectly()) {
         'runner-attempt — the runner holds an attempt record for this item; the 1.x loop does not take it',
       causes: ['in-progress'],
     }));
+    const invalidIdSkips = heldByInvalidId.map((id) => ({
+      id,
+      reason:
+        'runner-attempt — this id is not a valid runner attempt-store key and is never joined into the store path',
+      causes: ['in-progress'],
+    }));
     if (storeFailureReason !== null && result.ticket) {
       attemptSkips.push({ id: result.ticket.id, reason: storeFailureReason, causes: ['in-progress'] });
       result = { ...result, ticket: null };
     }
-    if (attemptSkips.length > 0) {
-      result = { ...result, skipped: [...result.skipped, ...attemptSkips] };
+    if (attemptSkips.length > 0 || invalidIdSkips.length > 0) {
+      result = { ...result, skipped: [...result.skipped, ...attemptSkips, ...invalidIdSkips] };
     }
   }
 

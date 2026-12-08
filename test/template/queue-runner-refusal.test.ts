@@ -1,10 +1,11 @@
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
+import { modeBitsDeny, skipUnless } from '../helpers/env.js';
 import { removeFixture } from '../helpers/remove-fixture.js';
 import { stubCommand } from '../helpers/stub-command.js';
 
@@ -271,6 +272,30 @@ describe('RP-618 controller decision D1 — an attempt record skips only that it
 // "could not look" as "nothing to see". Today's bare `catch { hasAttemptRecord
 // = false; }` (queue/index.mjs) does the opposite: it selects and claims the
 // item regardless.
+describe('RP-618 gate-round-1 blocker — an unreadable attempts directory is not read as "no store"', () => {
+  it('an unreadable attempts directory holds next rather than selecting as if no record existed', async (ctx) => {
+    skipUnless(ctx, modeBitsDeny().ok, modeBitsDeny().reason);
+    const { dir, configPath, env } = await jiraProject([jiraIssue('AR-1')]);
+    tempRoots.push(dir);
+    await plantAttemptRecord(dir, 'AR-1');
+    const attemptsDir = path.dirname(attemptRecordPath(dir, 'AR-1'));
+
+    try {
+      await chmod(attemptsDir, 0o000);
+      const { stdout, out } = await runCli(['next', '--json', '--config', configPath], dir, env);
+      const result = JSON.parse(stdout) as { ticket: { id: string } | null };
+      // An attempts directory that cannot be read is never read as "no
+      // store" (D2's own reading of a failure resolving the store) — AR-1 is
+      // held, not selected and not claimed.
+      expect(result.ticket?.id, out).not.toBe('AR-1');
+      expect(existsSync(path.join(dir, '.rig', 'claims', 'AR-1.json'))).toBe(false);
+      expect(out).toMatch(/attempt|resolved|store/i);
+    } finally {
+      await chmod(attemptsDir, 0o700);
+    }
+  });
+});
+
 describe('RP-618 controller decision D2 — a git failure resolving the store HOLDS next, never selects', () => {
   it('commonDirOf raising (dubious ownership) holds AR-1 rather than selecting and claiming it', async () => {
     const { dir, configPath, env } = await jiraProject([jiraIssue('AR-1')]);
@@ -296,5 +321,32 @@ describe('RP-618 controller decision D2 — a git failure resolving the store HO
     } finally {
       stub.restore();
     }
+  });
+});
+
+describe('RP-618 gate-round-1 blocker — a ticket id unusable as a store path key never crashes next', () => {
+  it('a ticket id that is not a valid attempt id is never joined into a store path and does not crash next', async () => {
+    const { dir, configPath, env } = await jiraProject([
+      // Earlier creation date than the valid item, so an ordinary selection
+      // (ignoring the id problem) would pick this one first — pinning that
+      // the id's own invalidity, not mere ordering, is what holds it.
+      jiraIssue('../../evil', '2026-07-01T00:00:00.000+0000'),
+      jiraIssue('AR-1', '2026-07-02T00:00:00.000+0000'),
+    ]);
+    tempRoots.push(dir);
+
+    const { code, stdout, out } = await runCli(
+      ['next', '--json', '--config', configPath],
+      dir,
+      env,
+    );
+    // Today this crashes with an uncaught "claim record: unusable ticket id"
+    // thrown from claim-records.mjs; `next` must instead hold the unusable
+    // id and exit cleanly.
+    expect(code, out).toBe(0);
+    const result = JSON.parse(stdout) as { ticket: { id: string } | null };
+    expect(result.ticket?.id, out).not.toBe('../../evil');
+    // The other eligible item is still selectable.
+    expect(result.ticket?.id, out).toBe('AR-1');
   });
 });
