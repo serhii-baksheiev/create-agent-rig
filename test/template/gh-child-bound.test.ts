@@ -38,12 +38,11 @@ const scriptPath = (...parts: string[]) => path.join(scriptsDir, ...parts);
 const ghLibPath = scriptPath('lib', 'gh.mjs');
 
 // Three scales, kept well apart: the override every hang test asks the
-// (not-yet-existing) shared module to honour; the outer safety net this
-// test's own `execFile` applies so a still-unbounded script cannot hang the
-// suite; and how long the stubbed `gh` actually blocks for. In the GREEN
-// state the script's own bound fires at OVERRIDE_MS, long before
-// OUTER_DEADLINE_MS; in the current RED state nothing fires before
-// OUTER_DEADLINE_MS, which is exactly the failure these tests pin.
+// shared module to honour; the outer safety net this test's own `execFile`
+// applies so an unbounded script cannot hang the suite; and how long the
+// stubbed `gh` actually blocks for. A bounded script's own timeout fires at
+// OVERRIDE_MS, long before OUTER_DEADLINE_MS; an unbounded one is killed by
+// OUTER_DEADLINE_MS instead, which is the failure these tests catch.
 const OVERRIDE_MS = '1000';
 const OUTER_DEADLINE_MS = 3_000;
 const STUB_HANG_MS = 15_000;
