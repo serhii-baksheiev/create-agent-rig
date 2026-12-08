@@ -172,7 +172,10 @@ design, so this list is written against that design.
   `taskkill /T /F` instead of a process group. Skips the POSIX SIGTERM step on
   timeout. Adds `redact` for the Windows home-path spellings, user name and email. Adds
   `sanitizeStream`, which reduces a Claude init event to its probe fields and counts and
-  drops Codex `rmcp::` lines, so no account inventory is written into evidence.
+  drops Codex `rmcp::` lines, so no account inventory is written into evidence. A line
+  that no longer parses and carries inventory keys, such as the cut end of an init event
+  in a check-run tail, is replaced by a marker. `sanitize-check.mjs` checks these cases
+  on synthetic input.
 - `fixture.mjs`: the plan edit tolerates CRLF.
 - `probe-harness.mjs`: imports `unattended-flag.mjs` through a file URL. Launches
   through `harnessCommand`. Records `platform`. Takes the OpenCode model from

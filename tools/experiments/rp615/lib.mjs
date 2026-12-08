@@ -193,6 +193,13 @@ export const exists = (file) => {
 // servers, connectors, plugins, skills and agents, and Codex logs its global MCP
 // servers on stderr (rmcp::). That is an account inventory, not probe evidence:
 // the init event keeps its probe-relevant fields and counts, and rmcp lines go.
+// check-run keeps only the last 8192 bytes of a sole over-long last line, so a
+// cut piece of an init event can arrive as a line that no longer parses; a line
+// that does not parse and carries inventory keys is replaced by a marker.
+const INVENTORY_MARKS =
+  /mcp__|"(mcp_servers|slash_commands|skills|plugins|agents)"|"subtype":"init"/;
+const INVENTORY_DROPPED =
+  '[rp615: unparseable line with MCP, skill, plugin or agent names removed]';
 const INIT_KEEP = [
   'type',
   'subtype',
@@ -210,9 +217,9 @@ export const sanitizeStream = (text) =>
       try {
         event = JSON.parse(line);
       } catch {
-        return line;
+        return INVENTORY_MARKS.test(line) ? INVENTORY_DROPPED : line;
       }
-      if (event?.type !== 'system' || event.subtype !== 'init') return line;
+      if (event?.type !== 'system' || event.subtype !== 'init' || 'rp615' in event) return line;
       const kept = Object.fromEntries(
         INIT_KEEP.filter((k) => k in event).map((k) => [k, event[k]]),
       );
