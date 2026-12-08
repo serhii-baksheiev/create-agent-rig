@@ -227,6 +227,92 @@ const requestedPages = async (callsPath: string): Promise<string[]> =>
     .filter(Boolean)
     .map((endpoint) => new URL(endpoint, 'https://fixture.invalid').searchParams.get('page') ?? '');
 
+/**
+ * A `gh` stub that serves a valid, full first REST page, then a SECOND page
+ * that is a genuine JSON array but has one row with a non-string `title` —
+ * RP-607's fail-closed pin, isolated to the per-row shape check rather than
+ * the array-shape catch-all: an unreadable row must still report the `pr`
+ * source `unavailable`, never silently skip just that row and call the rest
+ * `read`. Also records each requested endpoint to `callsPath`, so a test can
+ * prove page 2 was actually reached rather than passing because the script
+ * stopped at page 1.
+ */
+const ghListingThenMalformedRow = (
+  prs: Array<Record<string, unknown>>,
+  callsPath: string,
+): Promise<StubHandle> =>
+  stubCommand(
+    'gh',
+    [
+      "if (args[0] !== 'api') return { exitCode: 1 };",
+      "const endpoint = args.find((arg) => /repos\\/.+\\/pulls/.test(arg)) || '';",
+      `require('node:fs').appendFileSync(${JSON.stringify(callsPath)}, endpoint + '\\n');`,
+      "const url = new URL(endpoint, 'https://fixture.invalid');",
+      "const page = Number(url.searchParams.get('page') || 1);",
+      `const rows = ${JSON.stringify(prs.map(restRow))};`,
+      "if (page === 1) return { stdout: JSON.stringify(rows) + '\\n' };",
+      'const malformed = [{ ...rows[0], title: 42 }];',
+      "return { stdout: JSON.stringify(malformed) + '\\n' };",
+    ].join('\n'),
+  );
+
+/**
+ * A `gh` stub that serves two full, real REST pages (page 1 carrying a
+ * planted match), then on a LATER page (from `failFromPage` on) fails with
+ * gh's own "not a known GitHub host" stderr — the exact message
+ * `GH_NOT_A_GITHUB_REMOTE` reads. Unlike `ghSayingFailure`, this fails only
+ * once at least one page has already been read successfully, which is the
+ * shape the round-3 `not-applicable`-vs-`unavailable` split must tell apart
+ * from a page-1 failure. Also records each requested endpoint to `callsPath`.
+ */
+const ghListingThenNotAGitHubRemote = (
+  prs: Array<Record<string, unknown>>,
+  callsPath: string,
+  failFromPage: number,
+): Promise<StubHandle> =>
+  stubCommand(
+    'gh',
+    [
+      "if (args[0] !== 'api') return { exitCode: 1 };",
+      "const endpoint = args.find((arg) => /repos\\/.+\\/pulls/.test(arg)) || '';",
+      `require('node:fs').appendFileSync(${JSON.stringify(callsPath)}, endpoint + '\\n');`,
+      "const url = new URL(endpoint, 'https://fixture.invalid');",
+      "const page = Number(url.searchParams.get('page') || 1);",
+      `if (page >= ${failFromPage}) {`,
+      "  process.stderr.write('none of the git remotes configured for this repository point to a known GitHub host\\n');",
+      '  return { exitCode: 1 };',
+      '}',
+      `const rows = ${JSON.stringify(prs.map(restRow))};`,
+      `return { stdout: JSON.stringify(rows.slice((page - 1) * ${REST_PAGE_SIZE}, page * ${REST_PAGE_SIZE})) + '\\n' };`,
+    ].join('\n'),
+  );
+
+/**
+ * A `gh` stub whose FIRST REST page is always empty, with `prs` served from
+ * page 2 onward (100 rows per page) — the shape RP-607's page-bound rule
+ * needs: an empty/short page 1 never confirms the end of the list (that is
+ * what lets a 1-row page 1 followed by the real match on page 2, as in
+ * `test/template/github-rest-discovery.test.ts`'s own fixture, keep
+ * reading) — only a short page from page 2 on does.
+ */
+const ghListingEmptyFirstPage = (
+  prs: Array<Record<string, unknown>>,
+  callsPath: string,
+): Promise<StubHandle> =>
+  stubCommand(
+    'gh',
+    [
+      "if (args[0] !== 'api') return { exitCode: 1 };",
+      "const endpoint = args.find((arg) => /repos\\/.+\\/pulls/.test(arg)) || '';",
+      `require('node:fs').appendFileSync(${JSON.stringify(callsPath)}, endpoint + '\\n');`,
+      "const url = new URL(endpoint, 'https://fixture.invalid');",
+      "const page = Number(url.searchParams.get('page') || 1);",
+      `const rows = ${JSON.stringify(prs.map(restRow))};`,
+      "if (page === 1) return { stdout: '[]\\n' };",
+      `return { stdout: JSON.stringify(rows.slice((page - 2) * ${REST_PAGE_SIZE}, (page - 1) * ${REST_PAGE_SIZE})) + '\\n' };`,
+    ].join('\n'),
+  );
+
 /** A `gh` that always fails, the way a missing binary or a network error would
  *  look to a caller reading its exit code and stderr. */
 const ghFailing = (): Promise<StubHandle> =>
@@ -790,6 +876,294 @@ describe('duplicate-work CLI — real git evidence, a stubbed gh', () => {
       gh.restore();
     }
   });
+
+  // RP-607: the cap must bound the WORK this check does per ticket, not the
+  // old 100-row page size.
+  it('exit 0, verdict clean — 101 open PRs, none naming the ticket, is clean (RP-607: a repository just over the old 100 cap is not unverifiable)', async () => {
+    // The item's own stub probe: a repository with over 100 open PRs, none
+    // of them touching this ticket, must stay clean. 1.7.2 (RP-524's second
+    // page) instead reported `pr` `unavailable` the moment more than 100
+    // were listed, turning every busy repository's `clean` tickets into
+    // `unverifiable` ones.
+    const prs = Array.from({ length: 101 }, (_, i) => ({
+      number: i,
+      title: `chore: unrelated pr ${i}`,
+      headRefName: `chore/unrelated-${i}`,
+      url: `https://example.invalid/acme/widgets/pull/${i}`,
+      isCrossRepository: false,
+    }));
+    const callsPath = path.join(await mkdtemp(path.join(tmpdir(), 'rp607-cap-')), 'calls.txt');
+    await writeFile(callsPath, '');
+    const gh = await ghListingWithPages(prs, callsPath);
+    try {
+      const parsed = await runCliJson(checkout, 'RP-9050', hermeticEnv());
+      const prSource = parsed.sources.find((s) => s.name === 'pr');
+      expect(prSource, JSON.stringify(parsed)).toBeDefined();
+      expect(prSource!.status).toBe('read');
+      expect(parsed.verdict, JSON.stringify(parsed)).toBe('clean');
+      // Proves the 101st row was actually read, not that the fixture only
+      // ever offered 100 and page 2 went unconsulted.
+      expect(await requestedPages(callsPath)).toContain('2');
+
+      const text = await runCli(checkout, ['--ticket', 'RP-9050'], hermeticEnv());
+      expect(text.code, text.out).toBe(0);
+    } finally {
+      gh.restore();
+    }
+  });
+
+  it('exit 3, verdict unverifiable — a malformed row on the second page fails closed', async () => {
+    // Fail-closed must remain for an answer that cannot be validated: a
+    // valid first page followed by a second page whose rows are a real JSON
+    // array, but with one row carrying a non-string `title`, must still
+    // report `pr` unavailable — never silently drop just that row and call
+    // the rest `read`.
+    const prs = Array.from({ length: 100 }, (_, i) => ({
+      number: i,
+      title: `chore: unrelated pr ${i}`,
+      headRefName: `chore/unrelated-${i}`,
+      url: `https://example.invalid/acme/widgets/pull/${i}`,
+      isCrossRepository: false,
+    }));
+    const callsPath = path.join(await mkdtemp(path.join(tmpdir(), 'rp607-malrow-')), 'calls.txt');
+    await writeFile(callsPath, '');
+    const gh = await ghListingThenMalformedRow(prs, callsPath);
+    try {
+      const parsed = await runCliJson(checkout, 'RP-9051', hermeticEnv());
+      const prSource = parsed.sources.find((s) => s.name === 'pr');
+      expect(prSource, JSON.stringify(parsed)).toBeDefined();
+      expect(prSource!.status).toBe('unavailable');
+      expect(parsed.verdict, JSON.stringify(parsed)).toBe('unverifiable');
+      // Proves page 2 was actually reached, not that the test passed
+      // because the script stopped at page 1.
+      expect(await requestedPages(callsPath)).toContain('2');
+
+      const text = await runCli(checkout, ['--ticket', 'RP-9051'], hermeticEnv());
+      expect(text.code, text.out).toBe(3);
+    } finally {
+      gh.restore();
+    }
+  });
+
+  it('exit 3, verdict unverifiable — a later page failing as not-a-GitHub-remote after page 1 was read is unverifiable, never not-applicable', async () => {
+    // security-scanner's blocker on RP-607: a page >= 2 failing with gh's own
+    // "not a known GitHub host" stderr must not be read the same way a
+    // page-1 failure is (`not-applicable` — see the counterpart test above,
+    // "gh answers 'not a known GitHub host'") — that silently drops whatever
+    // was already read on earlier pages (here, the real match planted on
+    // page 1) and reports a false `clean`, exit 0. Page 1 and page 2 are both
+    // full, real pages; page 3 fails with gh's not-a-GitHub-host wording.
+    const prs = [
+      {
+        number: 1,
+        title: 'fix: the real duplicate (RP-9060)',
+        headRefName: 'fix/rp-9060-elsewhere',
+        url: 'https://example.invalid/acme/widgets/pull/1',
+        isCrossRepository: false,
+      },
+      ...Array.from({ length: 199 }, (_, i) => ({
+        number: i + 2,
+        title: `chore: unrelated pr ${i}`,
+        headRefName: `chore/unrelated-${i}`,
+        url: `https://example.invalid/acme/widgets/pull/${i + 2}`,
+        isCrossRepository: false,
+      })),
+    ];
+    const callsPath = path.join(
+      await mkdtemp(path.join(tmpdir(), 'rp607-laterpage-notahost-')),
+      'calls.txt',
+    );
+    await writeFile(callsPath, '');
+    const gh = await ghListingThenNotAGitHubRemote(prs, callsPath, 3);
+    try {
+      const parsed = await runCliJson(checkout, 'RP-9060', hermeticEnv());
+      const prSource = parsed.sources.find((s) => s.name === 'pr');
+      expect(prSource, JSON.stringify(parsed)).toBeDefined();
+      expect(prSource!.status).not.toBe('not-applicable');
+      expect(prSource!.status).toBe('unavailable');
+      expect(parsed.verdict, JSON.stringify(parsed)).toBe('unverifiable');
+      // Proves page 3 (the failing one) was actually requested, not that
+      // the test passed because reading stopped at page 1 or 2.
+      expect(await requestedPages(callsPath)).toContain('3');
+
+      const text = await runCli(checkout, ['--ticket', 'RP-9060'], hermeticEnv());
+      // Control: a page-1 failure of the same message is exit 0 (see the
+      // "gh answers 'not a known GitHub host'" test above) — this must NOT
+      // be that, and must not silently drop the page-1 match either.
+      expect(text.code, text.out).toBe(3);
+    } finally {
+      gh.restore();
+    }
+  });
+
+  // Mirrors the script's own MAX_PRS = 1000 — deliberately a second copy
+  // rather than an import, per the independent-oracle rule.
+  const PR_BOUND = 1000;
+
+  const unrelatedPrs = (count: number): Array<Record<string, unknown>> =>
+    Array.from({ length: count }, (_, i) => ({
+      number: i,
+      title: `chore: unrelated pr ${i}`,
+      headRefName: `chore/unrelated-${i}`,
+      url: `https://example.invalid/acme/widgets/pull/${i}`,
+      isCrossRepository: false,
+    }));
+
+  it(`exit 2, verdict duplicate-work — a matching PR is found past the old 100-row/2-page cap, in a repository of exactly ${PR_BOUND} open PRs (the match is the LAST row)`, async () => {
+    // The fix must not just stop reading at the old 2-page boundary, and
+    // must not silently slice a wide repository down to its first pages
+    // either: a real match sitting in the LAST row of a repository at
+    // exactly the new bound must still be found.
+    const prs = [
+      ...unrelatedPrs(PR_BOUND - 1),
+      {
+        number: 999,
+        title: 'fix: the real duplicate (RP-9052)',
+        headRefName: 'fix/rp-9052-elsewhere',
+        url: 'https://example.invalid/acme/widgets/pull/999',
+        isCrossRepository: false,
+      },
+    ];
+    expect(prs).toHaveLength(PR_BOUND);
+    const callsPath = path.join(await mkdtemp(path.join(tmpdir(), 'rp607-wide-')), 'calls.txt');
+    await writeFile(callsPath, '');
+    const gh = await ghListingWithPages(prs, callsPath);
+    try {
+      const parsed = await runCliJson(checkout, 'RP-9052', hermeticEnv());
+      const prSource = parsed.sources.find((s) => s.name === 'pr');
+      expect(prSource, JSON.stringify(parsed)).toBeDefined();
+      expect(prSource!.status).toBe('read');
+      expect(parsed.verdict, JSON.stringify(parsed)).toBe('duplicate-work');
+      const match = parsed.matches.find((m) => m.source === 'pr');
+      expect(match, JSON.stringify(parsed)).toBeDefined();
+      expect(match!.ref).toBe('fix/rp-9052-elsewhere');
+
+      const text = await runCli(checkout, ['--ticket', 'RP-9052'], hermeticEnv());
+      expect(text.code, text.out).toBe(2);
+    } finally {
+      gh.restore();
+    }
+  }, 30_000);
+
+  it(`exit 3, verdict unverifiable — more open PRs than the ${PR_BOUND} bound fails closed, never a silent read of the first ${PR_BOUND}`, async () => {
+    // Carries forward the property the old 101-cap test pinned (never a
+    // silent read of a truncated list), at the NEW bound: whatever this
+    // check's total-PR bound is, one more than it must still report `pr`
+    // unavailable — never page on unboundedly, and never quietly stop at
+    // the bound and report `read` as if that were the whole repository.
+    const prs = unrelatedPrs(PR_BOUND + 1);
+    const callsPath = path.join(
+      await mkdtemp(path.join(tmpdir(), 'rp607-overbound-')),
+      'calls.txt',
+    );
+    await writeFile(callsPath, '');
+    const gh = await ghListingWithPages(prs, callsPath);
+    try {
+      const parsed = await runCliJson(checkout, 'RP-9053', hermeticEnv());
+      const prSource = parsed.sources.find((s) => s.name === 'pr');
+      expect(prSource, JSON.stringify(parsed)).toBeDefined();
+      expect(prSource!.status).toBe('unavailable');
+      expect(parsed.verdict, JSON.stringify(parsed)).toBe('unverifiable');
+      // Proves the page holding row PR_BOUND+1 was actually requested, not
+      // that the test passed because reading stopped at page 1.
+      expect(await requestedPages(callsPath)).toContain(
+        String(Math.ceil((PR_BOUND + 1) / REST_PAGE_SIZE)),
+      );
+
+      const text = await runCli(checkout, ['--ticket', 'RP-9053'], hermeticEnv());
+      expect(text.code, text.out).toBe(3);
+    } finally {
+      gh.restore();
+    }
+  }, 30_000);
+
+  it('exit 3, verdict unverifiable — the page bound is reached without a short page, so the end of the list is unconfirmed', async () => {
+    // Controller design decision: a short page only confirms the end of the
+    // list from page 2 on (page 1's own length never does — see
+    // `ghListingEmptyFirstPage`'s header). So an empty page 1 followed by
+    // ${PR_BOUND / REST_PAGE_SIZE} full 100-row pages (2..11), none naming
+    // the ticket, exhausts the page bound WITHOUT the loop ever seeing a
+    // short page — the end of the list is never confirmed, and that must
+    // fail closed even though the total rows actually served (PR_BOUND)
+    // does not exceed it.
+    const prs = unrelatedPrs(PR_BOUND);
+    const callsPath = path.join(
+      await mkdtemp(path.join(tmpdir(), 'rp607-noshortpage-')),
+      'calls.txt',
+    );
+    await writeFile(callsPath, '');
+    const gh = await ghListingEmptyFirstPage(prs, callsPath);
+    try {
+      const parsed = await runCliJson(checkout, 'RP-9054', hermeticEnv());
+      const prSource = parsed.sources.find((s) => s.name === 'pr');
+      expect(prSource, JSON.stringify(parsed)).toBeDefined();
+      expect(prSource!.status).toBe('unavailable');
+      expect(parsed.verdict, JSON.stringify(parsed)).toBe('unverifiable');
+      // Proves the LAST page of the bound was actually requested, not that
+      // the test passed because reading stopped early.
+      expect(await requestedPages(callsPath)).toContain(
+        String(Math.ceil(PR_BOUND / REST_PAGE_SIZE) + 1),
+      );
+
+      const text = await runCli(checkout, ['--ticket', 'RP-9054'], hermeticEnv());
+      expect(text.code, text.out).toBe(3);
+    } finally {
+      gh.restore();
+    }
+  }, 30_000);
+
+  it('exit 0, verdict clean — a PR closing between page calls can shift the matching row past the read boundary (declared offset-paging limit)', async () => {
+    // Pins the declared limit (controller decision): offset paging is not
+    // fixed in this PR, so this documents current behaviour at this head.
+    const originalPrs = unrelatedPrs(150);
+    originalPrs[4] = {
+      number: 5,
+      title: 'chore: unrelated pr 5 (closes mid-listing)',
+      headRefName: 'chore/unrelated-5',
+      url: 'https://example.invalid/acme/widgets/pull/5',
+      isCrossRepository: false,
+    };
+    originalPrs[100] = {
+      number: 9999,
+      title: 'fix: the real duplicate (RP-9070)',
+      headRefName: 'fix/rp-9070-elsewhere',
+      url: 'https://example.invalid/acme/widgets/pull/9999',
+      isCrossRepository: false,
+    };
+    const newPrs = originalPrs.filter((_, i) => i !== 4);
+    const callsPath = path.join(await mkdtemp(path.join(tmpdir(), 'rp607-pagerace-')), 'calls.txt');
+    await writeFile(callsPath, '');
+    const gh = await stubCommand(
+      'gh',
+      [
+        "if (args[0] !== 'api') return { exitCode: 1 };",
+        "const endpoint = args.find((arg) => /repos\\/.+\\/pulls/.test(arg)) || '';",
+        `require('node:fs').appendFileSync(${JSON.stringify(callsPath)}, endpoint + '\\n');`,
+        "const url = new URL(endpoint, 'https://fixture.invalid');",
+        "const page = Number(url.searchParams.get('page') || 1);",
+        `const originalRows = ${JSON.stringify(originalPrs.map(restRow))};`,
+        `const newRows = ${JSON.stringify(newPrs.map(restRow))};`,
+        'const rows = page === 1 ? originalRows : newRows;',
+        `return { stdout: JSON.stringify(rows.slice((page - 1) * ${REST_PAGE_SIZE}, page * ${REST_PAGE_SIZE})) + '\\n' };`,
+      ].join('\n'),
+    );
+    try {
+      const parsed = await runCliJson(checkout, 'RP-9070', hermeticEnv());
+      const prSource = parsed.sources.find((s) => s.name === 'pr');
+      expect(prSource, JSON.stringify(parsed)).toBeDefined();
+      expect(prSource!.status).toBe('read');
+      expect(parsed.verdict, JSON.stringify(parsed)).toBe('clean');
+      expect(
+        parsed.matches.find((m) => m.source === 'pr'),
+        JSON.stringify(parsed),
+      ).toBeUndefined();
+
+      const text = await runCli(checkout, ['--ticket', 'RP-9070'], hermeticEnv());
+      expect(text.code, text.out).toBe(0);
+    } finally {
+      gh.restore();
+    }
+  }, 30_000);
 });
 
 describe('duplicate-work CLI — a GitHub-looking origin', () => {
@@ -931,36 +1305,6 @@ describe('duplicate-work CLI — a GitHub-looking origin', () => {
 
       const text = await runCli(ghCheckout, ['--ticket', 'RP-9023'], hermeticEnv());
       expect(text.code).toBe(3);
-    } finally {
-      gh.restore();
-    }
-  });
-
-  it('exit 3 — 101 open PRs is the cap: pr source unavailable, never a silent read of the first 100', async () => {
-    // 101 rows arrive as a documented 100-row first REST page and an overflow
-    // second page. The assertion below proves that the second page was read.
-    const prs = Array.from({ length: 101 }, (_, i) => ({
-      number: i,
-      title: `chore: unrelated pr ${i}`,
-      headRefName: `chore/unrelated-${i}`,
-      url: `https://example.invalid/acme/widgets/pull/${i}`,
-      isCrossRepository: false,
-    }));
-    const callsPath = path.join(await mkdtemp(path.join(tmpdir(), 'rp524-cap-')), 'calls.txt');
-    await writeFile(callsPath, '');
-    const gh = await ghListingWithPages(prs, callsPath);
-    try {
-      const result = await runCli(ghCheckout, ['--ticket', 'RP-9024', '--json'], hermeticEnv());
-      expect(result.code, result.out).toBe(3);
-      const parsed = JSON.parse(result.stdout) as DuplicateWorkResult;
-      const prSource = parsed.sources.find((s) => s.name === 'pr');
-      expect(prSource, JSON.stringify(parsed)).toBeDefined();
-      expect(prSource!.status).toBe('unavailable');
-      expect(parsed.verdict).toBe('unverifiable');
-      expect(await requestedPages(callsPath)).toEqual(['1', '2']);
-
-      const text = await runCli(ghCheckout, ['--ticket', 'RP-9024'], hermeticEnv());
-      expect(text.code, text.out).toBe(3);
     } finally {
       gh.restore();
     }
