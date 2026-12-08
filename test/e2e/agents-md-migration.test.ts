@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import { installEnv, runNpx } from './run.js';
+import { buildOfflineLegacyTarball, installEnv, runNpx, withOfflineInstalls } from './run.js';
 import { removeFixture } from '../helpers/remove-fixture.js';
 import { AGENTS_MD_RESCUE } from '../../packages/cli/src/commands/upgrade.js';
 
@@ -46,7 +46,8 @@ const LEGACY_BOOTSTRAP_TIMEOUT_MS = 240_000;
 /** Installs the pre-RP-186 payload (`fc75fe2`) into `appDir/name`. */
 async function installLegacyRig(appDir: string, name: string): Promise<string> {
   await mkdir(appDir, { recursive: true });
-  await runNpx(['--yes', `--package=git+file://${repoRoot}#fc75fe2`, 'create-agent-rig', name], {
+  const tarball = await buildOfflineLegacyTarball('fc75fe2');
+  await runNpx(['--yes', `--package=${tarball}`, 'create-agent-rig', name], {
     cwd: appDir,
     env: installEnv(path.join(appDir, 'npx-cache')),
     timeout: LEGACY_BOOTSTRAP_TIMEOUT_MS,
@@ -109,6 +110,18 @@ describe('the RP-186 migration against a rig built from the actual pre-RP-186 pa
     expect(claudeMd.split(/\r?\n/, 1)[0]).toBe('@AGENTS.md');
     expect(agentsMd).toContain('## One operating system, two harnesses');
     expect(agentsMd).toContain('```elevated-paths');
+  });
+
+  // RP-609: the legacy install must not resolve floating devDependency ranges
+  // from the live registry at test time — `withOfflineInstalls` proves it by
+  // making any such resolution fail instead of silently succeeding or hanging.
+  it('installs the legacy rig with the registry unreachable, deterministically', async () => {
+    const rig = await withOfflineInstalls(() => installLegacyRig(work, 'legacy-offline-app'));
+
+    const legacyClaudeMd = await readFile(path.join(rig, 'CLAUDE.md'), 'utf8');
+    const legacyAgentsMd = await readFile(path.join(rig, 'AGENTS.md'), 'utf8');
+    expect(legacyClaudeMd).toBe(legacyAgentsMd);
+    expect(legacyClaudeMd.trimStart().startsWith('@AGENTS.md')).toBe(false);
   });
 
   it('a legacy rig whose AGENTS.md was edited before upgrading: CLAUDE.md is held back, never shimmed over an unreadable rulebook — and the rescue file resolves it end to end', async () => {

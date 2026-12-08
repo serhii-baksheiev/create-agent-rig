@@ -1,9 +1,121 @@
 import { execFile, execFileSync, type ChildProcess } from 'node:child_process';
-import { closeSync, existsSync, fstatSync, openSync, readSync, readdirSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, openSync, readSync, readdirSync, rmSync } from 'node:fs';
+import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
+import { removeFixture } from '../helpers/remove-fixture.js';
+
 const exec = promisify(execFile);
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+
+/**
+ * Runs `fn` with npm forced offline, env restored after — including on throw.
+ * RP-609: proves an install step this wraps reaches no live registry, rather
+ * than merely asserting its own env object.
+ */
+export const withOfflineInstalls = async <T>(fn: () => Promise<T>): Promise<T> => {
+  const key = 'npm_config_offline';
+  const previous = process.env[key];
+  process.env[key] = 'true';
+  try {
+    return await fn();
+  } finally {
+    if (previous === undefined) delete process.env[key];
+    else process.env[key] = previous;
+  }
+};
+
+/** One tarball build per git ref, for the life of the process. */
+const legacyTarballs = new Map<string, Promise<string>>();
+
+/**
+ * Builds `ref`'s own payload from this repository's history and packs it to
+ * a local tarball — entirely offline, using only `git` and the CURRENT
+ * checkout's own `typescript`/`@types/node`.
+ *
+ * RP-609: installing `ref` via `--package=git+file://…#<ref>` makes npm clone
+ * the repo and run `ref`'s own `prepare`, which resolves `ref`'s floating
+ * devDependency ranges from the live registry — `ref`'s lockfile is never
+ * consulted for a git install. This never touches the registry: `ref`'s own
+ * `prepare` script is never run at all.
+ *
+ * `ref`'s `prepare` deletes `dist` before it fails to resolve `typescript`
+ * locally (no `node_modules` of its own) — measured on npm 10.9.8,
+ * `--ignore-scripts` does not suppress it on `npm pack` — so `prepare` is
+ * removed from a copy of `ref`'s `package.json` before packing, once this
+ * function has already built `dist` itself.
+ */
+export function buildOfflineLegacyTarball(ref: string): Promise<string> {
+  const cached = legacyTarballs.get(ref);
+  if (cached) return cached;
+  const build = buildOfflineLegacyTarballUncached(ref);
+  legacyTarballs.set(ref, build);
+  return build;
+}
+
+async function buildOfflineLegacyTarballUncached(ref: string): Promise<string> {
+  const scratch = await mkdtemp(path.join(tmpdir(), 'caf-legacy-build-'));
+  const destDir = await mkdtemp(path.join(tmpdir(), 'caf-legacy-pack-'));
+  // The packed tarball must outlive this function (every case in the file
+  // reuses it); a process-exit hook is the only cleanup that cannot race a
+  // later call still reading it.
+  process.once('exit', () => {
+    try {
+      rmSync(destDir, { recursive: true, force: true });
+    } catch {
+      // best effort at process exit
+    }
+  });
+  try {
+    const srcDir = path.join(scratch, 'src');
+    const tarFile = path.join(scratch, 'ref.tar');
+    await mkdir(srcDir, { recursive: true });
+    await exec('git', ['archive', '--format=tar', '-o', tarFile, ref], { cwd: repoRoot });
+    await exec('tar', ['-xf', tarFile, '-C', srcDir]);
+
+    const requireFromHere = createRequire(import.meta.url);
+    const tscJs = path.join(
+      path.dirname(requireFromHere.resolve('typescript/package.json')),
+      'lib',
+      'tsc.js',
+    );
+    const typeRoots = path.dirname(
+      path.dirname(requireFromHere.resolve('@types/node/package.json')),
+    );
+    await exec(
+      process.execPath,
+      [
+        tscJs,
+        '-p',
+        path.join(srcDir, 'packages', 'cli', 'tsconfig.build.json'),
+        '--typeRoots',
+        typeRoots,
+      ],
+      { cwd: srcDir },
+    );
+
+    const manifestPath = path.join(srcDir, 'package.json');
+    const manifest = JSON.parse(await readFile(manifestPath, 'utf8')) as {
+      scripts?: Record<string, string>;
+    };
+    if (manifest.scripts) delete manifest.scripts.prepare;
+    await writeFile(manifestPath, JSON.stringify(manifest, null, 2) + '\n');
+
+    const { stdout } = await exec('npm', ['pack', '--json', '--pack-destination', destDir], {
+      cwd: srcDir,
+      maxBuffer: 64 * 1024 * 1024,
+    });
+    const [packed] = JSON.parse(stdout) as Array<{ filename: string }>;
+    if (!packed) throw new Error(`npm pack produced no tarball for ref ${ref}`);
+    return path.join(destDir, packed.filename);
+  } finally {
+    await removeFixture(scratch);
+  }
+}
 
 export type PackageManager = 'npm' | 'pnpm' | 'npx';
 
