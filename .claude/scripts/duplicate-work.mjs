@@ -361,10 +361,11 @@ const remoteBranches = (cwd, origin) => {
  */
 const openPrs = (ticket, cwd, origin) => {
   if (origin.noOrigin) return { status: 'not-applicable', items: [] };
+  let page = 1;
   try {
     const parsed = [];
     let sawShortPage = false;
-    for (let page = 1; page <= MAX_PR_PAGES; page += 1) {
+    for (; page <= MAX_PR_PAGES; page += 1) {
       const raw = execFileSync(
         'gh',
         ['api', `repos/{owner}/{repo}/pulls?state=open&per_page=${REST_PAGE_SIZE}&page=${page}`],
@@ -411,7 +412,12 @@ const openPrs = (ticket, cwd, origin) => {
   } catch (error) {
     const stderr = typeof error?.stderr === 'string' ? error.stderr : '';
     const notAGitHubRemote = GH_NOT_A_GITHUB_REMOTE.some((pattern) => pattern.test(stderr));
-    return { status: notAGitHubRemote ? 'not-applicable' : 'unavailable', items: [] };
+    // Only a page-1 failure is read as "no GitHub remote at all" — gh's own
+    // answer about the checkout's remotes, true regardless of page. A later
+    // page failing the same way is unverifiable, not not-applicable: a page
+    // already read (here, a real match) must never be silently dropped into
+    // a false `not-applicable`/clean verdict.
+    return { status: notAGitHubRemote && page === 1 ? 'not-applicable' : 'unavailable', items: [] };
   }
 };
 

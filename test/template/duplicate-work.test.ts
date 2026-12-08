@@ -257,6 +257,37 @@ const ghListingThenMalformedRow = (
   );
 
 /**
+ * A `gh` stub that serves two full, real REST pages (page 1 carrying a
+ * planted match), then on a LATER page (from `failFromPage` on) fails with
+ * gh's own "not a known GitHub host" stderr — the exact message
+ * `GH_NOT_A_GITHUB_REMOTE` reads. Unlike `ghSayingFailure`, this fails only
+ * once at least one page has already been read successfully, which is the
+ * shape the round-3 `not-applicable`-vs-`unavailable` split must tell apart
+ * from a page-1 failure. Also records each requested endpoint to `callsPath`.
+ */
+const ghListingThenNotAGitHubRemote = (
+  prs: Array<Record<string, unknown>>,
+  callsPath: string,
+  failFromPage: number,
+): Promise<StubHandle> =>
+  stubCommand(
+    'gh',
+    [
+      "if (args[0] !== 'api') return { exitCode: 1 };",
+      "const endpoint = args.find((arg) => /repos\\/.+\\/pulls/.test(arg)) || '';",
+      `require('node:fs').appendFileSync(${JSON.stringify(callsPath)}, endpoint + '\\n');`,
+      "const url = new URL(endpoint, 'https://fixture.invalid');",
+      "const page = Number(url.searchParams.get('page') || 1);",
+      `if (page >= ${failFromPage}) {`,
+      "  process.stderr.write('none of the git remotes configured for this repository point to a known GitHub host\\n');",
+      '  return { exitCode: 1 };',
+      '}',
+      `const rows = ${JSON.stringify(prs.map(restRow))};`,
+      `return { stdout: JSON.stringify(rows.slice((page - 1) * ${REST_PAGE_SIZE}, page * ${REST_PAGE_SIZE})) + '\\n' };`,
+    ].join('\n'),
+  );
+
+/**
  * A `gh` stub whose FIRST REST page is always empty, with `prs` served from
  * page 2 onward (100 rows per page) — the shape RP-607's page-bound rule
  * needs: an empty/short page 1 never confirms the end of the list (that is
@@ -914,12 +945,59 @@ describe('duplicate-work CLI — real git evidence, a stubbed gh', () => {
     }
   });
 
-  // RP-607's new total bound, chosen for this suite (not derived from the
-  // script, which does not define one yet — see the report's open question
-  // on this literal): PR_BOUND = 1000, mirroring the order of magnitude of
-  // the branch source's own MAX_REFS = 5000 cap, while keeping this file's
-  // own stub-spawn cost (one `gh` call per 100-row page) inside a few
-  // seconds on every OS this suite runs on, including Windows.
+  it('exit 3, verdict unverifiable — a later page failing as not-a-GitHub-remote after page 1 was read is unverifiable, never not-applicable', async () => {
+    // security-scanner's blocker on RP-607: a page >= 2 failing with gh's own
+    // "not a known GitHub host" stderr must not be read the same way a
+    // page-1 failure is (`not-applicable` — see the counterpart test above,
+    // "gh answers 'not a known GitHub host'") — that silently drops whatever
+    // was already read on earlier pages (here, the real match planted on
+    // page 1) and reports a false `clean`, exit 0. Page 1 and page 2 are both
+    // full, real pages; page 3 fails with gh's not-a-GitHub-host wording.
+    const prs = [
+      {
+        number: 1,
+        title: 'fix: the real duplicate (RP-9060)',
+        headRefName: 'fix/rp-9060-elsewhere',
+        url: 'https://example.invalid/acme/widgets/pull/1',
+        isCrossRepository: false,
+      },
+      ...Array.from({ length: 199 }, (_, i) => ({
+        number: i + 2,
+        title: `chore: unrelated pr ${i}`,
+        headRefName: `chore/unrelated-${i}`,
+        url: `https://example.invalid/acme/widgets/pull/${i + 2}`,
+        isCrossRepository: false,
+      })),
+    ];
+    const callsPath = path.join(
+      await mkdtemp(path.join(tmpdir(), 'rp607-laterpage-notahost-')),
+      'calls.txt',
+    );
+    await writeFile(callsPath, '');
+    const gh = await ghListingThenNotAGitHubRemote(prs, callsPath, 3);
+    try {
+      const parsed = await runCliJson(checkout, 'RP-9060', hermeticEnv());
+      const prSource = parsed.sources.find((s) => s.name === 'pr');
+      expect(prSource, JSON.stringify(parsed)).toBeDefined();
+      expect(prSource!.status).not.toBe('not-applicable');
+      expect(prSource!.status).toBe('unavailable');
+      expect(parsed.verdict, JSON.stringify(parsed)).toBe('unverifiable');
+      // Proves page 3 (the failing one) was actually requested, not that
+      // the test passed because reading stopped at page 1 or 2.
+      expect(await requestedPages(callsPath)).toContain('3');
+
+      const text = await runCli(checkout, ['--ticket', 'RP-9060'], hermeticEnv());
+      // Control: a page-1 failure of the same message is exit 0 (see the
+      // "gh answers 'not a known GitHub host'" test above) — this must NOT
+      // be that, and must not silently drop the page-1 match either.
+      expect(text.code, text.out).toBe(3);
+    } finally {
+      gh.restore();
+    }
+  });
+
+  // Mirrors the script's own MAX_PRS = 1000 — deliberately a second copy
+  // rather than an import, per the independent-oracle rule.
   const PR_BOUND = 1000;
 
   const unrelatedPrs = (count: number): Array<Record<string, unknown>> =>
