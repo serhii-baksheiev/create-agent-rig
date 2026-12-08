@@ -255,6 +255,20 @@ describe('createProject', { timeout: 60_000 }, () => {
     expect(manifest?.layers).toEqual(['process', 'workflow']);
   });
 
+  // RP-617
+  it('with `withRunner: true`, records all three layers and installs the workflow layer', async () => {
+    const { projectDir } = await createProject('with-runner', {
+      cwd: work,
+      git: false,
+      withRunner: true,
+    });
+    await expect(
+      readFile(path.join(projectDir, '.claude', 'queue.json'), 'utf8'),
+    ).resolves.toContain('adapter');
+    const manifest = await readManifest(projectDir);
+    expect(manifest?.layers).toEqual(['process', 'workflow', 'runner']);
+  });
+
   it('ships the work-queue convention (PLAN.md with both queues)', async () => {
     const { projectDir } = await createProject('queued', { cwd: work, git: false });
     const plan = await readFile(path.join(projectDir, 'PLAN.md'), 'utf8');

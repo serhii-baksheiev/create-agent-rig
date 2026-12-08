@@ -125,5 +125,6 @@
     "docs/decisions/two-empty-endings.md",
     "docs/decisions/artifact-evidence.md",
     "docs/decisions/outcome-signals.md"
-  ]
+  ],
+  "runner": []
 }

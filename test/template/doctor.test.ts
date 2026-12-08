@@ -274,6 +274,14 @@ describe('the CLI audits a rig on disk', () => {
     expect(stdout).not.toMatch(/\*\*layers:\*\*/);
   });
 
+  // RP-617: the legacy default stays at the two pre-split layers.
+  it('a manifest with no `layers` key reports exactly `["process","workflow"]`, never `runner`', async () => {
+    const dir = await rig(); // rig()'s own manifest() call omits `layers` entirely
+    const { stdout } = await run(['--root', dir, '--json']);
+    const parsed = JSON.parse(stdout);
+    expect(parsed.layers).toEqual(['process', 'workflow']);
+  });
+
   it('never describes cooperative board assignment as a transactional lock', async () => {
     const dir = await rig();
     const { stdout } = await run(['--root', dir]);
