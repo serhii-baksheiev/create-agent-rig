@@ -33,12 +33,18 @@ import { removeFixture } from '../helpers/remove-fixture.js';
 //     does not reach a console child with no window at all — there,
 //     `stop.termSent` is false, no grace is ever waited, and the forced kill
 //     follows at once.
-//   - The journal's `check-result` record gains `stop` and `survivors` keys
-//     ONLY when `--grace` was given AND the timeout fired. `survivors.status`
-//     is NEVER `'none'` — absence can never be proven here, only "found" or
-//     "unknown".
-//   - Exactly one `check-run: survivors: <status>` stderr line is printed in
-//     that same case, regardless of `RIG_RUN_DIR`.
+//   - The journal's `check-result` record gains a `survivors` key, and
+//     exactly one `check-run: survivors: <status>` stderr line is printed
+//     (regardless of `RIG_RUN_DIR`), whenever `--grace` was given AND the
+//     checked command actually started — after a timeout's graceful stop, AND
+//     (RP-616) after a child that exits on its own before the timeout ever
+//     fires. A command that never started (`outcome: 'spawn-error'`) gets
+//     neither (RP-616 gate round 1): there is nothing to report a survivor
+//     of. `survivors.after` records which case produced the report,
+//     `'timeout'` or `'exit'`. `survivors.status` is NEVER `'none'` —
+//     absence can never be proven here, only "found" or "unknown". The
+//     `stop` key is added only in the timeout case, because nothing was
+//     stopped in the other one.
 //   - Survivor identification (POSIX) is narrowed twice over, each narrowing
 //     closing a security gate-round finding against the one before it. The
 //     old "any process `lsof` lists for the capture-file PATH" rule killed an
@@ -220,6 +226,31 @@ while (!existsSync(pidFile) && Date.now() < deadline) {
 setTimeout(() => {}, 60000);
 `;
 
+/**
+ * RP-616 — the RP-538 shape (direct child spawns an intermediate that
+ * detaches the grandchild, which escapes check-run's own process group),
+ * except the direct child EXITS 0 on its own as soon as the grandchild's pid
+ * file exists, instead of sleeping — so the whole run finishes well before
+ * `--timeout`, with the grandchild left behind as a survivor of a normal
+ * exit rather than of a timeout's graceful stop.
+ */
+const DIRECT_CHILD_EXITS_SOURCE = `
+import { existsSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+const intermediatePath = process.argv[2];
+const grandchildPath = process.argv[3];
+const pidFile = process.argv[4];
+const stdioMode = process.argv[5] === 'ignore' ? 'ignore' : 'inherit';
+spawn(process.execPath, [intermediatePath, grandchildPath, pidFile, stdioMode], {
+  stdio: 'inherit',
+});
+const deadline = Date.now() + 5000;
+while (!existsSync(pidFile) && Date.now() < deadline) {
+  // busy-wait briefly for the grandchild's own pid file
+}
+process.exit(0);
+`;
+
 /** A plain checked-command fixture: no TERM handling, just sleeps 60s. */
 const PLAIN_SLEEP_SOURCE = `
 setTimeout(() => {}, 60000);
@@ -297,6 +328,9 @@ type SurvivorsRecord = {
   processGroupEmpty: boolean | null;
   outputFileScan: 'complete' | 'unavailable' | 'failed';
   reason: string;
+  // RP-616 — which case produced this report: a normal exit under `--grace`,
+  // or (as before RP-616) a timeout's graceful stop.
+  after: 'exit' | 'timeout';
 };
 
 type CheckResultEvent = {
@@ -307,7 +341,7 @@ type CheckResultEvent = {
     schema: number;
     name: string;
     command: string;
-    outcome: 'pass' | 'fail';
+    outcome: 'pass' | 'fail' | 'spawn-error';
     exitCode: number | null;
     signal: string | null;
     timedOut: boolean;
@@ -772,6 +806,9 @@ describe('--grace reports and reaps a setsid grandchild that outlived the group 
         const survivors = record!.data.survivors;
         expect(survivors, 'no survivors record was added').toBeDefined();
         expect(survivors!.status).toBe('found');
+        // RP-616 — this report followed a timeout's graceful stop, never a
+        // normal exit.
+        expect(survivors!.after).toBe('timeout');
         expect(survivors!.pids).toContain(grandchildPid);
         expect(survivors!.reaped).toContain(grandchildPid);
         expect(survivors!.outputFileScan).toBe('complete');
@@ -919,38 +956,306 @@ describe('without --grace, a timed-out run stays exactly today’s behaviour (re
   });
 });
 
-describe('--grace adds no report when the check finishes on its own', () => {
-  it('a run that completes on its own gets no survivor report', { timeout: 60_000 }, async () => {
-    const cwd = await freshCwd();
-    const runDir = await freshRunDir();
-    const runnerPath = await writeFixture(cwd, 'runner.mjs', RUNNER_SOURCE);
+// RP-616 — the companion regression: without --grace at all, a run that
+// completes on its own (never mind a timeout) still records exactly the
+// same keys it always has, with no survivors line.
+describe('without --grace, a run that completes on its own stays exactly today’s behaviour (regression)', () => {
+  it(
+    "without --grace a run that completes on its own records exactly today's keys and prints no survivors line",
+    { timeout: 60_000 },
+    async () => {
+      const cwd = await freshCwd();
+      const runDir = await freshRunDir();
+      const runnerPath = await writeFixture(cwd, 'runner.mjs', RUNNER_SOURCE);
 
-    const result = await runCheckRun(
-      [
-        '--name',
-        'unit',
-        '--timeout',
-        '30',
-        '--grace',
-        '5',
-        '--',
-        ...runnerCommand(runnerPath, { exitCode: 0 }),
-      ],
-      { cwd, env: hermeticEnv({ RIG_RUN_DIR: runDir }) },
-    );
+      const result = await runCheckRun(
+        ['--name', 'unit', '--timeout', '30', '--', ...runnerCommand(runnerPath, { exitCode: 0 })],
+        { cwd, env: hermeticEnv({ RIG_RUN_DIR: runDir }) },
+      );
 
-    expect(result.code, result.out).toBe(0);
+      expect(result.code, result.out).toBe(0);
 
-    const record = await latestCheckResult(runDir);
-    expect(record, 'no check-result event was recorded').toBeDefined();
-    expect(record!.data).not.toHaveProperty('stop');
-    expect(record!.data).not.toHaveProperty('survivors');
+      const record = await latestCheckResult(runDir);
+      expect(record, 'no check-result event was recorded').toBeDefined();
+      expect(Object.keys(record!.data).sort()).toEqual([
+        'command',
+        'exitCode',
+        'failedTests',
+        'log',
+        'name',
+        'outcome',
+        'schema',
+        'signal',
+        'timedOut',
+      ]);
 
-    const survivorLines = result.stderr
-      .split('\n')
-      .filter((line) => line.startsWith('check-run: survivors: '));
-    expect(survivorLines).toEqual([]);
-  });
+      const survivorLines = result.stderr
+        .split('\n')
+        .filter((line) => line.startsWith('check-run: survivors: '));
+      expect(survivorLines).toEqual([]);
+    },
+  );
+});
+
+// RP-616 — replaces the RP-611 limit below on purpose: a run that completes
+// on its own now gets the same survivor report a timeout gets, just never a
+// `stop` key (nothing was stopped). `survivors.after` says which case it was.
+describe('--grace reports survivors after a run that completes on its own, not only after a timeout', () => {
+  it(
+    'a run that completes on its own under --grace gets a survivor report after the exit',
+    { timeout: 60_000 },
+    async (ctx) => {
+      skipUnless(ctx, onlyOnPosix().ok, onlyOnPosix().reason);
+
+      const cwd = await freshCwd();
+      const runDir = await freshRunDir();
+      const runnerPath = await writeFixture(cwd, 'runner.mjs', RUNNER_SOURCE);
+
+      const result = await runCheckRun(
+        [
+          '--name',
+          'unit',
+          '--timeout',
+          '30',
+          '--grace',
+          '5',
+          '--',
+          ...runnerCommand(runnerPath, { exitCode: 0 }),
+        ],
+        { cwd, env: hermeticEnv({ RIG_RUN_DIR: runDir }) },
+      );
+
+      expect(result.code, result.out).toBe(0);
+
+      const record = await latestCheckResult(runDir);
+      expect(record, 'no check-result event was recorded').toBeDefined();
+      expect(record!.data).not.toHaveProperty('stop');
+
+      const survivors = record!.data.survivors;
+      expect(survivors, 'no survivors record was added').toBeDefined();
+      expect(survivors!.after).toBe('exit');
+      expect(survivors!.status).toBe('unknown');
+      expect(survivors!.processGroupEmpty).toBe(true);
+      expect(survivors!.outputFileScan).toBe('complete');
+      expect(survivors!.pids).toEqual([]);
+      expect(typeof survivors!.reason, 'no reason was given for the unknown status').toBe('string');
+      expect(
+        survivors!.reason.length,
+        'the reason given for the unknown status is empty',
+      ).toBeGreaterThan(0);
+
+      const survivorLines = result.stderr
+        .split('\n')
+        .filter((line) => line.startsWith('check-run: survivors: '));
+      expect(survivorLines, result.stderr).toHaveLength(1);
+      expect(survivorLines[0]).toMatch(/^check-run: survivors: unknown\b/);
+    },
+  );
+
+  it(
+    'reports a setsid grandchild left behind by a run that exits on its own as found, and reaps it by exact pid',
+    { timeout: 60_000 },
+    async (ctx) => {
+      skipUnless(ctx, onlyOnPosix().ok, onlyOnPosix().reason);
+
+      const cwd = await freshCwd();
+      const runDir = await freshRunDir();
+      const grandchildPath = await writeFixture(cwd, 'grandchild.mjs', GRANDCHILD_SOURCE);
+      const intermediatePath = await writeFixture(cwd, 'intermediate.mjs', INTERMEDIATE_SOURCE);
+      const directChildPath = await writeFixture(
+        cwd,
+        'direct-child-exits.mjs',
+        DIRECT_CHILD_EXITS_SOURCE,
+      );
+      const pidFile = path.join(cwd, 'grandchild.pid');
+
+      const result = await runCheckRun(
+        [
+          '--name',
+          'unit',
+          '--timeout',
+          '30',
+          '--grace',
+          '2',
+          '--',
+          process.execPath,
+          directChildPath,
+          intermediatePath,
+          grandchildPath,
+          pidFile,
+          'inherit',
+        ],
+        { cwd, env: hermeticEnv({ RIG_RUN_DIR: runDir }) },
+      );
+
+      const pidText = await pollForFile(pidFile);
+      expect(pidText, `the grandchild never wrote its pid file: ${result.out}`).not.toBe('');
+      const grandchildPid = Number(pidText);
+
+      try {
+        expect(result.code, result.out).toBe(0);
+
+        const record = await latestCheckResult(runDir);
+        expect(record, 'no check-result event was recorded').toBeDefined();
+        expect(record!.data).not.toHaveProperty('stop');
+
+        const survivors = record!.data.survivors;
+        expect(survivors, 'no survivors record was added').toBeDefined();
+        expect(survivors!.after).toBe('exit');
+        expect(survivors!.status).toBe('found');
+        expect(survivors!.pids).toContain(grandchildPid);
+        expect(survivors!.reaped).toContain(grandchildPid);
+
+        expect(
+          await waitUntilDead(grandchildPid),
+          `grandchild pid ${grandchildPid} is still alive`,
+        ).toBe(true);
+
+        const survivorLines = result.stderr
+          .split('\n')
+          .filter((line) => line.startsWith('check-run: survivors: '));
+        expect(survivorLines, result.stderr).toHaveLength(1);
+        expect(survivorLines[0]).toMatch(/^check-run: survivors: found\b/);
+      } finally {
+        killIfAlive(grandchildPid);
+      }
+    },
+  );
+
+  it(
+    'a run that exits with a failing code under --grace keeps its own exit code and still gets the report',
+    { timeout: 60_000 },
+    async (ctx) => {
+      skipUnless(ctx, onlyOnPosix().ok, onlyOnPosix().reason);
+
+      const cwd = await freshCwd();
+      const runDir = await freshRunDir();
+      const runnerPath = await writeFixture(cwd, 'runner.mjs', RUNNER_SOURCE);
+
+      const result = await runCheckRun(
+        [
+          '--name',
+          'unit',
+          '--timeout',
+          '30',
+          '--grace',
+          '5',
+          '--',
+          ...runnerCommand(runnerPath, { exitCode: 3 }),
+        ],
+        { cwd, env: hermeticEnv({ RIG_RUN_DIR: runDir }) },
+      );
+
+      expect(result.code, result.out).toBe(3);
+
+      const record = await latestCheckResult(runDir);
+      expect(record, 'no check-result event was recorded').toBeDefined();
+      expect(record!.data).not.toHaveProperty('stop');
+      expect(record!.data.survivors, 'no survivors record was added').toBeDefined();
+      expect(record!.data.survivors!.after).toBe('exit');
+    },
+  );
+});
+
+// RP-616 gate round 1.
+describe('--grace never waits on a survivor report for a command that was never started', () => {
+  it(
+    'a command that cannot be started under --grace prints no survivors line and takes no survivor wait',
+    { timeout: 60_000 },
+    async () => {
+      const cwd = await freshCwd();
+      const runDir = await freshRunDir();
+      const missingPath = path.join(cwd, 'this-command-does-not-exist');
+
+      const startWithGrace = Date.now();
+      const result = await runCheckRun(
+        ['--name', 'unit', '--timeout', '30', '--grace', '5', '--', missingPath],
+        { cwd, env: hermeticEnv({ RIG_RUN_DIR: runDir }) },
+      );
+      const elapsedWithGrace = Date.now() - startWithGrace;
+
+      expect(result.code, result.out).toBe(127);
+
+      const record = await latestCheckResult(runDir);
+      expect(record, 'no check-result event was recorded').toBeDefined();
+      expect(record!.data.outcome).toBe('spawn-error');
+      expect(record!.data).not.toHaveProperty('survivors');
+
+      const survivorLines = result.stderr
+        .split('\n')
+        .filter((line) => line.startsWith('check-run: survivors:'));
+      expect(survivorLines, result.stderr).toEqual([]);
+
+      // Relative bound: the baseline is the same command without --grace, so
+      // start-up cost is in both terms.
+      const startWithoutGrace = Date.now();
+      await runCheckRun(['--name', 'unit', '--timeout', '30', '--', missingPath], {
+        cwd,
+        env: hermeticEnv({ RIG_RUN_DIR: runDir }),
+      });
+      const elapsedWithoutGrace = Date.now() - startWithoutGrace;
+
+      expect(
+        elapsedWithGrace - elapsedWithoutGrace,
+        `with --grace took ${elapsedWithGrace}ms, without took ${elapsedWithoutGrace}ms — a ` +
+          `command that never started should not pay extra for a survivor wait`,
+      ).toBeLessThan(600);
+    },
+  );
+});
+
+// RP-616 gate round 1 (stated limit, pinned).
+describe('--grace reports unknown, with the group not empty, for a redirected group member left behind by a normal exit', () => {
+  it(
+    'after a normal exit, a group member that redirected its output is reported unknown with the group not empty, and is not reaped',
+    { timeout: 60_000 },
+    async (ctx) => {
+      skipUnless(ctx, onlyOnPosix().ok, onlyOnPosix().reason);
+
+      const cwd = await freshCwd();
+      const runDir = await freshRunDir();
+      const pidFile = path.join(cwd, 'sleeper.pid');
+      const script = `sleep 60 >/dev/null 2>&1 &\necho $! > '${pidFile}'\nexit 0\n`;
+
+      const result = await runCheckRun(
+        ['--name', 'unit', '--timeout', '30', '--grace', '2', '--', '/bin/sh', '-c', script],
+        { cwd, env: hermeticEnv({ RIG_RUN_DIR: runDir }) },
+      );
+
+      const pidText = await pollForFile(pidFile);
+      expect(pidText, `the backgrounded sleep never wrote its pid file: ${result.out}`).not.toBe(
+        '',
+      );
+      const sleeperPid = Number(pidText);
+
+      try {
+        expect(result.code, result.out).toBe(0);
+
+        const record = await latestCheckResult(runDir);
+        expect(record, 'no check-result event was recorded').toBeDefined();
+        expect(record!.data).not.toHaveProperty('stop');
+
+        const survivors = record!.data.survivors;
+        expect(survivors, 'no survivors record was added').toBeDefined();
+        expect(survivors!.after).toBe('exit');
+        expect(survivors!.status).toBe('unknown');
+        expect(survivors!.processGroupEmpty).toBe(false);
+        expect(survivors!.pids).toEqual([]);
+
+        expect(
+          isAlive(sleeperPid),
+          `the backgrounded sleep (pid ${sleeperPid}) should still be alive — it was never reaped`,
+        ).toBe(true);
+
+        expect(
+          survivors!.reason,
+          'the reason still claims the process left the group, though it never did',
+        ).toContain('process group is not empty');
+      } finally {
+        killIfAlive(sleeperPid);
+      }
+    },
+  );
 });
 
 describe('an interrupt to check-run itself still kills at once, even under --grace', () => {
@@ -1708,6 +2013,51 @@ describe('--grace on Windows', () => {
       } finally {
         killIfAlive(checkedPid);
       }
+    },
+  );
+
+  // RP-616.
+  it(
+    'on Windows a run that exits on its own under --grace is reported unknown',
+    { timeout: 60_000 },
+    async (ctx) => {
+      skipUnless(ctx, onlyOnWindows().ok, onlyOnWindows().reason);
+
+      const cwd = await freshCwd();
+      const runDir = await freshRunDir();
+      const runnerPath = await writeFixture(cwd, 'runner.mjs', RUNNER_SOURCE);
+
+      const result = await runCheckRun(
+        [
+          '--name',
+          'unit',
+          '--timeout',
+          '30',
+          '--grace',
+          '5',
+          '--',
+          ...runnerCommand(runnerPath, { exitCode: 0 }),
+        ],
+        { cwd, env: hermeticEnv({ RIG_RUN_DIR: runDir }) },
+      );
+
+      expect(result.code, result.out).toBe(0);
+
+      const record = await latestCheckResult(runDir);
+      expect(record, 'no check-result event was recorded').toBeDefined();
+      expect(record!.data).not.toHaveProperty('stop');
+
+      const survivors = record!.data.survivors;
+      expect(survivors, 'no survivors record was added').toBeDefined();
+      expect(survivors!.after).toBe('exit');
+      expect(survivors!.status).toBe('unknown');
+      expect(survivors!.processGroupEmpty).toBeNull();
+      expect(survivors!.outputFileScan).toBe('unavailable');
+
+      const survivorLines = result.stderr
+        .split('\n')
+        .filter((line) => line.startsWith('check-run: survivors: '));
+      expect(survivorLines, result.stderr).toHaveLength(1);
     },
   );
 });
