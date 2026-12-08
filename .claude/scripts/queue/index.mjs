@@ -1209,11 +1209,11 @@ if (invokedDirectly()) {
       }
       let hasAttemptRecord;
       try {
-        // `statSync` rather than `existsSync`: a failure to even LOOK (EACCES
-        // on the attempts directory, a git too old for `--path-format`) is
-        // never read as "no record" — only ENOENT/ENOTDIR (the record, or the
-        // store itself, genuinely absent) is. Any other error HOLDS `next`
-        // (controller decision D2).
+        // `statSync` rather than `existsSync`: only ENOENT/ENOTDIR reads as
+        // "no record"; any other error holds `next` — see the generator's
+        // test/template/queue-runner-refusal.test.ts (absent in a generated
+        // rig) › "an unreadable attempts
+        // directory holds next rather than selecting as if no record existed".
         statSync(attemptPath);
         hasAttemptRecord = true;
       } catch (error) {
