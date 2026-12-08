@@ -85,9 +85,9 @@ const readRecord = (commonDir, item) => {
 
 /**
  * Overwrite an EXISTING record file (RP-618 controller decision D5): a temp
- * file in the same directory, fsynced, then renamed over the real path, and
- * the directory itself fsynced after the rename — rather than the previous
- * in-place `'w'` open, which truncates before it writes.
+ * file in the same directory, fsynced, then renamed over the real path —
+ * rather than the previous in-place `'w'` open, which truncates before it
+ * writes.
  */
 const writeRecordSync = (commonDir, item, data) => {
   const finalPath = attemptRecordPathOf(commonDir, item);
@@ -101,11 +101,13 @@ const writeRecordSync = (commonDir, item, data) => {
     closeSync(fd);
   }
   renameSync(tempPath, finalPath);
-  const dirFd = openSync(dir, 'r');
-  try {
-    fsyncSync(dirFd);
-  } finally {
-    closeSync(dirFd);
+  if (process.platform !== 'win32') {
+    const dirFd = openSync(dir, 'r');
+    try {
+      fsyncSync(dirFd);
+    } finally {
+      closeSync(dirFd);
+    }
   }
 };
 
