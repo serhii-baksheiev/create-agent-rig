@@ -99,7 +99,8 @@ describe('RP-618 acceptance 5 — hand-back killed after each step leaves no sta
         proveNoLiveEffect: (): {
           checkRunPidDead: boolean;
           flagCleared: boolean;
-          branchHead: string | null;
+          // Widened to admit the D6 case (branchHead: undefined).
+          branchHead: string | null | undefined;
         } => ({
           checkRunPidDead: true,
           flagCleared: true,
@@ -213,6 +214,37 @@ describe('RP-618 acceptance 5 — hand-back killed after each step leaves no sta
     },
   );
 
+  // Controller decision D6: the live-effect proof requires `branchHead` to be
+  // a non-empty sha STRING — `undefined` (a `git rev-parse` failure mapped to
+  // `undefined`, or a field-name slip) must stop hand-back exactly as `null`
+  // already does. Today's `liveEffect.branchHead !== null` passes `undefined`
+  // through, unlike the two `=== true` conjuncts beside it — this is the new
+  // row the existing `LIVE_EFFECTS` table (which covers `null` only) does not
+  // pin.
+  it('a branchHead of undefined stops hand-back exactly like null: label and record untouched, nothing posted', async () => {
+    const { handBack } = await loadRunner();
+    const commonDir = await newCommonDir();
+    const item = 'IT-undefined-head';
+    await plantRecord(commonDir, item);
+    const { ports, labels, getPosted, journalCalls } = stubs(null);
+    ports.proveNoLiveEffect = () => ({
+      checkRunPidDead: true,
+      flagCleared: true,
+      branchHead: undefined,
+    });
+
+    const result = await handBack(
+      { commonDir, item, branch: `runner/${item}`, token: 'tok' },
+      ports,
+    );
+
+    expect(result.ok).toBe(false);
+    expect(journalCalls).toHaveLength(1);
+    expect(labels).toContain('runner-owned');
+    expect(existsSync(recordPathFor(commonDir, item))).toBe(true);
+    expect(getPosted()).toBeNull();
+  });
+
   it('a full run journals attempt-stopped(hand-back), deletes the record, and posts the branch/head sha it observed', async () => {
     const { handBack } = await loadRunner();
     const commonDir = await newCommonDir();
@@ -232,5 +264,41 @@ describe('RP-618 acceptance 5 — hand-back killed after each step leaves no sta
     // independently invented value.
     expect(getPosted()).toEqual({ branch: `runner/${item}`, headSha: 'deadbeef' });
     expect(existsSync(recordPathFor(commonDir, item))).toBe(false);
+  });
+
+  // Controller decision D7: `handBack` awaits `ports.postComment` before the
+  // first irreversible step (`removeLabel`) runs — never fires it and moves
+  // on. Proved here without ever rejecting a promise (a rejection `handBack`
+  // does not await becomes an UNHANDLED rejection at the process level, which
+  // is exactly the hazard the item's own report names; forcing that here
+  // would make this file's own red run unstable). Instead: `postComment`
+  // returns a promise this test controls, and the probe is ordering —
+  // `removeLabel` must not have run while that promise is still pending.
+  it('handBack awaits ports.postComment: removeLabel has not run while postComment is still pending', async () => {
+    const { handBack } = await loadRunner();
+    const commonDir = await newCommonDir();
+    const item = 'IT-postcomment-order';
+    await plantRecord(commonDir, item);
+    const { ports, labels } = stubs(null);
+    // A holder object: a bare `let` reassigned only inside this closure
+    // narrows to `null` outside it, so `x?.()` later fails to typecheck.
+    const postCommentResolver: { resolve: (() => void) | null } = { resolve: null };
+    const pending = new Promise<void>((resolve) => {
+      postCommentResolver.resolve = resolve;
+    });
+    ports.postComment = () => pending as unknown as ReturnType<typeof ports.postComment>;
+
+    const resultPromise = handBack(
+      { commonDir, item, branch: `runner/${item}`, token: 'tok' },
+      ports,
+    );
+    // One microtask/macrotask turn: enough for every synchronous (or merely
+    // fire-and-forget) step after `postComment` to have already run if
+    // `handBack` never awaited it.
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(labels, 'removeLabel ran before postComment resolved').toContain('runner-owned');
+
+    postCommentResolver.resolve?.();
+    await resultPromise;
   });
 });

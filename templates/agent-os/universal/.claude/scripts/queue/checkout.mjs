@@ -14,7 +14,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { dirname, relative, resolve } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 
 // The sanitiser is IMPORTED, never re-derived. This repo had already ruled on
 // which git variables to strip, exported the answer with its stated limit, and
@@ -131,6 +131,37 @@ export const commonDirOf = (cwd) => {
       { cause: error },
     );
   }
+};
+
+// A tracker id, never a path fragment: no `/`, no leading `.`, no `..`. Ids
+// come from adapters that read them off a tracker response (Jira `issue.key`,
+// a GitHub issue number, a plan-md counter) with no shape guarantee of their
+// own — this is where the runner's attempt store (`runner/attempts.mjs`)
+// turns such an id into a filesystem path, so this is where it is validated
+// (RP-618 controller decision D3 — see `test/template/runner-attempts.test.ts`
+// (absent in a generated rig) › "acquire refuses a path-traversal item id, and
+// never creates a file outside the store"). `queue/index.mjs`'s own
+// refusal-2 check does not yet import this builder — it still joins the same
+// id with a plain, unvalidated `join()` — so sharing this one builder across
+// both call sites remains open work.
+const VALID_ATTEMPT_ITEM_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+/**
+ * The runner's attempt-record path for `item` under `commonDir` (RP-618) —
+ * `<commonDir>/rig-runner/attempts/<item>.json`. Throws on an id outside
+ * `VALID_ATTEMPT_ITEM_ID`, or one containing `..`, rather than joining it into
+ * the path: an unvalidated id here is a path a hostile or malformed tracker
+ * response could walk out of the store entirely.
+ */
+export const attemptRecordPathOf = (commonDir, item) => {
+  if (
+    typeof item !== 'string' ||
+    !VALID_ATTEMPT_ITEM_ID.test(item) ||
+    item.includes('..')
+  ) {
+    throw new Error(`invalid runner attempt item id: ${JSON.stringify(item)}`);
+  }
+  return join(commonDir, 'rig-runner', 'attempts', `${item}.json`);
 };
 
 /**

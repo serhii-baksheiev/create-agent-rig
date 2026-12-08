@@ -6,6 +6,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { removeFixture } from '../helpers/remove-fixture.js';
+import { stubCommand } from '../helpers/stub-command.js';
 
 // RP-618 — the second of the two independent 1.x refusals (design note v2,
 // item c): `queue/index.mjs next` refuses an item that has an attempt record
@@ -29,6 +30,14 @@ const { withoutGitLocation } = (await import(
   pathToFileURL(path.join(scriptsDir, 'preflight.mjs')).href
 )) as {
   withoutGitLocation: (env?: NodeJS.ProcessEnv) => NodeJS.ProcessEnv;
+};
+
+// Controller decision D1's independent oracle: the closed vocabulary a held
+// item's cause is checked against lives in `core.mjs`, never in `index.mjs`
+// (the module under test) — so this cannot be satisfied by `index.mjs`
+// inventing a cause string that merely looks named.
+const { SKIP_CAUSES } = (await import(pathToFileURL(path.join(queueDir, 'core.mjs')).href)) as {
+  SKIP_CAUSES: readonly string[];
 };
 
 const runNode = (
@@ -217,5 +226,75 @@ describe('RP-618 regression — with no store present at all, the 1.x selector b
     const result = JSON.parse(stdout) as { ticket: { id: string } | null };
     expect(result.ticket?.id).toBe('AR-1');
     expect(existsSync(path.join(dir, '.rig', 'claims', 'AR-1.json'))).toBe(true);
+  });
+});
+
+// Controller decision D1: an attempt record on the item `next` picked SKIPS
+// that item with a NAMED cause and continues to the next eligible candidate.
+// Today's code instead nulls the WHOLE selection (`result.ticket = null`)
+// even though AR-2 carries no record at all, and the skip cause it writes
+// (`'runner-owned'`) is not in `SKIP_CAUSES`, so the stop line reads "held by
+// an unnamed filter" — core.mjs's own fallback for a cause it does not
+// recognise (see `core.mjs`'s `partitionSkipped`).
+describe('RP-618 controller decision D1 — an attempt record skips only that item, never the whole selection', () => {
+  it('AR-1 carries the attempt record and is skipped with a cause core.mjs recognises; AR-2 is selected', async () => {
+    const { dir, configPath, env } = await jiraProject([
+      jiraIssue('AR-1', '2026-07-01T00:00:00.000+0000'),
+      jiraIssue('AR-2', '2026-07-02T00:00:00.000+0000'),
+    ]);
+    tempRoots.push(dir);
+    await plantAttemptRecord(dir, 'AR-1');
+
+    const { stdout, out } = await runCli(['next', '--json', '--config', configPath], dir, env);
+    const result = JSON.parse(stdout) as {
+      ticket: { id: string } | null;
+      skipped: Array<{ id: string; causes?: string[] }>;
+    };
+
+    // The whole selection is never nulled while an eligible candidate remains.
+    expect(result.ticket?.id, out).toBe('AR-2');
+    // The held item's cause is one core.mjs's own closed vocabulary knows —
+    // never the unrecognised string that reads as "an unnamed filter".
+    const heldSkip = result.skipped.find((s) => s.id === 'AR-1');
+    expect(heldSkip, out).toBeDefined();
+    expect(
+      (heldSkip?.causes ?? []).some((cause) => SKIP_CAUSES.includes(cause)),
+      out,
+    ).toBe(true);
+  });
+});
+
+// Controller decision D2: refusal 2 is inert ONLY when the attempts
+// directory itself is absent (ENOENT/ENOTDIR). Any other failure to read the
+// store — including `commonDirOf` raising (dubious ownership, a git too old
+// for `--path-format`, a broken binary) — HOLDS `next` rather than reading
+// "could not look" as "nothing to see". Today's bare `catch { hasAttemptRecord
+// = false; }` (queue/index.mjs) does the opposite: it selects and claims the
+// item regardless.
+describe('RP-618 controller decision D2 — a git failure resolving the store HOLDS next, never selects', () => {
+  it('commonDirOf raising (dubious ownership) holds AR-1 rather than selecting and claiming it', async () => {
+    const { dir, configPath, env } = await jiraProject([jiraIssue('AR-1')]);
+    tempRoots.push(dir);
+
+    const stub = await stubCommand(
+      'git',
+      // Every invocation of the stub answers "dubious ownership", exactly the
+      // failure `checkout.mjs`'s own docstring names as one `commonDirOf`
+      // must raise rather than silently answer as "no store".
+      'process.stderr.write("fatal: detected dubious ownership in repository at \'/work\'\\n"); return { exitCode: 128 };',
+    );
+    try {
+      const { stdout, out } = await runCli(['next', '--json', '--config', configPath], dir, {
+        ...env,
+        ...stub.env,
+      });
+      const result = JSON.parse(stdout) as { ticket: { id: string } | null };
+      // A store that could not be resolved is never read as "no store" — the
+      // item is held, never selected (and so never claimed).
+      expect(result.ticket?.id, out).not.toBe('AR-1');
+      expect(existsSync(path.join(dir, '.rig', 'claims', 'AR-1.json'))).toBe(false);
+    } finally {
+      stub.restore();
+    }
   });
 });

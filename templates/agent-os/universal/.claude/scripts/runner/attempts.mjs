@@ -19,38 +19,76 @@
  * has no relationship to the first and both acquire the same item
  * independently. An origin-ref store is the later multi-host path.
  */
-import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
-// `commonDirOf` is owned by `queue/checkout.mjs` (workflow layer, shipped
-// whether or not `runner` is installed) and re-exported here rather than
-// reimplemented — the git-common-dir probe, its sanitised environment and its
-// locale caveat are `mainCheckoutRoot`'s own contract, and a second copy here
-// would be the exact "two files enforcing one invariant" `invariants.md` warns
-// against.
-import { commonDirOf } from '../queue/checkout.mjs';
+import {
+  closeSync,
+  fsyncSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { dirname } from 'node:path';
+// `commonDirOf` and `attemptRecordPathOf` are owned by `queue/checkout.mjs`
+// (workflow layer, shipped whether or not `runner` is installed) and
+// re-exported here rather than reimplemented. `commonDirOf`'s git-common-dir
+// probe, sanitised environment and locale caveat are `mainCheckoutRoot`'s own
+// contract; `attemptRecordPathOf` is this store's validated record-path
+// builder (RP-618 controller decision D3), imported rather than re-spelled
+// here. `queue/index.mjs`'s own refusal-2 check does not import it yet —
+// sharing it across both call sites remains open work, tracked separately
+// from this file.
+import { attemptRecordPathOf, commonDirOf } from '../queue/checkout.mjs';
 
 export { commonDirOf };
 
-const recordPathOf = (commonDir, item) =>
-  join(commonDir, 'rig-runner', 'attempts', `${item}.json`);
-
-/** The record on disk, parsed, or `null` when it is absent or unreadable. */
+/**
+ * The record on disk: `{ status: 'ok', record }`, `{ status: 'absent' }` when
+ * the file does not exist (ENOENT), or `{ status: 'unreadable', error }` for
+ * every other read or parse failure — a permission error, a truncated or
+ * empty file from a crash mid-rewrite. Collapsing the last two into one
+ * `null` is exactly what let `reconcile` answer "absent" for a record that
+ * was actually there but could not be read (RP-618 controller decision D4).
+ */
 const readRecord = (commonDir, item) => {
+  let raw;
   try {
-    return JSON.parse(readFileSync(recordPathOf(commonDir, item), 'utf8'));
-  } catch {
-    return null;
+    raw = readFileSync(attemptRecordPathOf(commonDir, item), 'utf8');
+  } catch (error) {
+    if (error?.code === 'ENOENT') return { status: 'absent' };
+    return { status: 'unreadable', error };
+  }
+  try {
+    return { status: 'ok', record: JSON.parse(raw) };
+  } catch (error) {
+    return { status: 'unreadable', error };
   }
 };
 
-/** Overwrite an EXISTING record file, fsynced before the fd closes. */
+/**
+ * Overwrite an EXISTING record file (RP-618 controller decision D5): a temp
+ * file in the same directory, fsynced, then renamed over the real path, and
+ * the directory itself fsynced after the rename — rather than the previous
+ * in-place `'w'` open, which truncates before it writes.
+ */
 const writeRecordSync = (commonDir, item, data) => {
-  const fd = openSync(recordPathOf(commonDir, item), 'w');
+  const finalPath = attemptRecordPathOf(commonDir, item);
+  const dir = dirname(finalPath);
+  const tempPath = `${finalPath}.${process.pid}.${Date.now()}.tmp`;
+  const fd = openSync(tempPath, 'w');
   try {
     writeFileSync(fd, JSON.stringify(data));
     fsyncSync(fd);
   } finally {
     closeSync(fd);
+  }
+  renameSync(tempPath, finalPath);
+  const dirFd = openSync(dir, 'r');
+  try {
+    fsyncSync(dirFd);
+  } finally {
+    closeSync(dirFd);
   }
 };
 
@@ -61,8 +99,11 @@ const writeRecordSync = (commonDir, item, data) => {
  * `test/template/runner-attempts.test.ts` › "RP-618 acceptance 3".
  */
 export const acquire = ({ commonDir, item, token, baseSha, branch, worktree, now }) => {
-  mkdirSync(join(commonDir, 'rig-runner', 'attempts'), { recursive: true });
-  const path = recordPathOf(commonDir, item);
+  // Validated — and therefore thrown on an invalid id — before anything on
+  // disk is touched: `attemptRecordPathOf` is the one builder every store
+  // operation in this file goes through (RP-618 controller decision D3).
+  const path = attemptRecordPathOf(commonDir, item);
+  mkdirSync(dirname(path), { recursive: true });
   const record = { item, token, baseSha, branch, worktree, acquiredAt: now };
   let fd;
   try {
@@ -72,7 +113,8 @@ export const acquire = ({ commonDir, item, token, baseSha, branch, worktree, now
       // Best-effort read: the winner may still be mid-write. A loser that
       // cannot yet parse the file reports `record: null` rather than
       // crashing — `reason: 'exists'` is the part every caller relies on.
-      return { ok: false, reason: 'exists', record: readRecord(commonDir, item) };
+      const existing = readRecord(commonDir, item);
+      return { ok: false, reason: 'exists', record: existing.status === 'ok' ? existing.record : null };
     }
     throw error;
   }
@@ -87,27 +129,49 @@ export const acquire = ({ commonDir, item, token, baseSha, branch, worktree, now
 
 /**
  * `effect-started{token, harness, permissionMode, argvDigest, maxTurns}`,
- * fsynced before the spawn (design note v2, item b).
+ * fsynced before the spawn (design note v2, item b). Refuses — throws,
+ * never recreates the record — when no existing record can be read, and
+ * when `effectStarted.token` does not match the record's own token
+ * (RP-618 controller decision D5; see
+ * `test/template/runner-attempts.test.ts` (absent in a generated rig) ›
+ * "a token mismatch is refused, and the on-disk record is left exactly as
+ * the winner wrote it").
  */
 export const recordEffectStarted = ({ commonDir, item, effectStarted }) => {
-  const record = readRecord(commonDir, item);
-  writeRecordSync(commonDir, item, { ...record, effectStarted });
+  const existing = readRecord(commonDir, item);
+  if (existing.status !== 'ok') {
+    throw new Error(
+      `cannot record effect-started for ${item}: no existing attempt record (${existing.status})`,
+    );
+  }
+  if (existing.record?.token !== effectStarted?.token) {
+    throw new Error(`cannot record effect-started for ${item}: token does not match the record on disk`);
+  }
+  writeRecordSync(commonDir, item, { ...existing.record, effectStarted });
 };
 
 /**
  * `{checkRunPid, startTime}`, appended right after the spawn — the gap
  * between `recordEffectStarted` and this is exactly what `reconcile` below
- * cannot tell apart from safety.
+ * cannot tell apart from safety. Reads the existing record first and throws
+ * rather than creating one when none can be read — unlike
+ * `recordEffectStarted`, this has no token to compare against, so a call
+ * after `release` is refused by the missing record alone, not by a token
+ * check; this path is not yet covered by a dedicated test.
  */
 export const register = ({ commonDir, item, checkRunPid, startTime }) => {
-  const record = readRecord(commonDir, item);
-  writeRecordSync(commonDir, item, { ...record, registration: { checkRunPid, startTime } });
+  const existing = readRecord(commonDir, item);
+  if (existing.status !== 'ok') {
+    throw new Error(`cannot register ${item}: no existing attempt record (${existing.status})`);
+  }
+  writeRecordSync(commonDir, item, { ...existing.record, registration: { checkRunPid, startTime } });
 };
 
 /** Delete the record, idempotently — a missing file is not an error. */
 export const release = ({ commonDir, item }) => {
+  const path = attemptRecordPathOf(commonDir, item);
   try {
-    rmSync(recordPathOf(commonDir, item), { force: true });
+    rmSync(path, { force: true });
   } catch {
     // Already gone, or the parent directory never existed — nothing to do.
   }
@@ -121,13 +185,30 @@ export const release = ({ commonDir, item }) => {
  * crash between the spawn and the registration leaves no process identity to
  * confirm anything against. Reconciling never clears the record; a `hold` is
  * not a release.
+ *
+ * A record that EXISTS but cannot be read or parsed — truncated by a crash
+ * mid-rewrite, or simply empty — reconciles to `hold`, never `absent`:
+ * `absent` tells a future caller there is nothing to reconcile, which is
+ * exactly the "missing registration is not evidence of safety" case this
+ * function exists to refuse (RP-618 controller decision D4; see
+ * `test/template/runner-attempts.test.ts` (absent in a generated rig) ›
+ * "an existing but empty record file reconciles to hold, not absent"). Only
+ * a record that genuinely does not exist (ENOENT) reconciles to `absent`.
  */
 export const reconcile = ({ commonDir, item, now, isAlive }) => {
   // `now` is accepted for a future windowed-staleness policy; v0 reconciles
   // purely from the presence of a registration, never from elapsed time.
   void now;
-  const record = readRecord(commonDir, item);
-  if (!record) return { verdict: 'absent', reason: `no attempt record for ${item}` };
+  const read = readRecord(commonDir, item);
+  if (read.status === 'absent') return { verdict: 'absent', reason: `no attempt record for ${item}` };
+  if (read.status === 'unreadable') {
+    return {
+      verdict: 'hold',
+      reason:
+        `attempt record for ${item} exists but could not be read — a missing registration is not evidence of safety`,
+    };
+  }
+  const record = read.record;
   if (!record.registration) {
     return {
       verdict: 'hold',

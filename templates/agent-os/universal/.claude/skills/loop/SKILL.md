@@ -1324,8 +1324,11 @@ three poisons the only channel by which this project learns.
 
 - **Opening:** claim the item **before the first file is edited** — the same turn
   that creates the branch or worktree. An item handed back with an attempt branch
-  starts this worktree from that branch (`origin/<attempt branch>`), never
-  from the default branch. Not when the PR opens. An item being worked
+  creates this worktree ON that branch by its own name — `git worktree add
+  .claude/worktrees/<slug> <attempt branch>` tracking its `origin`, never a new
+  `-b` branch — the same no-`-b`, no-rename exception the continuation-note case
+  above takes, so `duplicate-work.mjs`'s own-branch exclusion still covers it.
+  Not when the PR opens. An item being worked
   while it still reads as available is invisible to the human and re-selectable by
   the very next query. Before that claim, run
   `node .claude/scripts/duplicate-work.mjs --ticket <item-id>` — but only when the

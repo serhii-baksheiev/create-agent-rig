@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { readFile, mkdtemp, realpath } from 'node:fs/promises';
+import { mkdir, readFile, mkdtemp, realpath, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -307,5 +307,107 @@ describe('RP-618 — the store survives removing a linked worktree', () => {
     await gitOk(['worktree', 'remove', linked], mainRepo);
     expect(existsSync(linked)).toBe(false);
     expect(existsSync(recordPath)).toBe(true);
+  });
+});
+
+// Controller decision D3: a shared, validated record-path builder — never a
+// second, unvalidated spelling of the path — is what every store operation
+// goes through, and an item id outside the strict pattern
+// (`/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/`, no `..`) is refused rather than
+// joined into a filesystem path. Today `recordPathOf` validates nothing, so
+// `item: '../../../evil'` with `commonDir` escapes the store entirely — this
+// is the exact probe `security-scanner`'s report ran. The expected malicious
+// path below is computed independently of `recordPathOf` (plain `path.join`
+// arithmetic on the same traversal), so this cannot pass merely because
+// production's own path builder agrees with itself.
+describe('RP-618 controller decision D3 — an invalid item id is refused, never joined into a store path', () => {
+  it('acquire refuses a path-traversal item id, and never creates a file outside the store', async () => {
+    const { acquire } = await load();
+    // `commonDir` is nested two levels inside the owned mkdtemp root, so the
+    // traversal below stays inside the root `afterEach` removes.
+    const storeRoot = await newStore();
+    const commonDir = path.join(storeRoot, 'a', 'b');
+    await mkdir(commonDir, { recursive: true });
+    const maliciousItem = '../../../evil';
+    const escapedPath = path.join(commonDir, 'rig-runner', 'attempts', `${maliciousItem}.json`);
+
+    expect(() =>
+      acquire({
+        commonDir,
+        item: maliciousItem,
+        token: 'tok',
+        baseSha: 'x',
+        branch: 'runner/x',
+        worktree: '/tmp/x',
+        now: '2026-01-01T00:00:00.000Z',
+      }),
+    ).toThrow();
+    expect(existsSync(escapedPath)).toBe(false);
+  });
+});
+
+// Controller decision D4: a record that EXISTS but cannot be parsed —
+// truncated by a crash mid-rewrite, or simply empty — reconciles to `hold`,
+// never `absent`. `absent` tells a future caller there is nothing to
+// reconcile, which is exactly the "missing registration is not evidence of
+// safety" case the item itself names (a crash leaves `writeRecordSync`'s
+// truncate-then-write with only the truncate having landed).
+describe('RP-618 controller decision D4 — a present but unparseable record reconciles to hold, never absent', () => {
+  it('an existing but empty record file reconciles to hold, not absent', async () => {
+    const { reconcile } = await load();
+    const commonDir = await newStore();
+    const recordPath = path.join(commonDir, 'rig-runner', 'attempts', 'IT-4.json');
+    await mkdir(path.dirname(recordPath), { recursive: true });
+    await writeFile(recordPath, '');
+
+    const verdict = reconcile({
+      commonDir,
+      item: 'IT-4',
+      now: '2026-01-01T00:05:00.000Z',
+      isAlive: () => false,
+    });
+
+    expect(verdict.verdict).toBe('hold');
+  });
+});
+
+// Controller decision D5: `recordEffectStarted` refuses when the
+// `effectStarted.token` it is given differs from the record's own token on
+// disk — a loser from a lost `acquire` race must not be able to overwrite
+// the winner's record. Today's `{ ...record, effectStarted }` spread compares
+// nothing, so the loser's write silently lands.
+describe('RP-618 controller decision D5 — recordEffectStarted refuses a token that does not match the record', () => {
+  it('a token mismatch is refused, and the on-disk record is left exactly as the winner wrote it', async () => {
+    const { acquire, recordEffectStarted } = await load();
+    const commonDir = await newStore();
+    acquire({
+      commonDir,
+      item: 'IT-5',
+      token: 'winner-token',
+      baseSha: 'x',
+      branch: 'runner/x',
+      worktree: '/tmp/x',
+      now: '2026-01-01T00:00:00.000Z',
+    });
+
+    expect(() =>
+      recordEffectStarted({
+        commonDir,
+        item: 'IT-5',
+        effectStarted: {
+          token: 'loser-token',
+          harness: 'claude',
+          permissionMode: 'default',
+          argvDigest: 'abc',
+          maxTurns: 10,
+        },
+      }),
+    ).toThrow();
+
+    const onDisk = JSON.parse(
+      await readFile(path.join(commonDir, 'rig-runner', 'attempts', 'IT-5.json'), 'utf8'),
+    ) as { token: string; effectStarted?: unknown };
+    expect(onDisk.token).toBe('winner-token');
+    expect(onDisk.effectStarted).toBeUndefined();
   });
 });
