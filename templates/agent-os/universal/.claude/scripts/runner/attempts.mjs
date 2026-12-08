@@ -36,20 +36,29 @@ import { dirname } from 'node:path';
 // probe, sanitised environment and locale caveat are `mainCheckoutRoot`'s own
 // contract; `attemptRecordPathOf` is this store's validated record-path
 // builder (RP-618 controller decision D3), imported rather than re-spelled
-// here. `queue/index.mjs`'s own refusal-2 check does not import it yet —
-// sharing it across both call sites remains open work, tracked separately
-// from this file.
+// here — `queue/index.mjs`'s own refusal-2 check imports the same builder,
+// so both call sites share one decision.
 import { attemptRecordPathOf, commonDirOf } from '../queue/checkout.mjs';
 
 export { commonDirOf };
+
+const isAttemptRecordShape = (value) =>
+  value !== null &&
+  typeof value === 'object' &&
+  !Array.isArray(value) &&
+  typeof value.token === 'string';
 
 /**
  * The record on disk: `{ status: 'ok', record }`, `{ status: 'absent' }` when
  * the file does not exist (ENOENT), or `{ status: 'unreadable', error }` for
  * every other read or parse failure — a permission error, a truncated or
- * empty file from a crash mid-rewrite. Collapsing the last two into one
- * `null` is exactly what let `reconcile` answer "absent" for a record that
- * was actually there but could not be read (RP-618 controller decision D4).
+ * empty file from a crash mid-rewrite, or JSON that parses but is not a
+ * plain object with a string `token` (e.g. literal `null`). Collapsing those
+ * into one `unreadable` is what lets `reconcile` answer "hold", never a
+ * thrown `TypeError` (RP-618 controller decision D4; see
+ * `test/template/runner-attempts.test.ts` (absent in a generated rig) › "a
+ * null record reconciles to hold without throwing a TypeError, and a
+ * token-less recordEffectStarted is refused rather than silently written").
  */
 const readRecord = (commonDir, item) => {
   let raw;
@@ -59,11 +68,19 @@ const readRecord = (commonDir, item) => {
     if (error?.code === 'ENOENT') return { status: 'absent' };
     return { status: 'unreadable', error };
   }
+  let parsed;
   try {
-    return { status: 'ok', record: JSON.parse(raw) };
+    parsed = JSON.parse(raw);
   } catch (error) {
     return { status: 'unreadable', error };
   }
+  if (!isAttemptRecordShape(parsed)) {
+    return {
+      status: 'unreadable',
+      error: new Error(`attempt record for ${item} is not a plain object with a string token`),
+    };
+  }
+  return { status: 'ok', record: parsed };
 };
 
 /**
@@ -153,28 +170,35 @@ export const recordEffectStarted = ({ commonDir, item, effectStarted }) => {
 /**
  * `{checkRunPid, startTime}`, appended right after the spawn — the gap
  * between `recordEffectStarted` and this is exactly what `reconcile` below
- * cannot tell apart from safety. Reads the existing record first and throws
- * rather than creating one when none can be read — unlike
- * `recordEffectStarted`, this has no token to compare against, so a call
- * after `release` is refused by the missing record alone, not by a token
- * check; this path is not yet covered by a dedicated test.
+ * cannot tell apart from safety. Throws rather than creating a record when
+ * none can be read, and when `token` does not match the record's own token
+ * — see `test/template/runner-attempts.test.ts` (absent in a generated rig)
+ * › "a token mismatch is refused, and the on-disk record is left exactly as
+ * the winner wrote it" and › "register on a missing record throws and
+ * creates no file".
  */
-export const register = ({ commonDir, item, checkRunPid, startTime }) => {
+export const register = ({ commonDir, item, token, checkRunPid, startTime }) => {
   const existing = readRecord(commonDir, item);
   if (existing.status !== 'ok') {
     throw new Error(`cannot register ${item}: no existing attempt record (${existing.status})`);
   }
+  if (existing.record.token !== token) {
+    throw new Error(`cannot register ${item}: token does not match the record on disk`);
+  }
   writeRecordSync(commonDir, item, { ...existing.record, registration: { checkRunPid, startTime } });
 };
 
-/** Delete the record, idempotently — a missing file is not an error. */
+/**
+ * Delete the record, idempotently — a missing file is not an error
+ * (`force: true` on `rmSync`). Every other failure propagates rather than
+ * being swallowed; see `test/template/runner-handback.test.ts` (absent in a
+ * generated rig) › "release cannot delete the record (EACCES): handBack
+ * does not return ok:true and does not report delete-record done, and the
+ * record is still there".
+ */
 export const release = ({ commonDir, item }) => {
   const path = attemptRecordPathOf(commonDir, item);
-  try {
-    rmSync(path, { force: true });
-  } catch {
-    // Already gone, or the parent directory never existed — nothing to do.
-  }
+  rmSync(path, { force: true });
 };
 
 /**

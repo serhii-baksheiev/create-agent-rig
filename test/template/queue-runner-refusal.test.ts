@@ -324,6 +324,112 @@ describe('RP-618 controller decision D2 — a git failure resolving the store HO
   });
 });
 
+// code-reviewer round-2 finding N1 (`queue/index.mjs:1188`): the bare
+// `catch {}` around `attemptRecordPathOf(commonDirOf(claimRoot), id)` cannot
+// tell a `commonDirOf` failure (git cannot even be asked) apart from the id
+// itself being invalid — both land in `heldByInvalidId`, so a genuinely
+// broken store is reported with the WRONG reason ("this id is not a valid
+// runner attempt-store key") for ids that are perfectly valid. Independent
+// oracle: the assertion checks the literal reason text `index.mjs` writes
+// for each cause, never a cause this test invents.
+describe('RP-618 gate-round-2 blocker N1 — a commonDirOf failure is reported as a store failure, never the invalid-id reason', () => {
+  it('holds next on a commonDirOf failure, and valid ids AR-1/AR-2 are never reported as an invalid attempt-store key', async () => {
+    const { dir, configPath, env } = await jiraProject([
+      jiraIssue('AR-1', '2026-07-01T00:00:00.000+0000'),
+      jiraIssue('AR-2', '2026-07-02T00:00:00.000+0000'),
+    ]);
+    tempRoots.push(dir);
+
+    const stub = await stubCommand(
+      'git',
+      'process.stderr.write("fatal: detected dubious ownership in repository at \'/work\'\\n"); return { exitCode: 128 };',
+    );
+    try {
+      const { stdout, out } = await runCli(['next', '--json', '--config', configPath], dir, {
+        ...env,
+        ...stub.env,
+      });
+      const result = JSON.parse(stdout) as {
+        ticket: { id: string } | null;
+        skipped: Array<{ id: string; reason?: string }>;
+      };
+      expect(result.ticket, out).toBeNull();
+      // Neither AR-1 nor AR-2 is an invalid id — a commonDirOf failure must
+      // never be reported with the reason meant for a malformed id, on
+      // either of them.
+      for (const skip of result.skipped) {
+        expect(skip.reason, out).not.toMatch(/not a valid runner attempt-store key/);
+      }
+      // Independent oracle for the store-failure reason: git's own stderr
+      // text (not a string this test invents) must surface somewhere in the
+      // report.
+      expect(
+        result.skipped.some((skip) => /dubious ownership/i.test(skip.reason ?? '')),
+        out,
+      ).toBe(true);
+    } finally {
+      stub.restore();
+    }
+  });
+});
+
+// security-scanner round-2 finding N1 (`queue/checkout.mjs:124`): a git too
+// old to know `--path-format=absolute` passes the unknown flag through to
+// stdout and exits 0, so `commonDirOf` sees a truthy, multi-line, RELATIVE
+// string and happily `resolve()`s it against `process.cwd()` instead of
+// throwing — refusal 2 then goes inert (ENOENT on the bogus path reads as
+// "no record") exactly where `index.mjs`'s own comments claim this case
+// HOLDS. Independent oracle: `commonDirOf` is called directly (never through
+// `next`'s own JSON) and checked with a plain `toThrow()`.
+describe('RP-618 gate-round-2 blocker N1 (security) — commonDirOf accepts a non-absolute, multi-line git answer', () => {
+  it('a PATH-stubbed git that echoes --path-format=absolute and prints a relative, multi-line path makes commonDirOf throw', async () => {
+    const { commonDirOf } = (await import(
+      pathToFileURL(path.join(queueDir, 'checkout.mjs')).href
+    )) as { commonDirOf: (cwd: string) => string };
+
+    const stub = await stubCommand(
+      'git',
+      'process.stdout.write("--path-format=absolute\\n.git\\n"); return { exitCode: 0 };',
+    );
+    try {
+      // Core of the finding: old git's pass-through answer must not resolve
+      // silently — it must be rejected as not a single absolute line.
+      expect(() => commonDirOf(process.cwd())).toThrow();
+    } finally {
+      stub.restore();
+    }
+  });
+
+  // The fixture's own `git init`/`commit` (`jiraProject` -> `seedContract`)
+  // must run with a REAL git, before the stub goes on PATH — a `-c`-prefixed
+  // invocation under the stub is answered by node itself, never the handler
+  // (`stub-command.ts`'s own documented limit), so building the repo under
+  // the stub would silently build no repo at all. This mirrors the ordering
+  // the existing D2 test above already uses for the same reason.
+  it('next holds rather than treating the store as absent when git echoes the unknown flag back', async () => {
+    const { dir, configPath, env } = await jiraProject([jiraIssue('AR-1')]);
+    tempRoots.push(dir);
+
+    const stub = await stubCommand(
+      'git',
+      'process.stdout.write("--path-format=absolute\\n.git\\n"); return { exitCode: 0 };',
+    );
+    try {
+      const { stdout, out } = await runCli(['next', '--json', '--config', configPath], dir, {
+        ...env,
+        ...stub.env,
+      });
+      const result = JSON.parse(stdout) as { ticket: { id: string } | null };
+      // The regression this enables: `next` must hold AR-1 rather than
+      // reading the bogus resolved path's ENOENT as "no attempt record".
+      expect(result.ticket?.id, out).not.toBe('AR-1');
+      expect(existsSync(path.join(dir, '.rig', 'claims', 'AR-1.json'))).toBe(false);
+    } finally {
+      stub.restore();
+    }
+  });
+});
+
 describe('RP-618 gate-round-1 blocker — a ticket id unusable as a store path key never crashes next', () => {
   it('a ticket id that is not a valid attempt id is never joined into a store path and does not crash next', async () => {
     const { dir, configPath, env } = await jiraProject([

@@ -1,9 +1,10 @@
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
+import { modeBitsDeny, skipUnless } from '../helpers/env.js';
 import { removeFixture } from '../helpers/remove-fixture.js';
 
 /**
@@ -300,5 +301,88 @@ describe('RP-618 acceptance 5 — hand-back killed after each step leaves no sta
 
     postCommentResolver.resolve?.();
     await resultPromise;
+  });
+
+  // code-reviewer round-2 finding N3c (`runner/runner.mjs:48`): the B3 fix's
+  // `await ports.journal(...)` has no test of its own — D7 above pins the
+  // `postComment` await only, and the journal stub everywhere else in this
+  // file is synchronous, so dropping `await` here would still leave the
+  // suite green. Mirrors D7's own pattern exactly: `journal` returns a
+  // promise this test controls and is resolved (never rejected), so no
+  // unhandled rejection can destabilise this file's own red run; the probe
+  // is ordering — `proveNoLiveEffect` must not have run while that promise
+  // is still pending.
+  it('handBack awaits ports.journal: proveNoLiveEffect has not run while journal is still pending', async () => {
+    const { handBack } = await loadRunner();
+    const commonDir = await newCommonDir();
+    const item = 'IT-journal-order';
+    await plantRecord(commonDir, item);
+    const { ports } = stubs(null);
+    let proveNoLiveEffectCalls = 0;
+    const baseProveNoLiveEffect = ports.proveNoLiveEffect;
+    ports.proveNoLiveEffect = () => {
+      proveNoLiveEffectCalls += 1;
+      return baseProveNoLiveEffect();
+    };
+    const journalResolver: { resolve: (() => void) | null } = { resolve: null };
+    const pending = new Promise<void>((resolve) => {
+      journalResolver.resolve = resolve;
+    });
+    ports.journal = () => pending as unknown as ReturnType<typeof ports.journal>;
+
+    const resultPromise = handBack(
+      { commonDir, item, branch: `runner/${item}`, token: 'tok' },
+      ports,
+    );
+    // One microtask/macrotask turn: enough for every synchronous (or merely
+    // fire-and-forget) step after `journal` to have already run if
+    // `handBack` never awaited it.
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(proveNoLiveEffectCalls, 'proveNoLiveEffect ran before journal resolved').toBe(0);
+
+    journalResolver.resolve?.();
+    await resultPromise;
+  });
+
+  // code-reviewer round-2 finding N2 (`runner/attempts.mjs:175`): `release`'s
+  // bare `catch {}` swallows a real delete failure (EACCES/EPERM), not only
+  // the ENOENT `force: true` already handles — so `handBack` still returns
+  // `ok: true` and reports the `delete-record` step done while the record is
+  // still on disk. Independent oracle: the record's presence is read with
+  // plain `existsSync` on the real path, never through `attempts.mjs`.
+  it('release cannot delete the record (EACCES): handBack does not return ok:true and does not report delete-record done, and the record is still there', async (ctx) => {
+    skipUnless(ctx, modeBitsDeny().ok, modeBitsDeny().reason);
+    const { handBack } = await loadRunner();
+    const commonDir = await newCommonDir();
+    const item = 'IT-release-fails';
+    await plantRecord(commonDir, item);
+    const attemptsDir = path.dirname(recordPathFor(commonDir, item));
+    const { ports } = stubs(null);
+    const doneSteps: string[] = [];
+    const baseAfterStep = ports.afterStep;
+    ports.afterStep = (step: string) => {
+      doneSteps.push(step);
+      baseAfterStep(step);
+    };
+
+    try {
+      await chmod(attemptsDir, 0o500);
+      // Either outcome a fix could take — `release` lets the error
+      // propagate (a rejection), or `handBack` catches it and reports
+      // `ok: false` — must land here as "not ok:true", never as a bare
+      // `await` failing the test before any assertion runs.
+      const outcome = await handBack(
+        { commonDir, item, branch: `runner/${item}`, token: 'tok' },
+        ports,
+      ).then(
+        (settled: { ok?: boolean }) => ({ ok: settled.ok === true }),
+        () => ({ ok: false }),
+      );
+      expect(outcome.ok).toBe(false);
+      expect(doneSteps).not.toContain('delete-record');
+      expect(existsSync(recordPathFor(commonDir, item))).toBe(true);
+    } finally {
+      await chmod(attemptsDir, 0o700);
+    }
   });
 });

@@ -1181,11 +1181,22 @@ if (invokedDirectly()) {
     // validated builder, not a second copy of its regex — so this check and
     // `runner/attempts.mjs`'s own acquire path stay the same decision.
     const heldByInvalidId = [];
+    // `commonDirOf` is resolved ONCE, ahead of the loop: a failure here is a
+    // store failure, never the invalid-id reason below — see
+    // `test/template/queue-runner-refusal.test.ts` (absent in a generated
+    // rig) › "holds next on a commonDirOf failure, and valid ids AR-1/AR-2
+    // are never reported as an invalid attempt-store key".
     let storeFailureReason = null;
+    let commonDir;
+    try {
+      commonDir = commonDirOf(claimRoot);
+    } catch (error) {
+      storeFailureReason = `the runner attempt store could not be resolved: ${error.message}`;
+    }
     while (result.ticket && storeFailureReason === null) {
       let attemptPath;
       try {
-        attemptPath = attemptRecordPathOf(commonDirOf(claimRoot), result.ticket.id);
+        attemptPath = attemptRecordPathOf(commonDir, result.ticket.id);
       } catch {
         heldByInvalidId.push(result.ticket.id);
         result = selectNextOrDie(

@@ -14,7 +14,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { dirname, join, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 
 // The sanitiser is IMPORTED, never re-derived. This repo had already ruled on
 // which git variables to strip, exported the answer with its stated limit, and
@@ -108,10 +108,18 @@ export const mainCheckoutRoot = (startDir) => {
  * permissive case. See `mainCheckoutRoot`'s own comments for the sanitised
  * environment and the locale-classification caveat — both apply here
  * unchanged.
+ *
+ * Accepted only as a single absolute line — a git too old for
+ * `--path-format=absolute` passes the unrecognised flag through to stdout
+ * rather than failing on it, so the raw answer can be a relative, multi-line
+ * string; this throws on that shape instead of resolving it, see
+ * `test/template/queue-runner-refusal.test.ts` (absent in a generated rig) ›
+ * "a PATH-stubbed git that echoes --path-format=absolute and prints a
+ * relative, multi-line path makes commonDirOf throw".
  */
 export const commonDirOf = (cwd) => {
   try {
-    const gitDir = execFileSync(
+    const stdout = execFileSync(
       'git',
       ['rev-parse', '--path-format=absolute', '--git-common-dir'],
       {
@@ -120,8 +128,15 @@ export const commonDirOf = (cwd) => {
         stdio: ['ignore', 'pipe', 'pipe'],
         env: { ...withoutGitLocation(), LC_ALL: 'C', LANGUAGE: '' },
       },
-    ).trim();
-    return gitDir ? resolve(gitDir) : cwd;
+    );
+    const lines = stdout.split(/\r?\n/).filter((line) => line !== '');
+    if (lines.length !== 1 || !isAbsolute(lines[0])) {
+      throw new Error(
+        `git answered --git-common-dir with an unexpected shape (expected one absolute ` +
+          `line): ${JSON.stringify(stdout)}`,
+      );
+    }
+    return resolve(lines[0]);
   } catch (error) {
     if (error?.code === 'ENOENT') return cwd; // git is not installed
     const stderr = String(error?.stderr ?? '');
@@ -140,10 +155,7 @@ export const commonDirOf = (cwd) => {
 // turns such an id into a filesystem path, so this is where it is validated
 // (RP-618 controller decision D3 — see `test/template/runner-attempts.test.ts`
 // (absent in a generated rig) › "acquire refuses a path-traversal item id, and
-// never creates a file outside the store"). `queue/index.mjs`'s own
-// refusal-2 check does not yet import this builder — it still joins the same
-// id with a plain, unvalidated `join()` — so sharing this one builder across
-// both call sites remains open work.
+// never creates a file outside the store").
 const VALID_ATTEMPT_ITEM_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 /**

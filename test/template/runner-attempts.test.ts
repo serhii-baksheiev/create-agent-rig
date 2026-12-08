@@ -186,6 +186,7 @@ describe('RP-618 reconcile — a missing registration is not evidence of safety'
     register({
       commonDir,
       item: 'IT-3',
+      token: 'tok-3',
       checkRunPid: 99999,
       startTime: '2026-01-01T00:01:00.000Z',
     });
@@ -409,5 +410,151 @@ describe('RP-618 controller decision D5 — recordEffectStarted refuses a token 
     ) as { token: string; effectStarted?: unknown };
     expect(onDisk.token).toBe('winner-token');
     expect(onDisk.effectStarted).toBeUndefined();
+  });
+});
+
+// code-reviewer round-2 finding N3b (`runner/attempts.mjs:142`): the B6 fix
+// has only its token-mismatch branch under test (D5, above) — the OTHER half,
+// `existing.status !== 'ok'` refusing a record that was never acquired (or
+// was already released), has no test at all; its own docstring at :159-160
+// concedes the sibling `register` path is uncovered, and the same gap exists
+// here. Independent oracle: the record file's absence is asserted with plain
+// `existsSync` on the literal path, never through this module's own reader.
+describe('RP-618 gate-round-2 blocker N3b — recordEffectStarted refuses on a record that was never acquired', () => {
+  it('recordEffectStarted on a missing record throws and creates no file', async () => {
+    const { recordEffectStarted } = await load();
+    const commonDir = await newStore();
+    const recordPath = path.join(commonDir, 'rig-runner', 'attempts', 'IT-6.json');
+
+    expect(() =>
+      recordEffectStarted({
+        commonDir,
+        item: 'IT-6',
+        effectStarted: {
+          token: 'tok',
+          harness: 'claude',
+          permissionMode: 'default',
+          argvDigest: 'abc',
+          maxTurns: 10,
+        },
+      }),
+    ).toThrow();
+    expect(existsSync(recordPath)).toBe(false);
+  });
+});
+
+// code-reviewer round-2 finding N3a (`runner/attempts.mjs:164`): the B6 fix
+// has no test for `register` refusing a record that was never acquired —
+// its own docstring (:159-160) says so explicitly. Independent oracle: the
+// record file's absence is asserted with plain `existsSync` on the literal
+// path, never through this module's own reader.
+describe('RP-618 gate-round-2 blocker N3a — register refuses on a record that was never acquired', () => {
+  it('register on a missing record throws and creates no file', async () => {
+    const { register } = await load();
+    const commonDir = await newStore();
+    const recordPath = path.join(commonDir, 'rig-runner', 'attempts', 'IT-7.json');
+
+    expect(() =>
+      register({
+        commonDir,
+        item: 'IT-7',
+        token: 'tok',
+        checkRunPid: 12345,
+        startTime: '2026-01-01T00:00:00.000Z',
+      }),
+    ).toThrow();
+    expect(existsSync(recordPath)).toBe(false);
+  });
+});
+
+// security-scanner round-2 finding B2c (`runner/attempts.mjs:162`): `register`
+// compares no token, unlike its sibling `recordEffectStarted` — so a foreign
+// caller holding no token can overwrite the winner's registration. Probed by
+// the scanner: a foreign `register({checkRunPid:999999})` over a live winner
+// flipped `reconcile` from `hold` to `interrupted` while the winner's process
+// was still alive. Independent oracle: the on-disk record is read with plain
+// `readFile`/`JSON.parse`, never through this module's own reader.
+describe('RP-618 gate-round-2 blocker B2c — register refuses a token that does not match the record', () => {
+  it('a token mismatch is refused, and the on-disk record is left exactly as the winner wrote it', async () => {
+    const { acquire, register } = await load();
+    const commonDir = await newStore();
+    acquire({
+      commonDir,
+      item: 'IT-8',
+      token: 'winner-token',
+      baseSha: 'x',
+      branch: 'runner/x',
+      worktree: '/tmp/x',
+      now: '2026-01-01T00:00:00.000Z',
+    });
+
+    expect(() =>
+      register({
+        commonDir,
+        item: 'IT-8',
+        token: 'loser-token',
+        checkRunPid: 999999,
+        startTime: '2026-01-01T00:01:00.000Z',
+      }),
+    ).toThrow();
+
+    const onDisk = JSON.parse(
+      await readFile(path.join(commonDir, 'rig-runner', 'attempts', 'IT-8.json'), 'utf8'),
+    ) as { token: string; registration?: unknown };
+    expect(onDisk.token).toBe('winner-token');
+    expect(onDisk.registration).toBeUndefined();
+  });
+});
+
+// security-scanner round-2 finding — the JSON-`null` record shape (B2c's
+// "null spread" half, and advisory 4): a record file containing valid JSON
+// `null` parses as `{status: 'ok', record: null}`, so `reconcile` crashes
+// reading `.registration` off `null` (a TypeError, not an answer), and
+// `recordEffectStarted` with a TOKEN-LESS `effectStarted` spreads `null`
+// into `{}` and writes a token-less record silently — `undefined !==
+// undefined` is false, so the mismatch check this file already pins (D5)
+// cannot catch it; a tokened `effectStarted` would be caught by that same
+// mismatch check and would not isolate this shape rule, which is why this
+// probe is token-less. Independent oracle: the on-disk bytes are read with
+// plain `readFile`, never through this module's own reader.
+describe('RP-618 gate-round-2 blocker — a JSON-null record reconciles to hold (no crash) and refuses register/recordEffectStarted', () => {
+  it('a null record reconciles to hold without throwing a TypeError, and a token-less recordEffectStarted is refused rather than silently written', async () => {
+    const { reconcile, recordEffectStarted } = await load();
+    const commonDir = await newStore();
+    const item = 'IT-9';
+    const recordPath = path.join(commonDir, 'rig-runner', 'attempts', `${item}.json`);
+    await mkdir(path.dirname(recordPath), { recursive: true });
+    await writeFile(recordPath, 'null');
+
+    let verdict: { verdict: string } | undefined;
+    let reconcileThrew: unknown;
+    try {
+      verdict = reconcile({
+        commonDir,
+        item,
+        now: '2026-01-01T00:05:00.000Z',
+        isAlive: () => false,
+      });
+    } catch (error) {
+      reconcileThrew = error;
+    }
+    expect(reconcileThrew, String(reconcileThrew)).toBeUndefined();
+    expect(verdict?.verdict).toBe('hold');
+
+    expect(() =>
+      recordEffectStarted({
+        commonDir,
+        item,
+        effectStarted: {
+          harness: 'claude',
+          permissionMode: 'default',
+          argvDigest: 'abc',
+          maxTurns: 10,
+        },
+      }),
+    ).toThrow();
+
+    const onDiskAfter = await readFile(recordPath, 'utf8');
+    expect(onDiskAfter).toBe('null');
   });
 });
