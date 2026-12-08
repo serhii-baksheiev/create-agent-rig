@@ -484,7 +484,12 @@ describe("the new Node 24/26 jobs inherit their mirrored job's checkout depth", 
           (candidate) =>
             candidate !== job && runsOn(candidate.body) === os && isNode22Only(candidate.body),
         );
-        if (!mirror) continue;
+        if (!mirror) {
+          offenders.push(
+            `${source.name}: ${job.name} has no Node 22 job on the same runner to mirror`,
+          );
+          continue;
+        }
         const expected = checkoutFetchDepth(mirror.body);
         const actual = checkoutFetchDepth(job.body);
         if (actual !== expected) {
@@ -499,6 +504,86 @@ describe("the new Node 24/26 jobs inherit their mirrored job's checkout depth", 
 
   it("matches the Node 22 mirror job's checkout fetch-depth in every workflow", async () => {
     expect(fetchDepthOffenders(await workflows())).toEqual([]);
+  });
+
+  it('flags a Node 24/26 job that has no Node 22 mirror on the same OS, instead of silently passing', () => {
+    const body = [
+      'on:\n  push:\njobs:',
+      '  lane-node-24:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          fetch-depth: 0\n      - uses: actions/setup-node@v4\n        with:\n          node-version: 24\n      - run: pnpm test',
+      '',
+    ].join('\n');
+    expect(fetchDepthOffenders([{ name: 'fixture.yml', body }])).toEqual([
+      'fixture.yml: lane-node-24 has no Node 22 job on the same runner to mirror',
+    ]);
+  });
+});
+
+describe("the new Node 24/26 e2e.yml jobs mirror their Node 22 job's release-acceptance checkout", () => {
+  // Release-acceptance dispatch reads `inputs.release_sha` through a `ref:`
+  // expression and a "Validate release candidate SHA" guard step on the
+  // Node 22 job. A mirrored Node 24/26 job that lacks either checks out and
+  // trusts the dispatch ref instead of the candidate — pinned here the same
+  // way `fetchDepthOffenders` above pins the checkout depth: expected is
+  // read from the mirror, never hardcoded.
+
+  const isNode22Only = (body: string): boolean => {
+    const versions = [...new Set(nodeVersions(body))];
+    return versions.length === 1 && versions[0] === 22;
+  };
+
+  const isNode2426Only = (body: string): boolean => {
+    const versions = [...new Set(nodeVersions(body))];
+    return versions.length === 1 && (versions[0] === 24 || versions[0] === 26);
+  };
+
+  const checkoutStep = (jobBody: string): string | undefined =>
+    executable(jobBody).match(
+      /^ {6}- uses: actions\/checkout@v4\b([\s\S]*?)(?=^ {6}- |(?![\s\S]))/m,
+    )?.[1];
+
+  const checkoutRef = (jobBody: string): string | undefined => {
+    const step = checkoutStep(jobBody) ?? '';
+    return step.match(/^ {10}ref:\s*(.+?)\s*$/m)?.[1];
+  };
+
+  const hasShaGuard = (jobBody: string): boolean =>
+    /^ {6}- name: Validate release candidate SHA\b/m.test(executable(jobBody));
+
+  const releaseAcceptanceOffenders = (sources: Source[]): string[] => {
+    const offenders: string[] = [];
+    for (const source of sources) {
+      const jobs = workflowJobs(source.body);
+      const newJobs = jobs.filter((job) => isNode2426Only(job.body));
+      for (const job of newJobs) {
+        const os = runsOn(job.body);
+        const mirror = jobs.find(
+          (candidate) =>
+            candidate !== job && runsOn(candidate.body) === os && isNode22Only(candidate.body),
+        );
+        if (!mirror) continue;
+
+        const expectedRef = checkoutRef(mirror.body);
+        const actualRef = checkoutRef(job.body);
+        if (actualRef !== expectedRef) {
+          offenders.push(
+            `${source.name}: ${job.name} checks out ref ${String(actualRef)}, not ${String(expectedRef)} like ${mirror.name}`,
+          );
+        }
+
+        const expectedGuard = hasShaGuard(mirror.body);
+        const actualGuard = hasShaGuard(job.body);
+        if (actualGuard !== expectedGuard) {
+          offenders.push(
+            `${source.name}: ${job.name} ${actualGuard ? 'has' : 'lacks'} the SHA-guard step that ${mirror.name} ${expectedGuard ? 'has' : 'lacks'}`,
+          );
+        }
+      }
+    }
+    return offenders;
+  };
+
+  it('finds no offender among the real e2e.yml Node 24/26 jobs', async () => {
+    expect(releaseAcceptanceOffenders(await workflows())).toEqual([]);
   });
 });
 
