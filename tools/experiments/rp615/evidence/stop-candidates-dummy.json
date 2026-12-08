@@ -1,0 +1,165 @@
+{
+  "node": "v24.18.0",
+  "rows": [
+    {
+      "candidate": "taskkill-T",
+      "spawnChange": {},
+      "stopExit": 128,
+      "stopStderr": "ERROR: The process with PID 375112 (child process of PID 365652) could not be terminated.\r\nReason: This process can only be terminated forcefully (with /F option).\r\nERROR: The process with PID 365652 (child process of PID 375516) could not be terminated.\r\nReason: One or more child processes of this ",
+      "childClosedWithinMs": null,
+      "events": {
+        "child": [],
+        "gc-attached": [],
+        "mid": ["exit"],
+        "gc-detached": [],
+        "gc-detached-out": []
+      },
+      "aliveAfter": {
+        "child": true,
+        "gc-attached": true,
+        "mid": false,
+        "gc-detached": true,
+        "gc-detached-out": true
+      },
+      "launcherSaw": []
+    },
+    {
+      "candidate": "process.kill-SIGINT",
+      "spawnChange": {},
+      "stopExit": 0,
+      "stopStderr": "",
+      "childClosedWithinMs": 3432,
+      "events": {
+        "child": [],
+        "gc-attached": [],
+        "mid": ["exit"],
+        "gc-detached": [],
+        "gc-detached-out": []
+      },
+      "aliveAfter": {
+        "child": false,
+        "gc-attached": false,
+        "mid": false,
+        "gc-detached": true,
+        "gc-detached-out": true
+      },
+      "launcherSaw": []
+    },
+    {
+      "candidate": "process.kill-SIGBREAK",
+      "spawnChange": {},
+      "stopExit": 0,
+      "stopStderr": "",
+      "childClosedWithinMs": 2470,
+      "events": {
+        "child": [],
+        "gc-attached": [],
+        "mid": ["exit"],
+        "gc-detached": [],
+        "gc-detached-out": []
+      },
+      "aliveAfter": {
+        "child": false,
+        "gc-attached": false,
+        "mid": false,
+        "gc-detached": true,
+        "gc-detached-out": true
+      },
+      "launcherSaw": []
+    },
+    {
+      "candidate": "stdin-close",
+      "spawnChange": {
+        "stdin": "pipe"
+      },
+      "stopExit": 0,
+      "stopStderr": "",
+      "childClosedWithinMs": 832,
+      "events": {
+        "child": ["stdin-end", "exit"],
+        "gc-attached": ["stdin-end", "exit"],
+        "mid": ["stdin-end", "exit"],
+        "gc-detached": ["stdin-end", "exit"],
+        "gc-detached-out": ["stdin-end", "exit"]
+      },
+      "aliveAfter": {
+        "child": false,
+        "gc-attached": false,
+        "mid": false,
+        "gc-detached": false,
+        "gc-detached-out": false
+      },
+      "launcherSaw": []
+    },
+    {
+      "candidate": "ctrl-c-shared-console",
+      "spawnChange": {},
+      "stopExit": 0,
+      "stopStderr": "",
+      "childClosedWithinMs": null,
+      "events": {
+        "child": [],
+        "gc-attached": [],
+        "mid": ["exit"],
+        "gc-detached": [],
+        "gc-detached-out": []
+      },
+      "aliveAfter": {
+        "child": true,
+        "gc-attached": true,
+        "mid": false,
+        "gc-detached": true,
+        "gc-detached-out": true
+      },
+      "launcherSaw": []
+    },
+    {
+      "candidate": "ctrl-break-new-group",
+      "spawnChange": {
+        "group": true
+      },
+      "stopExit": 0,
+      "stopStderr": "",
+      "childClosedWithinMs": 4211,
+      "events": {
+        "child": ["SIGBREAK", "exit"],
+        "gc-attached": ["SIGBREAK", "exit"],
+        "mid": ["exit"],
+        "gc-detached": [],
+        "gc-detached-out": []
+      },
+      "aliveAfter": {
+        "child": false,
+        "gc-attached": false,
+        "mid": false,
+        "gc-detached": true,
+        "gc-detached-out": true
+      },
+      "launcherSaw": []
+    },
+    {
+      "candidate": "ctrl-c-own-hidden-console",
+      "spawnChange": {
+        "windowsHide": true
+      },
+      "stopExit": 0,
+      "stopStderr": "",
+      "childClosedWithinMs": null,
+      "events": {
+        "child": [],
+        "gc-attached": [],
+        "mid": ["exit"],
+        "gc-detached": [],
+        "gc-detached-out": []
+      },
+      "aliveAfter": {
+        "child": true,
+        "gc-attached": true,
+        "mid": false,
+        "gc-detached": true,
+        "gc-detached-out": true
+      },
+      "launcherSaw": []
+    }
+  ]
+}

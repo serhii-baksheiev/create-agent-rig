@@ -1,0 +1,32 @@
+{
+  "source": "rate_limits events in the persisted rollouts of the two hooks-trusted attempts (~/.codex/sessions); the other Codex modes ran with --ephemeral and kept no rollout",
+  "attempts": {
+    "hooks-trusted-main": {
+      "events": 6,
+      "first": {
+        "used_percent": 100,
+        "window_minutes": 10080,
+        "resets_at": 1796888291
+      },
+      "last": {
+        "used_percent": 100,
+        "window_minutes": 10080,
+        "resets_at": 1796888291
+      }
+    },
+    "hooks-trusted-worktree": {
+      "events": 8,
+      "first": {
+        "used_percent": 100,
+        "window_minutes": 10080,
+        "resets_at": 1796888291
+      },
+      "last": {
+        "used_percent": 100,
+        "window_minutes": 10080,
+        "resets_at": 1796888291
+      }
+    }
+  },
+  "reading": "used_percent was 100.0 in every event of both attempts and both attempts still completed; one attempt is below the whole-percent resolution, so no per-attempt quota cost can be read"
+}
