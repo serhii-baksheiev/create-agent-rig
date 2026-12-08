@@ -183,8 +183,14 @@ describe('expensive root tests have their own narrowly-triggered workflow', () =
   });
 
   it('records which runner executed each job, so release evidence can name it', async () => {
+    // Derived from the workflow's own job ids — not a hardcoded three —
+    // so a job added later (RP-606: e2e-node-24/26, windows-e2e-node-24/26,
+    // macos-e2e-node-24/26) is covered without editing this list by hand.
     const yaml = await expensiveWorkflow();
-    for (const name of ['e2e', 'windows-e2e', 'macos-e2e']) {
+    const jobsBlock = yaml.match(/^jobs:\n([\s\S]*)$/m)?.[1] ?? '';
+    const jobNames = [...jobsBlock.matchAll(/^ {2}([\w-]+):\n/gm)].map((m) => m[1]!);
+    expect(jobNames.length, 'expensive workflow has no jobs').toBeGreaterThan(0);
+    for (const name of jobNames) {
       const body = job(yaml, name);
       expect(body, `${name} does not print runner.environment`).toMatch(/runner\.environment/);
       expect(body, `${name} does not print runner.name`).toMatch(/runner\.name/);

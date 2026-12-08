@@ -16,6 +16,39 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # RP-606: the unit suite also runs here on Node 24 and 26, on every PR,
+  # beside the Node 22 floor in `ci` below — left untouched, since the merge
+  # criterion reads it literally. The full three-OS suite for 24 and 26 runs
+  # off pull requests instead, in e2e.yml. See
+  # test/template/ci-node-lines.test.ts › "runs every required lane".
+  ci-node-24:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the released-hash ledger test reads commits of past releases
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm test:unit --testTimeout=15000
+
+  ci-node-26:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the released-hash ledger test reads commits of past releases
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm test:unit --testTimeout=15000
+
   ci:
     runs-on: ubuntu-latest
     steps:
