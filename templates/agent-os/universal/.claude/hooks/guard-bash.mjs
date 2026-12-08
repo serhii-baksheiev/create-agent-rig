@@ -161,8 +161,13 @@ import { readHookInput, refusalText, shellCommandOf } from './lib/hook-input.mjs
 
 /** Branches that are shared by definition. */
 const PROTECTED_BRANCH = /^(main|master|develop|development|trunk)$/;
-/** Command wrappers that stand between the shell and the real command. */
-const WRAPPERS = new Set([
+/**
+ * Command wrappers that stand between the shell and the real command. Exported
+ * so block-no-verify.mjs can name exactly the same wrapper vocabulary when it
+ * decides that an unmodelled wrapper ahead of `env` must be refused rather than
+ * skipped — one vocabulary, not a second copy that could drift from this one.
+ */
+export const WRAPPERS = new Set([
   'sudo',
   'doas',
   'env',
@@ -190,7 +195,7 @@ const WRAPPERS = new Set([
  * but is `--non-interactive` for `sudo`. One flat set ate the real command after
  * `sudo -n`, so the force-push behind it was never inspected.
  */
-const WRAPPER_VALUE_FLAGS = {
+export const WRAPPER_VALUE_FLAGS = {
   sudo: new Set([
     '-u', '-g', '-U', '-C', '-r', '-t', '-p', '-D', '-R',
     '--user', '--group', '--other-user', '--close-from', '--role', '--type',

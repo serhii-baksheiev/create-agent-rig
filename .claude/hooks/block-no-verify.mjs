@@ -6,12 +6,15 @@
 // stderr is shown to the agent as the reason.
 //
 // See test/template/no-verify-precision.test.ts (absent in a generated rig) ›
-// "documents and retains the depth-16 literal shell inspection limit";
 // "documents and retains the static-scope limits for aliases and runtime-assembled commands";
 // "documents and retains the shared 32-heredoc tokenizer budget".
 // Aliases, dynamically assembled commands, and general shell expansion remain
 // outside this parser; the shared tokenizer has a 32-heredoc budget.
 // Literal Git `-C`, `--git-dir`, and `--work-tree` values reach the bounded configuration preflight: see › "reads persistent hooksPath from literal -C targets, including a repeated relative target".
+// A `GIT_DIR`/`GIT_WORK_TREE` assignment and a literal `cd <dir>` reach the
+// same preflight instead of being stripped: see › "preflights the
+// repository a GIT_DIR/GIT_WORK_TREE override or a literal cd actually
+// targets".
 // A usable hook path is only a preflight: see › "uses a usable hooksPath only as a preflight and does not execute the proposed commit".
 // Literal shell-state bounds are covered by › "keeps HUSKY state isolated between sibling and nested subshells";
 // "carries an existing HUSKY value when export names it among literal operands";
@@ -24,10 +27,38 @@
 // "does not apply a post-header export before an unquoted heredoc body expands".
 // Ordered env operations: see › "applies env unsets and assignments to Git in their literal order".
 // Prefix boundary: see › "stops env assignments at the command instead of reading a commit message as one".
+// Only `-i`/`--ignore-environment`, `-u NAME`, `-v`/`--debug` (including a
+// GNU-style boolean cluster such as `-iv`), `-C DIR`, and `-S STRING`
+// (unwrapped recursively, fail CLOSED rather than allowed once a chain
+// nests deeper than 16 layers) are modelled `env` options; any other
+// option, and any wrapper (nohup, nice, time, exec, …) other than `command`
+// standing ahead of `env`, is refused by default rather than skipped past —
+// as is an option left dangling where a command belongs after an `env -S`
+// split string is unwrapped. See ›
+// "refuses an ordinary commit behind a genuinely unrecognised env option, with no bypass present";
+// "allows env -v/-i clusters that still clear inherited HUSKY, instead of refusing them";
+// "keeps refusing inherited HUSKY behind a lone -v, and always refuses env -P";
+// "refuses env -S commands hidden behind an unrecognised or combined env option";
+// "refuses env -S commands hidden behind a wrapper preceding env";
+// "refuses env options written inside an env -S split string instead of before it"; and
+// "refuses a commit bypass chained through 17 env -S unwraps, not only up to 16".
+// A call needing more `commit` preflights than a bounded cap fails closed
+// instead of spawning more subprocesses, but only once every segment's
+// static bypass check has already run — so an actual bypass anywhere in a
+// large call is still found before the cap is ever consulted: see ›
+// "refuses many benign commit segments fail-closed within a bounded time" and
+// "finds a trailing commit bypass behind many benign segments within a bounded time".
 import { execFileSync } from 'node:child_process';
 import { accessSync, constants, statSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { commandOf, evaluatedSubstitutions, shellScript, tokenize } from './guard-bash.mjs';
+import {
+  commandOf,
+  evaluatedSubstitutions,
+  shellScript,
+  tokenize,
+  WRAPPERS,
+  WRAPPER_VALUE_FLAGS,
+} from './guard-bash.mjs';
 import { readHookInput, refusalText, shellCommandOf } from './lib/hook-input.mjs';
 import { withoutGitLocation } from '../scripts/git-env.mjs';
 import { SHELL_TOOLS } from '../scripts/lib/shell-tools.mjs';
@@ -36,6 +67,32 @@ const refusal =
   'BLOCKED — bypassing pre-commit checks is never allowed. ' +
   'If a check fails, fix the failure (or stop and report why it cannot be fixed); ' +
   'see .claude/rules/workflow.md.';
+
+// `env -S` is unwrapped recursively, one layer per nested split string,
+// under the same depth-16 bound as the rest of this parser — and fails
+// CLOSED, not open, once a chain goes deeper than that bound still carries
+// an unresolved split. See ›
+// "refuses a commit bypass chained through 17 env -S unwraps, not only up
+// to 16".
+const refusalEnvSplitDepth =
+  'BLOCKED — this command nests more `env -S` indirection than this check ' +
+  'can unwrap, so it cannot prove no pre-commit bypass is hidden behind it. ' +
+  'Flatten the command, or run it in fewer `env -S` layers, and retry.';
+
+// A `git commit` preflight spawns a real `git config` subprocess per commit
+// operation seen. One such spawn for the handful an honest call actually
+// has is fine; one per commit in a call built from hundreds is a
+// resource-exhaustion vector, so past this cap the call fails closed
+// instead of spawning more — but only once every segment's cheap STATIC
+// bypass check has already run, so an actual bypass anywhere in the call is
+// still found before this cap is ever consulted. See
+// › "refuses many benign commit
+// segments fail-closed within a bounded time" and › "finds a trailing
+// commit bypass behind many benign segments within a bounded time".
+const MAX_PREFLIGHT_CALLS = 64;
+const refusalTooManyPreflights =
+  'BLOCKED — too many commits in one call need a pre-commit configuration ' +
+  'check to verify safely. Split the change into fewer commands and retry.';
 
 const GIT_GLOBAL_VALUE_FLAGS = new Set(['-C', '-c', '--config-env', '--git-dir', '--namespace', '--work-tree']);
 const isGitConfigEnvironmentKey = (key) => /^GIT_CONFIG_(?:COUNT|KEY_\d+|VALUE_\d+|PARAMETERS)$/.test(key);
@@ -155,6 +212,30 @@ const bypassesOperation = (args, operation) => {
   return false;
 };
 
+// A bounded, single forward pass: at most WRAPPER_HOP_LIMIT wrapper layers
+// (the same vocabulary and value-flags `commandOf` uses) are skipped while
+// looking for a literal `env` beyond them. Returns true only when `env` is
+// reached THROUGH at least one wrapper — a bare `env` already at
+// `startIndex` is not "before" anything, and a chain that never reaches
+// `env` reports nothing, leaving the generic command dispatch responsible
+// for that case. See › "refuses
+// env -S commands hidden behind a wrapper preceding env".
+const WRAPPER_HOP_LIMIT = 8;
+const wrapperPrecedesEnv = (segment, startIndex) => {
+  let index = startIndex;
+  for (let hops = 0; hops < WRAPPER_HOP_LIMIT; hops += 1) {
+    const name = segment[index]?.value?.split('/').pop();
+    if (name === 'env') return index > startIndex;
+    if (name === undefined || !WRAPPERS.has(name)) return false;
+    index += 1;
+    while (segment[index]?.value?.startsWith('-') && segment[index]?.value !== '--') {
+      const takesValue = WRAPPER_VALUE_FLAGS[name]?.has(segment[index].value) ?? false;
+      index += takesValue && segment[index + 1] ? 2 : 1;
+    }
+  }
+  return false;
+};
+
 const literalEnvPrefixOf = (segment) => {
   let index = 0;
   const operations = [];
@@ -165,11 +246,16 @@ const literalEnvPrefixOf = (segment) => {
     index += 1;
   }
   while (segment[index]?.value === 'command') index += 1;
-  if (segment[index]?.value.split('/').pop() !== 'env') return null;
+  if (segment[index]?.value.split('/').pop() !== 'env') {
+    return wrapperPrecedesEnv(segment, index) ? { refuse: true } : null;
+  }
   for (index += 1; index < segment.length; index += 1) {
     const value = segment[index].value;
     if (value === '-i' || value === '--ignore-environment') {
       operations.push({ kind: 'clear' });
+      continue;
+    }
+    if (value === '-v' || value === '--debug') {
       continue;
     }
     if (value === '-u' && segment[index + 1]) {
@@ -196,11 +282,28 @@ const literalEnvPrefixOf = (segment) => {
     if (value.startsWith('-S') && value.length > 2) {
       return { operations, split: value.slice(2), trailing: segment.slice(index + 1) };
     }
+    if (/^-[iv]+$/.test(value)) {
+      // A cluster of boolean flags only (`-iv`, `-vi`, …); a value-taking
+      // flag combined with `i`/`v` is a later group's concern. See ›
+      // "allows env -v/-i
+      // clusters that still clear inherited HUSKY, instead of refusing them".
+      for (const flag of value.slice(1)) {
+        if (flag === 'i') operations.push({ kind: 'clear' });
+      }
+      continue;
+    }
     const assignment = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(value);
     if (assignment) {
       operations.push({ kind: 'assignment', key: assignment[1], value: assignment[2] });
       continue;
     }
+    // Any other token that still looks like an option (`-P`, an
+    // unrecognised long flag, …) is an `env` option this parser does not
+    // model, so it is refused — by the ONE caller below that acts on
+    // `refuse` — rather than skipped past. See ›
+    // "refuses an ordinary commit behind a genuinely unrecognised env option, with no bypass present"
+    // and › "keeps refusing inherited HUSKY behind a lone -v, and always refuses env -P".
+    if (value.startsWith('-')) return { refuse: true };
     return { operations, split: null, trailing: segment.slice(index) };
   }
   return { operations, split: null, trailing: [] };
@@ -235,6 +338,16 @@ const environmentFromOperations = (operations, inheritedState) => {
     }
     if (operation.kind === 'assignment') {
       effectiveEnv[operation.key] = operation.value;
+      // `GIT_DIR`/`GIT_WORK_TREE` select which repository a bare `git`
+      // invocation targets exactly as `-C` does, so the bounded preflight
+      // below needs them as explicit context — not as environment, which
+      // `withoutGitLocation` strips before every preflight spawn precisely
+      // so the GUARD's own inherited location never leaks into it. See ›
+      // "preflights the
+      // repository a GIT_DIR/GIT_WORK_TREE override or a literal cd
+      // actually targets".
+      if (operation.key === 'GIT_DIR') context.push('--git-dir', operation.value);
+      else if (operation.key === 'GIT_WORK_TREE') context.push('--work-tree', operation.value);
       if (isGitConfigEnvironmentKey(operation.key)) {
         hasLocalGitConfiguration = true;
         configuration[operation.key] = { exported: true, value: operation.value };
@@ -260,9 +373,10 @@ const commandEnvironmentOf = (segment, command, inheritedState) => {
   const commandIndex = segment.indexOf(command.args[0]) - 1;
   if (commandIndex === -1) return null;
   const prefix = literalEnvPrefixOf(segment);
-  const operations = prefix
-    ? prefix.operations
-    : assignmentEntries(segment.slice(0, commandIndex)).map(([key, value]) => ({ kind: 'assignment', key, value }));
+  const operations =
+    prefix && !prefix.refuse
+      ? prefix.operations
+      : assignmentEntries(segment.slice(0, commandIndex)).map(([key, value]) => ({ kind: 'assignment', key, value }));
   return environmentFromOperations(operations, inheritedState);
 };
 
@@ -291,7 +405,7 @@ const huskyAssignment = (segment, command) => {
 
 const envHusky = (segment) => {
   const prefix = literalEnvPrefixOf(segment);
-  if (!prefix) return null;
+  if (!prefix || prefix.refuse) return null;
   let state = null;
   for (const operation of prefix.operations) {
     if (operation.kind === 'clear' || (operation.kind === 'unset' && operation.key === 'HUSKY')) {
@@ -466,6 +580,11 @@ const inspect = (
     ],
   ]);
   const snapshots = [];
+  // Every segment's cheap STATIC checks (flags, HUSKY, inline hooksPath,
+  // the env-option model above) run to completion before any of these
+  // spawn a real `git config` subprocess — see MAX_PREFLIGHT_CALLS above
+  // for why.
+  const pendingPreflights = [];
   for (const segment of tokenize(raw, { literalHeredocs: true, scopes: true })) {
     if (substitutionRanges.some(([start, end]) => segment.start >= start && segment.start < end)) continue;
     const scope = segment.subshellScope;
@@ -487,8 +606,17 @@ const inspect = (
     });
     let inspectedSegment = segment;
     let commandState = state;
+    let exceededSplitDepth = false;
     for (let layers = 0; layers < 16; layers += 1) {
       const prefix = literalEnvPrefixOf(inspectedSegment);
+      // An `env` invocation this parser does not model (an unrecognised
+      // option, `-P`, or a wrapper standing ahead of `env`) cannot be proven
+      // free of a hidden bypass, so it is refused here rather than falling
+      // through to the generic command dispatch below. See ›
+      // "refuses an ordinary commit behind a genuinely unrecognised env option, with no bypass present";
+      // "keeps refusing inherited HUSKY behind a lone -v, and always refuses env -P"; and
+      // "refuses env -S commands hidden behind a wrapper preceding env".
+      if (prefix?.refuse) return refusal;
       if (prefix === null || prefix.split === null) break;
       const split = envSplitArguments(prefix.split);
       if (split === null) {
@@ -498,10 +626,28 @@ const inspect = (
       const environment = environmentFromOperations(prefix.operations, commandState);
       commandState = splitState(commandState, environment, envHusky(inspectedSegment));
       inspectedSegment = [...split, ...prefix.trailing];
+      if (layers === 15) {
+        // The loop above allows exactly 16 unwraps. A chain that still
+        // carries an unresolved `env -S` beyond that bound must fail CLOSED
+        // — never fall through and let the generic dispatch below treat the
+        // still-wrapped remainder as an opaque, harmless command. See ›
+        // "refuses a commit
+        // bypass chained through 17 env -S unwraps, not only up to 16".
+        const remaining = literalEnvPrefixOf(inspectedSegment);
+        if (remaining?.refuse || (remaining && remaining.split !== null)) exceededSplitDepth = true;
+      }
     }
+    if (exceededSplitDepth) return refusalEnvSplitDepth;
     if (inspectedSegment === null) continue;
     let command = commandOf(inspectedSegment);
     if (inspectedSegment === segment && command.name === 'if') command = commandOf(command.args);
+    // No real command name starts with `-`. Reaching one here means an
+    // `env` option was written WHERE a command belongs — typically inside
+    // an `env -S` split string instead of ahead of it — and this check
+    // cannot tell what was meant, so it refuses rather than guess. See ›
+    // "refuses env options
+    // written inside an env -S split string instead of before it".
+    if (command.name.startsWith('-')) return refusal;
     const environmentHusky = envHusky(inspectedSegment);
     const assignmentHusky = huskyAssignment(inspectedSegment, command);
     if (inspectedSegment === segment && command.name === 'export') {
@@ -524,6 +670,17 @@ const inspect = (
         state.husky.exported = false;
       }
       for (const key of names.filter(isGitConfigEnvironmentKey)) delete state.configuration[key];
+      continue;
+    }
+    // A literal `cd` changes the directory a FOLLOWING bare `git` invocation
+    // in the same shell scope runs in — the same repository context `-C`
+    // already feeds the preflight below, so it is recorded the same way
+    // instead of being invisible to it. See ›
+    // "preflights the repository a GIT_DIR/GIT_WORK_TREE override or a
+    // literal cd actually targets".
+    if (inspectedSegment === segment && command.name === 'cd') {
+      const dir = command.args.find(({ value }) => !value.startsWith('-'))?.value;
+      if (dir) state.context.push('-C', dir);
       continue;
     }
     if (inspectedSegment === segment && !command.name && assignmentHusky !== null && segment[0]?.value !== 'env') {
@@ -566,12 +723,16 @@ const inspect = (
       return refusal;
     }
     if (operation.value === 'commit') {
-      const configuration = configuredHooksAreUsable(
-        [...environment.context, ...contextOptions(command.args, operation)],
+      pendingPreflights.push({
+        context: [...environment.context, ...contextOptions(command.args, operation)],
         environment,
-      );
-      if (configuration) return configuration;
+      });
     }
+  }
+  if (pendingPreflights.length > MAX_PREFLIGHT_CALLS) return refusalTooManyPreflights;
+  for (const { context, environment } of pendingPreflights) {
+    const configuration = configuredHooksAreUsable(context, environment);
+    if (configuration) return configuration;
   }
   for (const { index, script } of substitutions) {
     let low = 0;

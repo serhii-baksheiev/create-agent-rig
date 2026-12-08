@@ -1847,3 +1847,137 @@ commit --no-verify -m x'`);
     expect(result.code, result.stderr).toBe(2);
   });
 });
+
+describe('block-no-verify refuses by default on unparsed env options and wrappers (RP-522 R10)', () => {
+  it('refuses an ordinary commit behind a genuinely unrecognised env option, with no bypass present', async () => {
+    const unknownOption = await inspect('env --rp522-unknown git commit -m x');
+    expect(unknownOption.code, unknownOption.stderr).toBe(2);
+
+    const ordinary = await inspect('env git commit -m x');
+    expect(ordinary.code, ordinary.stderr).toBe(0);
+  });
+
+  it('allows env -v/-i clusters that still clear inherited HUSKY, instead of refusing them', async () => {
+    const inherited = { ...gitEnv(), HUSKY: '0' };
+    for (const command of ['env -v -i git commit -m x', 'env -iv git commit -m x']) {
+      const result = await inspectWithEnv(command, inherited);
+      expectAllowed(command, result, { soft: true });
+    }
+  });
+
+  it('keeps refusing inherited HUSKY behind a lone -v, and always refuses env -P', async () => {
+    const inherited = { ...gitEnv(), HUSKY: '0' };
+    const husky = await inspectWithEnv('env -v git commit -m x', inherited);
+    expect(husky.code, husky.stderr).toBe(2);
+
+    const altpath = await inspect('env -P /usr/bin git commit -m x');
+    expect(altpath.code, altpath.stderr).toBe(2);
+  });
+
+  it('refuses env -S commands hidden behind an unrecognised or combined env option', async () => {
+    for (const command of [
+      "env -iS 'git commit --no-verify -m x'",
+      "env -vS 'git commit --no-verify -m x'",
+      "env -v -S 'git commit --no-verify -m x'",
+      "env -P /usr/bin -S 'git commit --no-verify -m x'",
+      "env -P/usr/bin -S 'git commit --no-verify -m x'",
+      "env -u FOO -iS 'git commit --no-verify -m x'",
+      "env -iS 'HUSKY=0 git commit -m x'",
+      "env --split-string='git commit --no-verify -m x'",
+    ]) {
+      const result = await inspect(command);
+      expect.soft(result.code, `${command}: ${result.stderr}`).toBe(2);
+    }
+  });
+
+  it('refuses env -S commands hidden behind a wrapper preceding env', async () => {
+    for (const command of [
+      "nohup env -S 'git commit --no-verify -m x'",
+      "nice env -S 'git commit --no-verify -m x'",
+      "time env -S 'git commit --no-verify -m x'",
+      "exec env -S 'git commit --no-verify -m x'",
+    ]) {
+      const result = await inspect(command);
+      expect.soft(result.code, `${command}: ${result.stderr}`).toBe(2);
+    }
+  });
+
+  it('refuses env options written inside an env -S split string instead of before it', async () => {
+    const disabled = await newGitFixture();
+    await gitMustSucceed(['config', 'core.hooksPath', '.disabled-hooks'], disabled);
+    for (const command of [
+      "env -S '-i git commit --allow-empty --no-verify -m w1'",
+      "env -S '-u FOO git commit --allow-empty --no-verify -m w2'",
+      `env -S '-C ${JSON.stringify(disabled)} git commit -m wC'`,
+    ]) {
+      const result = await inspect(command);
+      expect.soft(result.code, `${command}: ${result.stderr}`).toBe(2);
+    }
+  });
+
+  it('preflights env -C targets even when a wrapper or option precedes the directory', async () => {
+    const disabled = await newGitFixture();
+    await gitMustSucceed(['config', 'core.hooksPath', '.disabled-hooks'], disabled);
+    const dirJson = JSON.stringify(disabled);
+    for (const command of [
+      `nohup env -C ${dirJson} git commit -m x`,
+      `env -iC${dirJson} git commit -m x`,
+      `env -vC${dirJson} git commit -m x`,
+      `env -v -C ${dirJson} git commit -m x`,
+      `env -P /usr/bin -C ${dirJson} git commit -m x`,
+      `env --chdir=${dirJson} git commit -m x`,
+    ]) {
+      const result = await inspect(command);
+      expect.soft(result.code, `${command}: ${result.stderr}`).toBe(2);
+    }
+  });
+
+  it('preflights the repository a GIT_DIR/GIT_WORK_TREE override or a literal cd actually targets', async () => {
+    const disabled = await newGitFixture();
+    await gitMustSucceed(['config', 'core.hooksPath', '.disabled-hooks'], disabled);
+    const disabledGitDir = path.join(disabled, '.git');
+    for (const command of [
+      `GIT_DIR=${JSON.stringify(disabledGitDir)} GIT_WORK_TREE=${JSON.stringify(disabled)} git commit -m x`,
+      `cd ${JSON.stringify(disabled)} && git commit -m x`,
+      `(cd ${JSON.stringify(disabled)}; git commit -m x)`,
+    ]) {
+      const result = await inspect(command);
+      expect.soft(result.code, `${command}: ${result.stderr}`).toBe(2);
+    }
+  });
+
+  it('refuses a commit bypass chained through 17 env -S unwraps, not only up to 16', async () => {
+    const chain = (depth: number, payload: string) => 'env -S '.repeat(depth) + payload;
+    const native = await shell(chain(17, "'/usr/bin/printf SAFE'"));
+    expect(native.code, native.stderr).toBe(0);
+    expect(native.stdout, native.stderr).toBe('SAFE');
+
+    const result = await inspect(chain(17, "'git commit --no-verify -m x'"));
+    expect(result.code, result.stderr).toBe(2);
+  });
+
+  it('refuses many benign commit segments fail-closed within a bounded time', async () => {
+    const segments = 1000;
+    const command = 'git commit -m x;'.repeat(segments);
+    const result = await runNodeTimed(hook, {
+      input: JSON.stringify(bash(command)),
+      env: gitEnv(),
+      timeout: 15_000,
+    });
+    expect(result.code, result.stderr).not.toBe('TIMEOUT');
+    expect(result.code, result.stderr).toBe(2);
+  }, 20_000);
+
+  it('finds a trailing commit bypass behind many benign segments within a bounded time', async () => {
+    const segments = 9_000;
+    const command = `${'git commit -m x;'.repeat(segments)}git commit --no-verify -m x`;
+    const result = await runNodeTimed(hook, {
+      input: JSON.stringify(bash(command)),
+      env: gitEnv(),
+      timeout: 15_000,
+    });
+    expect(result.code, result.stderr).not.toBe('TIMEOUT');
+    expect(result.code, result.stderr).toBe(2);
+    expect(result.stderr).toContain('BLOCKED — bypassing pre-commit checks is never allowed.');
+  }, 20_000);
+});
