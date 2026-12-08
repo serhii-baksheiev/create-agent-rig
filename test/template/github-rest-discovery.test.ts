@@ -991,8 +991,14 @@ describe('duplicate-work REST discovery', () => {
     );
   });
 
-  it('bounds open-PR acquisition with two explicit REST pages and refuses the overflow', async () => {
-    const checkout = await mkdtemp(path.join(tmpdir(), 'rp524-duplicate-cap-'));
+  it('bounds open-PR acquisition at the new 1000-row/11-page limit and refuses the overflow (the pr source itself, not just the exit code)', async () => {
+    // RP-607 retired the old 2-page/100-row bound this test used to pin
+    // (RP-607 comment 25526) — at 101 rows the `pr` source is `read` now,
+    // and this test's own origin is a `bogus://` scheme, so its exit 3
+    // would otherwise come only from the unrelated `branch` source failing
+    // fast on that scheme, never proving anything about `pr` at all. The
+    // new bound is pinned directly on the `pr` source's own status instead.
+    const checkout = await mkdtemp(path.join(tmpdir(), 'rp607-duplicate-cap-'));
     const runGit = (args: string[]) =>
       new Promise<Run>((resolve) => {
         execFile('git', args, { cwd: checkout }, (error, stdout, stderr) => {
@@ -1023,9 +1029,10 @@ describe('duplicate-work REST discovery', () => {
     expect(
       (await runGit(['remote', 'add', 'origin', 'bogus://github.com/acme/widgets.git'])).code,
     ).toBe(0);
-    const bin = await mkdtemp(path.join(tmpdir(), 'rp524-duplicate-cap-gh-'));
+    const bin = await mkdtemp(path.join(tmpdir(), 'rp607-duplicate-cap-gh-'));
     const calls = path.join(bin, 'calls.jsonl');
-    const firstPage = Array.from({ length: 100 }, (_, index) => ({
+    const PR_BOUND = 1000;
+    const rows = Array.from({ length: PR_BOUND + 1 }, (_, index) => ({
       number: index + 1,
       title: `ordinary work ${index}`,
       html_url: `https://example.invalid/${index}`,
@@ -1040,16 +1047,19 @@ describe('duplicate-work REST discovery', () => {
         "if (args.includes('--paginate')) { process.stderr.write('unbounded pagination is forbidden\\n'); return { exitCode: 2 }; }",
         "const endpoint = args.find((arg) => /repos\\/.+\\/pulls/.test(arg)) || '';",
         "const page = Number(new URL(endpoint || '/', 'https://fixture.invalid').searchParams.get('page') || 0);",
-        'if (page === 1) return { stdout: ' +
-          JSON.stringify(JSON.stringify(firstPage) + '\n') +
-          ' };',
-        "if (page === 2) return { stdout: JSON.stringify([{ number: 101, title: 'ordinary overflow', html_url: 'https://example.invalid/101', head: { ref: 'fix/ordinary-overflow', repo: { id: 10 } }, base: { repo: { id: 10 } } }]) + '\\n' };",
-        "process.stderr.write('unexpected third page\\n'); return { exitCode: 2 };",
+        `const rows = ${JSON.stringify(rows)};`,
+        "return { stdout: JSON.stringify(rows.slice((page - 1) * 100, page * 100)) + '\\n' };",
       ].join('\n'),
     );
     stubs.push(gh);
 
     const result = await run('duplicate-work.mjs', ['--ticket', 'RP-524', '--json'], checkout);
+    const parsed = JSON.parse(result.stdout) as {
+      verdict: string;
+      sources: Array<{ name: string; status: string }>;
+    };
+    expect(parsed.sources, result.out).toContainEqual({ name: 'pr', status: 'unavailable' });
+    expect(parsed.verdict, result.out).toBe('unverifiable');
     expect(result.code, result.out).toBe(3);
     const pages = (await readFile(calls, 'utf8'))
       .split('\n')
@@ -1057,7 +1067,7 @@ describe('duplicate-work REST discovery', () => {
       .map((line) => JSON.parse(line) as string[])
       .map((args) => args.find((arg) => /repos\/.+\/pulls/.test(arg)) ?? '')
       .map((endpoint) => new URL(endpoint, 'https://fixture.invalid').searchParams.get('page'));
-    expect(pages).toEqual(['1', '2']);
+    expect(pages).toEqual(Array.from({ length: 11 }, (_, index) => String(index + 1)));
   });
 
   it('marks a REST PR with missing matching fields unavailable instead of treating it as an empty read', async () => {

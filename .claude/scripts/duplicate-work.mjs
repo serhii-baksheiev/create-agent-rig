@@ -71,13 +71,20 @@
 // --- Limits -----------------------------------------------------------
 //
 // - A cap hit fails CLOSED, never a silent slice: more than MAX_REFS branch
-//   refs, or more than MAX_PRS open PRs, reports that source `unavailable`
-//   rather than reading (and matching against) only the first page —
+//   refs reports that source `unavailable` rather than reading (and matching
+//   against) only part of the full list —
 //   `test/template/duplicate-work.test.ts` (absent in a
 //   generated rig) › "exit 3, verdict unverifiable — branch source hits the
-//   ref cap and fails closed, never a silent slice" and › "exit 3 — 101 open
-//   PRs is the cap: pr source unavailable, never a silent read of the first
-//   100".
+//   ref cap and fails closed, never a silent slice".
+// - The `pr` source fails CLOSED the same way past its own bound, MAX_PRS —
+//   `test/template/duplicate-work.test.ts` (absent in a generated rig) ›
+//   "exit 3, verdict unverifiable — more open PRs than the ${PR_BOUND} bound
+//   fails closed, never a silent read of the first ${PR_BOUND}".
+// - A short `pr` page confirms the end of the list only from page 2 on; the
+//   page bound reached with no short page ever seen is also `unavailable` —
+//   `test/template/duplicate-work.test.ts` (absent in a generated rig) ›
+//   "exit 3, verdict unverifiable — the page bound is reached without a
+//   short page, so the end of the list is unconfirmed".
 // - A bare issue number matches only `#<n>` in a title or a `<type>/<n>-`
 //   branch token, never a loose number in prose —
 //   `test/template/duplicate-work.test.ts` (absent in a generated rig) ›
@@ -150,9 +157,10 @@ import { withoutGitLocation } from './git-env.mjs';
 const ID_SHAPE = /^[A-Za-z][A-Za-z0-9_]*-\d+$/;
 const BARE_NUMBER_SHAPE = /^\d+$/;
 const MAX_REFS = 5000;
-const MAX_PRS = 100;
+const MAX_PRS = 1000;
 const MAX_BUFFER = 16 * 1024 * 1024;
 const REST_PAGE_SIZE = 100;
+const MAX_PR_PAGES = Math.ceil((MAX_PRS + 1) / REST_PAGE_SIZE);
 // `git remote get-url origin`'s own exit code for "no such remote" — the
 // ONLY git failure either source reads as "no origin". See `originStatus`.
 const NO_ORIGIN_EXIT_CODE = 2;
@@ -342,9 +350,9 @@ const remoteBranches = (cwd, origin) => {
  * applicability is decided by what `gh` itself answers, never by the
  * origin URL's spelling (round 3 retires that heuristic — a GHE alias or a
  * non-`github.com` hostname mapped in `gh`'s own config is exactly the case
- * it got wrong): two GitHub REST pages selected by `gh`'s own repository
+ * it got wrong): paged GitHub REST pulls selected by `gh`'s own repository
  * placeholders. More than `MAX_PRS` open PRs makes the source `unavailable`
- * rather than reading only its first page. A `gh` failure is read from what it reports:
+ * rather than reading only part of the full list. A `gh` failure is read from what it reports:
  * `gh` missing entirely (a spawn error, no stderr to read) is `unavailable`;
  * `gh` failing with stderr saying it found no known GitHub host among the
  * configured remotes is `not-applicable` — gh's own answer that no remote
@@ -355,7 +363,8 @@ const openPrs = (ticket, cwd, origin) => {
   if (origin.noOrigin) return { status: 'not-applicable', items: [] };
   try {
     const parsed = [];
-    for (let page = 1; page <= 2; page += 1) {
+    let sawShortPage = false;
+    for (let page = 1; page <= MAX_PR_PAGES; page += 1) {
       const raw = execFileSync(
         'gh',
         ['api', `repos/{owner}/{repo}/pulls?state=open&per_page=${REST_PAGE_SIZE}&page=${page}`],
@@ -378,7 +387,12 @@ const openPrs = (ticket, cwd, origin) => {
       }
       parsed.push(...rows);
       if (parsed.length > MAX_PRS) return { status: 'unavailable', items: [] };
+      if (page >= 2 && rows.length < REST_PAGE_SIZE) {
+        sawShortPage = true;
+        break;
+      }
     }
+    if (!sawShortPage) return { status: 'unavailable', items: [] };
     return {
       status: 'read',
       items: parsed.map((row) => ({
