@@ -1400,11 +1400,21 @@ describe('findOutputHolders (exported test seam)', () => {
     try {
       const selfPid = process.pid;
       const { deviceHex, inodeDec } = fdIdentity(pair.fds[0]);
+      // `p1` and the caller's own pid each carry a MATCHING D/i pair too —
+      // without one, both used to be dropped by the missing identity before
+      // ever reaching the `pid > 1 && pid !== process.pid` guard, so a guard
+      // regression (prose-reviewer/code-reviewer round 3) could pass this
+      // test unnoticed. Only `p999991` (fd 3, never 1/2) is still exercised
+      // without an identity, since the fd check alone already excludes it.
       const lines = [
         'p1',
         'f1',
+        `D${deviceHex}`,
+        `i${inodeDec}`,
         `p${selfPid}`,
         'f2',
+        `D${deviceHex}`,
+        `i${inodeDec}`,
         'p999991',
         'f3',
         'p999992',
