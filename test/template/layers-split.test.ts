@@ -83,6 +83,8 @@ const EXPECTED_WORKFLOW = new Set([
   '.claude/scripts/lib/outcome-signals.mjs',
   '.claude/scripts/lib/evidence-query.mjs',
   'docs/decisions/outcome-signals.md',
+  // RP-531: the shared gh-child timeout module
+  '.claude/scripts/lib/gh.mjs',
   // the unattended run's own preflight, and the deploy verdict it reads
   '.claude/scripts/preflight.mjs',
   '.claude/scripts/run-state.mjs',

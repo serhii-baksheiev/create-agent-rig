@@ -7,6 +7,7 @@ import { join, relative, resolve } from 'node:path';
 import { sanitizeDiagnostic } from '../reconcile-external-prs.mjs';
 import { boundedSummary } from './jira.mjs';
 import { specKitVersion } from '../lib/provider-provenance.mjs';
+import { GH_CHILD_TIMEOUT_MS } from '../lib/gh.mjs';
 
 const MAX_TASKS_BYTES = 1024 * 1024;
 const MAX_TASKS = 1000;
@@ -47,7 +48,7 @@ const gh = (projectRoot, args) => {
       cwd: projectRoot,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
-      timeout: 10_000,
+      timeout: GH_CHILD_TIMEOUT_MS,
     });
   } catch (error) {
     const operation = args.slice(0, 2).join(' ');

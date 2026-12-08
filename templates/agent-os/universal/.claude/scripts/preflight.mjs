@@ -89,6 +89,7 @@ export const UNCHECKED = UNCHECKED_CONDITIONS.map(({ detail }) => detail);
 export { withoutGitLocation } from './git-env.mjs';
 import { withoutGitLocation } from './git-env.mjs';
 import { probityProvenance } from './lib/provider-provenance.mjs';
+import { GH_CHILD_TIMEOUT_MS } from './lib/gh.mjs';
 
 /**
  * RP-255: `checkLastDeploy` shells out to `gh run list` through this same
@@ -103,9 +104,8 @@ import { probityProvenance } from './lib/provider-provenance.mjs';
  * is: `checkDefaultBranchFresh` reports `unknown` (CAUTION), never GO — a
  * fetch that merely ran long is indistinguishable here from one that could
  * not run at all, and both must read as "could not confirm", not as a pass.
+ * `GH_CHILD_TIMEOUT_MS` itself is shared — RP-531 — not declared here.
  */
-export const GH_CHILD_TIMEOUT_MS = 10_000;
-
 const run = (command, args) => {
   try {
     return execFileSync(command, args, {

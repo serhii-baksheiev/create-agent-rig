@@ -45,11 +45,15 @@ const mergedPull = (number: number, over: Pull = {}): Pull => ({
 
 const installedDetector = async (mutate = (source: string) => source): Promise<string> => {
   const dir = await mkdtemp(path.join(tmpdir(), 'rp524-detector-'));
-  await mkdir(path.join(dir, '.claude', 'scripts'), { recursive: true });
+  await mkdir(path.join(dir, '.claude', 'scripts', 'lib'), { recursive: true });
   await writeFile(
     path.join(dir, '.claude', 'scripts', 'detect-missed-gate.mjs'),
     mutate(await readFile(scriptPath('detect-missed-gate.mjs'), 'utf8')),
   );
+  // RP-531: detect-missed-gate.mjs imports the shared gh-child timeout bound
+  // from lib/gh.mjs — copied so an installed project resolves the import.
+  const { copyFile } = await import('node:fs/promises');
+  await copyFile(scriptPath('lib/gh.mjs'), path.join(dir, '.claude', 'scripts', 'lib', 'gh.mjs'));
   await writeFile(path.join(dir, 'AGENTS.md'), '```elevated-paths\ninfra/\n```\n');
   return dir;
 };

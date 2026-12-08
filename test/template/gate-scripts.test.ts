@@ -361,11 +361,14 @@ describe('detect-missed-gate CLI', () => {
   async function installedProject(declaredIn: 'claude-md' | 'rules' = 'claude-md') {
     const { mkdir, copyFile } = await import('node:fs/promises');
     const dir = await mkdtemp(path.join(tmpdir(), 'sweep-'));
-    await mkdir(path.join(dir, '.claude', 'scripts'), { recursive: true });
+    await mkdir(path.join(dir, '.claude', 'scripts', 'lib'), { recursive: true });
     await mkdir(path.join(dir, '.claude', 'rules'), { recursive: true });
     for (const script of ['detect-missed-gate.mjs', 'reconcile-external-prs.mjs']) {
       await copyFile(scriptPath(script), path.join(dir, '.claude', 'scripts', script));
     }
+    // RP-531: both scripts import the shared gh-child timeout bound from
+    // lib/gh.mjs — copied so an installed project resolves the import.
+    await copyFile(scriptPath('lib/gh.mjs'), path.join(dir, '.claude', 'scripts', 'lib', 'gh.mjs'));
     const block = '```elevated-paths\ninfra/\n```\n';
     await writeFile(path.join(dir, 'CLAUDE.md'), declaredIn === 'claude-md' ? block : '# P\n');
     if (declaredIn === 'rules') {
@@ -425,11 +428,14 @@ describe('detect-missed-gate CLI', () => {
   it('a project with no declaration anywhere reports a blind sweep, not a clean one', async () => {
     const { mkdir, copyFile } = await import('node:fs/promises');
     const dir = await mkdtemp(path.join(tmpdir(), 'sweep-'));
-    await mkdir(path.join(dir, '.claude', 'scripts'), { recursive: true });
+    await mkdir(path.join(dir, '.claude', 'scripts', 'lib'), { recursive: true });
     await copyFile(
       scriptPath('detect-missed-gate.mjs'),
       path.join(dir, '.claude', 'scripts', 'detect-missed-gate.mjs'),
     );
+    // RP-531: detect-missed-gate.mjs imports the shared gh-child timeout
+    // bound from lib/gh.mjs — copied so an installed project resolves it.
+    await copyFile(scriptPath('lib/gh.mjs'), path.join(dir, '.claude', 'scripts', 'lib', 'gh.mjs'));
     const input = path.join(dir, 'prs.json');
     await writeFile(input, JSON.stringify([pr({ files: ['infra/a.ts'] })]));
     const result = await runInstalled(dir, 'detect-missed-gate.mjs', ['--input', input, '--json']);
