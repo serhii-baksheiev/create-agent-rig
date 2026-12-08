@@ -1697,6 +1697,99 @@ describe('findOutputHolders (exported test seam)', () => {
     }
   });
 
+  // RP-621. `spawnSync`'s own `timeout` option, with no `killSignal` given,
+  // defaults to a plain SIGTERM when it fires, and then WAITS for the child
+  // to actually exit before returning — so an `lsof` that ignores TERM would
+  // keep `findOutputHolders` blocked until that `lsof` chooses to exit,
+  // never at the 5s budget the option was given for. This is distinct from
+  // the test above: that fake (`exec sleep 10`) DOES die on TERM, which is
+  // exactly why it alone cannot pin a missing `killSignal: 'SIGKILL'`.
+  it(
+    'reports failed and kills an lsof that ignores TERM, at its own timeout rather than when lsof chooses to exit',
+    { timeout: 60_000 },
+    async (ctx) => {
+      skipUnless(ctx, onlyOnPosix().ok, onlyOnPosix().reason);
+
+      // The independent oracle (`invariants.md`): `findOutputHolders`'s own
+      // `spawnSync` timeout, typed by hand here rather than imported from the
+      // module under test, so the elapsed-time bound below is checked
+      // against a value this test owns, not one the implementation could
+      // silently drift without the test noticing.
+      const LSOF_TIMEOUT_MS = 5_000;
+
+      const dir = await freshCwd();
+      const pair = openDummyCapturePair(dir);
+      const pidFile = path.join(dir, 'fake-lsof-ignore-term.pid');
+      let fakePid: number | null = null;
+      try {
+        // Writes its own pid first, then traps TERM to a no-op and loops to
+        // a SELF-deadline (30s) rather than forever — so even if
+        // `findOutputHolders` leaves this fake running past its own 5s
+        // budget, the fake still exits on its own eventually and this test
+        // (which blocks on `spawnSync`, and so blocks the whole vitest
+        // worker for as long as the fake survives) comes back red for the
+        // right reason instead of hanging the suite. Each `sleep 1` inside
+        // the loop is its own short-lived child that expires within a
+        // second regardless of what happens to this script, so nothing here
+        // needs to be hunted down afterwards by name — only this script's
+        // own pid, read from `pidFile`, is killed below.
+        const fakeLsof = await writeExecutable(
+          dir,
+          'fake-lsof-ignore-term.sh',
+          `#!/bin/sh\n` +
+            `echo $$ > '${pidFile}'\n` +
+            `trap '' TERM\n` +
+            `end=$(( $(date +%s) + 30 ))\n` +
+            `while [ $(date +%s) -lt $end ]; do sleep 1; done\n`,
+        );
+        const mod = await loadCheckRunModule();
+        expect(mod.findOutputHolders, 'findOutputHolders is not exported yet').toBeTypeOf(
+          'function',
+        );
+
+        const start = Date.now();
+        const result = mod.findOutputHolders!({
+          paths: pair.paths,
+          fds: pair.fds,
+          candidates: [fakeLsof],
+        });
+        const elapsedMs = Date.now() - start;
+
+        const pidText = await pollForFile(pidFile, 2000);
+        fakePid = pidText === '' ? null : Number(pidText);
+        const aliveRightAfterReturn = fakePid === null ? false : isAlive(fakePid);
+        // Allow at most one short re-check for reaping — never longer.
+        let stillAlive = aliveRightAfterReturn;
+        if (aliveRightAfterReturn && fakePid !== null) {
+          await new Promise((resolve) => setTimeout(resolve, 200));
+          stillAlive = isAlive(fakePid);
+        }
+
+        expect(result.scan).toBe('failed');
+        expect(result.pids).toEqual([]);
+        expect(
+          elapsedMs,
+          `findOutputHolders took ${elapsedMs}ms against its own ${LSOF_TIMEOUT_MS}ms lsof ` +
+            `timeout — it waited for the TERM-ignoring fake lsof to exit on its own instead of ` +
+            `killing it at its own deadline`,
+        ).toBeLessThan(LSOF_TIMEOUT_MS * 1.6);
+        expect(fakePid, 'the fake lsof never wrote its pid file').not.toBeNull();
+        expect(
+          stillAlive,
+          `the fake lsof (pid ${fakePid}) that ignores TERM is still alive after ` +
+            `findOutputHolders returned`,
+        ).toBe(false);
+      } finally {
+        pair.close();
+        if (fakePid === null) {
+          const pidText = await pollForFile(pidFile, 500);
+          if (pidText !== '') fakePid = Number(pidText);
+        }
+        killIfAlive(fakePid);
+      }
+    },
+  );
+
   it('identifies only fd 1 or 2 holders, and never pid 1 or itself', async (ctx) => {
     skipUnless(ctx, onlyOnPosix().ok, onlyOnPosix().reason);
 

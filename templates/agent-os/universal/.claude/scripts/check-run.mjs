@@ -252,9 +252,11 @@
 // Bounds of the scan: an `lsof` answer over 64 KiB, or none within 5 s, is a
 // failed scan, never a cut-short complete one (› "reports failed, never a
 // truncated complete, when lsof output exceeds 64 KiB" and › "reports failed
-// when lsof does not answer within 5 s"). Pid 1 and check-run's own pid are
-// never named (› "identifies only fd 1 or 2 holders, and never pid 1 or
-// itself").
+// when lsof does not answer within 5 s"). At that timeout `lsof` is sent
+// SIGKILL, so one that ignores TERM cannot hold the scan past it (› "reports
+// failed and kills an lsof that ignores TERM, at its own timeout rather than
+// when lsof chooses to exit"). Pid 1 and check-run's own pid are never named
+// (› "identifies only fd 1 or 2 holders, and never pid 1 or itself").
 //
 // Limits of the survivor report, each pinned by a test in the same file:
 //
@@ -300,6 +302,19 @@
 //   - A command that cannot be started gets no report (› "a command that cannot
 //     be started under --grace prints no survivors line and takes no survivor
 //     wait").
+//   - RP-621: an `lsof` stuck in an uninterruptible kernel call (for example a
+//     stat on a dead network mount) cannot be ended even by SIGKILL until that
+//     call returns, and the scan waits with it. `lsof -b` would avoid those
+//     calls, but it also stops `lsof` locating files given by name, which is
+//     how this scan finds the capture files (`man lsof`, "AVOIDING KERNEL
+//     BLOCKS"), so it is not used. No test: reproducing it needs a dead network
+//     mount.
+//   - RP-621: a survivor's pid is signalled right after `lsof` names it, with
+//     no await in between, so the gap is at most one `lsof` run (5 s at most).
+//     A process that exits in that gap and whose pid is reused by an unrelated
+//     process in the same gap would be signalled; that needs the system to
+//     cycle through its pid space within one scan. No test: it cannot be
+//     forced deterministically.
 //   - An interrupt sent to check-run itself still kills at once, with no grace
 //     and no report (› "an interrupt sent to check-run itself still kills at
 //     once, even with --grace").
@@ -1439,9 +1454,13 @@ export const findOutputHolders = ({ paths, fds, candidates = LSOF_CANDIDATES }) 
     return { scan: 'failed', pids: [] };
   }
 
+  // RP-621 — SIGKILL, not the default SIGTERM: spawnSync waits for the child
+  // after its timeout, so an lsof that ignores TERM would hold this scan past
+  // its bound. See the header's "Bounds of the scan".
   const result = spawnSync(lsof, ['-w', '-F', 'pfiD', '--', ...paths], {
     encoding: 'utf8',
     timeout: 5000,
+    killSignal: 'SIGKILL',
     maxBuffer: 64 * 1024,
   });
 
