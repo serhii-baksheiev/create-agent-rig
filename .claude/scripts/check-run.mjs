@@ -291,6 +291,15 @@
 //     Without `--grace` a check that finishes on its own records exactly what
 //     it did before (› "without --grace a run that completes on its own
 //     records exactly today's keys and prints no survivors line").
+//   - RP-616: after a normal exit, a member left in the run's own process group
+//     that does not hold the run's capture files as stdout or stderr (its
+//     output redirected) is reported `unknown` with `processGroupEmpty` false,
+//     and is not reaped; nothing signals the group after a normal exit (› "after
+//     a normal exit, a group member that redirected its output is reported
+//     unknown with the group not empty, and is not reaped").
+//   - A command that cannot be started gets no report (› "a command that cannot
+//     be started under --grace prints no survivors line and takes no survivor
+//     wait").
 //   - An interrupt sent to check-run itself still kills at once, with no grace
 //     and no report (› "an interrupt sent to check-run itself still kills at
 //     once, even with --grace").
@@ -1486,7 +1495,7 @@ export const findOutputHolders = ({ paths, fds, candidates = LSOF_CANDIDATES }) 
 };
 
 /** The `reason` text for `survivors.status === 'unknown'`. */
-const buildUnknownReason = (outputFileScan) => {
+const buildUnknownReason = (outputFileScan, processGroupEmpty) => {
   if (WIN32) {
     return 'on Windows there is no process group and no output-file scan, so absence cannot be proven';
   }
@@ -1496,6 +1505,12 @@ const buildUnknownReason = (outputFileScan) => {
   if (outputFileScan === 'failed') {
     return 'the output-file scan failed, so absence cannot be proven';
   }
+  if (processGroupEmpty === false) {
+    return (
+      "the run's process group is not empty, but no member holds the run's capture files as its " +
+      'stdout or stderr, so it is neither identified nor reaped; absence is not proven'
+    );
+  }
   return (
     "no process was found holding the run's capture files as its stdout or stderr, but a process that left the " +
     'process group and closed or redirected its output is not visible to either check, so ' +
@@ -1504,7 +1519,8 @@ const buildUnknownReason = (outputFileScan) => {
 };
 
 /**
- * The survivor report for a timed-out run under `--grace`: called while the
+ * The survivor report under `--grace`, after a timeout's graceful stop or a
+ * normal exit (`after`): called while the
  * two capture files still exist and are still open, so `findOutputHolders`
  * can still see a process holding them. `status` is never `'none'` —
  * absence of an identified holder is reported as `'unknown'`, never as
@@ -1557,12 +1573,12 @@ const reportSurvivors = async (
       ? after === 'exit'
         ? "a process holding this run's capture file as its stdout or stderr outlived the check's own exit"
         : "a process holding this run's capture file as its stdout or stderr outlived the stop"
-      : buildUnknownReason(outputFileScan);
+      : buildUnknownReason(outputFileScan, processGroupEmpty);
 
   return { after, status, pids, reaped, remaining, processGroupEmpty, outputFileScan, reason };
 };
 
-/** The one `check-run: survivors: …` stderr line printed for a graceful stop. */
+/** The one `check-run: survivors: …` stderr line printed under `--grace`, after a stop or a normal exit. */
 const formatSurvivorLine = (survivors) => {
   if (survivors.status === 'found') {
     return (
@@ -1861,9 +1877,10 @@ const runCheck = async ({ name, timeoutSeconds, graceSeconds, command }) => {
   let spawnError = null;
   let timedOut = false;
   // RP-611 — see the header's "Graceful stop" section. `childClosed` is read
-  // by `gracefulStopWindows`'s own poll; `stopRecord`/`survivorsRecord` stay
-  // `null` unless `--grace` was given AND the timeout actually fired, which
-  // is exactly when they are added to the recorded data below.
+  // by `gracefulStopWindows`'s own poll. `stopRecord` stays `null` unless
+  // `--grace` was given AND the timeout fired; RP-616 — `survivorsRecord`
+  // stays `null` unless `--grace` was given and a started child closed. Each
+  // is added to the recorded data below only when set.
   let childClosed = false;
   let stopRecord = null;
   let survivorsRecord = null;
@@ -1950,7 +1967,7 @@ const runCheck = async ({ name, timeoutSeconds, graceSeconds, command }) => {
       });
       if (timer) clearTimeout(timer);
 
-      if (graceSeconds !== null) {
+      if (graceSeconds !== null && !spawnError) {
         // RP-611/RP-616 — see the header's "Graceful stop" section. Under
         // `--grace` the report follows a timeout's graceful stop AND a normal
         // exit (`after`). Built while the two capture files still exist and

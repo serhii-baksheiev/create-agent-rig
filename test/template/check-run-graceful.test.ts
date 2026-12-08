@@ -35,13 +35,16 @@ import { removeFixture } from '../helpers/remove-fixture.js';
 //     follows at once.
 //   - The journal's `check-result` record gains a `survivors` key, and
 //     exactly one `check-run: survivors: <status>` stderr line is printed
-//     (regardless of `RIG_RUN_DIR`), whenever `--grace` was given — after a
-//     timeout's graceful stop, AND (RP-616) after a child that exits on its
-//     own before the timeout ever fires. `survivors.after` records which
-//     case produced the report, `'timeout'` or `'exit'`. `survivors.status`
-//     is NEVER `'none'` — absence can never be proven here, only "found" or
-//     "unknown". The `stop` key is added only in the timeout case, because
-//     nothing was stopped in the other one.
+//     (regardless of `RIG_RUN_DIR`), whenever `--grace` was given AND the
+//     checked command actually started — after a timeout's graceful stop, AND
+//     (RP-616) after a child that exits on its own before the timeout ever
+//     fires. A command that never started (`outcome: 'spawn-error'`) gets
+//     neither (RP-616 gate round 1): there is nothing to report a survivor
+//     of. `survivors.after` records which case produced the report,
+//     `'timeout'` or `'exit'`. `survivors.status` is NEVER `'none'` —
+//     absence can never be proven here, only "found" or "unknown". The
+//     `stop` key is added only in the timeout case, because nothing was
+//     stopped in the other one.
 //   - Survivor identification (POSIX) is narrowed twice over, each narrowing
 //     closing a security gate-round finding against the one before it. The
 //     old "any process `lsof` lists for the capture-file PATH" rule killed an
@@ -338,7 +341,7 @@ type CheckResultEvent = {
     schema: number;
     name: string;
     command: string;
-    outcome: 'pass' | 'fail';
+    outcome: 'pass' | 'fail' | 'spawn-error';
     exitCode: number | null;
     signal: string | null;
     timedOut: boolean;
@@ -1150,6 +1153,101 @@ describe('--grace reports survivors after a run that completes on its own, not o
       expect(record!.data).not.toHaveProperty('stop');
       expect(record!.data.survivors, 'no survivors record was added').toBeDefined();
       expect(record!.data.survivors!.after).toBe('exit');
+    },
+  );
+});
+
+// RP-616 gate round 1.
+describe('--grace never waits on a survivor report for a command that was never started', () => {
+  it(
+    'a command that cannot be started under --grace prints no survivors line and takes no survivor wait',
+    { timeout: 60_000 },
+    async () => {
+      const cwd = await freshCwd();
+      const runDir = await freshRunDir();
+      const missingPath = path.join(cwd, 'this-command-does-not-exist');
+
+      const start = Date.now();
+      const result = await runCheckRun(
+        ['--name', 'unit', '--timeout', '30', '--grace', '5', '--', missingPath],
+        { cwd, env: hermeticEnv({ RIG_RUN_DIR: runDir }) },
+      );
+      const elapsedMs = Date.now() - start;
+
+      expect(result.code, result.out).toBe(127);
+
+      const record = await latestCheckResult(runDir);
+      expect(record, 'no check-result event was recorded').toBeDefined();
+      expect(record!.data.outcome).toBe('spawn-error');
+      expect(record!.data).not.toHaveProperty('survivors');
+
+      const survivorLines = result.stderr
+        .split('\n')
+        .filter((line) => line.startsWith('check-run: survivors:'));
+      expect(survivorLines, result.stderr).toEqual([]);
+
+      // 900ms: a tight bound checked last, so the assertions above are the
+      // ones a Green implementation must satisfy even if timing on a given
+      // host disagrees with this number — see the report for what was
+      // actually measured here.
+      expect(
+        elapsedMs,
+        `took ${elapsedMs}ms — a command that never started should not pay for a survivor wait`,
+      ).toBeLessThan(900);
+    },
+  );
+});
+
+// RP-616 gate round 1 (stated limit, pinned).
+describe('--grace reports unknown, with the group not empty, for a redirected group member left behind by a normal exit', () => {
+  it(
+    'after a normal exit, a group member that redirected its output is reported unknown with the group not empty, and is not reaped',
+    { timeout: 60_000 },
+    async (ctx) => {
+      skipUnless(ctx, onlyOnPosix().ok, onlyOnPosix().reason);
+
+      const cwd = await freshCwd();
+      const runDir = await freshRunDir();
+      const pidFile = path.join(cwd, 'sleeper.pid');
+      const script = `sleep 60 >/dev/null 2>&1 &\necho $! > '${pidFile}'\nexit 0\n`;
+
+      const result = await runCheckRun(
+        ['--name', 'unit', '--timeout', '30', '--grace', '2', '--', '/bin/sh', '-c', script],
+        { cwd, env: hermeticEnv({ RIG_RUN_DIR: runDir }) },
+      );
+
+      const pidText = await pollForFile(pidFile);
+      expect(pidText, `the backgrounded sleep never wrote its pid file: ${result.out}`).not.toBe(
+        '',
+      );
+      const sleeperPid = Number(pidText);
+
+      try {
+        expect(result.code, result.out).toBe(0);
+
+        const record = await latestCheckResult(runDir);
+        expect(record, 'no check-result event was recorded').toBeDefined();
+        expect(record!.data).not.toHaveProperty('stop');
+
+        const survivors = record!.data.survivors;
+        expect(survivors, 'no survivors record was added').toBeDefined();
+        expect(survivors!.after).toBe('exit');
+        expect(survivors!.status).toBe('unknown');
+        expect(survivors!.processGroupEmpty).toBe(false);
+        expect(survivors!.pids).toEqual([]);
+
+        expect(
+          isAlive(sleeperPid),
+          `the backgrounded sleep (pid ${sleeperPid}) should still be alive — it was never reaped`,
+        ).toBe(true);
+
+        expect(
+          survivors!.reason,
+          'the reason still claims the process left the group, though it never did',
+        ).toContain('process group is not empty');
+      } finally {
+        killIfAlive(sleeperPid);
+      }
     },
   );
 });
