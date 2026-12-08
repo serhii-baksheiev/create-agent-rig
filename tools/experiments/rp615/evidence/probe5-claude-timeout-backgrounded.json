@@ -1,0 +1,32 @@
+{
+  "note": "first Windows run of probe5 claude timeout, before the prompt asked for a foreground call; the model backgrounded the 600 s command (run_in_background), emitted its result at ~20 s, and claude -p stayed alive until check-run killed it at the 90 s timeout",
+  "harness": "claude",
+  "kind": "timeout",
+  "checkRunExit": 1,
+  "checkRunWallMs": 91868,
+  "checkResult": {
+    "outcome": "fail",
+    "exitCode": 1,
+    "signal": null,
+    "timedOut": true,
+    "stop": null,
+    "survivors": null
+  },
+  "checkRunSurvivorLine": null,
+  "checkRunStderrTail": "",
+  "logBytes": 71075,
+  "logLastLineIsFinalEvent": true,
+  "sessionEndUsageEvents": 1,
+  "observer": null,
+  "survivorsAfter10s": {
+    "setsidOrphan": 1,
+    "foregroundTool": 0
+  },
+  "survivorsAfterReap": {
+    "setsidOrphan": 0,
+    "foregroundTool": 0
+  },
+  "platform": "win32",
+  "staleUnattendedFlagLeftByRun": true,
+  "unattendedFlagsRestored": true
+}

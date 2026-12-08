@@ -1,0 +1,31 @@
+{
+  "harness": "claude",
+  "kind": "normal",
+  "checkRunExit": 0,
+  "checkRunWallMs": 105176,
+  "checkResult": {
+    "outcome": "pass",
+    "exitCode": 0,
+    "signal": null,
+    "timedOut": false,
+    "stop": null,
+    "survivors": null
+  },
+  "checkRunSurvivorLine": null,
+  "checkRunStderrTail": "",
+  "logBytes": 84028,
+  "logLastLineIsFinalEvent": true,
+  "sessionEndUsageEvents": 2,
+  "observer": "completed",
+  "survivorsAfter10s": {
+    "setsidOrphan": 0,
+    "foregroundTool": 0
+  },
+  "survivorsAfterReap": {
+    "setsidOrphan": 0,
+    "foregroundTool": 0
+  },
+  "platform": "win32",
+  "staleUnattendedFlagLeftByRun": true,
+  "unattendedFlagsRestored": true
+}

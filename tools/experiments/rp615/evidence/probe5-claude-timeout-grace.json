@@ -1,0 +1,44 @@
+{
+  "harness": "claude",
+  "kind": "timeout-grace",
+  "checkRunExit": 1,
+  "checkRunWallMs": 93042,
+  "checkResult": {
+    "outcome": "fail",
+    "exitCode": 1,
+    "signal": null,
+    "timedOut": true,
+    "stop": {
+      "graceSeconds": 20,
+      "termSent": false,
+      "exitedWithinGrace": false,
+      "killSent": true
+    },
+    "survivors": {
+      "status": "unknown",
+      "pids": [],
+      "reaped": [],
+      "remaining": [],
+      "processGroupEmpty": null,
+      "outputFileScan": "unavailable",
+      "reason": "on Windows there is no process group and no output-file scan, so absence cannot be proven"
+    }
+  },
+  "checkRunSurvivorLine": "check-run: survivors: unknown — on Windows there is no process group and no output-file scan, so absence cannot be proven",
+  "checkRunStderrTail": "check-run: survivors: unknown — on Windows there is no process group and no output-file scan, so absence cannot be proven\n",
+  "logBytes": 44033,
+  "logLastLineIsFinalEvent": false,
+  "sessionEndUsageEvents": 0,
+  "observer": null,
+  "survivorsAfter10s": {
+    "setsidOrphan": 1,
+    "foregroundTool": 0
+  },
+  "survivorsAfterReap": {
+    "setsidOrphan": 0,
+    "foregroundTool": 0
+  },
+  "platform": "win32",
+  "staleUnattendedFlagLeftByRun": true,
+  "unattendedFlagsRestored": true
+}
