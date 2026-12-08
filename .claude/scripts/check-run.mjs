@@ -234,13 +234,17 @@
 // directory (› "reports a setsid grandchild that outlived the kill as a
 // survivor, never as none, and reaps it by exact pid") and without one (› "the
 // survivor report is visible without RIG_RUN_DIR"). A survivor is a process
-// that holds this run's own capture file as its stdout or stderr, found with
-// `lsof`; that same test shows it reported as `found` and sent `SIGKILL` by its
-// exact pid. A process that merely opened the file is neither reported nor
-// killed (› "does not report or kill an unrelated process that opened the
-// run's capture file by path"), and neither is the holder of a file swapped in
-// at the capture path (› "does not kill the holder of a file swapped in at the
-// capture path, and reports unknown"). `survivors.status` is `found` or
+// whose stdout or stderr is this run's own capture file, as `lsof` reports it
+// by device and inode for that very descriptor (› "identifies a holder only
+// when lsof's own device and inode for its fd 1 or 2 match the file check-run
+// holds"). The setsid-grandchild test above shows such a process reported as
+// `found` and sent `SIGKILL` by its exact pid. A process that merely opened
+// the file is neither reported nor killed (› "does not report or kill an
+// unrelated process that opened the run's capture file by path"), and neither
+// is the holder of a file swapped in at the capture path (› "does not kill the
+// holder of a file swapped in at the capture path, and reports unknown"; a
+// swap made while `lsof` runs leaves a device and inode that are not this
+// run's file, which the device-and-inode test covers). `survivors.status` is `found` or
 // `unknown`, never `none`: nothing here can prove that no process outlived the
 // stop.
 //
@@ -1343,9 +1347,10 @@ const gracefulStopPosix = async (child, graceSeconds) => {
 };
 
 /**
- * Windows graceful stop: a non-forced `taskkill /T`, wait up to
- * `graceSeconds` for the child's own `close` event (`isChildClosed`), then
- * the existing forced `/T /F` kill (`killChildTree`) if it hasn't closed.
+ * Windows graceful stop: a non-forced `taskkill /T`; only when that reports
+ * success, a wait of up to `graceSeconds` for the child's own `close` event
+ * (`isChildClosed`). Then the existing forced `/T /F` kill (`killChildTree`)
+ * if the child has not closed. See the header's Windows limit.
  */
 const gracefulStopWindows = async (child, graceSeconds, isChildClosed) => {
   const result = spawnSync(TASKKILL_PATH, ['/pid', String(child.pid), '/T'], { timeout: 5000 });
@@ -1371,6 +1376,7 @@ const gracefulStop = (child, graceSeconds, isChildClosed) =>
 const LSOF_CANDIDATES = WIN32 ? [] : ['/usr/sbin/lsof', '/usr/bin/lsof', '/sbin/lsof', '/bin/lsof'];
 
 const PID_LINE_PATTERN = /^\d+$/;
+const DEVICE_FIELD_PATTERN = /^0x[0-9a-fA-F]+$/;
 
 /**
  * Whether `filePath` is still the SAME regular file `fd` was opened on: not
@@ -1388,47 +1394,76 @@ const inodeMatches = (filePath, fd) => {
 };
 
 /**
- * Processes holding one of `paths` open as file descriptor 1 or 2
- * (inherited stdout/stderr) specifically — found with `lsof -w -F pf --
- * <paths...>`. `fds` are the caller's own already-open descriptors on those
- * paths, compared with each path (`inodeMatches`) around the `lsof` call.
+ * Processes holding one of the files behind `fds` as file descriptor 1 or 2
+ * (inherited stdout/stderr) — found with `lsof -w -F pfiD -- <paths...>`.
+ * Each `paths` entry must still be the file its `fds` entry was opened on
+ * before `lsof` runs (`inodeMatches`). `lsof` looks a path up again by name,
+ * so a record counts only when the device (`D`) and inode (`i`) `lsof`
+ * reports for that very descriptor equal the identity of one of `fds`.
  * Exported as a test seam.
  */
 export const findOutputHolders = ({ paths, fds, candidates = LSOF_CANDIDATES }) => {
-  const inodesMatch = () => paths.every((filePath, index) => inodeMatches(filePath, fds[index]));
-
   const lsof = candidates.find((candidate) => existsSync(candidate)) ?? null;
   if (!lsof) return { scan: 'unavailable', pids: [] };
 
-  if (!inodesMatch()) return { scan: 'failed', pids: [] };
+  if (!paths.every((filePath, index) => inodeMatches(filePath, fds[index]))) {
+    return { scan: 'failed', pids: [] };
+  }
+  let identities;
+  try {
+    identities = fds.map((fd) => {
+      const stat = fstatSync(fd, { bigint: true });
+      return `${stat.dev}:${stat.ino}`;
+    });
+  } catch {
+    return { scan: 'failed', pids: [] };
+  }
 
-  const result = spawnSync(lsof, ['-w', '-F', 'pf', '--', ...paths], {
+  const result = spawnSync(lsof, ['-w', '-F', 'pfiD', '--', ...paths], {
     encoding: 'utf8',
     timeout: 5000,
     maxBuffer: 64 * 1024,
   });
 
-  if (!inodesMatch()) return { scan: 'failed', pids: [] };
-
   if (result.error) return { scan: 'failed', pids: [] };
 
   if (result.status === 0) {
-    // One forward pass over `-F pf`'s own lines: a `p<pid>` line sets the
-    // CURRENT pid; an `f<fd>` line marks that current pid only when the fd
-    // is exactly `1` or `2`. Every other line (lsof's own field types this
-    // process never asked for) is ignored.
+    // One forward pass over `-F pfiD`'s own lines. `p<pid>` starts a process
+    // set, `f<fd>` a descriptor record within it, and `D<0xhex>` / `i<inode>`
+    // belong to the most recent `f`. A record counts when its fd is exactly
+    // `1` or `2` and its `D`/`i` equal one of `identities`; every other line
+    // is ignored.
     const pids = new Set();
-    let currentPid = null;
+    let pid = null;
+    let fd = null;
+    let dev = null;
+    let ino = null;
+    const flush = () => {
+      if (pid === null || (fd !== '1' && fd !== '2') || dev === null || ino === null) return;
+      if (pid > 1 && pid !== process.pid && identities.includes(`${dev}:${ino}`)) pids.add(pid);
+    };
     for (const line of (result.stdout ?? '').split('\n')) {
       if (line.length === 0) continue;
       const marker = line[0];
       const value = line.slice(1);
       if (marker === 'p') {
-        currentPid = PID_LINE_PATTERN.test(value) ? Number(value) : null;
-      } else if (marker === 'f' && currentPid !== null && (value === '1' || value === '2')) {
-        if (currentPid > 1 && currentPid !== process.pid) pids.add(currentPid);
+        flush();
+        pid = PID_LINE_PATTERN.test(value) ? Number(value) : null;
+        fd = null;
+        dev = null;
+        ino = null;
+      } else if (marker === 'f') {
+        flush();
+        fd = value;
+        dev = null;
+        ino = null;
+      } else if (marker === 'D') {
+        dev = DEVICE_FIELD_PATTERN.test(value) ? BigInt(value) : null;
+      } else if (marker === 'i') {
+        ino = PID_LINE_PATTERN.test(value) ? BigInt(value) : null;
       }
     }
+    flush();
     return { scan: 'complete', pids: [...pids] };
   }
 

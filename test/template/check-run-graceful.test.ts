@@ -1,5 +1,13 @@
 import { execFile, spawn } from 'node:child_process';
-import { closeSync, existsSync, openSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import {
+  closeSync,
+  existsSync,
+  fstatSync,
+  openSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { chmod, mkdtemp, readdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -31,20 +39,31 @@ import { removeFixture } from '../helpers/remove-fixture.js';
 //     "unknown".
 //   - Exactly one `check-run: survivors: <status>` stderr line is printed in
 //     that same case, regardless of `RIG_RUN_DIR`.
-//   - Survivor identification (POSIX) is narrowed, after a security gate-round
-//     finding that the old "any process `lsof` lists for the capture-file
-//     PATH" rule killed an unrelated `tail -f` on the file, and would kill
-//     the holder of a symlink swapped in at the path: a survivor is now a
-//     process that holds one of the run's two capture files as its file
-//     descriptor 1 or 2 (inherited stdout/stderr) specifically — found with
-//     `lsof -w -F pf -- <stdoutPath> <stderrPath>`. Before and after the
-//     `lsof` call, each path must still be a regular file, not a symlink,
-//     whose dev/inode match `fstatSync` of check-run's own held descriptor;
-//     on any mismatch the scan is `'failed'`, nothing is killed, and the
-//     status is `'unknown'`. The stated limit this leaves: a same-user
-//     process that itself makes the run's capture file its OWN stdout/stderr
-//     is indistinguishable from the run's own descendant, and is treated as
-//     the run's (reported `'found'`, reaped).
+//   - Survivor identification (POSIX) is narrowed twice over, each narrowing
+//     closing a security gate-round finding against the one before it. The
+//     old "any process `lsof` lists for the capture-file PATH" rule killed an
+//     unrelated `tail -f` on the file, and would kill the holder of a symlink
+//     swapped in at the path — fixed by requiring fd 1/2 specifically, plus a
+//     before-and-after path check. That before-and-after check then proved
+//     racy: `lsof` re-resolves the path by NAME partway through its own run
+//     (about 130 ms on this host), so a surviving process that swapped the
+//     path out and back inside that window could make `lsof` name a
+//     DIFFERENT, unrelated process as the holder, and that one was reaped
+//     instead (measured 2 of 20 tries). The rule now checked is descriptor
+//     identity, not a second path re-check: `lsof -w -F pfiD -- <stdoutPath>
+//     <stderrPath>` is asked for each pid's device (`D`, hex) and inode (`i`,
+//     decimal) alongside its fd, and a pid counts only when one of its fd 1
+//     or 2 records carries a `D`/`i` pair equal to `fstatSync(fd, { bigint:
+//     true })` of ONE of check-run's own two held descriptors (`fds`) — a
+//     record missing `D`/`i`, or matching neither descriptor, does not count.
+//     The PATH check stays, but only BEFORE the `lsof` call (regular file,
+//     not a symlink, same dev/inode as check-run's own descriptor) — it
+//     catches an already-swapped path without racing `lsof`'s own internal
+//     re-resolution; on a mismatch the scan is `'failed'`, nothing is killed,
+//     and the status is `'unknown'`. The stated limit this leaves: a
+//     same-user process that itself makes the run's capture file its OWN
+//     stdout/stderr is indistinguishable from the run's own descendant, and
+//     is treated as the run's (reported `'found'`, reaped).
 //   - `findOutputHolders` is an exported test seam,
 //     `({ paths, fds, candidates = LSOF_CANDIDATES }) => { scan, pids }`.
 //     Importing `check-run.mjs` never runs its CLI — `main` stays guarded by
@@ -470,6 +489,24 @@ const openDummyCapturePair = (
         // already closed
       }
     },
+  };
+};
+
+/**
+ * The `lsof -F pfiD` identity of an open fd, as both the hex/decimal strings
+ * `D`/`i` records carry and the raw bigints to derive a deliberately
+ * mismatched value from — `fstatSync(fd, { bigint: true })`, the same call
+ * (and the same precision) `findOutputHolders` itself uses.
+ */
+const fdIdentity = (
+  fd: number,
+): { deviceHex: string; inodeDec: string; dev: bigint; ino: bigint } => {
+  const stat = fstatSync(fd, { bigint: true });
+  return {
+    deviceHex: `0x${stat.dev.toString(16)}`,
+    inodeDec: stat.ino.toString(),
+    dev: stat.dev,
+    ino: stat.ino,
   };
 };
 
@@ -1362,9 +1399,20 @@ describe('findOutputHolders (exported test seam)', () => {
     const pair = openDummyCapturePair(dir);
     try {
       const selfPid = process.pid;
-      const lines = ['p1', 'f1', `p${selfPid}`, 'f2', 'p999991', 'f3', 'p999992', 'f1', ''].join(
-        '\n',
-      );
+      const { deviceHex, inodeDec } = fdIdentity(pair.fds[0]);
+      const lines = [
+        'p1',
+        'f1',
+        `p${selfPid}`,
+        'f2',
+        'p999991',
+        'f3',
+        'p999992',
+        'f1',
+        `D${deviceHex}`,
+        `i${inodeDec}`,
+        '',
+      ].join('\n');
       const fakeLsof = await writeExecutable(
         dir,
         'fake-lsof-fixed.sh',
@@ -1379,6 +1427,91 @@ describe('findOutputHolders (exported test seam)', () => {
       });
       expect(result.scan).toBe('complete');
       expect(result.pids).toEqual([999992]);
+    } finally {
+      pair.close();
+    }
+  });
+
+  // RP-611 gate round (security-scanner): the pre/post PATH check around the
+  // `lsof` call raced `lsof`'s own internal re-resolution of the path by
+  // NAME (about 130ms on this host) — a surviving process that swapped the
+  // path out and back inside that window could make `lsof` name a
+  // DIFFERENT, unrelated process as the fd 1/2 holder, and that one was
+  // reaped instead (measured 2 of 20 tries). The fix drops the POST-call
+  // path check and instead checks DESCRIPTOR IDENTITY straight from `lsof
+  // -F pfiD`'s own `D` (device, hex) and `i` (inode, decimal) fields against
+  // `fstatSync(fd, { bigint: true })` of check-run's own held descriptors —
+  // nothing here re-resolves a path a second time.
+  it("identifies a holder only when lsof's own device and inode for its fd 1 or 2 match the file check-run holds", async (ctx) => {
+    skipUnless(ctx, onlyOnPosix().ok, onlyOnPosix().reason);
+
+    const dir = await freshCwd();
+    const pair = openDummyCapturePair(dir);
+    try {
+      const stdoutIdentity = fdIdentity(pair.fds[0]);
+      const stderrIdentity = fdIdentity(pair.fds[1]);
+      const { deviceHex, inodeDec } = stdoutIdentity;
+      // Chosen to match NEITHER descriptor `findOutputHolders` was given —
+      // the stdout/stderr dummy pair is created back to back (`openDummyCapturePair`)
+      // and can land on consecutive inodes on the same device, so "stdout's
+      // value + 1" risked legitimately matching the STDERR descriptor instead
+      // of being a genuine mismatch (found by the gate round after the
+      // implementation landed: 999982 matched because its "wrong" inode was
+      // exactly the stderr file's real one). A value past the larger of the
+      // two, by more than either could plausibly differ by, matches neither.
+      const wrongInode =
+        (stdoutIdentity.ino > stderrIdentity.ino ? stdoutIdentity.ino : stderrIdentity.ino) +
+        1_000_003n;
+      const wrongDevice =
+        (stdoutIdentity.dev > stderrIdentity.dev ? stdoutIdentity.dev : stderrIdentity.dev) +
+        1_000_003n;
+      const wrongDeviceHex = `0x${wrongDevice.toString(16)}`;
+      const wrongInodeDec = wrongInode.toString();
+      const lines = [
+        // Positive: fd 1, matching D and i.
+        'p999981',
+        'f1',
+        `D${deviceHex}`,
+        `i${inodeDec}`,
+        // Negative: fd 1, matching D but the WRONG i.
+        'p999982',
+        'f1',
+        `D${deviceHex}`,
+        `i${wrongInodeDec}`,
+        // Negative: fd 2, matching i but the WRONG D.
+        'p999983',
+        'f2',
+        `D${wrongDeviceHex}`,
+        `i${inodeDec}`,
+        // Negative: fd 1, no D/i lines at all.
+        'p999984',
+        'f1',
+        // Negative: matching D and i, but the WRONG fd (3, not 1/2).
+        'p999985',
+        'f3',
+        `D${deviceHex}`,
+        `i${inodeDec}`,
+        // Positive: fd 2, matching D and i (the fd-2 case).
+        'p999986',
+        'f2',
+        `D${deviceHex}`,
+        `i${inodeDec}`,
+        '',
+      ].join('\n');
+      const fakeLsof = await writeExecutable(
+        dir,
+        'fake-lsof-identity.sh',
+        `#!/bin/sh\ncat <<'EOF'\n${lines}EOF\nexit 0\n`,
+      );
+      const mod = await loadCheckRunModule();
+      expect(mod.findOutputHolders, 'findOutputHolders is not exported yet').toBeTypeOf('function');
+      const result = mod.findOutputHolders!({
+        paths: pair.paths,
+        fds: pair.fds,
+        candidates: [fakeLsof],
+      });
+      expect(result.scan).toBe('complete');
+      expect(result.pids).toEqual([999981, 999986]);
     } finally {
       pair.close();
     }
