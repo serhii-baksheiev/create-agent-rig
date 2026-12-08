@@ -1167,12 +1167,12 @@ describe('--grace never waits on a survivor report for a command that was never 
       const runDir = await freshRunDir();
       const missingPath = path.join(cwd, 'this-command-does-not-exist');
 
-      const start = Date.now();
+      const startWithGrace = Date.now();
       const result = await runCheckRun(
         ['--name', 'unit', '--timeout', '30', '--grace', '5', '--', missingPath],
         { cwd, env: hermeticEnv({ RIG_RUN_DIR: runDir }) },
       );
-      const elapsedMs = Date.now() - start;
+      const elapsedWithGrace = Date.now() - startWithGrace;
 
       expect(result.code, result.out).toBe(127);
 
@@ -1186,14 +1186,20 @@ describe('--grace never waits on a survivor report for a command that was never 
         .filter((line) => line.startsWith('check-run: survivors:'));
       expect(survivorLines, result.stderr).toEqual([]);
 
-      // 900ms: a tight bound checked last, so the assertions above are the
-      // ones a Green implementation must satisfy even if timing on a given
-      // host disagrees with this number — see the report for what was
-      // actually measured here.
+      // Relative bound: the baseline is the same command without --grace, so
+      // start-up cost is in both terms.
+      const startWithoutGrace = Date.now();
+      await runCheckRun(['--name', 'unit', '--timeout', '30', '--', missingPath], {
+        cwd,
+        env: hermeticEnv({ RIG_RUN_DIR: runDir }),
+      });
+      const elapsedWithoutGrace = Date.now() - startWithoutGrace;
+
       expect(
-        elapsedMs,
-        `took ${elapsedMs}ms — a command that never started should not pay for a survivor wait`,
-      ).toBeLessThan(900);
+        elapsedWithGrace - elapsedWithoutGrace,
+        `with --grace took ${elapsedWithGrace}ms, without took ${elapsedWithoutGrace}ms — a ` +
+          `command that never started should not pay extra for a survivor wait`,
+      ).toBeLessThan(600);
     },
   );
 });

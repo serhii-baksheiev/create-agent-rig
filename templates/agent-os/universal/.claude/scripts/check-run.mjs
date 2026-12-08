@@ -294,7 +294,7 @@
 //   - RP-616: after a normal exit, a member left in the run's own process group
 //     that does not hold the run's capture files as stdout or stderr (its
 //     output redirected) is reported `unknown` with `processGroupEmpty` false,
-//     and is not reaped; nothing signals the group after a normal exit (› "after
+//     and is not reaped (› "after
 //     a normal exit, a group member that redirected its output is reported
 //     unknown with the group not empty, and is not reaped").
 //   - A command that cannot be started gets no report (› "a command that cannot
