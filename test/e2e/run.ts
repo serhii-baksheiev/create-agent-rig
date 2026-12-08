@@ -1,5 +1,5 @@
 import { execFile, execFileSync, type ChildProcess } from 'node:child_process';
-import { closeSync, existsSync, fstatSync, openSync, readSync, readdirSync, rmSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, openSync, readSync, readdirSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -32,6 +32,10 @@ export const withOfflineInstalls = async <T>(fn: () => Promise<T>): Promise<T> =
 /** One tarball build per git ref, for the life of the process. */
 const legacyTarballs = new Map<string, Promise<string>>();
 
+/** Every `destDir` a build has created, so `cleanupOfflineLegacyTarballs`
+ * can remove it without having to read a promise that may have rejected. */
+const legacyPackDirs = new Set<string>();
+
 /**
  * Builds `ref`'s own payload from this repository's history into a local
  * tarball, compiled with the CURRENT checkout's own `typescript`/`@types/node`.
@@ -46,6 +50,10 @@ const legacyTarballs = new Map<string, Promise<string>>();
  * locally (no `node_modules` of its own), so `prepare` is removed from a
  * copy of `ref`'s `package.json` before packing, once this function has
  * already built `dist` itself.
+ *
+ * The packed tarball outlives this function (later cases reuse it); the
+ * caller removes it by calling `cleanupOfflineLegacyTarballs` from its own
+ * `afterAll` — see that function's own comment for why.
  */
 export function buildOfflineLegacyTarball(ref: string): Promise<string> {
   const cached = legacyTarballs.get(ref);
@@ -55,18 +63,31 @@ export function buildOfflineLegacyTarball(ref: string): Promise<string> {
   return build;
 }
 
+/**
+ * Removes every directory `buildOfflineLegacyTarball` has packed a tarball
+ * into so far, and clears its per-ref cache so a later call rebuilds instead
+ * of resolving to a path this just deleted.
+ *
+ * A no-op when nothing has been built yet. The caller's own `afterAll` is
+ * what runs this — a `process.once('exit', …)` listener never fires under
+ * vitest, which is how the directory used to leak on every run
+ * (`test/e2e/agents-md-migration.test.ts` › "installs the legacy rig with
+ * the registry unreachable, deterministically" is the case the reviewer
+ * reproduced it against). Removal goes through the shared `removeFixture`
+ * helper, so a failure is thrown rather than swallowed, and this module adds
+ * no removal call site of its own for `fixture-cleanup-audit` to track.
+ */
+export async function cleanupOfflineLegacyTarballs(): Promise<void> {
+  const dirs = [...legacyPackDirs];
+  legacyPackDirs.clear();
+  legacyTarballs.clear();
+  await Promise.all(dirs.map((dir) => removeFixture(dir)));
+}
+
 async function buildOfflineLegacyTarballUncached(ref: string): Promise<string> {
   const scratch = await mkdtemp(path.join(tmpdir(), 'caf-legacy-build-'));
   const destDir = await mkdtemp(path.join(tmpdir(), 'caf-legacy-pack-'));
-  // The packed tarball outlives this function (later cases reuse it);
-  // removed at process exit.
-  process.once('exit', () => {
-    try {
-      rmSync(destDir, { recursive: true, force: true });
-    } catch {
-      // best effort at process exit
-    }
-  });
+  legacyPackDirs.add(destDir);
   try {
     const srcDir = path.join(scratch, 'src');
     const tarFile = path.join(scratch, 'ref.tar');
@@ -102,10 +123,14 @@ async function buildOfflineLegacyTarballUncached(ref: string): Promise<string> {
     if (manifest.scripts) delete manifest.scripts.prepare;
     await writeFile(manifestPath, JSON.stringify(manifest, null, 2) + '\n');
 
-    const { stdout } = await exec('npm', ['pack', '--json', '--pack-destination', destDir], {
-      cwd: srcDir,
-      maxBuffer: 64 * 1024 * 1024,
-    });
+    const { stdout } = await runPackageManager(
+      'npm',
+      ['pack', '--json', '--pack-destination', destDir],
+      {
+        cwd: srcDir,
+        maxBuffer: 64 * 1024 * 1024,
+      },
+    );
     const [packed] = JSON.parse(stdout) as Array<{ filename: string }>;
     if (!packed) throw new Error(`npm pack produced no tarball for ref ${ref}`);
     return path.join(destDir, packed.filename);

@@ -4,9 +4,15 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import { buildOfflineLegacyTarball, installEnv, runNpx, withOfflineInstalls } from './run.js';
+import {
+  buildOfflineLegacyTarball,
+  cleanupOfflineLegacyTarballs,
+  installEnv,
+  runNpx,
+  withOfflineInstalls,
+} from './run.js';
 import { removeFixture } from '../helpers/remove-fixture.js';
 import { AGENTS_MD_RESCUE } from '../../packages/cli/src/commands/upgrade.js';
 
@@ -34,6 +40,13 @@ beforeEach(async () => {
 
 afterEach(async () => {
   await removeFixture(work);
+});
+
+// RP-609: `buildOfflineLegacyTarball` caches its packed tarball per ref for
+// the life of this file's cases; this is the one place that cache's
+// directory is removed (see `cleanupOfflineLegacyTarballs`'s own comment).
+afterAll(async () => {
+  await cleanupOfflineLegacyTarballs();
 });
 
 // RP-359: on expiry run() kills the npx bootstrap's whole tree instead of

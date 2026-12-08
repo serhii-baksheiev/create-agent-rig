@@ -14,9 +14,5 @@
   {
     "file": "packages/cli/test/probity-doctor.test.ts",
     "reason": "Removes a single symlink created mid-test (node_modules/@nizos/probity) so a second symlink can be written at the same path for the next assertion within the same fixture; removeFixture targets a whole fixture directory, not one link inside a still-live one (RP-416 round 2)."
-  },
-  {
-    "file": "test/e2e/run.ts",
-    "reason": "A process 'exit' listener cleans the cached offline legacy-tarball directory; the event is synchronous and cannot await the async removeFixture, so it removes with rmSync instead (RP-609)."
   }
 ]
