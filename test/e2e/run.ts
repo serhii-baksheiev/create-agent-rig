@@ -13,9 +13,9 @@ const exec = promisify(execFile);
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 
 /**
- * Runs `fn` with npm forced offline, env restored after — including on throw.
- * RP-609: proves an install step this wraps reaches no live registry, rather
- * than merely asserting its own env object.
+ * Runs `fn` with `npm_config_offline` set, then restores it.
+ * RP-609: see `test/e2e/agents-md-migration.test.ts` › "installs the legacy
+ * rig with the registry unreachable, deterministically".
  */
 export const withOfflineInstalls = async <T>(fn: () => Promise<T>): Promise<T> => {
   const key = 'npm_config_offline';
@@ -33,21 +33,19 @@ export const withOfflineInstalls = async <T>(fn: () => Promise<T>): Promise<T> =
 const legacyTarballs = new Map<string, Promise<string>>();
 
 /**
- * Builds `ref`'s own payload from this repository's history and packs it to
- * a local tarball — entirely offline, using only `git` and the CURRENT
- * checkout's own `typescript`/`@types/node`.
+ * Builds `ref`'s own payload from this repository's history into a local
+ * tarball, compiled with the CURRENT checkout's own `typescript`/`@types/node`.
  *
  * RP-609: installing `ref` via `--package=git+file://…#<ref>` makes npm clone
- * the repo and run `ref`'s own `prepare`, which resolves `ref`'s floating
- * devDependency ranges from the live registry — `ref`'s lockfile is never
- * consulted for a git install. This never touches the registry: `ref`'s own
- * `prepare` script is never run at all.
+ * the repo and run `ref`'s own `prepare`, resolving `ref`'s floating
+ * devDependency ranges from the live registry. This archives `ref` instead,
+ * compiles it here, strips `prepare` from the extracted manifest, and packs
+ * the result.
  *
  * `ref`'s `prepare` deletes `dist` before it fails to resolve `typescript`
- * locally (no `node_modules` of its own) — measured on npm 10.9.8,
- * `--ignore-scripts` does not suppress it on `npm pack` — so `prepare` is
- * removed from a copy of `ref`'s `package.json` before packing, once this
- * function has already built `dist` itself.
+ * locally (no `node_modules` of its own), so `prepare` is removed from a
+ * copy of `ref`'s `package.json` before packing, once this function has
+ * already built `dist` itself.
  */
 export function buildOfflineLegacyTarball(ref: string): Promise<string> {
   const cached = legacyTarballs.get(ref);
@@ -60,9 +58,8 @@ export function buildOfflineLegacyTarball(ref: string): Promise<string> {
 async function buildOfflineLegacyTarballUncached(ref: string): Promise<string> {
   const scratch = await mkdtemp(path.join(tmpdir(), 'caf-legacy-build-'));
   const destDir = await mkdtemp(path.join(tmpdir(), 'caf-legacy-pack-'));
-  // The packed tarball must outlive this function (every case in the file
-  // reuses it); a process-exit hook is the only cleanup that cannot race a
-  // later call still reading it.
+  // The packed tarball outlives this function (later cases reuse it);
+  // removed at process exit.
   process.once('exit', () => {
     try {
       rmSync(destDir, { recursive: true, force: true });

@@ -20,9 +20,9 @@ const currentCliDist = path.join(repoRoot, 'packages', 'cli', 'dist', 'index.js'
 // reachable from a rig a real, previously-released payload actually
 // installed, which is exactly the gap gate cycle 2 found. This file installs
 // the LAST commit before RP-186 merged (`fc75fe2`, master tip at the time
-// this branch forked) through the same `git+file://…#<ref>` mechanism
-// `git-install.test.ts` already uses for the current tip, then runs THIS
-// branch's own built CLI (`packages/cli/dist/index.js`, built by `pnpm
+// this branch forked), built from that tree into a tarball by
+// `buildOfflineLegacyTarball` (`./run.ts`) and installed via npx, then runs
+// THIS branch's own built CLI (`packages/cli/dist/index.js`, built by `pnpm
 // test`'s `pnpm build` step before vitest runs) against it — the real
 // `create-agent-rig upgrade` a user would type, not a direct import of
 // `planUpgrade`.
