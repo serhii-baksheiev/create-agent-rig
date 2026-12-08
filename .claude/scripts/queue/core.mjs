@@ -398,6 +398,17 @@ export const selectionOf = (
     reject('escalated', 'escalated — it is waiting on a human, not on another attempt');
   }
 
+  // RP-618 refusal 1 (design note v2, item c): the opt-in label
+  // `runner-owned` is rejected directly, like `parked` or `later` — read
+  // straight off the label, never through `lifecycleOf`/`DEFERRAL_LABELS`,
+  // because `runnerEligible` (`runner/runner.mjs`) reads the SAME label the
+  // other way, and folding it into the deferral vocabulary would couple a
+  // human-schedule concept to an automated-ownership one. The bare topic
+  // label `runner` alone never reaches this branch.
+  if (labels.includes('runner-owned')) {
+    reject('runner-owned', 'runner-owned — the runner is working this item; the 1.x loop does not take it');
+  }
+
   // 🔴 INVARIANT 1: blockers resolve from LINKS, never from labels.
   //
   // A `ready`/`blocked` label is a hand-maintained snapshot; the links are the

@@ -91,6 +91,49 @@ export const mainCheckoutRoot = (startDir) => {
 };
 
 /**
+ * The git COMMON directory itself (RP-618) — inside a linked worktree this is
+ * the MAIN repository's `.git`, never the worktree's own private
+ * `.git/worktrees/<name>` gitdir. `mainCheckoutRoot`, above, runs the same
+ * probe and then takes `dirname()` of it to answer "which project root is
+ * this"; the runner's attempt store (`runner/attempts.mjs`) needs the `.git`
+ * directory itself, one step earlier than that, so this is its own small
+ * git call rather than a derivation from `mainCheckoutRoot`'s already-resolved
+ * (and already-fallen-back-to-`startDir`) answer — deriving from that would
+ * have to tell "resolved to startDir's parent" apart from "fell back to
+ * startDir", which the return value alone cannot do.
+ *
+ * Same fallback contract as `mainCheckoutRoot`, deliberately kept identical:
+ * no repository above `cwd`, or git not installed, answers `cwd` itself;
+ * every other git failure is raised rather than silently answering the
+ * permissive case. See `mainCheckoutRoot`'s own comments for the sanitised
+ * environment and the locale-classification caveat — both apply here
+ * unchanged.
+ */
+export const commonDirOf = (cwd) => {
+  try {
+    const gitDir = execFileSync(
+      'git',
+      ['rev-parse', '--path-format=absolute', '--git-common-dir'],
+      {
+        cwd,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: { ...withoutGitLocation(), LC_ALL: 'C', LANGUAGE: '' },
+      },
+    ).trim();
+    return gitDir ? resolve(gitDir) : cwd;
+  } catch (error) {
+    if (error?.code === 'ENOENT') return cwd; // git is not installed
+    const stderr = String(error?.stderr ?? '');
+    if (/not a git repository|not a work tree/i.test(stderr)) return cwd;
+    throw new Error(
+      `could not determine the git common directory for ${cwd}: ${stderr.trim() || error?.message}`,
+      { cause: error },
+    );
+  }
+};
+
+/**
  * An untracked journal entry (`journal/YYYY-MM.md`) does not refuse —
  * `gate-rounds.test.ts` (absent in
  * a generated rig) › "passes gate-round on an untracked journal/YYYY-MM.md, and

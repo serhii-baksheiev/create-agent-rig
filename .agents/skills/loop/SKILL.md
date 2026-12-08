@@ -1323,7 +1323,9 @@ three poisons the only channel by which this project learns.
 ## 9. State updates bracket the task, they are not a follow-up
 
 - **Opening:** claim the item **before the first file is edited** — the same turn
-  that creates the branch or worktree. Not when the PR opens. An item being worked
+  that creates the branch or worktree. An item handed back with an attempt branch
+  starts this worktree from that branch (`origin/<attempt branch>`), never
+  from the default branch. Not when the PR opens. An item being worked
   while it still reads as available is invisible to the human and re-selectable by
   the very next query. Before that claim, run
   `node .claude/scripts/duplicate-work.mjs --ticket <item-id>` — but only when the

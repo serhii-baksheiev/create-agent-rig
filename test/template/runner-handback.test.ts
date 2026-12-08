@@ -1,0 +1,236 @@
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { afterEach, describe, expect, it } from 'vitest';
+import { removeFixture } from '../helpers/remove-fixture.js';
+
+/**
+ * RP-618 — `runner.mjs`'s own selection restriction (design note v2, item c:
+ * "It lists items through adapter.listEligible plus the pure core selection
+ * ..., restricted to runner-owned") and its hand-back command (same item,
+ * last bullet): each step safe if the process is killed after it.
+ *
+ * Neither export exists yet; every test loads the module fresh inside the
+ * `it`, so the whole file reports one missing-module failure per test rather
+ * than one failure at collection.
+ *
+ * The pinned surface:
+ *   RUNNER_OWNED_LABEL = 'runner-owned'
+ *   runnerEligible(ticket) -> boolean                 // labels.includes(RUNNER_OWNED_LABEL)
+ *   HANDBACK_STEPS = ['journal', 'prove-no-live-effect', 'remove-label', 'delete-record']
+ *   handBack(ctx, ports) -> steps through HANDBACK_STEPS in order, calling
+ *     ports.afterStep(stepName) once each step's own work is done (the kill
+ *     seam this file uses), then ports.journal / ports.proveNoLiveEffect /
+ *     ports.removeLabel / ports.deleteRecord for the step's actual effect.
+ */
+
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+const universal = path.join(repoRoot, 'templates', 'agent-os', 'universal');
+const scriptsDir = path.join(universal, '.claude', 'scripts');
+const runnerModuleUrl = pathToFileURL(path.join(scriptsDir, 'runner', 'runner.mjs')).href;
+const coreModuleUrl = pathToFileURL(path.join(scriptsDir, 'queue', 'core.mjs')).href;
+const loadRunner = () => import(runnerModuleUrl);
+const loadCore = () => import(coreModuleUrl);
+
+const tempRoots: string[] = [];
+afterEach(async () => {
+  while (tempRoots.length > 0) {
+    const dir = tempRoots.pop();
+    if (dir) await removeFixture(dir);
+  }
+});
+
+describe('RP-618 — the runner side of "only the topic label `runner` is neither rejected by 1.x nor eligible for the runner"', () => {
+  it('runnerEligible is true for runner-owned and false for the bare topic label runner', async () => {
+    const { runnerEligible, RUNNER_OWNED_LABEL } = await loadRunner();
+    expect(RUNNER_OWNED_LABEL).toBe('runner-owned');
+    expect(runnerEligible({ labels: ['runner-owned'] })).toBe(true);
+    expect(runnerEligible({ labels: ['runner'] })).toBe(false);
+    expect(runnerEligible({ labels: [] })).toBe(false);
+  });
+});
+
+describe('RP-618 acceptance 5 — hand-back killed after each step leaves no state in which both selectors accept the item', () => {
+  const newCommonDir = async (): Promise<string> => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'rig-runner-handback-'));
+    tempRoots.push(dir);
+    return dir;
+  };
+
+  const recordPathFor = (commonDir: string, item: string) =>
+    path.join(commonDir, 'rig-runner', 'attempts', `${item}.json`);
+
+  const plantRecord = async (commonDir: string, item: string): Promise<void> => {
+    const file = recordPathFor(commonDir, item);
+    await mkdir(path.dirname(file), { recursive: true });
+    await writeFile(file, JSON.stringify({ token: 'tok', item }));
+  };
+
+  // The four step names, written as a literal rather than read from
+  // production's own `HANDBACK_STEPS` — this file's kill points must stay
+  // meaningful even if that export were wrong or missing.
+  const STEPS = ['journal', 'prove-no-live-effect', 'remove-label', 'delete-record'];
+
+  /**
+   * Hand-written stubs for the ports hand-back drives through injection —
+   * the tracker label and the journal/comment sink. The attempt RECORD file
+   * is never faked through a port: `handBack` is expected to delete it
+   * itself (directly, by `commonDir`/`item`), so this file observes that
+   * deletion with plain `existsSync` on the real path, the same
+   * module-independence `queue-runner-refusal.test.ts` keeps for refusal 2.
+   * `afterStep` is the kill seam: it throws once the step named `killAt` has
+   * completed, standing in deterministically for "the process was killed
+   * right there" — never a real `SIGKILL` (RP-618 brief's own call).
+   */
+  const stubs = (killAt: string | null) => {
+    const labels: string[] = ['runner-owned'];
+    const journalCalls: Array<Record<string, unknown>> = [];
+    let posted: { branch: string; headSha: string } | null = null;
+    const afterStep = (step: string) => {
+      if (step === killAt) throw new Error(`killed after ${step}`);
+    };
+    return {
+      ports: {
+        journal: (entry: Record<string, unknown>) => {
+          journalCalls.push(entry);
+        },
+        proveNoLiveEffect: (): {
+          checkRunPidDead: boolean;
+          flagCleared: boolean;
+          branchHead: string | null;
+        } => ({
+          checkRunPidDead: true,
+          flagCleared: true,
+          branchHead: 'deadbeef',
+        }),
+        removeLabel: () => {
+          const i = labels.indexOf('runner-owned');
+          if (i >= 0) labels.splice(i, 1);
+        },
+        postComment: (branch: string, headSha: string) => {
+          posted = { branch, headSha };
+        },
+        afterStep,
+      },
+      labels,
+      journalCalls,
+      getPosted: () => posted,
+    };
+  };
+
+  // One literal (label, record) pair per kill point — 0 is killed before
+  // `journal`'s own effect lands, 4 is a full, uninterrupted run. These are
+  // read from the SAME two independent facts selection actually uses — the
+  // label (via `core.mjs`'s own `lifecycleOf`, the refusal-1 mechanism) and
+  // the record file's existence on disk (refusal 2, read with plain `fs`,
+  // never through whatever `attempts.mjs` becomes) — never from `handBack`'s
+  // own bookkeeping, so a hand-back that merely THINKS it cleared the label
+  // cannot pass this check. A generic "not both true" check alone would be
+  // vacuous here, since 1.x needs the label ABSENT and the runner needs it
+  // PRESENT — so the two can never both be true on the label dimension
+  // alone; the row that is not vacuous is kill point 3, where the record
+  // is what still has to carry the refusal once the label is already gone.
+  const EXPECTED_BY_KILL_POINT: Record<number, { label: boolean; record: boolean }> = {
+    0: { label: true, record: true },
+    1: { label: true, record: true },
+    2: { label: true, record: true },
+    3: { label: false, record: true },
+    4: { label: false, record: false },
+  };
+
+  it.each([0, 1, 2, 3, 4])(
+    'kill point %i: the exact (label, record) pair, and never both selectors accepting',
+    async (killAt) => {
+      const { handBack } = await loadRunner();
+      const { lifecycleOf } = await loadCore();
+      const commonDir = await newCommonDir();
+      const item = `IT-${killAt}`;
+      await plantRecord(commonDir, item);
+      const killStep = killAt === 0 ? STEPS[0] : STEPS[killAt - 1];
+      const { ports, labels } = stubs(killAt === 0 ? '__before_any_step__' : (killStep ?? null));
+
+      if (killAt === 0) {
+        // Nothing has run at all — nothing to invoke; the planted record and
+        // the initial label are the whole state.
+      } else {
+        await expect(
+          handBack({ commonDir, item, branch: `runner/${item}`, token: 'tok' }, ports),
+        ).rejects.toThrow();
+      }
+
+      const labelPresent = labels.includes('runner-owned');
+      const recordExists = existsSync(recordPathFor(commonDir, item));
+      const expected = EXPECTED_BY_KILL_POINT[killAt]!;
+      expect({ label: labelPresent, record: recordExists }).toEqual(expected);
+
+      const oneXAccepts =
+        !lifecycleOf(labelPresent ? ['runner-owned'] : []).parked && !recordExists;
+      const runnerAccepts = labelPresent && !recordExists;
+      expect(oneXAccepts && runnerAccepts).toBe(false);
+    },
+  );
+
+  // RP-618 step 2, "prove no live effect": a live effect found there must
+  // STOP the hand-back outright, not merely be noted. Three independent
+  // shapes of "live" — the check-run pid alive, the flag not cleared, the
+  // branch head unknown — each gets its own case, so a fix for one cannot
+  // look like it covers the other two.
+  const LIVE_EFFECTS: Array<{
+    checkRunPidDead: boolean;
+    flagCleared: boolean;
+    branchHead: string | null;
+  }> = [
+    { checkRunPidDead: false, flagCleared: true, branchHead: 'deadbeef' },
+    { checkRunPidDead: true, flagCleared: false, branchHead: 'deadbeef' },
+    { checkRunPidDead: true, flagCleared: true, branchHead: null },
+  ];
+
+  it.each(LIVE_EFFECTS)(
+    'a live effect ($checkRunPidDead, $flagCleared, $branchHead) stops hand-back: label and record stay, nothing posted',
+    async (liveEffect) => {
+      const { handBack } = await loadRunner();
+      const commonDir = await newCommonDir();
+      const item = 'IT-live';
+      await plantRecord(commonDir, item);
+      const { ports, labels, getPosted, journalCalls } = stubs(null);
+      ports.proveNoLiveEffect = () => liveEffect;
+
+      const result = await handBack(
+        { commonDir, item, branch: `runner/${item}`, token: 'tok' },
+        ports,
+      );
+
+      expect(result.ok).toBe(false);
+      expect(result.reason).toBe('live-effect');
+      // Step 1 (journal) still ran — the record still blocks 1.x either way —
+      // but nothing past step 2 did.
+      expect(journalCalls).toHaveLength(1);
+      expect(labels).toContain('runner-owned');
+      expect(existsSync(recordPathFor(commonDir, item))).toBe(true);
+      expect(getPosted()).toBeNull();
+    },
+  );
+
+  it('a full run journals attempt-stopped(hand-back), deletes the record, and posts the branch/head sha it observed', async () => {
+    const { handBack } = await loadRunner();
+    const commonDir = await newCommonDir();
+    const item = 'IT-full';
+    await plantRecord(commonDir, item);
+    const { ports, getPosted, journalCalls } = stubs(null);
+
+    await handBack({ commonDir, item, branch: `runner/${item}`, token: 'tok' }, ports);
+
+    expect(journalCalls).toContainEqual(
+      expect.objectContaining({
+        kind: 'attempt-stopped',
+        data: expect.objectContaining({ reason: 'hand-back' }),
+      }),
+    );
+    // The posted sha is the one `proveNoLiveEffect` observed, not an
+    // independently invented value.
+    expect(getPosted()).toEqual({ branch: `runner/${item}`, headSha: 'deadbeef' });
+    expect(existsSync(recordPathFor(commonDir, item))).toBe(false);
+  });
+});

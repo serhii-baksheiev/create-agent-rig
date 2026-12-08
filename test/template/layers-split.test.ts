@@ -143,9 +143,12 @@ describe('layers.json — the core/workflow split (RP-180)', () => {
     expect(Object.keys(await layers()).sort()).toEqual(['process', 'runner', 'workflow']);
   });
 
-  it('ships `runner` as an empty list that overlaps neither other layer', async () => {
+  it('ships `runner` as exactly its own two attempt-store files, overlapping neither other layer', async () => {
     const manifest = await layers();
-    expect(manifest.runner).toEqual([]);
+    expect(manifest.runner).toEqual([
+      '.claude/scripts/runner/attempts.mjs',
+      '.claude/scripts/runner/runner.mjs',
+    ]);
     const process_ = manifest.process ?? [];
     const workflow = manifest.workflow ?? [];
     const overlap = (manifest.runner ?? []).filter(
@@ -212,7 +215,7 @@ describe('layers.json — the core/workflow split (RP-180)', () => {
   // source template and filtered by which hooks were actually installed,
   // never copied verbatim per layer), and `layers.json` itself (the manifest
   // being tested, not a payload file).
-  it('the union of `process` and `workflow` is exactly every payload file on disk `init` can install', async () => {
+  it('the union of every layer in the manifest is exactly every payload file on disk `init` can install', async () => {
     const NOT_PER_LAYER = new Set([
       'CLAUDE.md',
       'AGENTS.md',
@@ -242,7 +245,10 @@ describe('layers.json — the core/workflow split (RP-180)', () => {
 
     const onDisk = new Set((await walk(universalDir)).filter((rel) => !NOT_PER_LAYER.has(rel)));
     const manifest = await layers();
-    const union = new Set([...(manifest.process ?? []), ...(manifest.workflow ?? [])]);
+    // Every key the manifest declares, not a hardcoded `process`/`workflow`
+    // pair — so a future layer joining `layers.json` is covered automatically
+    // instead of silently missing from this union.
+    const union = new Set(Object.values(manifest).flat());
 
     const missingFromLayers = [...onDisk].filter((rel) => !union.has(rel)).sort();
     const missingFromDisk = [...union].filter((rel) => !onDisk.has(rel)).sort();

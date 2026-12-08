@@ -16,7 +16,7 @@
 // that silently reads the wrong queue is worse than one that refuses to start.
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { basename, dirname, join } from 'node:path';
 import {
@@ -35,7 +35,7 @@ import { changedSinceOf, headShaOf } from './as-of.mjs';
 // about which checkout they are in is the whole of the worktree defect. It lives
 // apart from `state.mjs` so the read path does not drag the tier computation —
 // and `detect-missed-gate.mjs` behind it — into a CLI that never calls either.
-import { checkoutIsShippable, mainCheckoutRoot } from './checkout.mjs';
+import { checkoutIsShippable, commonDirOf, mainCheckoutRoot } from './checkout.mjs';
 import { revalidateClaim, targetShaOf, unverifiableResult } from '../lib/claim-records.mjs';
 import { withoutGitLocation } from '../git-env.mjs';
 
@@ -1132,6 +1132,46 @@ if (invokedDirectly()) {
     process.stderr.write(`queue: selection refused — ${error.message}\n`);
     process.exit(1);
   }
+  // `claimRoot` is the config-implied project root (the same root the claim
+  // write below uses) — hoisted here, ahead of the `stop`/`list` logic, so
+  // the RP-618 refusal immediately below can resolve the runner's store
+  // against the same root before either one runs.
+  const configuredProjectRoot = projectRootOfConfig(configPath);
+  const claimRoot = configuredProjectRoot ?? projectRoot;
+
+  // RP-618 refusal 2 (design note v2, item c): `next` refuses an item that
+  // has an attempt record in the runner's store, before the SELECT write
+  // further below. Any failure to resolve the store at all (not a git
+  // repository, git missing, no `rig-runner/` directory) is read as "no
+  // store": inert, exactly as it is for a workflow-only install that never
+  // shipped the runner layer.
+  if (args.command === 'next' && result.ticket) {
+    let hasAttemptRecord;
+    try {
+      hasAttemptRecord = existsSync(
+        join(commonDirOf(claimRoot), 'rig-runner', 'attempts', `${result.ticket.id}.json`),
+      );
+    } catch {
+      hasAttemptRecord = false;
+    }
+    if (hasAttemptRecord) {
+      const heldId = result.ticket.id;
+      result = {
+        ...result,
+        ticket: null,
+        skipped: [
+          ...result.skipped,
+          {
+            id: heldId,
+            reason:
+              'runner-attempt — the runner holds an attempt record for this item; the 1.x loop does not take it',
+            causes: ['runner-owned'],
+          },
+        ],
+      };
+    }
+  }
+
   // The skipped records travel with the count: without them "nothing left" and
   // "everything left is held back" both print as an empty queue, and only one of
   // the two means the queue needs refilling.
@@ -1163,8 +1203,6 @@ if (invokedDirectly()) {
   // says where that evidence came from; neither it nor `updatedAt` contributes
   // to the claim result or decides whether the first claim may be created.
   let revalidation = null;
-  const configuredProjectRoot = projectRootOfConfig(configPath);
-  const claimRoot = configuredProjectRoot ?? projectRoot;
   if (result.ticket && configuredProjectRoot !== null) {
     const own = runDir ? runState.takeUps?.[result.ticket.id] : undefined;
     const prior =

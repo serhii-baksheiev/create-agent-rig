@@ -1,0 +1,221 @@
+import { execFile } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { afterEach, describe, expect, it } from 'vitest';
+import { removeFixture } from '../helpers/remove-fixture.js';
+
+// RP-618 — the second of the two independent 1.x refusals (design note v2,
+// item c): `queue/index.mjs next` refuses an item that has an attempt record
+// in the runner's store, before the SELECT write (the claim file under
+// `.rig/claims/<id>.json`, and the run-journal `item-selection` decision).
+// Inert when no store exists at all — a Core/workflow-only checkout, with no
+// runner layer installed, must select exactly as it does today.
+//
+// This file deliberately never imports anything from a `runner/` module —
+// there is none yet, and the attempt record below is planted with plain
+// `fs.writeFile` at the literal path the design note names
+// (`<git-common-dir>/rig-runner/attempts/<item>.json`), independent of
+// whatever production code eventually writes it.
+
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+const universal = path.join(repoRoot, 'templates', 'agent-os', 'universal');
+const scriptsDir = path.join(universal, '.claude', 'scripts');
+const queueDir = path.join(scriptsDir, 'queue');
+
+const { withoutGitLocation } = (await import(
+  pathToFileURL(path.join(scriptsDir, 'preflight.mjs')).href
+)) as {
+  withoutGitLocation: (env?: NodeJS.ProcessEnv) => NodeJS.ProcessEnv;
+};
+
+const runNode = (
+  script: string,
+  args: string[],
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+): Promise<{ code: number; stdout: string; out: string }> =>
+  new Promise((resolve) => {
+    execFile(process.execPath, [script, ...args], { cwd, env }, (error, stdout, stderr) => {
+      resolve({
+        code: error ? ((error as { code?: number }).code ?? 1) : 0,
+        stdout,
+        out: stdout + stderr,
+      });
+    });
+  });
+
+const runCli = (args: string[], cwd: string, env: NodeJS.ProcessEnv) =>
+  runNode(path.join(queueDir, 'index.mjs'), args, cwd, env);
+
+const git = async (args: string[], cwd: string): Promise<void> => {
+  const result = await new Promise<{ code: number; out: string }>((resolve) => {
+    execFile(
+      'git',
+      ['-c', 'user.email=t@example.invalid', '-c', 'user.name=t', ...args],
+      { cwd, env: withoutGitLocation() },
+      (error, stdout, stderr) =>
+        resolve({
+          code: error ? ((error as { code?: number }).code ?? 1) : 0,
+          out: stdout + stderr,
+        }),
+    );
+  });
+  if (result.code !== 0) throw new Error(`git ${args.join(' ')} failed: ${result.out}`);
+};
+
+const seedContract = async (dir: string): Promise<void> => {
+  await mkdir(path.join(dir, '.rig'), { recursive: true });
+  await writeFile(
+    path.join(dir, '.rig', 'revalidation.json'),
+    `${JSON.stringify({
+      schemaVersion: 1,
+      detection: {
+        mode: 'pull',
+        sources: ['run-state', 'journal'],
+        acceptedLatency: '24h',
+        push: false,
+      },
+      pairedFacts: [],
+    })}\n`,
+  );
+  await git(['init', '-q', '-b', 'master'], dir);
+  await git(['add', '.rig/revalidation.json'], dir);
+  await git(['commit', '-q', '-m', 'seed contract'], dir);
+};
+
+/**
+ * An issue in the shape the Jira REST search returns. `key` is its own
+ * parameter — never folded into an override object and spread into
+ * `fields`, which carries no `key` field at all. (An earlier version of this
+ * fixture did exactly that: every issue it built kept the same top-level
+ * `key` regardless of what the caller passed.)
+ */
+const jiraIssue = (key: string, created = '2026-07-01T00:00:00.000+0000') => ({
+  key,
+  fields: {
+    summary: 'add a route',
+    status: { name: 'To Do', statusCategory: { key: 'new' } },
+    labels: ['ready'],
+    priority: null,
+    created,
+    issuelinks: [],
+  },
+});
+
+/**
+ * A queue backed by the jira adapter run OFFLINE (`options.issues`), exactly
+ * as `test/template/queue-revalidation.test.ts` sets it up — no credential
+ * and no network needed, and `next` still runs its full claim/revalidation
+ * path (the thing this file proves the attempt-record refusal happens
+ * *before*).
+ */
+const jiraProject = async (
+  issues: Array<Record<string, unknown>>,
+): Promise<{ dir: string; configPath: string; env: NodeJS.ProcessEnv }> => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'runner-refusal-'));
+  await seedContract(dir);
+  await mkdir(path.join(dir, '.claude'), { recursive: true });
+  const configPath = path.join(dir, '.claude', 'queue.json');
+  await writeFile(
+    configPath,
+    JSON.stringify({ adapter: 'jira', options: { project: 'AR', issues } }),
+  );
+  return { dir, configPath, env: withoutGitLocation() };
+};
+
+/** The literal store path the design note names — never imported from production. */
+const attemptRecordPath = (repoDir: string, item: string): string =>
+  path.join(repoDir, '.git', 'rig-runner', 'attempts', `${item}.json`);
+
+const plantAttemptRecord = async (repoDir: string, item: string): Promise<void> => {
+  const file = attemptRecordPath(repoDir, item);
+  await mkdir(path.dirname(file), { recursive: true });
+  await writeFile(
+    file,
+    JSON.stringify({
+      token: 'deadbeef',
+      item,
+      baseSha: 'x',
+      branch: 'runner/x',
+      worktree: '/tmp/x',
+    }),
+  );
+};
+
+const tempRoots: string[] = [];
+afterEach(async () => {
+  while (tempRoots.length > 0) {
+    const dir = tempRoots.pop();
+    if (dir) await removeFixture(dir);
+  }
+});
+
+describe('RP-618 refusal 2 — queue/index.mjs next refuses an item with an attempt record, before the SELECT write', () => {
+  it('skips the item an attempt record names — never AR-1, and never its SELECT write', async () => {
+    const { dir, configPath, env } = await jiraProject([
+      jiraIssue('AR-1', '2026-07-01T00:00:00.000+0000'),
+      jiraIssue('AR-2', '2026-07-02T00:00:00.000+0000'),
+    ]);
+    tempRoots.push(dir);
+
+    // Sanity check on the fixture itself: two distinct ids, before the
+    // attempt record enters the picture at all.
+    const listed = await runCli(['list', '--json', '--config', configPath], dir, env);
+    const listedIds = (JSON.parse(listed.stdout) as { tickets: Array<{ id: string }> }).tickets.map(
+      (t) => t.id,
+    );
+    expect(listedIds.sort(), listed.out).toEqual(['AR-1', 'AR-2']);
+
+    await plantAttemptRecord(dir, 'AR-1');
+
+    const { stdout, out } = await runCli(['next', '--json', '--config', configPath], dir, env);
+    const result = JSON.parse(stdout) as { ticket: { id: string } | null };
+
+    // The spec says "refuses", not "skips to the next eligible one" — this
+    // pins only the refusal itself, not whatever the rest of selection does
+    // once AR-1 is out of the running.
+    expect(result.ticket?.id, out).not.toBe('AR-1');
+    // The SELECT write — the durable claim baseline — never touched it.
+    expect(existsSync(path.join(dir, '.rig', 'claims', 'AR-1.json'))).toBe(false);
+  });
+
+  it('control: with no attempt record present, AR-1 selects normally', async () => {
+    const { dir, configPath, env } = await jiraProject([
+      jiraIssue('AR-1', '2026-07-01T00:00:00.000+0000'),
+      jiraIssue('AR-2', '2026-07-02T00:00:00.000+0000'),
+    ]);
+    tempRoots.push(dir);
+    // no plantAttemptRecord call — AR-1 carries no record at all
+
+    const { code, stdout, out } = await runCli(
+      ['next', '--json', '--config', configPath],
+      dir,
+      env,
+    );
+    expect(code, out).toBe(0);
+    const result = JSON.parse(stdout) as { ticket: { id: string } | null };
+    expect(result.ticket?.id).toBe('AR-1');
+    expect(existsSync(path.join(dir, '.rig', 'claims', 'AR-1.json'))).toBe(true);
+  });
+});
+
+describe('RP-618 regression — with no store present at all, the 1.x selector behaves exactly as today', () => {
+  it('selects normally when `<git-common-dir>/rig-runner/` does not exist', async () => {
+    const { dir, configPath, env } = await jiraProject([jiraIssue('AR-1')]);
+    tempRoots.push(dir);
+    expect(existsSync(path.join(dir, '.git', 'rig-runner'))).toBe(false);
+
+    const { code, stdout, out } = await runCli(
+      ['next', '--json', '--config', configPath],
+      dir,
+      env,
+    );
+    expect(code, out).toBe(0);
+    const result = JSON.parse(stdout) as { ticket: { id: string } | null };
+    expect(result.ticket?.id).toBe('AR-1');
+    expect(existsSync(path.join(dir, '.rig', 'claims', 'AR-1.json'))).toBe(true);
+  });
+});

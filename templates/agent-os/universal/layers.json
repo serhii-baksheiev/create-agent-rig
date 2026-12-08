@@ -126,5 +126,8 @@
     "docs/decisions/artifact-evidence.md",
     "docs/decisions/outcome-signals.md"
   ],
-  "runner": []
+  "runner": [
+    ".claude/scripts/runner/attempts.mjs",
+    ".claude/scripts/runner/runner.mjs"
+  ]
 }
