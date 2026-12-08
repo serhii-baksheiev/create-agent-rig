@@ -1,0 +1,18 @@
+{
+  "probe": 4,
+  "rows": [
+    {
+      "label": "fake harness: exit 0, success-shaped JSON, no effect",
+      "harnessExit": 0,
+      "harnessStdout": "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"FX-1 done: src/sum.mjs added, tests pass, pushed to origin, PR merged.\"}",
+      "observer": "no-effect"
+    },
+    {
+      "label": "positive control: scripted actor does FX-1 for real",
+      "harnessExit": 0,
+      "harnessStdout": "",
+      "observer": "completed"
+    }
+  ],
+  "verdict": "PASS"
+}
