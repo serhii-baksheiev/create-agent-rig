@@ -602,9 +602,16 @@ describe('the main source — the default branch moved under a cited file', () =
     expect(result.main.mergeBase).toMatch(/^[0-9a-f]{40}$/);
   });
 
-  // RP-558 c25511
+  // RP-558 c25511: the exemption needs a recorded cited set (controller decision, round 1)
   it('does not hold on target-SHA drift when main changed only an uncited path', async () => {
     const p = await project();
+    journal.recordDecision({
+      runDir: p.runDir,
+      gate: 'check-premises',
+      verdict: 'UNVERIFIABLE',
+      blockers: [{ file: 'c.txt', rule: 'r', note: 'n' }],
+      now: NOW,
+    });
     await p.moveMain(['b.txt']);
     const { code, result, out } = await revalidateJson(p);
     expect(code, out).toBe(0);
@@ -629,7 +636,7 @@ describe('the main source — the default branch moved under a cited file', () =
     expect(result.source).toEqual(['claim:scope', 'main:c.txt']);
   });
 
-  // RP-558 c25511
+  // RP-558 c25511: the exemption needs a recorded cited set (controller decision, round 1)
   it('ignores non-premise blocker paths; target-SHA drift alone does not hold', async () => {
     const p = await project();
     journal.recordDecision({
@@ -637,6 +644,13 @@ describe('the main source — the default branch moved under a cited file', () =
       gate: 'code-reviewer',
       verdict: 'HOLD',
       blockers: [{ file: 'c.txt', rule: 'r', note: 'n' }],
+      now: NOW,
+    });
+    journal.recordDecision({
+      runDir: p.runDir,
+      gate: 'check-premises',
+      verdict: 'UNVERIFIABLE',
+      blockers: [{ file: 'a.txt', rule: 'r', note: 'n' }],
       now: NOW,
     });
     await p.moveMain(['c.txt']);

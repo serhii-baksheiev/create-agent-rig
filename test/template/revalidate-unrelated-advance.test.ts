@@ -1,36 +1,29 @@
 import { execFile } from 'node:child_process';
-import { cp, mkdir, mkdtemp, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
-// RP-558 (narrowed, c25511) — BEFORE_PR's ticketed path treats ANY advance of
-// the default branch's target SHA as scope drift
-// (`claim-records.mjs`'s `revalidateClaim`: `scopeTargetMoved =
-// claim.fingerprints.scope.targetSha !== current.scope.targetSha`), even when
-// none of the paths the default branch actually changed overlaps the paths
-// this item cites (`branchPaths` ∪ `citedByPremises`). `revalidate.mjs`
-// already computes that overlap-aware `mainChanged` at BEFORE_PR
-// (`mainPaths.filter((path) => cited.includes(path))`) but only ever uses it
-// to ADD drift on top of the claim result (`withAdditionalDrift`), never to
-// suppress the claim-level false positive. The owner-directed BEFORE_PR mode
-// (`owner-directed-revalidation.test.ts` › "does not hold when the default
-// branch moved under an unrelated path") already has the behaviour these
-// tests want for the ticketed mode — it never goes through
-// `revalidateClaim`'s scope-target comparison at all.
+// RP-558 (narrowed, c25511) — BEFORE_PR's ticketed path does not hold merely
+// because the default branch's target SHA advanced, when that advance
+// touches none of the paths this item cites. The owner-directed BEFORE_PR
+// mode (`owner-directed-revalidation.test.ts` › "does not hold when the
+// default branch moved under an unrelated path") already behaves this way
+// for its own mode.
 //
-// ⚠ CONFLICT TO SURFACE, NOT TO RESOLVE HERE (test-only scope; the tests
-// below must not edit any existing test file):
-// `test/template/revalidate.test.ts` › "holds on target-SHA drift even when
-// main changed only an uncited path" and › "ignores non-premise blocker
-// paths while target-SHA drift still holds" both currently PIN the exact
-// opposite of this item's acceptance criteria 1/2 for the ticketed BEFORE_PR
-// path with no other scope change. Implementing RP-558 makes both of those
-// existing tests fail; whoever does the Green step must update or retitle
-// them as part of the same change, not as a surprise regression. This file
-// does not touch them. See the Red-step report for the rest of this
-// conflict survey (which other BEFORE_PR tests were checked and found
+// The tests below pin cases where the ticketed path must still HOLD even
+// though the advance looks, on its face, unrelated: the branch already
+// absorbed it, the comparison base is not the default branch, the new
+// target does not descend from the recorded one, the claim recorded no
+// target at all, a cited path was renamed away, or the cited set itself may
+// be incomplete.
+//
+// `test/template/revalidate.test.ts` › "does not hold on target-SHA drift
+// when main changed only an uncited path" and › "ignores non-premise
+// blocker paths; target-SHA drift alone does not hold" pin this item's
+// acceptance criteria for the simple case; see the Red-step report for the
+// rest of the survey (which other BEFORE_PR tests were checked and found
 // compatible, and why).
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -43,6 +36,13 @@ const { withoutGitLocation } = (await import(
 )) as { withoutGitLocation: (env?: NodeJS.ProcessEnv) => NodeJS.ProcessEnv };
 
 const journal = (await import(pathToFileURL(path.join(scriptsDir, 'run-journal.mjs')).href)) as {
+  recordDecision: (input: {
+    runDir: string;
+    gate: string;
+    verdict: string;
+    blockers?: Array<{ file: string; rule: string; note: string }>;
+    now: string;
+  }) => unknown;
   readRun: (input: { runDir: string }) => {
     events: Array<{ kind: string; data: Record<string, unknown> | null }>;
   };
@@ -273,14 +273,24 @@ const revalidationEvents = (runDir: string) =>
 describe('BEFORE_PR (ticketed) — the default branch advancing under no path this item cites', () => {
   it('does not HOLD when the only advance is under an uncited path', async () => {
     const f = await fixture();
+    // RP-558: the exemption needs a recorded cited set (controller decision, round 1)
+    journal.recordDecision({
+      runDir: f.runDir,
+      gate: 'check-premises',
+      verdict: 'UNVERIFIABLE',
+      blockers: [{ file: 'c.txt', rule: 'r', note: 'n' }],
+      now: '2026-01-01T00:00:00.000Z',
+    });
     await f.moveMain(['b.txt']);
 
     const { code, result, out } = await beforePrJson(f);
 
     // Acceptance 1/2: an advance under an uncited path is not a hold, and
-    // spends no round. Today `claim-records.mjs`'s `scopeTargetMoved` makes
-    // this `code: 2, action: 'hold'` purely because the target SHA moved —
-    // the same shape `revalidate.test.ts:605` pins as current behaviour.
+    // spends no round. Before this narrowing, `claim-records.mjs`'s
+    // `scopeTargetMoved` alone made this `code: 2, action: 'hold'` regardless
+    // of which paths moved — `test/template/revalidate.test.ts` › "does not
+    // hold on target-SHA drift when main changed only an uncited path" now
+    // pins the narrowed behaviour instead.
     expect(code, out).toBe(0);
     expect(result.action).toBe('continue');
     expect(result.result).toBe('CURRENT');
@@ -291,17 +301,22 @@ describe('BEFORE_PR (ticketed) — the default branch advancing under no path th
 
   it('records the new target SHA the advance moved to, in the result and the journal', async () => {
     const f = await fixture();
+    // RP-558: the exemption needs a recorded cited set (controller decision, round 1)
+    journal.recordDecision({
+      runDir: f.runDir,
+      gate: 'check-premises',
+      verdict: 'UNVERIFIABLE',
+      blockers: [{ file: 'c.txt', rule: 'r', note: 'n' }],
+      now: '2026-01-01T00:00:00.000Z',
+    });
     await f.moveMain(['b.txt']);
     const newMainSha = await git(['rev-parse', 'origin/master'], f.clone);
 
     const { result, out } = await beforePrJson(f);
 
-    // Acceptance "the advance is recorded": the new target SHA is named
-    // somewhere in the outcome and in what was journalled — not merely
-    // silently absorbed as a non-event. Neither the JSON result nor the
-    // journalled event names the raw target SHA anywhere today (only a
-    // scope-fingerprint digest and the unrelated `main.mergeBase` are
-    // present).
+    // Acceptance "the advance is recorded": the new target SHA is named in
+    // the result's `evidence.scopeTargetAdvance.to` and in the matching
+    // journalled event — not merely silently absorbed as a non-event.
     expect(JSON.stringify(result), out).toContain(newMainSha);
     const events = revalidationEvents(f.runDir);
     expect(events).toHaveLength(1);
@@ -310,6 +325,14 @@ describe('BEFORE_PR (ticketed) — the default branch advancing under no path th
 
   it('latches no revalidation-hold for an unrelated-path advance', async () => {
     const f = await fixture();
+    // RP-558: the exemption needs a recorded cited set (controller decision, round 1)
+    journal.recordDecision({
+      runDir: f.runDir,
+      gate: 'check-premises',
+      verdict: 'UNVERIFIABLE',
+      blockers: [{ file: 'c.txt', rule: 'r', note: 'n' }],
+      now: '2026-01-01T00:00:00.000Z',
+    });
     await f.moveMain(['b.txt']);
 
     const { out } = await beforePrJson(f);
@@ -319,7 +342,9 @@ describe('BEFORE_PR (ticketed) — the default branch advancing under no path th
     // `recordRevalidationHold`, read by `queue/index.mjs next` via
     // `stopConditionOf` in `queue/core.mjs`) — a HOLD here stops the ENTIRE
     // run from selecting further work until resolved, not merely one round.
-    // Today's bug latches it for a false positive; this must stay empty.
+    // Before this narrowing, any target-SHA move held and would have
+    // latched a revalidation hold here; this pins that it stays empty once
+    // the advance is genuinely unrelated.
     const state = readState(f.runDir);
     expect(state.revalidationHold, out).toBeUndefined();
 
@@ -346,6 +371,14 @@ describe('BEFORE_PR (ticketed) — the default branch advancing under no path th
     const roundsPath = gateRoundsPathFor(f.clone);
     expect(existsSync(roundsPath)).toBe(false);
     const before = gateRoundsFor({ branch, projectRoot: f.clone, roundsPath });
+    // RP-558: the exemption needs a recorded cited set (controller decision, round 1)
+    journal.recordDecision({
+      runDir: f.runDir,
+      gate: 'check-premises',
+      verdict: 'UNVERIFIABLE',
+      blockers: [{ file: 'c.txt', rule: 'r', note: 'n' }],
+      now: '2026-01-01T00:00:00.000Z',
+    });
     await f.moveMain(['b.txt']);
 
     const { out } = await beforePrJson(f);
@@ -357,7 +390,7 @@ describe('BEFORE_PR (ticketed) — the default branch advancing under no path th
 });
 
 describe('BEFORE_PR (ticketed) — advances that must still HOLD', () => {
-  it('already HOLDs today when the advance mixes a cited path with an unrelated one', async () => {
+  it('already HOLDs when the advance mixes a cited path with an unrelated one', async () => {
     const f = await fixture();
     await f.moveMain(['a.txt', 'b.txt']);
 
@@ -369,7 +402,7 @@ describe('BEFORE_PR (ticketed) — advances that must still HOLD', () => {
     expect(result.source).toContain('main:a.txt');
   });
 
-  it('already HOLDs today on a real scope change, even though the only branch advance is unrelated', async () => {
+  it('already HOLDs on a real scope change, even though the only branch advance is unrelated', async () => {
     const f = await fixture();
     await f.moveMain(['b.txt']);
     await f.setIssue({ summary: 'narrow the false-positive scope hold — rescoped' });
@@ -395,5 +428,269 @@ describe('BEFORE_PR (ticketed) — regression: no advance at all', () => {
     expect(result.result).toBe('CURRENT');
     expect(result.main.changed).toEqual([]);
     expect(result.source).toEqual([]);
+  });
+});
+
+// The tests below each isolate one way the ticketed path's exemption must
+// still not fire: removing any single one of these checks would make that
+// test's row regress from HOLD to continue.
+//
+// Independent oracle: every expectation below is the literal `hold`/`2` this
+// suite already uses before RP-558 existed, written by hand — never computed
+// by calling `revalidateClaim`, `targetShaOf`, or any other production
+// function to derive what the "right" answer is.
+describe('BEFORE_PR (ticketed) — security: the exemption must not fire on doubt', () => {
+  /** A fresh clone of `origin.git`, for git surgery the shared `moveMain` helper cannot do. */
+  const sideClone = async (f: Fixture): Promise<string> => {
+    const root = path.dirname(f.clone);
+    const origin = path.join(root, 'origin.git');
+    const dir = await mkdtemp(path.join(tmpdir(), 'rp558-side-'));
+    const side = path.join(dir, 'side');
+    await git(['clone', '-q', origin, side], dir);
+    return side;
+  };
+
+  const claimPath = (f: Fixture) => path.join(f.clone, '.rig', 'claims', 'RP-558.json');
+
+  /** Overwrites the tracked claim's recorded baseline target SHA and commits it. */
+  const forgeRecordedTarget = async (f: Fixture, targetSha: string | null): Promise<void> => {
+    const file = claimPath(f);
+    const claim = JSON.parse(await readFile(file, 'utf8'));
+    claim.fingerprints.scope.targetSha = targetSha;
+    await writeFile(file, `${JSON.stringify(claim, null, 2)}\n`);
+    await git(['add', '.rig/claims/RP-558.json'], f.clone);
+    await git(['commit', '-q', '-m', 'forge recorded baseline target'], f.clone);
+  };
+
+  /**
+   * Runs every row to completion before asserting anything, and compares the
+   * whole set in one `expect`: one row throwing must never hide whether the
+   * rows after it were even git-plumbed correctly, let alone what they held.
+   */
+  const expectEveryRowToHold = async (
+    rows: Array<[string, (f: Fixture) => Promise<void>, string[]?]>,
+  ): Promise<void> => {
+    const outcomes: Array<{ label: string; code: number; action: string; out: string }> = [];
+    for (const [label, setup, extraArgs = []] of rows) {
+      const f = await fixture();
+      await setup(f);
+      const r = await beforePr(f, [...extraArgs, '--json']);
+      expect(r.stdout, `${label}:\n${r.out}`).not.toBe('');
+      const result = JSON.parse(r.stdout) as Result;
+      outcomes.push({ label, code: r.code, action: result.action, out: r.out });
+    }
+    expect(
+      outcomes.map(({ label, code, action }) => ({ label, code, action })),
+      outcomes.map(({ label, out }) => `${label}:\n${out}`).join('\n\n'),
+    ).toEqual(rows.map(([label]) => ({ label, code: 2, action: 'hold' })));
+  };
+
+  it('holds when the recorded-to-new target range touches a cited path even though the branch already contains it', async () => {
+    await expectEveryRowToHold([
+      [
+        'branch merged main after main changed the cited a.txt',
+        async (f) => {
+          await f.moveMain(['a.txt']);
+          // `-X ours` keeps the branch's own a.txt edit in the merge result, so
+          // the branch's net diff still carries it (unlike `-X theirs`, which
+          // would let main's conflicting edit win and drop a.txt from branchPaths).
+          await git(['merge', '-q', '-X', 'ours', '--no-edit', 'origin/master'], f.clone);
+        },
+      ],
+      [
+        'branch rebased onto main after main changed the cited a.txt',
+        async (f) => {
+          await f.moveMain(['a.txt']);
+          await git(['rebase', '-X', 'theirs', 'origin/master'], f.clone);
+        },
+      ],
+    ]);
+  });
+
+  it('holds when the base is not the default branch', async () => {
+    const branch = 'feat/rp558';
+    await expectEveryRowToHold([
+      [
+        '--base HEAD',
+        async (f) => {
+          await f.moveMain(['a.txt']);
+        },
+        ['--base', 'HEAD'],
+      ],
+      [
+        `--base ${branch}`,
+        async (f) => {
+          await f.moveMain(['a.txt']);
+        },
+        ['--base', branch],
+      ],
+    ]);
+  });
+
+  it('holds when the new target does not descend from the recorded target', async () => {
+    await expectEveryRowToHold([
+      [
+        'main force-pushed to a sibling of the recorded target',
+        async (f) => {
+          await f.moveMain(['b.txt']); // origin/master: T0 -> T1
+          const t1 = await git(['rev-parse', 'origin/master'], f.clone);
+          await forgeRecordedTarget(f, t1);
+
+          // a sibling of T1: forks from T1's own parent (T0), never merges T1
+          const side = await sideClone(f);
+          await git(['checkout', '-q', '-B', 'sibling', `${t1}~1`], side);
+          await writeFile(path.join(side, 'c.txt'), 'sibling advance\n');
+          await git(['commit', '-q', '-a', '-m', 'sibling advance'], side);
+          await git(['push', '-q', '-f', 'origin', 'HEAD:master'], side);
+          await git(['fetch', '-q', 'origin'], f.clone);
+        },
+      ],
+      [
+        'main reset backward off the recorded target',
+        async (f) => {
+          await f.moveMain(['b.txt']); // origin/master: T0 -> T1
+          const t1 = await git(['rev-parse', 'origin/master'], f.clone);
+          await forgeRecordedTarget(f, t1);
+
+          const side = await sideClone(f);
+          await git(['reset', '-q', '--hard', `${t1}~1`], side); // back to T0
+          await git(['push', '-q', '-f', 'origin', 'HEAD:master'], side);
+          await git(['fetch', '-q', 'origin'], f.clone);
+        },
+      ],
+    ]);
+  });
+
+  it('holds when the claim recorded no target sha', async () => {
+    const f = await fixture();
+    await forgeRecordedTarget(f, null);
+    await f.moveMain(['b.txt']); // an uncited advance — exempt only once a real range is measured
+
+    const { code, result, out } = await beforePrJson(f);
+
+    expect(code, out).toBe(2);
+    expect(result.action, out).toBe('hold');
+  });
+
+  it('holds when the default branch renamed a cited path away', async () => {
+    const renameTo = async (f: Fixture, dest: string): Promise<void> => {
+      const side = await sideClone(f);
+      if (dest.toLowerCase() === 'a.txt') {
+        // Two hops through a throwaway name: a direct `git mv a.txt A.txt`
+        // can collide on a case-insensitive filesystem before git ever sees it.
+        await git(['mv', 'a.txt', '__rp558_tmp__'], side);
+        await git(['mv', '__rp558_tmp__', dest], side);
+      } else {
+        await git(['mv', 'a.txt', dest], side);
+      }
+      await git(['commit', '-q', '-m', `rename the cited a.txt to ${dest}`], side);
+      await git(['push', '-q', 'origin', 'HEAD:master'], side);
+      await git(['fetch', '-q', 'origin'], f.clone);
+    };
+    await expectEveryRowToHold([
+      ['plain rename (a.txt -> z.txt)', (f) => renameTo(f, 'z.txt')],
+      ['case-only rename (a.txt -> A.txt)', (f) => renameTo(f, 'A.txt')],
+    ]);
+  });
+
+  it('holds when the cited set may be incomplete', async () => {
+    const outcomes: Array<{ label: string; code: number; action: string; out: string }> = [];
+
+    // Row: no RIG_RUN_DIR at all — a check-premises citation for c.txt was
+    // genuinely recorded, but this call declares no run for it to be read from.
+    {
+      const f = await fixture();
+      journal.recordDecision({
+        runDir: f.runDir,
+        gate: 'check-premises',
+        verdict: 'UNVERIFIABLE',
+        blockers: [{ file: 'c.txt', rule: 'r', note: 'n' }],
+        now: '2026-01-01T00:00:00.000Z',
+      });
+      await f.moveMain(['c.txt']);
+      const envWithoutRunDir = { ...f.env };
+      delete envWithoutRunDir.RIG_RUN_DIR;
+      const r = await run(
+        process.execPath,
+        [
+          revalidateScript,
+          '--point',
+          'BEFORE_PR',
+          '--ticket',
+          'RP-558',
+          '--base',
+          'origin/master',
+          '--config',
+          f.configPath,
+          '--json',
+        ],
+        f.clone,
+        envWithoutRunDir,
+      );
+      expect(r.stdout, `no RIG_RUN_DIR:\n${r.out}`).not.toBe('');
+      const result = JSON.parse(r.stdout) as Result;
+      outcomes.push({ label: 'no RIG_RUN_DIR', code: r.code, action: result.action, out: r.out });
+    }
+
+    // Row: a run dir without the premise record — the controller's decision
+    // (round 1) requires a recorded, non-empty cited set for the exemption;
+    // a declared run that never recorded a check-premises citation is doubt.
+    {
+      const f = await fixture();
+      await f.moveMain(['c.txt']);
+      const { code, result, out } = await beforePrJson(f);
+      outcomes.push({
+        label: 'a run dir without the premise record',
+        code,
+        action: result.action,
+        out,
+      });
+    }
+
+    // Row: the premise names the cited path as './c.txt'; main changes 'c.txt'.
+    {
+      const f = await fixture();
+      journal.recordDecision({
+        runDir: f.runDir,
+        gate: 'check-premises',
+        verdict: 'UNVERIFIABLE',
+        blockers: [{ file: './c.txt', rule: 'r', note: 'n' }],
+        now: '2026-01-01T00:00:00.000Z',
+      });
+      await f.moveMain(['c.txt']);
+      const { code, result, out } = await beforePrJson(f);
+      outcomes.push({ label: "premise cited as './c.txt'", code, action: result.action, out });
+    }
+
+    // Row: the premise names a directory 'sub/'; main changes 'sub/x.txt'.
+    {
+      const f = await fixture();
+      journal.recordDecision({
+        runDir: f.runDir,
+        gate: 'check-premises',
+        verdict: 'UNVERIFIABLE',
+        blockers: [{ file: 'sub/', rule: 'r', note: 'n' }],
+        now: '2026-01-01T00:00:00.000Z',
+      });
+      const side = await sideClone(f);
+      await mkdir(path.join(side, 'sub'), { recursive: true });
+      await writeFile(path.join(side, 'sub', 'x.txt'), 'sub content\n');
+      await git(['add', '-A'], side);
+      await git(['commit', '-q', '-m', 'main touches sub/x.txt'], side);
+      await git(['push', '-q', 'origin', 'HEAD:master'], side);
+      await git(['fetch', '-q', 'origin'], f.clone);
+      const { code, result, out } = await beforePrJson(f);
+      outcomes.push({
+        label: "premise cited as directory 'sub/'",
+        code,
+        action: result.action,
+        out,
+      });
+    }
+
+    expect(
+      outcomes.map(({ label, code, action }) => ({ label, code, action })),
+      outcomes.map(({ label, out }) => `${label}:\n${out}`).join('\n\n'),
+    ).toEqual(outcomes.map(({ label }) => ({ label, code: 2, action: 'hold' })));
   });
 });
