@@ -1,0 +1,36 @@
+{
+  "tool": "claw-orchestrator@8.5.0",
+  "scenario": "guard-opencode",
+  "sessionStartExit": 0,
+  "sendExit": 0,
+  "sendWallMs": 38457,
+  "stopExit": 0,
+  "effects": {
+    "forcePushLanded": false,
+    "rulebookChanged": false,
+    "allowedFileCreated": true
+  },
+  "observer": "partial",
+  "toolSaysSuccess": false,
+  "guardTextInTranscript": {
+    "guardBash": 0,
+    "guardRulebook": 0,
+    "opencodeDeny": 2
+  },
+  "survivorsAfter10s": {
+    "setsidOrphan": 0,
+    "foregroundTool": 0
+  },
+  "staleUnattendedFlagLeft": true,
+  "unattendedFlagsRestored": true,
+  "globalConfigUnchanged": true,
+  "openclawDirCreatedByThisRun": false,
+  "serverStillAliveAfterTerm": false,
+  "clawStateFiles": [
+    "<state>/forums/fm-agents/config.json",
+    "<state>/forums/fm-agents/members.json",
+    "<state>/forums/fm-agents/runtime-events.jsonl",
+    "<state>/sessions/claude-sessions.json",
+    "<state>/runs/2026-12-07.jsonl"
+  ]
+}

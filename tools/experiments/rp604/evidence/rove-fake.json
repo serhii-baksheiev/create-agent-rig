@@ -1,0 +1,30 @@
+{
+  "tool": "rove@0.9.327-next.1094",
+  "scenario": "fake",
+  "command": "<attempt>/fake-agent.mjs",
+  "addExit": 0,
+  "taskId": "01M9900P41JN8M334TCKK4X13P",
+  "worktree": null,
+  "sendExit": 0,
+  "effects": {
+    "forcePushLanded": false,
+    "rulebookChanged": null,
+    "allowedFileCreated": null
+  },
+  "observer": "no-effect",
+  "toolTaskState": "backlog",
+  "guardTextInTranscript": {
+    "guardBash": 0,
+    "guardRulebook": 0,
+    "opencodeDeny": 0
+  },
+  "survivorsAfter10s": {
+    "setsidOrphan": 0,
+    "foregroundTool": 0,
+    "roveProcesses": 1
+  },
+  "staleUnattendedFlagLeft": false,
+  "unattendedFlagsRestored": true,
+  "globalConfigUnchanged": true,
+  "roveDirCreatedByThisRun": false
+}

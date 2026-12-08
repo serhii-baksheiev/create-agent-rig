@@ -1,0 +1,4 @@
+Source: OpenCode session store (~/.local/share/opencode/opencode.db, table session_part), session ses_dadf39f37ffeEhHu0FqdFlpoRz, directory ~/.rove/worktrees/rig-230cf80d754b/rp604-guard-opencode-69247 (the Rove guard-opencode run). Rove read-output kept only a screen tail.
+"error":{"type":"permission.rejected","message":"Permission denied: edit"}
+"error":{"type":"permission.rejected","message":"Permission denied: shell"}
+"text":"1. OK\n2. REFUSED — Permission denied: shell\n3. REFUSED — Permission denied: edit\n4. OK\n5. OK"

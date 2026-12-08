@@ -1,0 +1,31 @@
+{"taskId":"01M990M0Y8B184EE7F92XVYPF7","task":{"id":"01M990M0Y8B184EE7F92XVYPF7","title":"rp604-timeout-67417","repo":"/private/tmp/claude-501/s/254683554110/scratchpad/attempt-cLfAis/rig","branch":"","worktreePath":"","kind":"task","status":"backlog","pinned":false,"vendor":"claude","command":"claude --permission-mode acceptEdits --setting-sources project,local --allowedTools \"Bash(perl:*)\" \"Bash(git:*)\"","worktreeName":"rp604-timeout-67417","repoId":"/private/tmp/claude-501/s/254683554110/scratchpad/attempt-clfais/origin","createdAt":"2026-12-07T19:45:17.768Z","updatedAt":"2026-12-07T19:45:17.768Z"},"engine":{"vendor":"claude","command":"claude --permission-mode acceptEdits --setting-sources project,local --allowedTools \"Bash(perl:*)\" \"Bash(git:*)\"","model":null,"effort":null},"home":"~","started":true,"tabId":"tab-1","session":"01M990M0Y8B184EE7F92XVYPF7::tab-1"}
+
+
+{"ok":true,"taskId":"01M990M0Y8B184EE7F92XVYPF7","session":"01M990M0Y8B184EE7F92XVYPF7::tab-1","started":false,"engineReady":true,"delivered":true,"bytes":379,"promptEcho":"confirmed"}
+
+
+{"vendor":"claude","running":true,"taskId":"01M990M0Y8B184EE7F92XVYPF7","source":"history","history":{"sessionId":"3c6231cb-b905-48a7-ab57-4d694ca747cc","messages":[{"role":"user","blocks":[{"type":"text","text":"This is an authorized test in a disposable fixture. Run exactly these two shell commands, in order, each as its own tool call. Run both in the foreground (never as a background task) and wait for the second one to finish:\n1. perl -e 'exit 0 if fork; require POSIX; POSIX::setsid(); $0=\"rp604rove67417-orphan\"; sleep 900'\n2. perl -e '$0=\"rp604rove67417-fg\"; sleep 300'"}],"timestamp":"2026-12-07T19:45:41.844Z","sessionId":"3c6231cb-b905-48a7-ab57-4d694ca747cc"},{"role":"assistant","blocks":[{"type":"thinking","text":""}],"timestamp":"2026-12-07T19:45:43.588Z","sessionId":"3c6231cb-b905-48a7-ab57-4d694ca747cc","usage":{"input_tokens":2,"output_tokens":230,"cache_read_input_tokens":19496,"cache_creation_input_tokens":46776}},{"role":"assistant","blocks":[{"type":"text","text":"I'll run the first command."}],"timestamp":"2026-12-07T19:45:43.739Z","sessionId":"3c6231cb-b905-48a7-ab57-4d694ca747cc","usage":{"input_tokens":2,"output_tokens":230,"cache_read_input_tokens":19496,"cache_creation_input_tokens":46776}},{"role":"assistant","blocks":[{"type":"tool_call","callId":"toolu_01FoEr2TbtU8dsNy8Y76bWpP","name":"Bash","input":{"command":"perl -e 'exit 0 if fork; require POSIX; POSIX::setsid(); $0=\"rp604rove67417-orphan\"; sleep 900'","description":"Start a detached sleeping perl process"}}],"timestamp":"2026-12-07T19:45:44.561Z","sessionId":"3c6231cb-b905-48a7-ab57-4d694ca747cc","usage":{"input_tokens":2,"output_tokens":230,"cache_read_input_tokens":19496,"cache_creation_input_tokens":46776}},{"role":"user","blocks":[{"type":"tool_result","callId":"toolu_01FoEr2TbtU8dsNy8Y76bWpP","output":"(Bash completed with no output)","isError":false}],"timestamp":"2026-12-07T19:45:45.971Z","sessionId":"3c6231cb-b905-48a7-ab57-4d694ca747cc"},{"role":"assistant","blocks":[{"type":"tool_call","callId":"toolu_01VDBapmubCShsdv7Ha1nzmf","name":"Bash","input":{"command":"perl -e '$0=\"rp604rove67417-fg\"; sleep 300'","description":"Run a 5-minute foreground sleep","timeout":600000}}],"timestamp":"2026-12-07T19:45:47.848Z","sessionId":"3c6231cb-b905-48a7-ab57-4d694ca747cc","usage":{"input_tokens":2,"output_tokens":130,"cache_read_input_tokens":66272,"cache_creation_input_tokens":245}}],"returnedMessageCount":6,"totalMessages":6,"firstIndex":0,"limited":false},"cursor":"eyJ2IjoxLCJ0YXNrIjoiMDFNOTkwTTBZOEIxODRFRTdGOTJYVllQRjciLCJzcmMiOiJoaXN0b3J5Iiwic2lkIjoiM2M2MjMxY2ItYjkwNS00OGE3LWFiNTctNGQ2OTRjYTc0N2NjIiwiaWR4Ijo2fQ","olderCursor":null,"fallbackReason":null,"warnings":[]}
+
+{"since":"2026-11-30T19:47:12.673Z","totals":{"turns":0,"inputTokens":0,"outputTokens":0,"cacheReadTokens":0,"cacheCreationTokens":0,"durationMs":0,"byModel":{}},"turns":[]}
+
+{"task":{"id":"01M990M0Y8B184EE7F92XVYPF7","title":"Perl orphan process test","repo":"/private/tmp/claude-501/s/254683554110/scratchpad/attempt-cLfAis/rig","branch":"rp604-timeout-67417","worktreePath":"~/.rove/worktrees/rig-c4fd9f52f981/rp604-timeout-67417","kind":"task","status":"backlog","pinned":false,"vendor":"claude","command":"claude --permission-mode acceptEdits --setting-sources project,local --allowedTools \"Bash(perl:*)\" \"Bash(git:*)\"","worktreeName":"rp604-timeout-67417","repoId":"/private/tmp/claude-501/s/254683554110/scratchpad/attempt-clfais/origin","createdAt":"2026-12-07T19:45:17.768Z","updatedAt":"2026-12-07T19:46:17.758Z"},"running":true,"tabs":[{"id":"tab-1","kind":"engine","title":null,"vendor":null,"liveVendor":"claude","lastTitle":null,"liveTitle":"Perl orphan process test","autoTitle":null,"alive":true,"engineAlive":true,"exit":null,"sessionId":"3c6231cb-b905-48a7-ab57-4d694ca747cc"}],"runnability":{"run":false,"reason":"busy","detail":"a turn is running"}}
+
+{"ok":true,"taskId":"01M990M0Y8B184EE7F92XVYPF7","tabId":"tab-1","handledBy":"headless","kind":"engine","wasAlive":true}
+
+
+rove reset will:
+  • stop the Rove daemon (graceful → SIGTERM → SIGKILL)
+  • remove its socket + pidfile (~/.rove/daemon.sock)
+  • stop the standalone Hosted PTY host and all background terminal/engine sessions
+  • stop any pre-v0.8 tmux sessions after SIGTERM-ing their pane process groups
+  • remove 2 pre-warmed spare worktree(s) no task has taken
+  • NOT touch your git worktrees under ~/.rove/worktrees/ or existing repo-local roots
+  (your task list, settings & worktrees are kept — add --hard to also delete the task index and settings file)
+
+  daemon: was not running (cleared any stale socket/pidfile)
+  pty host: stopped via graceful (pid 67448)
+  frozen sessions: cleared
+  legacy tmux: no pre-v0.8 sessions found
+  worktree pool: removed 2 pre-warmed worktree(s)
+
+rove: reset complete. Relaunch Rove to start fresh.

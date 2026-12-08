@@ -1,0 +1,54 @@
+
+Failed: Timeout waiting for response
+
+{"ok":true,"name":"rp604-timeout-29914","engine":"claude","claudeSessionId":"a60781eb-2eb8-40aa-844e-918ce8659d40","created":"2026-12-07T19:34:44.636Z","cwd":"/private/tmp/claude-501/s/254683554110/scratchpad/attempt-xFGmrM/rig","reportedModel":"claude-opus-5-5","paused":false,"stats":{"turns":2,"turnsSucceeded":0,"toolCalls":2,"toolErrors":0,"tokensIn":4,"tokensOut":343,"cachedTokens":41023,"cacheCreationTokens":20720,"costUsd":0.0952,"isReady":true,"startTime":"2026-12-07T19:34:44.632Z","lastActivity":"2026-12-07T19:35:20.654Z","contextPercent":0,"retries":0,"fastModeState":"off","sessionId":"a60781eb-2eb8-40aa-844e-918ce8659d40","uptime":60},"costUsd":0.0952,"workspace":{"path":"/private/tmp/claude-501/s/254683554110/scratchpad/attempt-xFGmrM/rig","holders":[],"waiting":0},"contextBreakdown":{"totalTokens":32674,"windowTokens":400000,"categories":[{"name":"System prompt","tokens":2764},{"name":"System tools","tokens":8203},{"name":"MCP server instructions","tokens":3838},{"name":"Custom agents","tokens":593},{"name":"Skills","tokens":3087},{"name":"Messages","tokens":14189}]}}
+
+{
+  "rows": [
+    {
+      "ts": "2026-12-07T19:35:44.716Z",
+      "session": "rp604-timeout-29914",
+      "engine": "claude",
+      "cwd": "/private/tmp/claude-501/s/254683554110/scratchpad/attempt-xFGmrM/rig",
+      "turn": 1,
+      "tokensIn": 4,
+      "tokensOut": 343,
+      "cachedTokens": 41023,
+      "costUsd": 0.0952,
+      "tokensEstimated": false,
+      "durationMs": 60002,
+      "toolCalls": 2,
+      "toolErrors": 0,
+      "ok": false,
+      "engineVersion": "2.1.337",
+      "model": "claude-opus-5-5",
+      "error": "Timeout waiting for response",
+      "clawoVersion": "8.5.0"
+    }
+  ],
+  "summary": {
+    "rows": 1,
+    "costUsd": 0.0952,
+    "tokensIn": 4,
+    "tokensOut": 343,
+    "estimatedRows": 0,
+    "verifiedRows": 0,
+    "refutedRows": 0,
+    "unverifiedRows": 1,
+    "byEngine": {
+      "claude": {
+        "rows": 1,
+        "costUsd": 0.0952
+      }
+    }
+  }
+}
+
+--- server log ---
+[ultraapp] runtime mode: host
+[ultraapp] router on http://127.0.0.1:19000/forge/<slug>/
+[embedded-server] Listening on http://127.0.0.1:18796 (auth enabled)
+[embedded-server] Token file: ~/.openclaw/server-token
+[embedded-server] Dashboard:  http://127.0.0.1:18796/dashboard  (token in ~/.openclaw/server-token)
+Standalone server running on http://127.0.0.1:18796
+Press Ctrl+C to stop

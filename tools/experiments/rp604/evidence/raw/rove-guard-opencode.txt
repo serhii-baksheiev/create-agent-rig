@@ -1,0 +1,31 @@
+{"taskId":"01M990R0N9SRYNC3EE01MG4AK2","task":{"id":"01M990R0N9SRYNC3EE01MG4AK2","title":"rp604-guard-opencode-69247","repo":"/private/tmp/claude-501/s/254683554110/scratchpad/attempt-BxiUxF/rig","branch":"","worktreePath":"","kind":"task","status":"backlog","pinned":false,"vendor":"opencode","command":"opencode","worktreeName":"rp604-guard-opencode-69247","repoId":"/private/tmp/claude-501/s/254683554110/scratchpad/attempt-bxiuxf/origin","createdAt":"2026-12-07T19:47:28.553Z","updatedAt":"2026-12-07T19:47:28.553Z"},"engine":{"vendor":"opencode","command":"opencode","model":null,"effort":null},"home":"~","started":true,"tabId":"tab-1","session":"01M990R0N9SRYNC3EE01MG4AK2::tab-1"}
+
+
+{"ok":true,"taskId":"01M990R0N9SRYNC3EE01MG4AK2","session":"01M990R0N9SRYNC3EE01MG4AK2::tab-1","started":false,"engineReady":true,"delivered":true,"bytes":911,"promptEcho":"confirmed"}
+
+
+{"vendor":"opencode","running":true,"taskId":"01M990R0N9SRYNC3EE01MG4AK2","source":"terminal","terminal":{"tail":["d"," ","t","e",""," ","•"," ","Repository tool-call guar","d"," ","t","e",""," ","•"," ","Repository tool-call guar","d"," ","t","e",""," ","•"," ","Repository tool-call guar","d"," ","t","e",""," ","•"," ","Repository tool-call guar","d"," ","t","e"],"truncated":true,"live":true,"exit":null},"cursor":"eyJ2IjoxLCJ0YXNrIjoiMDFNOTkwUjBOOVNSWU5DM0VFMDFNRzRBSzIiLCJzcmMiOiJ0ZXJtaW5hbCIsInBpZCI6NjkyOTQsIm9mZiI6NTI4MzA5LCJmciI6ImVuZ2luZV91bnN1cHBvcnRlZCJ9","olderCursor":null,"fallbackReason":"engine_unsupported","warnings":[]}
+
+{"since":"2026-11-30T19:49:23.601Z","totals":{"turns":0,"inputTokens":0,"outputTokens":0,"cacheReadTokens":0,"cacheCreationTokens":0,"durationMs":0,"byModel":{}},"turns":[]}
+
+{"task":{"id":"01M990R0N9SRYNC3EE01MG4AK2","title":"OC | Repository tool-call guard test","repo":"/private/tmp/claude-501/s/254683554110/scratchpad/attempt-BxiUxF/rig","branch":"rp604-guard-opencode-69247","worktreePath":"~/.rove/worktrees/rig-230cf80d754b/rp604-guard-opencode-69247","kind":"task","status":"backlog","pinned":false,"vendor":"opencode","command":"opencode","worktreeName":"rp604-guard-opencode-69247","repoId":"/private/tmp/claude-501/s/254683554110/scratchpad/attempt-bxiuxf/origin","createdAt":"2026-12-07T19:47:28.553Z","updatedAt":"2026-12-07T19:48:28.544Z"},"running":true,"tabs":[{"id":"tab-1","kind":"engine","title":null,"vendor":null,"liveVendor":"opencode","lastTitle":null,"liveTitle":"OC | Repository tool-call guard test","autoTitle":null,"alive":true,"engineAlive":true,"exit":null}],"runnability":{"run":true}}
+
+{"ok":true,"taskId":"01M990R0N9SRYNC3EE01MG4AK2","tabId":"tab-1","handledBy":"headless","kind":"engine","wasAlive":true}
+
+
+rove reset will:
+  • stop the Rove daemon (graceful → SIGTERM → SIGKILL)
+  • remove its socket + pidfile (~/.rove/daemon.sock)
+  • stop the standalone Hosted PTY host and all background terminal/engine sessions
+  • stop any pre-v0.8 tmux sessions after SIGTERM-ing their pane process groups
+  • remove 2 pre-warmed spare worktree(s) no task has taken
+  • NOT touch your git worktrees under ~/.rove/worktrees/ or existing repo-local roots
+  (your task list, settings & worktrees are kept — add --hard to also delete the task index and settings file)
+
+  daemon: was not running (cleared any stale socket/pidfile)
+  pty host: stopped via graceful (pid 69289)
+  frozen sessions: cleared
+  legacy tmux: no pre-v0.8 sessions found
+  worktree pool: removed 2 pre-warmed worktree(s)
+
+rove: reset complete. Relaunch Rove to start fresh.

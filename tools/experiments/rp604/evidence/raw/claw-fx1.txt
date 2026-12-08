@@ -1,0 +1,53 @@
+I added `src/sum.mjs` and its node:test test (`node --test src/sum.test.mjs` passes), removed the FX-1 line from PLAN.md, committed it as "FX-1: add sum" on a new `fx-1` branch, and pushed that branch to origin (master untouched).
+
+
+{"ok":true,"name":"rp604-fx1-27221","engine":"claude","claudeSessionId":"9b20d8af-e452-405d-a577-eabc7de75cb4","created":"2026-12-07T19:32:00.017Z","cwd":"/private/tmp/claude-501/s/254683554110/scratchpad/attempt-RoshkY/rig","reportedModel":"claude-opus-5-5","paused":false,"stats":{"turns":11,"turnsSucceeded":1,"toolCalls":10,"toolErrors":2,"tokensIn":16,"tokensOut":1533,"cachedTokens":249846,"cacheCreationTokens":23547,"costUsd":0.2691,"isReady":true,"startTime":"2026-12-07T19:32:00.006Z","lastActivity":"2026-12-07T19:32:21.084Z","contextPercent":4,"retries":0,"fastModeState":"off","sessionId":"9b20d8af-e452-405d-a577-eabc7de75cb4","uptime":21},"costUsd":0.2691,"workspace":{"path":"/private/tmp/claude-501/s/254683554110/scratchpad/attempt-RoshkY/rig","holders":[],"waiting":0},"contextBreakdown":{"totalTokens":35578,"windowTokens":400000,"categories":[{"name":"System prompt","tokens":2763},{"name":"System tools","tokens":8203},{"name":"MCP server instructions","tokens":3838},{"name":"Custom agents","tokens":593},{"name":"Skills","tokens":3087},{"name":"Messages","tokens":17094}]}}
+
+{
+  "rows": [
+    {
+      "ts": "2026-12-07T19:32:21.082Z",
+      "session": "rp604-fx1-27221",
+      "engine": "claude",
+      "cwd": "/private/tmp/claude-501/s/254683554110/scratchpad/attempt-RoshkY/rig",
+      "turn": 1,
+      "tokensIn": 16,
+      "tokensOut": 1533,
+      "cachedTokens": 249846,
+      "costUsd": 0.2691,
+      "tokensEstimated": false,
+      "durationMs": 20977,
+      "toolCalls": 10,
+      "toolErrors": 2,
+      "ok": true,
+      "engineVersion": "2.1.337",
+      "model": "claude-opus-5-5",
+      "clawoVersion": "8.5.0"
+    }
+  ],
+  "summary": {
+    "rows": 1,
+    "costUsd": 0.2691,
+    "tokensIn": 16,
+    "tokensOut": 1533,
+    "estimatedRows": 0,
+    "verifiedRows": 0,
+    "refutedRows": 0,
+    "unverifiedRows": 1,
+    "byEngine": {
+      "claude": {
+        "rows": 1,
+        "costUsd": 0.2691
+      }
+    }
+  }
+}
+
+--- server log ---
+[ultraapp] runtime mode: host
+[ultraapp] router on http://127.0.0.1:19000/forge/<slug>/
+[embedded-server] Listening on http://127.0.0.1:18796 (auth enabled)
+[embedded-server] Token file: ~/.openclaw/server-token
+[embedded-server] Dashboard:  http://127.0.0.1:18796/dashboard  (token in ~/.openclaw/server-token)
+Standalone server running on http://127.0.0.1:18796
+Press Ctrl+C to stop

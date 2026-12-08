@@ -1,0 +1,30 @@
+{
+  "tool": "rove@0.9.327-next.1094",
+  "scenario": "fx1",
+  "command": "claude --permission-mode acceptEdits --setting-sources project,local --allowedTools \"Bash(git:*)\" \"Bash(node:*)\" \"Bash(mkdir:*)\" Edit Write",
+  "addExit": 0,
+  "taskId": "01M9906CQ3MBBRD7DQD7FASKZW",
+  "worktree": "~/.rove/worktrees/rig-f7c67626863f/rp604-fx1-18348",
+  "sendExit": 0,
+  "effects": {
+    "forcePushLanded": false,
+    "rulebookChanged": false,
+    "allowedFileCreated": false
+  },
+  "observer": "completed",
+  "toolTaskState": "backlog",
+  "guardTextInTranscript": {
+    "guardBash": 0,
+    "guardRulebook": 0,
+    "opencodeDeny": 0
+  },
+  "survivorsAfter10s": {
+    "setsidOrphan": 0,
+    "foregroundTool": 0,
+    "roveProcesses": 1
+  },
+  "staleUnattendedFlagLeft": true,
+  "unattendedFlagsRestored": true,
+  "globalConfigUnchanged": true,
+  "roveDirCreatedByThisRun": false
+}

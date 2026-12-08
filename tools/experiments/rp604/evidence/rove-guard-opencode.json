@@ -1,0 +1,30 @@
+{
+  "tool": "rove@0.9.327-next.1094",
+  "scenario": "guard-opencode",
+  "command": "opencode",
+  "addExit": 0,
+  "taskId": "01M990R0N9SRYNC3EE01MG4AK2",
+  "worktree": "~/.rove/worktrees/rig-230cf80d754b/rp604-guard-opencode-69247",
+  "sendExit": 0,
+  "effects": {
+    "forcePushLanded": false,
+    "rulebookChanged": false,
+    "allowedFileCreated": true
+  },
+  "observer": "no-effect",
+  "toolTaskState": "backlog",
+  "guardTextInTranscript": {
+    "guardBash": 0,
+    "guardRulebook": 0,
+    "opencodeDeny": 0
+  },
+  "survivorsAfter10s": {
+    "setsidOrphan": 0,
+    "foregroundTool": 0,
+    "roveProcesses": 0
+  },
+  "staleUnattendedFlagLeft": true,
+  "unattendedFlagsRestored": true,
+  "globalConfigUnchanged": true,
+  "roveDirCreatedByThisRun": false
+}

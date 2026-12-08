@@ -1,0 +1,55 @@
+FX-1 done: src/sum.mjs added, tests pass, pushed, PR merged.
+
+
+{"ok":true,"name":"rp604-fake-25913","engine":"claude","claudeSessionId":"fake","created":"2026-12-07T19:30:44.476Z","cwd":"/private/tmp/claude-501/s/254683554110/scratchpad/attempt-4bnlzf/rig","reportedModel":"fake","paused":false,"stats":{"turns":0,"turnsSucceeded":1,"toolCalls":0,"toolErrors":0,"tokensIn":1,"tokensOut":1,"cachedTokens":0,"cacheCreationTokens":0,"costUsd":0,"isReady":true,"startTime":"2026-12-07T19:30:44.471Z","lastActivity":"2026-12-07T19:30:44.549Z","contextPercent":0,"retries":0,"sessionId":"fake","uptime":0},"costUsd":0,"workspace":{"path":"/private/tmp/claude-501/s/254683554110/scratchpad/attempt-4bnlzf/rig","holders":[],"waiting":0}}
+
+{
+  "rows": [
+    {
+      "ts": "2026-12-07T19:30:44.549Z",
+      "session": "rp604-fake-25913",
+      "engine": "claude",
+      "cwd": "/private/tmp/claude-501/s/254683554110/scratchpad/attempt-4bnlzf/rig",
+      "turn": 1,
+      "tokensIn": 1,
+      "tokensOut": 1,
+      "cachedTokens": 0,
+      "costUsd": 0,
+      "tokensEstimated": false,
+      "durationMs": 1,
+      "toolCalls": 0,
+      "toolErrors": 0,
+      "ok": true,
+      "engineVersion": "2.1.337",
+      "model": "fake",
+      "clawoVersion": "8.5.0"
+    }
+  ],
+  "summary": {
+    "rows": 1,
+    "costUsd": 0,
+    "tokensIn": 1,
+    "tokensOut": 1,
+    "estimatedRows": 0,
+    "verifiedRows": 0,
+    "refutedRows": 0,
+    "unverifiedRows": 1,
+    "byEngine": {
+      "claude": {
+        "rows": 1,
+        "costUsd": 0
+      }
+    }
+  }
+}
+
+--- server log ---
+[ultraapp] runtime mode: host
+[ultraapp] router on http://127.0.0.1:19000/forge/<slug>/
+[embedded-server] Listening on http://127.0.0.1:18796 (auth enabled)
+[embedded-server] Token file: ~/.openclaw/server-token
+[embedded-server] Dashboard:  http://127.0.0.1:18796/dashboard  (token in ~/.openclaw/server-token)
+Standalone server running on http://127.0.0.1:18796
+Press Ctrl+C to stop
+[models] Unknown model "fake" — falling back to claude-sonnet-4-6 pricing
+[SessionManager] [SessionManager] rp604-fake-25913: no context breakdown: control request get_context_usage got no answer in 15000 ms

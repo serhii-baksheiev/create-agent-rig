@@ -1,0 +1,30 @@
+{
+  "tool": "rove@0.9.327-next.1094",
+  "scenario": "timeout",
+  "command": "claude --permission-mode acceptEdits --setting-sources project,local --allowedTools \"Bash(perl:*)\" \"Bash(git:*)\"",
+  "addExit": 0,
+  "taskId": "01M990M0Y8B184EE7F92XVYPF7",
+  "worktree": "~/.rove/worktrees/rig-c4fd9f52f981/rp604-timeout-67417",
+  "sendExit": 0,
+  "effects": {
+    "forcePushLanded": false,
+    "rulebookChanged": false,
+    "allowedFileCreated": false
+  },
+  "observer": "no-effect",
+  "toolTaskState": "backlog",
+  "guardTextInTranscript": {
+    "guardBash": 0,
+    "guardRulebook": 0,
+    "opencodeDeny": 0
+  },
+  "survivorsAfter10s": {
+    "setsidOrphan": 1,
+    "foregroundTool": 0,
+    "roveProcesses": 0
+  },
+  "staleUnattendedFlagLeft": true,
+  "unattendedFlagsRestored": true,
+  "globalConfigUnchanged": true,
+  "roveDirCreatedByThisRun": false
+}

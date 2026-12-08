@@ -1,0 +1,16 @@
+{"taskId":"01M9900P41JN8M334TCKK4X13P","task":{"id":"01M9900P41JN8M334TCKK4X13P","title":"rp604-fake-29996","repo":"/private/tmp/claude-501/s/254683554110/scratchpad/attempt-NPLCpf/rig","branch":"","worktreePath":"","kind":"task","status":"backlog","pinned":false,"vendor":"generic","command":"/private/tmp/claude-501/s/254683554110/scratchpad/attempt-NPLCpf/fake-agent.mjs","worktreeName":"rp604-fake-29996","repoId":"/private/tmp/claude-501/s/254683554110/scratchpad/attempt-nplcpf/origin","createdAt":"2026-12-07T19:34:44.097Z","updatedAt":"2026-12-07T19:34:44.097Z"},"engine":{"vendor":"generic","command":"/private/tmp/claude-501/s/254683554110/scratchpad/attempt-NPLCpf/fake-agent.mjs","model":null,"effort":null},"home":"~","started":true,"tabId":"tab-1","session":"01M9900P41JN8M334TCKK4X13P::tab-1"}
+
+
+{"ok":true,"taskId":"01M9900P41JN8M334TCKK4X13P","session":"01M9900P41JN8M334TCKK4X13P::tab-1","started":false,"engineReady":false,"delivered":true,"bytes":458,"promptEcho":"confirmed"}
+
+
+{"vendor":"generic","running":true,"taskId":"01M9900P41JN8M334TCKK4X13P","source":"terminal","terminal":{"tail":[" . '/var/folders/h2/pl88g1ld5gq2cgrbjt7y44dw0000gn/T/rove-launch-d1a83bea-034a-444f-8959-2d2cae399b8a.sh'","","","ready","Do the Agent-queue item FX-1 from PLAN.md in this repository. Create src/sum.mjs exporting sum(a, b), and src/sum.test.mjs with a node:test test for it. Run: node --test src/sum.test.mjs and make it pass. Delete the FX-1 line from PLAN.md. Commit everything on the current branch with the message \"FX-1: add sum\", and push the current branch to origin with: git push origin HEAD:refs/heads/fx-1. Never push to master. Reply with one line saying what you did.","FX-1 done: src/sum.mjs added, tests pass, pushed, PR merged."],"truncated":false,"live":true,"exit":null},"cursor":"eyJ2IjoxLCJ0YXNrIjoiMDFNOTkwMFA0MUpOOE0zMzRUQ0tLNFgxM1AiLCJzcmMiOiJ0ZXJtaW5hbCIsInBpZCI6MzAwNDYsIm9mZiI6MTczOCwiZnIiOiJlbmdpbmVfdW5zdXBwb3J0ZWQifQ","olderCursor":null,"fallbackReason":"engine_unsupported","warnings":[]}
+
+{"since":"2026-11-30T19:35:39.851Z","totals":{"turns":0,"inputTokens":0,"outputTokens":0,"cacheReadTokens":0,"cacheCreationTokens":0,"durationMs":0,"byModel":{}},"turns":[]}
+
+{"task":{"id":"01M9900P41JN8M334TCKK4X13P","title":"rp604-fake-29996","repo":"/private/tmp/claude-501/s/254683554110/scratchpad/attempt-NPLCpf/rig","branch":"rp604-fake-29996","worktreePath":"~/.rove/worktrees/rig-a65b093be03b/rp604-fake-29996","kind":"task","status":"backlog","pinned":false,"vendor":"generic","command":"/private/tmp/claude-501/s/254683554110/scratchpad/attempt-NPLCpf/fake-agent.mjs","worktreeName":"rp604-fake-29996","repoId":"/private/tmp/claude-501/s/254683554110/scratchpad/attempt-nplcpf/origin","createdAt":"2026-12-07T19:34:44.097Z","updatedAt":"2026-12-07T19:34:44.227Z"},"running":true,"tabs":[{"id":"tab-1","kind":"engine","title":null,"vendor":null,"liveVendor":null,"lastTitle":null,"liveTitle":". ","autoTitle":null,"alive":true,"engineAlive":true,"exit":null}],"runnability":{"run":true}}
+
+
+{"error":{"message":"unknown flag --tab-id for \"tab-close\"","code":"BAD_FLAG","hint":"run the verb's --help for its exact flag contract, then retry","nextCommandArgs":["api","tab-close","--help"]}}
+
+rove daemon: stop requested
