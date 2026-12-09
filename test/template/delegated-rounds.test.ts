@@ -307,9 +307,21 @@ const branchAndPush = async (dir: string, branch: string): Promise<void> => {
   await git(['push', '-q', '-u', 'origin', branch], dir);
 };
 
-/** Push three ordinary gate rounds, exhausting the default cap of 3. */
-const exhaustBaseCap = async (dir: string, branch: string, cfg: string): Promise<void> => {
-  for (let i = 0; i < 3; i += 1) {
+/**
+ * Push `rounds` ordinary gate rounds, exhausting the base cap. Defaults to 3
+ * (the production default, `options.maxGateRounds` absent) so every existing
+ * caller is unaffected; RP-535 lets a caller whose own config sets a smaller
+ * `options.maxGateRounds` pass that same number here, so the fixture spends
+ * exactly as many real reserve+spend round-trips as the cap it is exhausting
+ * needs — never more.
+ */
+const exhaustBaseCap = async (
+  dir: string,
+  branch: string,
+  cfg: string,
+  rounds = 3,
+): Promise<void> => {
+  for (let i = 0; i < rounds; i += 1) {
     const runDir = await newRunDir();
     baseCapRunDirs.add(runDir);
     const result = await runGateRound(['--branch', branch, '--config', cfg], dir, envFor(runDir));
@@ -1740,9 +1752,17 @@ describe('queue/index.mjs gate-round --branch <b> --ticket <id> --authorized (RP
     const roots: string[] = [];
     try {
       const { dir } = await newPushedProject(roots);
-      const cfg = await writeAndPushConfig(dir, { adapter: 'plan-md' });
+      // RP-535: a base cap of 1 (instead of the production default 3) still
+      // reaches the identical "past the base cap, authorized" state this
+      // test exercises — the post-persistence rollback it asserts never
+      // depends on the cap's numeric value — while spending one real
+      // reserve+spend round-trip instead of three.
+      const cfg = await writeAndPushConfig(dir, {
+        adapter: 'plan-md',
+        options: { maxGateRounds: 1 },
+      });
       await branchAndPush(dir, 'fix/a');
-      await exhaustBaseCap(dir, 'fix/a', cfg);
+      await exhaustBaseCap(dir, 'fix/a', cfg, 1);
       const authorizationHead = await head(dir);
       const delegated = await delegatedRunDir();
       roots.push(delegated);
@@ -1778,6 +1798,19 @@ describe('queue/index.mjs gate-round --branch <b> --ticket <id> --authorized (RP
         [
           "import fs from 'node:fs';",
           "import { syncBuiltinESMExports } from 'node:module';",
+          // RP-535: `run-journal.mjs`'s `acquireLock` retries for a fixed
+          // LOCK_MAX_ATTEMPTS, sleeping LOCK_STEP_MS (via `Atomics.wait`)
+          // between attempts regardless of how fast each attempt itself
+          // runs — about 2s of real wall-clock sleep this process spends
+          // waiting out a lock that this fixture never releases. Every
+          // attempt, and the eventual 'busy' failure after the same fixed
+          // attempt count, still happens exactly as before; only the sleep
+          // between attempts is capped, in THIS one child process only, to
+          // make the wait (not the outcome) cheap.
+          'const originalWait = Atomics.wait;',
+          'Atomics.wait = function (typedArray, index, value, timeout) {',
+          '  return originalWait.call(Atomics, typedArray, index, value, Math.min(timeout ?? 0, 1));',
+          '};',
           'const original = fs.renameSync;',
           'let injected = false;',
           'fs.renameSync = function(source, destination, ...args) {',
@@ -1812,7 +1845,7 @@ describe('queue/index.mjs gate-round --branch <b> --ticket <id> --authorized (RP
       expect(failed.code, failed.out).not.toBe(0);
       expect(failed.stdout).not.toMatch(/\breservation\s+/i);
       expect(await readFile(rounds, 'utf8')).toBe(beforeCounter);
-      expect(await roundsFor(cfg, 'fix/a')).toBe(3);
+      expect(await roundsFor(cfg, 'fix/a')).toBe(1);
 
       // Remove only the fixture fault. A new, ordinary admission must now
       // succeed once, while a replay for the same run and head stays pending.
@@ -1825,7 +1858,7 @@ describe('queue/index.mjs gate-round --branch <b> --ticket <id> --authorized (RP
       );
       expect(fresh.code, fresh.out).toBe(0);
       expect(fresh.stdout).toMatch(/\breservation\s+[^\s]+/i);
-      expect(await roundsFor(cfg, 'fix/a')).toBe(3);
+      expect(await roundsFor(cfg, 'fix/a')).toBe(1);
 
       const replay = await run(
         process.execPath,
@@ -1835,7 +1868,7 @@ describe('queue/index.mjs gate-round --branch <b> --ticket <id> --authorized (RP
       );
       expect(replay.code, replay.out).not.toBe(0);
       expect(replay.stdout).not.toMatch(/\breservation\s+/i);
-      expect(await roundsFor(cfg, 'fix/a')).toBe(3);
+      expect(await roundsFor(cfg, 'fix/a')).toBe(1);
     } finally {
       await Promise.all(roots.map((root) => removeFixture(root)));
     }
@@ -2604,12 +2637,21 @@ describe('queue/index.mjs gate-round --branch <b> --ticket <id> --authorized (RP
     const roots: string[] = [];
     try {
       const { dir } = await newPushedProject(roots);
+      // RP-535: a base cap of 1 (instead of the production default 3) still
+      // reaches the identical "past the base cap" state this test needs
+      // before its three authorizations — the shared-history acquisition it
+      // asserts never depends on the base cap's numeric value — while
+      // spending one real reserve+spend round-trip instead of three.
+      // `maxDelegatedRounds` stays 3: the three distinct, consumed-or-live
+      // authorizations below are what the title's "each fresh reservation
+      // validation" needs, and reducing that count would narrow what batches
+      // the final assertion (`batches.length === 3`) can observe.
       const cfg = await writeAndPushConfig(dir, {
         adapter: 'plan-md',
-        options: { maxDelegatedRounds: 3 },
+        options: { maxDelegatedRounds: 3, maxGateRounds: 1 },
       });
       await branchAndPush(dir, 'fix/a');
-      await exhaustBaseCap(dir, 'fix/a', cfg);
+      await exhaustBaseCap(dir, 'fix/a', cfg, 1);
 
       const firstRun = await delegatedRunDir();
       roots.push(firstRun);
@@ -2731,7 +2773,7 @@ describe('queue/index.mjs gate-round --branch <b> --ticket <id> --authorized (RP
       );
 
       expect(reserved.code, reserved.out).toBe(0);
-      expect(await roundsFor(cfg, 'fix/a')).toBe(5);
+      expect(await roundsFor(cfg, 'fix/a')).toBe(3);
 
       const trace = (await readFile(traceFile, 'utf8'))
         .trim()
