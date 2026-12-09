@@ -267,6 +267,114 @@ describe('block-no-verify: an odd heredoc delimiter never hides a real flag (RP-
   });
 });
 
+// RP-522a round 2 (PR #559 review): the plain-marker-line trust test never
+// looks at what actually CONSUMES the heredoc body. When the consumer is a
+// shell (or re-reads the body as its own argument list), the dropped body
+// is not inert data — it is a script that really runs, flag included. Each
+// shape below is confirmed in real bash (3.2.57) with a `touch` marker
+// swapped in for the flag line.
+describe('block-no-verify: a trusted heredoc body that is fed to a shell or re-read as arguments still executes (RP-522a, security-scanner r1 blockers 1-2)', () => {
+  it('still refuses when the heredoc body is fed to something that executes or re-reads it', async () => {
+    const commands = [
+      `bash <<'EOF'\ngit commit ${NO_VERIFY} -m x\nEOF`,
+      `bash <<'EOF'\ngit commit ${DASH_N} -m x\nEOF`,
+      `sh -s <<EOF\ngit commit ${NO_VERIFY} -m x\nEOF`,
+      `sh -s <<EOF\ngit commit ${DASH_N} -m x\nEOF`,
+      `zsh <<EOF\ngit commit ${NO_VERIFY} -m x\nEOF`,
+      `zsh <<EOF\ngit commit ${DASH_N} -m x\nEOF`,
+      `env bash <<EOF\ngit commit ${NO_VERIFY} -m x\nEOF`,
+      `env bash <<EOF\ngit commit ${DASH_N} -m x\nEOF`,
+      `bash -s <<EOF\ncd sub\ngit push ${NO_VERIFY}\nEOF`,
+      `xargs git commit -m x <<EOF\n${NO_VERIFY}\nEOF`,
+      `xargs git commit -m x <<EOF\n${DASH_N}\nEOF`,
+    ];
+    for (const command of commands) {
+      const result = await runHook('block-no-verify.mjs', bash(command));
+      expect(result.code, command).toBe(2);
+    }
+  });
+});
+
+// RP-522a round 2 (PR #559 review): PLAIN_MARKER_LINE tests only the marker's
+// OWN physical line. A quote, `${`, `$(`, or backtick opened on an earlier
+// line is invisible to that test, so a `<<WORD` that real bash never reads
+// as a heredoc operator at all is still trusted as one, and the next,
+// really-executed line is dropped as "body". Confirmed in real bash (3.2.57)
+// with a `touch` marker swapped in for the flag line.
+describe('block-no-verify: a quote, substitution or expansion left open on an earlier line still lets bash run the next line for real (RP-522a, code-reviewer r1 blocker 2 + security-scanner r1 blocker 3a)', () => {
+  it('still refuses when an earlier line leaves a quote, substitution or expansion open across the marker', async () => {
+    const commands = [
+      `echo \${x:-\n<<EOF\n}\ngit commit ${NO_VERIFY} -m x\nEOF`,
+      `echo \${x:-\n<<EOF\n}\ngit commit ${DASH_N} -m x\nEOF`,
+      "echo `\ncat <<'EOF'\n`\ngit commit " + NO_VERIFY + ' -m x\nEOF',
+      "echo `\ncat <<'EOF'\n`\ngit commit " + DASH_N + ' -m x\nEOF',
+      `echo $(\ncat <<'EOF'\n)\ngit commit ${NO_VERIFY} -m x\nEOF`,
+      `echo $(\ncat <<'EOF'\n)\ngit commit ${DASH_N} -m x\nEOF`,
+      `echo "$(echo "\n<<EOF "\n)"\ngit commit ${NO_VERIFY} -m x\nEOF`,
+      `echo "$(echo "\n<<EOF "\n)"\ngit commit ${DASH_N} -m x\nEOF`,
+      `# '\necho '\n<<EOF '\ngit commit ${NO_VERIFY} -m x\nEOF`,
+      `# '\necho '\n<<EOF '\ngit commit ${DASH_N} -m x\nEOF`,
+      `echo \\'\necho '\n<<EOF '\ngit commit ${NO_VERIFY} -m x\nEOF`,
+      `echo \\'\necho '\n<<EOF '\ngit commit ${DASH_N} -m x\nEOF`,
+      `echo \\"\necho "\n<<EOF "\ngit commit ${NO_VERIFY} -m x\nEOF`,
+      `echo \\"\necho "\n<<EOF "\ngit commit ${DASH_N} -m x\nEOF`,
+      `echo $'x\\'\n<<EOF '\ngit commit ${NO_VERIFY} -m x\nEOF`,
+      `echo $'x\\'\n<<EOF '\ngit commit ${DASH_N} -m x\nEOF`,
+    ];
+    for (const command of commands) {
+      const result = await runHook('block-no-verify.mjs', bash(command));
+      expect(result.code, command).toBe(2);
+    }
+  });
+});
+
+// RP-522a round 2 (PR #559 review): `pendingHeredoc` holds only ONE heredoc.
+// A second plain marker on the same line overwrites it, so the terminator
+// search and quoting decision use the LAST delimiter only, dropping the
+// FIRST heredoc's (really executed) body along with it. The same loss
+// happens when a plain `x <<Y` sits inside an outer heredoc's own body: the
+// scan reads that inner marker as real, and drops everything up to `Y`,
+// swallowing the outer terminator and the next, really-executed line with
+// it. Confirmed in real bash (3.2.57) with a `touch` marker.
+describe('block-no-verify: a second heredoc marker on one line, or a marker hiding inside another body, still lets bash run the next line for real (RP-522a, code-reviewer r1 blocker 1 + security-scanner r1 blocker 3b)', () => {
+  it('still refuses when a second heredoc marker shares the line or a marker hides inside another body', async () => {
+    const commands = [
+      `cat <<A <<'B'\n$(git commit ${NO_VERIFY} -m x)\nA\nbody\nB`,
+      `cat <<A <<'B'\n$(git commit ${DASH_N} -m x)\nA\nbody\nB`,
+      `cat <<EOF; true\nx <<Y\nEOF\ngit commit ${NO_VERIFY} -m x\nY`,
+      `cat <<EOF; true\nx <<Y\nEOF\ngit commit ${DASH_N} -m x\nY`,
+    ];
+    for (const command of commands) {
+      const result = await runHook('block-no-verify.mjs', bash(command));
+      expect(result.code, command).toBe(2);
+    }
+  });
+});
+
+// RP-522a round 2 (PR #559 review): HEREDOC_MARKER runs against a 64-char
+// SLICE of the raw command, and its `$` lookahead matches the end of that
+// slice, not the end of the real input. An unquoted delimiter longer than 62
+// characters is therefore captured only as its first 62 characters, so the
+// terminator search looks for the TRUNCATED word and skips past the real,
+// 70-character terminator line to a 62-character decoy further down,
+// dropping everything between — including the real terminator and the
+// really-executed flag line. Confirmed in real bash (3.2.57) with a `touch`
+// marker.
+describe('block-no-verify: a delimiter longer than the 64-char scan window is trusted as its truncated prefix (RP-522a, security-scanner r1 blocker 4)', () => {
+  it('still refuses when the delimiter is longer than the scan trusts', async () => {
+    const W70 = 'A'.repeat(70);
+    const W62 = W70.slice(0, 62);
+    const commands = [
+      `cat <<${W70}\nbody\n${W70}\ngit commit ${NO_VERIFY} -m x\n${W62}`,
+      `cat <<${W70}\nbody\n${W70}\ngit commit ${DASH_N} -m x\n${W62}`,
+    ];
+    for (const command of commands) {
+      const result = await runHook('block-no-verify.mjs', bash(command));
+      expect(result.code, command).toBe(2);
+    }
+  });
+});
+
 // Owner decision c25558 option (a): "No new parser. No refuse-by-default on
 // wrappers, no preflight, no env option model." These disguises are PINS
 // (the flag still survives as literal, unquoted text) rather than LIMITS
@@ -406,5 +514,81 @@ describe('block-no-verify: spellings outside the flag-text scan (RP-522, stated 
       ({ class: cls, token }) => `[${cls}] ${token}`,
     );
     expect(missing).toEqual([]);
+  });
+});
+
+// RP-522a round 3: FIRST_LINE_GIT_COMMIT/FIRST_LINE_CAT use `\s*` before the
+// delimiter word, and JS regex `\s` includes vertical tab (\v), form feed
+// (\f) and carriage return (\r) — real bash's "blank" does not, so a control
+// character there becomes part of the real delimiter WORD in bash, not
+// whitespace before it. A line holding only that control char plus the
+// plain word then terminates bash's heredoc immediately (an empty body),
+// exposing the next, really-executed line as an ordinary command — while
+// the hook still searches for the PLAIN word and keeps dropping lines past
+// it, up to the real (later) terminator, hiding that really-executed line.
+// Confirmed in real bash (3.2.57) with a `touch` marker for each of the six
+// base shapes below; all six run the flag line for real, so none is
+// dropped.
+describe('block-no-verify: a vertical tab, form feed or carriage return where the marker expects a space still lets bash end the heredoc early (RP-522a, round 3)', () => {
+  it("still refuses when a vertical tab, form feed or carriage return sits where the heredoc marker's space would", async () => {
+    const wschars: Record<string, string> = { vt: '\v', ff: '\f', cr: '\r' };
+    const commands: string[] = [];
+    for (const ws of Object.values(wschars)) {
+      for (const flag of [NO_VERIFY, DASH_N]) {
+        commands.push(`cat <<${ws}EOF\n${ws}EOF\ngit commit ${flag} -m x\nEOF`);
+        commands.push(`git commit -F - <<${ws}EOF\n${ws}EOF\ngit commit ${flag} -m x\nEOF`);
+      }
+    }
+    for (const command of commands) {
+      const result = await runHook('block-no-verify.mjs', bash(command));
+      expect(result.code, JSON.stringify(command)).toBe(2);
+    }
+  });
+});
+
+// RP-522a round 3: `maskedTextOf` drops the body but keeps whatever comes
+// AFTER the terminator line, with no check that the terminator line is the
+// LAST line. When a later command re-reads what the heredoc just wrote
+// (`sh x.sh` / `bash x.sh` after `cat > x.sh <<'EOF'`), that command really
+// executes the masked-away flag. Confirmed in real bash (3.2.57) with a
+// `touch` marker standing in for the flag inside x.sh. The third row is a
+// design pin, not a bash-execution finding: masking is defined to apply
+// only when the heredoc is the WHOLE command, so a harmless trailing
+// `echo done` after a `git commit -F -` heredoc also disables masking —
+// trading the narrow "body merely mentions the flag" allowance for a
+// simpler, safer rule.
+describe('block-no-verify: anything after the heredoc terminator line can re-read what the body wrote, so masking must not apply there either (RP-522a, round 3)', () => {
+  it('still refuses when anything follows the heredoc terminator line', async () => {
+    const commands = [
+      `cat > x.sh <<'EOF'\ngit commit ${NO_VERIFY} -m x\nEOF\nsh x.sh`,
+      `cat > x.sh <<'EOF'\ngit commit ${DASH_N} -m x\nEOF\nsh x.sh`,
+      `cat > x.sh <<'EOF'\ngit commit ${NO_VERIFY} -m x\nEOF\nbash x.sh`,
+      `cat > x.sh <<'EOF'\ngit commit ${DASH_N} -m x\nEOF\nbash x.sh`,
+      `git commit -F - <<'EOF'\nmention ${NO_VERIFY}\nEOF\necho done`,
+    ];
+    for (const command of commands) {
+      const result = await runHook('block-no-verify.mjs', bash(command));
+      expect(result.code, command).toBe(2);
+    }
+  });
+});
+
+// RP-522a round 4: FIRST_LINE_GIT_COMMIT/FIRST_LINE_CAT currently accept more
+// than the two first-line spellings the "allows ..." test actually pins —
+// an extra flag before `-F -`, the `--file -`/`--file=-` spelling, and any
+// plain `cat` redirect target. None of those exact strings is the one the
+// allow-test exercises, so each is a wider mask than what is tested.
+describe('block-no-verify: masks only the two tested first-line spellings; any other spelling scans the heredoc whole (RP-522a, round 4)', () => {
+  it('masks only the two tested first-line spellings; any other spelling scans the heredoc whole', async () => {
+    const commands = [
+      `git commit --file - <<'EOF'\nmention ${NO_VERIFY}\nEOF`,
+      `git commit --file=- <<'EOF'\nmention ${NO_VERIFY}\nEOF`,
+      `git commit -s -F - <<'EOF'\nmention ${NO_VERIFY}\nEOF`,
+      `git commit --signoff -F - <<'EOF'\nmention ${NO_VERIFY}\nEOF`,
+    ];
+    for (const command of commands) {
+      const result = await runHook('block-no-verify.mjs', bash(command));
+      expect(result.code, command).toBe(2);
+    }
   });
 });
