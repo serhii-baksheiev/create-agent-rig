@@ -513,7 +513,11 @@ describe('block-no-verify: spellings outside the flag-text scan (RP-522, stated 
 // six run the flag line for real, so none is dropped.
 describe('block-no-verify: a vertical tab, form feed or carriage return where the marker expects a space still lets bash end the heredoc early (RP-522a, round 3)', () => {
   it("still refuses when a vertical tab, form feed or carriage return sits where the heredoc marker's space would", async () => {
-    const wschars: Record<string, string> = { vt: '\v', ff: '\f', cr: '\r' };
+    // A no-break space (U+00A0) is matched by JS regex `\s` but not by the
+    // literal `[ \t]` class the hook's marker gap actually uses — this row
+    // pins that choice: real bash does not treat U+00A0 as blank either, so
+    // it still becomes part of the delimiter word, same as vt/ff/cr above.
+    const wschars: Record<string, string> = { vt: '\v', ff: '\f', cr: '\r', nbsp: ' ' };
     const commands: string[] = [];
     for (const ws of Object.values(wschars)) {
       for (const flag of [NO_VERIFY, DASH_N]) {
