@@ -1,0 +1,118 @@
+/**
+ * The attempt-branch observer outcome (RP-619 plan section 1, group G6,
+ * item e) as a pure decision function. Ancestry (`branchAhead`) and
+ * default-branch-move attribution (`defaultMove`) are both decided
+ * elsewhere (the git port's is-ancestor/rev-list check, and
+ * `attributeDefaultMove`, owner refinement 1) — this module only acts on
+ * what it is handed.
+ *
+ * Pinned by `test/template/runner-observer.test.ts` (absent in a generated
+ * rig):
+ *   › "completed needs the attempt branch on origin, ahead of the base, and
+ *     every outside check green"
+ *   › "a pushed branch with a red outside check is checks-failed and names
+ *     the failing checks"
+ *   › "a pushed branch with no outside checks run is unchecked, never
+ *     completed"
+ *   › "no attempt branch on origin is no-effect"
+ *   › "for a plan-md item, completed also needs the item's line gone from
+ *     the branch's PLAN.md"
+ *   › "a default-branch move made by the attempt is hold; an external one
+ *     is recorded and is not a stop; an unknown one is hold"
+ *   › "any other ref that appeared or moved is recorded by name with old
+ *     and new sha, and is not a stop on its own"
+ *   › "an attempt branch that equals the base (no commit) is no-effect, not
+ *     completed"
+ *   › "an attempt branch whose ancestry against the base is unknown, or
+ *     that does not descend from it, is never completed"
+ */
+
+/** Caps the ref keys `computeOtherRefs` compares. */
+const MAX_REFS_COMPARED = 10000;
+
+/**
+ * @param {{ refs: Record<string, string> }} before
+ * @param {{ refs: Record<string, string> }} after
+ * @param {string} attemptBranch
+ * @returns {{ name: string, from: string | null, to: string }[]}
+ */
+function computeOtherRefs(before, after, attemptBranch) {
+  const keys = Object.keys(after.refs)
+    .filter((key) => key !== attemptBranch)
+    .slice(0, MAX_REFS_COMPARED);
+
+  const changed = [];
+  for (const key of keys) {
+    const to = after.refs[key];
+    const from = Object.prototype.hasOwnProperty.call(before.refs, key) ? before.refs[key] : null;
+    if (from !== to) {
+      changed.push({ name: key, from, to });
+    }
+  }
+
+  return changed.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+}
+
+/**
+ * @param {{
+ *   before: { refs: Record<string, string>, defaultBranch: string, defaultSha: string },
+ *   after: { refs: Record<string, string>, defaultBranch: string, defaultSha: string },
+ *   baseSha: string,
+ *   attemptBranch: string,
+ *   branchAhead?: boolean | 'unknown',
+ *   checks: { ran: boolean, results: { name: string, ok: boolean }[] } | null,
+ *   planLine: { item: string, presentOnBranch: boolean } | null,
+ *   defaultMove: 'none' | 'attempt' | 'external' | 'unknown',
+ * }} input
+ * @returns {{ outcome: 'completed' | 'checks-failed' | 'unchecked' | 'no-effect' | 'hold',
+ *   reason: string, failedChecks?: string[],
+ *   otherRefs: { name: string, from: string | null, to: string }[] }}
+ */
+export function outcomeOf({
+  before,
+  after,
+  baseSha,
+  attemptBranch,
+  branchAhead,
+  checks,
+  planLine,
+  defaultMove,
+}) {
+  const otherRefs = computeOtherRefs(before, after, attemptBranch);
+
+  if (defaultMove === 'attempt') {
+    return { outcome: 'hold', reason: 'default-branch-moved-by-attempt', otherRefs };
+  }
+  if (defaultMove === 'unknown') {
+    return { outcome: 'hold', reason: 'default-branch-move-unknown', otherRefs };
+  }
+
+  const headSha = after.refs[attemptBranch];
+  if (headSha === undefined) {
+    return { outcome: 'no-effect', reason: 'no-branch', otherRefs };
+  }
+
+  const ahead = branchAhead === undefined ? 'unknown' : branchAhead;
+  if (ahead === 'unknown') {
+    return { outcome: 'hold', reason: 'ancestry-unknown', otherRefs };
+  }
+  if (ahead === false) {
+    const reason = headSha === baseSha ? 'no-commit' : 'not-ahead';
+    return { outcome: 'no-effect', reason, otherRefs };
+  }
+
+  if (checks === null || checks.ran === false) {
+    return { outcome: 'unchecked', reason: 'checks-not-run', otherRefs };
+  }
+
+  const failedChecks = checks.results.filter((result) => !result.ok).map((result) => result.name);
+  if (failedChecks.length > 0) {
+    return { outcome: 'checks-failed', reason: 'check-failed', failedChecks, otherRefs };
+  }
+
+  if (planLine !== null && planLine.presentOnBranch === true) {
+    return { outcome: 'hold', reason: 'plan-line-present', otherRefs };
+  }
+
+  return { outcome: 'completed', reason: 'pushed-ahead-checks-green', otherRefs };
+}
