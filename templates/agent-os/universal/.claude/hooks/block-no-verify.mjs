@@ -92,11 +92,18 @@ const FIRST_LINE_CAT =
  *
  * The body is dropped only up to a line equal to the delimiter (leading
  * tabs stripped first for `<<-`). For an unquoted delimiter, a body
- * containing `$` or a backtick is not masked either. See the same file ›
- * "still refuses a real --no-verify/-n flag that sits outside the heredoc
- * body".
+ * containing `$`, a backtick or a backslash is not masked either. See the
+ * same file › "still refuses a real --no-verify/-n flag that sits outside
+ * the heredoc body", and › "still refuses when a backslash-newline in an
+ * unquoted body joins into the terminator".
+ *
+ * A command containing any C0 control character other than tab or newline
+ * is never masked at all. See the same file › "a control character other
+ * than tab or newline anywhere in the command disables heredoc masking".
  */
 function maskedTextOf(raw) {
+  // eslint-disable-next-line no-control-regex -- the forbidden control range IS the subject of this check
+  if (/[\x00-\x08\x0b-\x1f\x7f]/.test(raw)) return raw;
   const lines = raw.split('\n');
   const match = FIRST_LINE_GIT_COMMIT.exec(lines[0]) ?? FIRST_LINE_CAT.exec(lines[0]);
   if (!match) return raw;

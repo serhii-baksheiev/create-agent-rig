@@ -571,3 +571,62 @@ describe('block-no-verify: masks only the two tested first-line spellings; any o
     }
   });
 });
+
+// RP-522a round 2 (PR #559 review, round 2, advisory A5): the only other
+// test over the length cap also carries a bypass flag, so it would exit 2
+// even without the cap. This one is benign — no flag anywhere — so it pins
+// the cap's OWN refusal and its message, not the flag scan. PIN: expected
+// to pass today.
+describe('block-no-verify: a benign command over the length cap is refused with the split remedy (RP-522a, round 2, security-scanner r2 advisory A5)', () => {
+  it('a benign command over the length cap is refused with the split remedy', async () => {
+    const command = `echo ${'a'.repeat(100_001)}`;
+    const result = await runHook('block-no-verify.mjs', bash(command));
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('Split it into smaller commands or simplify it and retry.');
+  });
+});
+
+// RP-522a round 2 (PR #559 review, round 2, security-scanner advisory A1/A2):
+// a NUL byte or a lone carriage return inside an unquoted body is not `$`,
+// a backtick or a backslash, so today's unquoted-body check never notices
+// either one — but some real shells end the heredoc exactly there (a NUL
+// becomes part of the terminator word for bash/dash reading a script from
+// a file or stdin; a trailing `\r` on the terminator line is end-of-body
+// for some shells), running the next, really-executed line for real.
+describe('block-no-verify: a stray control character in the body must also disable masking (RP-522a, round 2, security-scanner r2 advisory A1/A2)', () => {
+  it('a control character other than tab or newline anywhere in the command disables heredoc masking', async () => {
+    const commands = [
+      `cat <<EOF\nEO\0F\ngit commit ${NO_VERIFY} -m x\nEOF`,
+      `cat <<EOF\nEO\0F\ngit commit ${DASH_N} -m x\nEOF`,
+      `cat <<EOF\nEOF\r\ngit commit ${NO_VERIFY} -m x\nEOF`,
+      `cat <<EOF\nEOF\r\ngit commit ${DASH_N} -m x\nEOF`,
+    ];
+    for (const command of commands) {
+      const result = await runHook('block-no-verify.mjs', bash(command));
+      expect(result.code, command).toBe(2);
+    }
+  });
+});
+
+// RP-522a round 2 (PR #559 review, round 2): a backslash right before the
+// heredoc's real newline joins into bash's next line, so a body line of
+// `EO\` immediately followed by a line of `F` ends the heredoc at the
+// joined word `EOF` — an empty body — and the next, really-executed line
+// runs as an ordinary command. Confirmed in real bash (3.2.57) with a
+// `touch` marker standing in for the flag line, for both masked shapes.
+// This is a PIN: the hook already keeps such a body visible, so these rows
+// are expected to pass today.
+describe('block-no-verify: a backslash-newline in an unquoted body must keep that body visible to the scan (RP-522a, round 2, code-reviewer r2 blocker 1)', () => {
+  it('still refuses when a backslash-newline in an unquoted body joins into the terminator', async () => {
+    const commands = [
+      `cat > out.txt <<EOF\nEO\\\nF\ngit commit ${NO_VERIFY} -m x\nEOF`,
+      `cat > out.txt <<EOF\nEO\\\nF\ngit commit ${DASH_N} -m x\nEOF`,
+      `git commit -F - <<EOF\nEO\\\nF\ngit commit ${NO_VERIFY} -m x\nEOF`,
+      `git commit -F - <<EOF\nEO\\\nF\ngit commit ${DASH_N} -m x\nEOF`,
+    ];
+    for (const command of commands) {
+      const result = await runHook('block-no-verify.mjs', bash(command));
+      expect(result.code, command).toBe(2);
+    }
+  });
+});
