@@ -509,14 +509,11 @@ describe('block-no-verify: spellings outside the flag-text scan (RP-522, stated 
 // it — a line holding only that control character plus the plain word then
 // terminates bash's heredoc immediately (an empty body), exposing the
 // next, really-executed line as an ordinary command. Confirmed in real bash
-// (3.2.57) with a `touch` marker for each of the six base shapes below; all
-// six run the flag line for real, so none is dropped.
+// (3.2.57) with a `touch` marker for each of the eight base shapes below;
+// all eight run the flag line for real, so none is dropped.
 describe('block-no-verify: a vertical tab, form feed or carriage return where the marker expects a space still lets bash end the heredoc early (RP-522a, round 3)', () => {
   it("still refuses when a vertical tab, form feed or carriage return sits where the heredoc marker's space would", async () => {
-    // A no-break space (U+00A0) is matched by JS regex `\s` but not by the
-    // literal `[ \t]` class the hook's marker gap actually uses — this row
-    // pins that choice: real bash does not treat U+00A0 as blank either, so
-    // it still becomes part of the delimiter word, same as vt/ff/cr above.
+    // A no-break space (U+00A0) is not a blank to bash either.
     const wschars: Record<string, string> = { vt: '\v', ff: '\f', cr: '\r', nbsp: ' ' };
     const commands: string[] = [];
     for (const ws of Object.values(wschars)) {
@@ -577,10 +574,9 @@ describe('block-no-verify: masks only the two tested first-line spellings; any o
 });
 
 // RP-522a round 2 (PR #559 review, round 2, advisory A5): the only other
-// test over the length cap also carries a bypass flag, so it would exit 2
-// even without the cap. This one is benign — no flag anywhere — so it pins
-// the cap's OWN refusal and its message, not the flag scan. PIN: expected
-// to pass today.
+// test over the length cap also carries a bypass flag. This one is benign
+// — no flag anywhere — so it pins the cap's OWN refusal and its message,
+// not the flag scan. PIN: expected to pass today.
 describe('block-no-verify: a benign command over the length cap is refused with the split remedy (RP-522a, round 2, security-scanner r2 advisory A5)', () => {
   it('a benign command over the length cap is refused with the split remedy', async () => {
     const command = `echo ${'a'.repeat(100_001)}`;
@@ -590,13 +586,6 @@ describe('block-no-verify: a benign command over the length cap is refused with 
   });
 });
 
-// RP-522a round 2 (PR #559 review, round 2, security-scanner advisory A1/A2):
-// a NUL byte or a lone carriage return inside an unquoted body is not `$`,
-// a backtick or a backslash, so today's unquoted-body check never notices
-// either one — but some real shells end the heredoc exactly there (a NUL
-// becomes part of the terminator word for bash/dash reading a script from
-// a file or stdin; a trailing `\r` on the terminator line is end-of-body
-// for some shells), running the next, really-executed line for real.
 describe('block-no-verify: a stray control character in the body must also disable masking (RP-522a, round 2, security-scanner r2 advisory A1/A2)', () => {
   it('a control character other than tab or newline anywhere in the command disables heredoc masking', async () => {
     const commands = [
