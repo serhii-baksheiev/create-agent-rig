@@ -453,12 +453,11 @@ describe('a stale lock reclaimed by two writers at once must not double-admit', 
     // RP-438: 20 iterations hit this project's testTimeout (15_000) once on
     // the hosted macOS runner (e2e.yml run 37575066233, attempt 1, job
     // 112642003632, at least 15_017ms); a re-run of the same head took
-    // 9_426ms. Lowered to 10, then (RP-535, 2026-12-09) to 6 after it timed
-    // out at 15_000 on a hosted macOS job that ran about 2x slow across every
-    // file (passing hosted runs: 2.7-5.5s) — again the number to lower, not
-    // the budget. The race is probabilistic, and 6 catches the bug less
-    // often than 10: against a copy of the module whose stale-lock reclaim
-    // marker was made per-process (the RP-225 serialisation removed), a
+    // 9_426ms. Lowered to 10, then (RP-535, 2026-12-09) to 6 — again the
+    // number to lower, not the budget. The race is probabilistic, and 6
+    // catches the bug less often than 10: against a copy of the module whose
+    // stale-lock reclaim marker was made per-process (the RP-225
+    // serialisation removed), a
     // reviewer measured 26 of 85 six-iteration runs catching the
     // double-admit (about 31%); the fixed module stayed clean in every run.
     // A single clean run is a property of the race, not a sign the fixture
