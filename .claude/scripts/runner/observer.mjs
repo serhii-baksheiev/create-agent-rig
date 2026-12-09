@@ -25,6 +25,10 @@
  *     completed"
  *   › "an attempt branch whose ancestry against the base is unknown, or
  *     that does not descend from it, is never completed"
+ *   › "a ref that disappeared during the attempt is recorded with its old
+ *     sha and no new one"
+ *   › "contradictory inputs — the attempt branch at the base sha yet
+ *     reported ahead or unknown — are never completed"
  */
 
 /** Caps the ref keys `computeOtherRefs` compares. */
@@ -34,17 +38,17 @@ const MAX_REFS_COMPARED = 10000;
  * @param {{ refs: Record<string, string> }} before
  * @param {{ refs: Record<string, string> }} after
  * @param {string} attemptBranch
- * @returns {{ name: string, from: string | null, to: string }[]}
+ * @returns {{ name: string, from: string | null, to: string | null }[]}
  */
 function computeOtherRefs(before, after, attemptBranch) {
-  const keys = Object.keys(after.refs)
+  const keys = [...new Set([...Object.keys(before.refs), ...Object.keys(after.refs)])]
     .filter((key) => key !== attemptBranch)
     .slice(0, MAX_REFS_COMPARED);
 
   const changed = [];
   for (const key of keys) {
-    const to = after.refs[key];
     const from = Object.prototype.hasOwnProperty.call(before.refs, key) ? before.refs[key] : null;
+    const to = Object.prototype.hasOwnProperty.call(after.refs, key) ? after.refs[key] : null;
     if (from !== to) {
       changed.push({ name: key, from, to });
     }
@@ -99,6 +103,14 @@ export function outcomeOf({
   if (ahead === false) {
     const reason = headSha === baseSha ? 'no-commit' : 'not-ahead';
     return { outcome: 'no-effect', reason, otherRefs };
+  }
+
+  // `ahead` is `true` here (`'unknown'`/`false` already returned above). A
+  // head that still equals the base sha contradicts that, and must never
+  // be laundered into `completed` by trusting `branchAhead` over the shas
+  // it was also handed.
+  if (headSha === baseSha) {
+    return { outcome: 'hold', reason: 'ancestry-contradicts-sha', otherRefs };
   }
 
   if (checks === null || checks.ran === false) {

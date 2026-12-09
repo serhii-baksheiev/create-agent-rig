@@ -152,10 +152,13 @@ describe('layers.json — the core/workflow split (RP-180)', () => {
   // digest, init-event inspection) joined it too. RP-619 G5: `stop-class.mjs`
   // (the item-f survivor-class table) joined it too. RP-619 G6:
   // `observer.mjs` (the attempt-branch observer outcome) joined it too.
-  it('ships `runner` as exactly its own six files, overlapping neither other layer', async () => {
+  // RP-619 G7: `attribution.mjs` (default-branch-move attribution) joined it
+  // too.
+  it('ships `runner` as exactly its own seven files, overlapping neither other layer', async () => {
     const manifest = await layers();
     expect(manifest.runner).toEqual([
       '.claude/scripts/runner/attempts.mjs',
+      '.claude/scripts/runner/attribution.mjs',
       '.claude/scripts/runner/claude-dispatch.mjs',
       '.claude/scripts/runner/config.mjs',
       '.claude/scripts/runner/observer.mjs',

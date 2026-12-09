@@ -372,6 +372,33 @@ describe('RP-619 G6 — outcomeOf: unrelated refs', () => {
   });
 });
 
+describe('RP-619 G6 — outcomeOf: disappeared ref', () => {
+  it('a ref that disappeared during the attempt is recorded with its old sha and no new one', async () => {
+    const { outcomeOf } = await load();
+    const { before: pushedBefore, after } = pushedPair();
+    const before = {
+      ...pushedBefore,
+      refs: { ...pushedBefore.refs, 'stale-branch': 'sha-stale0001' },
+    };
+
+    const result = outcomeOf({
+      before,
+      after,
+      baseSha: BASE_SHA,
+      attemptBranch: ATTEMPT_BRANCH,
+      branchAhead: true,
+      checks: GREEN_CHECKS,
+      planLine: null,
+      defaultMove: 'none',
+    });
+
+    expect(result).toEqual({
+      ...COMPLETED,
+      otherRefs: [{ name: 'stale-branch', from: 'sha-stale0001', to: null }],
+    });
+  });
+});
+
 describe('RP-619 G6 — outcomeOf: no-effect (no commit)', () => {
   it('an attempt branch that equals the base (no commit) is no-effect, not completed', async () => {
     const { outcomeOf } = await load();
@@ -392,6 +419,45 @@ describe('RP-619 G6 — outcomeOf: no-effect (no commit)', () => {
       reason: 'no-commit',
       otherRefs: [],
     });
+  });
+});
+
+describe('RP-619 G6 — outcomeOf: contradictory ancestry inputs', () => {
+  it('contradictory inputs — the attempt branch at the base sha yet reported ahead or unknown — are never completed', async () => {
+    const { outcomeOf } = await load();
+    const sameAsBase = snap({ refs: { master: BASE_SHA, [ATTEMPT_BRANCH]: BASE_SHA } });
+
+    // The attempt branch's head equals the base sha (no commit was made), yet
+    // the caller reports it as ahead — a contradiction the git port itself
+    // should never produce, but `outcomeOf` must not launder it into
+    // `completed` by trusting `branchAhead` over the shas it was also handed.
+    const contradictoryAhead = outcomeOf({
+      before: snap(),
+      after: sameAsBase,
+      baseSha: BASE_SHA,
+      attemptBranch: ATTEMPT_BRANCH,
+      branchAhead: true,
+      checks: GREEN_CHECKS,
+      planLine: null,
+      defaultMove: 'none',
+    });
+    expect(contradictoryAhead.outcome).not.toBe('completed');
+    expect(contradictoryAhead).toMatchObject({ outcome: 'hold' });
+
+    // Same contradiction, reported as 'unknown' instead of 'true' — already
+    // covered by the plain ancestry-unknown rule, kept here so the two
+    // contradictory reports are pinned side by side.
+    const contradictoryUnknown = outcomeOf({
+      before: snap(),
+      after: sameAsBase,
+      baseSha: BASE_SHA,
+      attemptBranch: ATTEMPT_BRANCH,
+      branchAhead: 'unknown',
+      checks: GREEN_CHECKS,
+      planLine: null,
+      defaultMove: 'none',
+    });
+    expect(contradictoryUnknown).toMatchObject({ outcome: 'hold' });
   });
 });
 
