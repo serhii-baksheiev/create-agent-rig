@@ -19,6 +19,7 @@ import { withAsOf } from './as-of.mjs';
 import { admitClaim } from '../lib/claim-admission.mjs';
 import { recordEscalation, recordItemClosed, recordTakeUp } from '../run-state.mjs';
 import { recordClaimTransition } from '../lib/claim-records.mjs';
+import { GH_CHILD_TIMEOUT_MS } from '../lib/gh.mjs';
 
 export const name = 'github-issues';
 export const claimedState = 'in-progress';
@@ -158,9 +159,9 @@ export const blocksIndex = (issues) => {
  * same runner stalled past 15 s in 4 of 11 `currentActor` runs. 10 s sits
  * comfortably above a healthy start and strictly below the case budget, so a
  * hung `gh` fails the child closed instead of taking the whole vitest case
- * (and, unattended, the whole selection) down with it.
+ * (and, unattended, the whole selection) down with it. `GH_CHILD_TIMEOUT_MS`
+ * itself is shared — RP-531 — not declared here.
  */
-export const GH_CHILD_TIMEOUT_MS = 10_000;
 
 /**
  * Run `gh` and return its raw output.

@@ -158,6 +158,7 @@ import { fileURLToPath } from 'node:url';
 // against. All upstream test pointers in this script name the generator
 // suite, absent in a generated rig.
 import { withoutGitLocation } from './git-env.mjs';
+import { GH_CHILD_TIMEOUT_MS } from './lib/gh.mjs';
 
 const ID_SHAPE = /^[A-Za-z][A-Za-z0-9_]*-\d+$/;
 const BARE_NUMBER_SHAPE = /^\d+$/;
@@ -379,6 +380,7 @@ const openPrs = (ticket, cwd, origin) => {
           stdio: ['ignore', 'pipe', 'pipe'],
           env: withoutGitLocation(),
           maxBuffer: MAX_BUFFER,
+          timeout: GH_CHILD_TIMEOUT_MS,
         },
       );
       const response = JSON.parse(raw);

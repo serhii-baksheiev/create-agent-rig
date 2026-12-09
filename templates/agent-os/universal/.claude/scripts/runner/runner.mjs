@@ -35,8 +35,7 @@ export const HANDBACK_STEPS = Object.freeze([
  * (branch + head sha) is posted right after the live-effect proof and before
  * either of the two irreversible steps — a kill after `remove-label` or
  * `delete-record` would otherwise leave an item neither selector takes, with
- * no branch pointer anywhere but that comment (the loop skill's new sentence
- * depends on it being there).
+ * no branch pointer anywhere but that comment.
  *
  * The record is deleted here directly, by `commonDir`/`item` — never through
  * a port — so a hand-back that only THINKS it cleared the record cannot pass
