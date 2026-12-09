@@ -92,6 +92,36 @@ describe('the lifecycle vocabulary is one frozen list, read the same way by ever
     expect(toTicket(issue([]))).toMatchObject({ lifecycle: null, parked: false });
   });
 
+  // RP-618 — design note v2 item c: "the opt-in label is runner-owned ...
+  // rejected in selectionOf, like parked or later". Driven through the real
+  // adapter pipeline (toTicket -> selectionOf), exactly as the loop would see
+  // it — deliberately not pinning WHERE the rejection is implemented
+  // (`DEFERRAL_LABELS`, a jira-local check, or inside `selectionOf` itself).
+  it('selectionOf rejects an item labelled runner-owned, like parked or later (RP-618 refusal 1)', async () => {
+    const { toTicket } = await load('jira.mjs');
+    const { selectionOf } = await load('core.mjs');
+    const issue = (labels: string[]) => ({
+      key: 'AR-1',
+      fields: { summary: 's', labels, status: { statusCategory: { key: 'new' } }, issuelinks: [] },
+    });
+    expect(selectionOf(toTicket(issue(['runner-owned']))).eligible).toBe(false);
+  });
+
+  // The bare topic label never triggers the deferral `runner-owned` does —
+  // "runner" stays a plain topic label (design note v2, item c). Green by
+  // design today; kept here as the regression guard RP-618's "Tests first"
+  // names explicitly, so a future widening of the match (e.g. a careless
+  // prefix check) cannot silently start holding it too.
+  it('selectionOf never rejects the bare topic label `runner` (RP-618)', async () => {
+    const { toTicket } = await load('jira.mjs');
+    const { selectionOf } = await load('core.mjs');
+    const issue = (labels: string[]) => ({
+      key: 'AR-1',
+      fields: { summary: 's', labels, status: { statusCategory: { key: 'new' } }, issuelinks: [] },
+    });
+    expect(selectionOf(toTicket(issue(['runner']))).eligible).toBe(true);
+  });
+
   it('github-issues maps the labels onto ticket.lifecycle and ticket.parked', async () => {
     const { toTicket } = await load('github-issues.mjs');
     const issue = (labels: string[]) => ({

@@ -16,7 +16,7 @@
 // that silently reads the wrong queue is worse than one that refuses to start.
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { basename, dirname, join } from 'node:path';
 import {
@@ -35,7 +35,12 @@ import { changedSinceOf, headShaOf } from './as-of.mjs';
 // about which checkout they are in is the whole of the worktree defect. It lives
 // apart from `state.mjs` so the read path does not drag the tier computation —
 // and `detect-missed-gate.mjs` behind it — into a CLI that never calls either.
-import { checkoutIsShippable, mainCheckoutRoot } from './checkout.mjs';
+import {
+  attemptRecordPathOf,
+  checkoutIsShippable,
+  commonDirOf,
+  mainCheckoutRoot,
+} from './checkout.mjs';
 import { revalidateClaim, targetShaOf, unverifiableResult } from '../lib/claim-records.mjs';
 import { withoutGitLocation } from '../git-env.mjs';
 
@@ -1097,41 +1102,157 @@ if (invokedDirectly()) {
   // malformed scope is refused loudly, naming `scope`, rather than silently
   // running unscoped: see the `catch` around this call.
   const scope = config.options?.scope ?? null;
-  let result;
-  try {
-    result = selectNext(tickets, {
-      // The state file wins: it is what a close actually recorded. A tier left
-      // in the config is a hand-written hint at best, and it is the composed
-      // file, so it cannot be the live value.
-      lastCompletedTier: state.lastCompletedTier ?? config.lastCompletedTier ?? null,
-      // Same precedence, for the same reason as the tier above: `queue.json` is
-      // composed by the sync script and drift-checked, so declaring a trigger
-      // fired there means editing a generated file — and the declaration is a
-      // fact about THIS run, not about the rig's configuration.
-      //
-      // The config keeps working as a fallback rather than being dropped:
-      // nothing in this repository or its templates ever writes the key, but a
-      // rig owner who hand-added one would otherwise find their auto-trigger
-      // items silently unselectable, and an item that stops being offered
-      // announces itself nowhere.
-      //
-      // Replacement, not a merge: a per-key merge would make a stale config
-      // entry impossible to retract, so "not this time" would again require
-      // editing the generated file this move exists to get out of.
-      triggersFired: runState.triggersFired ?? config.triggersFired ?? null,
-      // This checkout's name, for the owner marker (AR-132). Absent means the
-      // checkout cannot confirm a match, and an owned item is held.
-      owner: config.options?.owner ?? null,
-      currentActor,
-      scope,
-    });
-  } catch (error) {
-    // RP-273: a malformed scope throws inside `selectNext`, naming `scope` —
-    // refused rather than silently running unscoped. One line on stderr, no
-    // stack trace, nothing selected.
-    process.stderr.write(`queue: selection refused — ${error.message}\n`);
-    process.exit(1);
+  // Hoisted so the RP-618 refusal-2 re-selection loop below can call
+  // `selectNext` again, against a tickets list with the attempt-held id(s)
+  // removed, with exactly the same options the first call used.
+  const selectOptions = {
+    // The state file wins: it is what a close actually recorded. A tier left
+    // in the config is a hand-written hint at best, and it is the composed
+    // file, so it cannot be the live value.
+    lastCompletedTier: state.lastCompletedTier ?? config.lastCompletedTier ?? null,
+    // Same precedence, for the same reason as the tier above: `queue.json` is
+    // composed by the sync script and drift-checked, so declaring a trigger
+    // fired there means editing a generated file — and the declaration is a
+    // fact about THIS run, not about the rig's configuration.
+    //
+    // The config keeps working as a fallback rather than being dropped:
+    // nothing in this repository or its templates ever writes the key, but a
+    // rig owner who hand-added one would otherwise find their auto-trigger
+    // items silently unselectable, and an item that stops being offered
+    // announces itself nowhere.
+    //
+    // Replacement, not a merge: a per-key merge would make a stale config
+    // entry impossible to retract, so "not this time" would again require
+    // editing the generated file this move exists to get out of.
+    triggersFired: runState.triggersFired ?? config.triggersFired ?? null,
+    // This checkout's name, for the owner marker (AR-132). Absent means the
+    // checkout cannot confirm a match, and an owned item is held.
+    owner: config.options?.owner ?? null,
+    currentActor,
+    scope,
+  };
+  const selectNextOrDie = (candidateTickets) => {
+    try {
+      return selectNext(candidateTickets, selectOptions);
+    } catch (error) {
+      // RP-273: a malformed scope throws inside `selectNext`, naming `scope` —
+      // refused rather than silently running unscoped. One line on stderr, no
+      // stack trace, nothing selected.
+      process.stderr.write(`queue: selection refused — ${error.message}\n`);
+      process.exit(1);
+    }
+  };
+  let result = selectNextOrDie(tickets);
+  // `claimRoot` is the config-implied project root (the same root the claim
+  // write below uses) — hoisted here, ahead of the `stop`/`list` logic, so
+  // the RP-618 refusal immediately below can resolve the runner's store
+  // against the same root before either one runs.
+  const configuredProjectRoot = projectRootOfConfig(configPath);
+  const claimRoot = configuredProjectRoot ?? projectRoot;
+
+  // RP-618 refusal 2 (design note v2, item c): `next` refuses an item that
+  // has an attempt record in the runner's store, before the SELECT write
+  // further below — skipping only that item and trying the next eligible
+  // candidate, never nulling the whole selection while one remains
+  // (controller decision D1; turns green
+  // `test/template/queue-runner-refusal.test.ts` (absent in a generated rig)
+  // › "AR-1 carries the attempt record and is skipped with a cause core.mjs
+  // recognises; AR-2 is selected"). The held item's cause is `in-progress`,
+  // reused from `core.mjs`'s own closed vocabulary rather than a new,
+  // unrecognised string — the runner holding an attempt record is exactly
+  // "another session may be on it", the same reading that cause already
+  // carries.
+  //
+  // The store directory simply not existing is read as "no store": inert,
+  // exactly as it is for a workflow-only install that never shipped the
+  // runner layer. A `commonDirOf` throw (dubious ownership, a git too old
+  // for `--path-format`, a broken binary) HOLDS `next` instead of silently
+  // reading it as "no store" (controller decision D2; turns green the same
+  // test file › "commonDirOf raising (dubious ownership) holds AR-1 rather
+  // than selecting and claiming it").
+  if (args.command === 'next') {
+    const heldByAttempt = [];
+    // RP-618 gate-round-1 blocker fix: an id the runner's own validated
+    // record-path builder (`attemptRecordPathOf`, `queue/checkout.mjs`) rejects
+    // is never joined into a store path at all — it is skipped with a
+    // recognised cause, exactly like a held attempt record, and selection
+    // continues rather than crashing on `claim-records.mjs`'s own
+    // `ticketIdOf` further below. `attemptRecordPathOf` is imported — the one
+    // validated builder, not a second copy of its regex — so this check and
+    // `runner/attempts.mjs`'s own acquire path stay the same decision.
+    const heldByInvalidId = [];
+    // `commonDirOf` is resolved ONCE, ahead of the loop: a failure here is a
+    // store failure, never the invalid-id reason below — see
+    // `test/template/queue-runner-refusal.test.ts` (absent in a generated
+    // rig) › "holds next on a commonDirOf failure, and valid ids AR-1/AR-2
+    // are never reported as an invalid attempt-store key".
+    let storeFailureReason = null;
+    let commonDir;
+    try {
+      commonDir = commonDirOf(claimRoot);
+    } catch (error) {
+      storeFailureReason = `the runner attempt store could not be resolved: ${error.message}`;
+    }
+    while (result.ticket && storeFailureReason === null) {
+      let attemptPath;
+      try {
+        attemptPath = attemptRecordPathOf(commonDir, result.ticket.id);
+      } catch {
+        heldByInvalidId.push(result.ticket.id);
+        result = selectNextOrDie(
+          tickets.filter(
+            (ticket) =>
+              !heldByAttempt.includes(ticket.id) && !heldByInvalidId.includes(ticket.id),
+          ),
+        );
+        continue;
+      }
+      let hasAttemptRecord;
+      try {
+        // `statSync` rather than `existsSync`: only ENOENT/ENOTDIR reads as
+        // "no record"; any other error holds `next` — see the generator's
+        // test/template/queue-runner-refusal.test.ts (absent in a generated
+        // rig) › "an unreadable attempts
+        // directory holds next rather than selecting as if no record existed".
+        statSync(attemptPath);
+        hasAttemptRecord = true;
+      } catch (error) {
+        if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') {
+          hasAttemptRecord = false;
+        } else {
+          storeFailureReason = `the runner attempt store could not be resolved: ${error.message}`;
+          break;
+        }
+      }
+      if (!hasAttemptRecord) break;
+      heldByAttempt.push(result.ticket.id);
+      result = selectNextOrDie(
+        tickets.filter(
+          (ticket) => !heldByAttempt.includes(ticket.id) && !heldByInvalidId.includes(ticket.id),
+        ),
+      );
+    }
+    const attemptSkips = heldByAttempt.map((id) => ({
+      id,
+      reason:
+        'runner-attempt — the runner holds an attempt record for this item; the 1.x loop does not take it',
+      causes: ['in-progress'],
+    }));
+    const invalidIdSkips = heldByInvalidId.map((id) => ({
+      id,
+      reason:
+        'runner-attempt — this id is not a valid runner attempt-store key and is never joined into the store path',
+      causes: ['in-progress'],
+    }));
+    if (storeFailureReason !== null && result.ticket) {
+      attemptSkips.push({ id: result.ticket.id, reason: storeFailureReason, causes: ['in-progress'] });
+      result = { ...result, ticket: null };
+    }
+    if (attemptSkips.length > 0 || invalidIdSkips.length > 0) {
+      result = { ...result, skipped: [...result.skipped, ...attemptSkips, ...invalidIdSkips] };
+    }
   }
+
   // The skipped records travel with the count: without them "nothing left" and
   // "everything left is held back" both print as an empty queue, and only one of
   // the two means the queue needs refilling.
@@ -1163,8 +1284,6 @@ if (invokedDirectly()) {
   // says where that evidence came from; neither it nor `updatedAt` contributes
   // to the claim result or decides whether the first claim may be created.
   let revalidation = null;
-  const configuredProjectRoot = projectRootOfConfig(configPath);
-  const claimRoot = configuredProjectRoot ?? projectRoot;
   if (result.ticket && configuredProjectRoot !== null) {
     const own = runDir ? runState.takeUps?.[result.ticket.id] : undefined;
     const prior =
