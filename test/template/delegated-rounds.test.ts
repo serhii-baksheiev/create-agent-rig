@@ -1806,7 +1806,9 @@ describe('queue/index.mjs gate-round --branch <b> --ticket <id> --authorized (RP
           // attempt, and the eventual 'busy' failure after the same fixed
           // attempt count, still happens exactly as before; only the sleep
           // between attempts is capped, in THIS one child process only, to
-          // make the wait (not the outcome) cheap.
+          // make the wait (not the outcome) cheap. The cap applies to every
+          // `Atomics.wait` in that child, so `gate-rounds.mjs`'s own backoff
+          // sleeps there are shortened too.
           'const originalWait = Atomics.wait;',
           'Atomics.wait = function (typedArray, index, value, timeout) {',
           '  return originalWait.call(Atomics, typedArray, index, value, Math.min(timeout ?? 0, 1));',
