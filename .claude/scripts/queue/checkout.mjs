@@ -14,7 +14,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { dirname, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 
 // The sanitiser is IMPORTED, never re-derived. This repo had already ruled on
 // which git variables to strip, exported the answer with its stated limit, and
@@ -88,6 +88,92 @@ export const mainCheckoutRoot = (startDir) => {
       { cause: error },
     );
   }
+};
+
+/**
+ * The git COMMON directory itself (RP-618) — inside a linked worktree this is
+ * the MAIN repository's `.git`, never the worktree's own private
+ * `.git/worktrees/<name>` gitdir. `mainCheckoutRoot`, above, runs the same
+ * probe and then takes `dirname()` of it to answer "which project root is
+ * this"; the runner's attempt store (`runner/attempts.mjs`) needs the `.git`
+ * directory itself, one step earlier than that, so this is its own small
+ * git call rather than a derivation from `mainCheckoutRoot`'s already-resolved
+ * (and already-fallen-back-to-`startDir`) answer — deriving from that would
+ * have to tell "resolved to startDir's parent" apart from "fell back to
+ * startDir", which the return value alone cannot do.
+ *
+ * Same fallback contract as `mainCheckoutRoot`, deliberately kept identical:
+ * no repository above `cwd`, or git not installed, answers `cwd` itself;
+ * every other git failure is raised rather than silently answering the
+ * permissive case. See `mainCheckoutRoot`'s own comments for the sanitised
+ * environment and the locale-classification caveat — both apply here
+ * unchanged.
+ *
+ * Accepted only as a single absolute line — a git too old for
+ * `--path-format=absolute` passes the unrecognised flag through to stdout
+ * rather than failing on it, so the raw answer can be a relative, multi-line
+ * string; this throws on that shape instead of resolving it, see
+ * `test/template/queue-runner-refusal.test.ts` (absent in a generated rig) ›
+ * "a PATH-stubbed git that echoes --path-format=absolute and prints a
+ * relative, multi-line path makes commonDirOf throw".
+ */
+export const commonDirOf = (cwd) => {
+  try {
+    const stdout = execFileSync(
+      'git',
+      ['rev-parse', '--path-format=absolute', '--git-common-dir'],
+      {
+        cwd,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: { ...withoutGitLocation(), LC_ALL: 'C', LANGUAGE: '' },
+      },
+    );
+    const lines = stdout.split(/\r?\n/).filter((line) => line !== '');
+    if (lines.length !== 1 || !isAbsolute(lines[0])) {
+      throw new Error(
+        `git answered --git-common-dir with an unexpected shape (expected one absolute ` +
+          `line): ${JSON.stringify(stdout)}`,
+      );
+    }
+    return resolve(lines[0]);
+  } catch (error) {
+    if (error?.code === 'ENOENT') return cwd; // git is not installed
+    const stderr = String(error?.stderr ?? '');
+    if (/not a git repository|not a work tree/i.test(stderr)) return cwd;
+    throw new Error(
+      `could not determine the git common directory for ${cwd}: ${stderr.trim() || error?.message}`,
+      { cause: error },
+    );
+  }
+};
+
+// A tracker id, never a path fragment: no `/`, no leading `.`, no `..`. Ids
+// come from adapters that read them off a tracker response (Jira `issue.key`,
+// a GitHub issue number, a plan-md counter) with no shape guarantee of their
+// own — this is where the runner's attempt store (`runner/attempts.mjs`)
+// turns such an id into a filesystem path, so this is where it is validated
+// (RP-618 controller decision D3 — see `test/template/runner-attempts.test.ts`
+// (absent in a generated rig) › "acquire refuses a path-traversal item id, and
+// never creates a file outside the store").
+const VALID_ATTEMPT_ITEM_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+/**
+ * The runner's attempt-record path for `item` under `commonDir` (RP-618) —
+ * `<commonDir>/rig-runner/attempts/<item>.json`. Throws on an id outside
+ * `VALID_ATTEMPT_ITEM_ID`, or one containing `..`, rather than joining it into
+ * the path: an unvalidated id here is a path a hostile or malformed tracker
+ * response could walk out of the store entirely.
+ */
+export const attemptRecordPathOf = (commonDir, item) => {
+  if (
+    typeof item !== 'string' ||
+    !VALID_ATTEMPT_ITEM_ID.test(item) ||
+    item.includes('..')
+  ) {
+    throw new Error(`invalid runner attempt item id: ${JSON.stringify(item)}`);
+  }
+  return join(commonDir, 'rig-runner', 'attempts', `${item}.json`);
 };
 
 /**

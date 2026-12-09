@@ -209,7 +209,17 @@ export const manifestFilesOf = (root) => {
 };
 
 /** The closed set `layers.json` names today — the only strings `layersOf` ever echoes back. */
-const KNOWN_LAYERS = ['process', 'workflow'];
+const KNOWN_LAYERS = ['process', 'workflow', 'runner'];
+
+/**
+ * What a manifest with NO `layers` key at all (every release before RP-180)
+ * means: "every layer that existed then" — never widened by a later layer
+ * this script learns about afterwards. RP-618 adds `runner` to
+ * {@link KNOWN_LAYERS} for the PRESENT-`layers` filter below without
+ * retroactively claiming that a pre-`layers` manifest install included a
+ * layer that did not exist yet.
+ */
+const LEGACY_LAYERS = ['process', 'workflow'];
 
 /**
  * Which `layers.json` layer(s) this rig recorded installing (RP-180), or
@@ -232,7 +242,7 @@ const KNOWN_LAYERS = ['process', 'workflow'];
  * `[]` — the caller's own "nothing to say" — never silently promoted back to
  * "every layer", which is reserved for the field's TRUE ABSENCE. Bounded
  * work regardless of the array's length: filter + `Set` is one pass, and the
- * result can never hold more than {@link KNOWN_LAYERS}'s own two entries, so
+ * result can never hold more than {@link KNOWN_LAYERS}'s own entries, so
  * a manifest naming the same layer 100,000 times costs no more render-time
  * output than naming it once.
  *
@@ -249,7 +259,7 @@ export const layersOf = (root) => {
   const parsed = readJson(path.join(root, ...MANIFEST_REL.split('/')));
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
   if (!Object.prototype.hasOwnProperty.call(parsed, 'layers')) {
-    return { known: [...KNOWN_LAYERS], unrecognisedCount: 0 };
+    return { known: [...LEGACY_LAYERS], unrecognisedCount: 0 };
   }
   const { layers } = parsed;
   if (!Array.isArray(layers)) return { known: [], unrecognisedCount: 0 };
