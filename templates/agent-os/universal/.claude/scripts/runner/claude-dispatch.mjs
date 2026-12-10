@@ -294,6 +294,9 @@ const runExec = async (attemptDir, configPath, prompt) => {
     }
     events.push(event);
     if (init === null) {
+      const isKnownHookLifecycle =
+        event.type === 'system' && (event.subtype === 'hook_started' || event.subtype === 'hook_response');
+      if (isKnownHookLifecycle) return;
       init = inspectInit(event, config.allowedMcpServers);
       if (!init.trusted) {
         refused = true;

@@ -370,6 +370,86 @@ describe('RP-619 G15 — exec mode refuses a stream with no init event', () => {
   });
 });
 
+describe('RP-619 G15 — exec mode recognizes known hook lifecycle events before init', () => {
+  it('accepts known hook lifecycle events before a trusted init while retaining only the trusted init and result usage', async () => {
+    const hookStartedSentinel = 'hook-started-detail-must-not-escape';
+    const hookResponseSentinel = 'hook-response-detail-must-not-escape';
+    const events = [
+      {
+        type: 'system',
+        subtype: 'hook_started',
+        hook_name: 'SessionStart',
+        input: hookStartedSentinel,
+      },
+      {
+        type: 'system',
+        subtype: 'hook_response',
+        hook_name: 'SessionStart',
+        output: hookResponseSentinel,
+      },
+      { type: 'system', subtype: 'init', mcp_servers: [] },
+      {
+        type: 'result',
+        subtype: 'success',
+        usage: { input_tokens: 7, output_tokens: 10 },
+        total_cost_usd: 0.01,
+        num_turns: 1,
+      },
+    ]
+      .map((event) => JSON.stringify(event))
+      .join('\n');
+    const { attemptDir, configPath, env } = await fixture(`${events}\n`);
+
+    const result = await invoke(
+      ['exec', '--attempt-dir', attemptDir, '--config', configPath, '--prompt', 'x'],
+      env,
+    );
+
+    expect(result.code).toBe(0);
+    expect(result.stdout).toBe('');
+    const rawDigest = await readFile(path.join(attemptDir, 'session-digest.json'), 'utf8');
+    expect(JSON.parse(rawDigest)).toEqual(
+      expect.objectContaining({
+        init: { trusted: true, servers: [], count: 0 },
+        usage: expect.objectContaining({ source: 'result', input: 7, output: 10 }),
+        subtype: 'success',
+      }),
+    );
+    expect(rawDigest).not.toContain(hookStartedSentinel);
+    expect(rawDigest).not.toContain(hookResponseSentinel);
+    expect(rawDigest).not.toContain('hook_name');
+  });
+
+  it('refuses an unknown system subtype before a later trusted init', async () => {
+    const unknownSentinel = 'unknown-system-detail-must-not-escape';
+    const events = [
+      { type: 'system', subtype: 'hook_unrecognized', detail: unknownSentinel },
+      { type: 'system', subtype: 'init', mcp_servers: [] },
+      {
+        type: 'result',
+        subtype: 'success',
+        usage: { input_tokens: 7, output_tokens: 10 },
+        total_cost_usd: 0.01,
+        num_turns: 1,
+      },
+    ]
+      .map((event) => JSON.stringify(event))
+      .join('\n');
+    const { attemptDir, configPath, env } = await fixture(`${events}\n`, { hold: true });
+
+    const result = await invoke(
+      ['exec', '--attempt-dir', attemptDir, '--config', configPath, '--prompt', 'x'],
+      env,
+    );
+
+    expect(result.code).toBe(3);
+    expect(result.stdout).toBe('');
+    const rawDigest = await readFile(path.join(attemptDir, 'session-digest.json'), 'utf8');
+    expect(JSON.parse(rawDigest).init).toEqual({ trusted: false, servers: [], count: 0 });
+    expect(rawDigest).not.toContain(unknownSentinel);
+  });
+});
+
 describe('RP-619 G15 — exec mode reduces a trusted completed stream', () => {
   it('a clean init and result write a bounded digest with usage and subtype while raw stream data never reaches stdout', async () => {
     const rawSentinel = 'raw-stream-detail-must-not-escape';
