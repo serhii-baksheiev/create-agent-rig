@@ -2478,10 +2478,14 @@ provider ownership`); the only delivery path this contract covers is a
   `.claude/scripts/runner/checks.mjs`. Installation assigns the configuration
   only to this layer — `test/template/runner-install.test.ts` › "assigns
   runner.json only to the opt-in runner layer, leaving process and workflow
-  installations unchanged". Runtime reads the main-checkout configuration;
-  outside checks use the base commit's DoD commands and require a clean
-  worktree at the pushed head — `test/template/runner-cli.test.ts` and
-  `test/template/runner-checks.test.ts`.
+  installations unchanged". Runtime reads the main-checkout configuration —
+  `test/template/runner-cli.test.ts` › "refuses an invalid main-checkout
+  runner.json before any dispatch". Outside checks use the base commit's
+  DoD commands and require a clean worktree at the pushed head —
+  `test/template/runner-checks.test.ts` › "dod-checks.json is read at the base
+  sha, so the session's edit of it is ignored", › "a dirty attempt worktree
+  is not checked and never reads as green", and › "a worktree HEAD different
+  from the pushed head is not checked".
 - **Basic Memory.** A wiring-only preview (`## setup integrations
 (RP-22)`); outside the guarantee until it graduates.
 

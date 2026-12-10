@@ -853,6 +853,24 @@ describe('`--help` no longer claims the runner layer carries no files (RP-618 D8
     expect(run.code, run.stderr).toBe(0);
     expect(run.stdout).not.toMatch(/carries no files/i);
   });
+
+  it('top-level --help describes the runner limits and does not advertise the deferred hand-back CLI', async () => {
+    const run = await runCli(repo, ['--help']);
+
+    expect(run.code, run.stderr).toBe(0);
+    const start = run.stdout.indexOf('  --layer runner');
+    const end = run.stdout.indexOf('  --preset <name>', start);
+    expect(start).toBeGreaterThanOrEqual(0);
+    expect(end).toBeGreaterThan(start);
+    const runnerOption = run.stdout.slice(start, end).replace(/\s+/g, ' ');
+
+    expect(runnerOption).toMatch(/Claude Code/i);
+    expect(runnerOption).toMatch(/macOS/i);
+    expect(runnerOption).toMatch(/pushed branch/i);
+    expect(runnerOption).toMatch(/green outside checks/i);
+    expect(runnerOption).not.toMatch(/two files/i);
+    expect(runnerOption).not.toMatch(/hand-back/i);
+  });
 });
 
 // RP-239 (onboarding-friction triage, comment 20140), finding A1: no
