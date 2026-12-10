@@ -110,8 +110,10 @@ export function outcomeOf({
     return { outcome: 'hold', reason: 'ancestry-unknown', otherRefs };
   }
   if (ahead === false) {
-    const reason = headSha === baseSha ? 'no-commit' : 'not-ahead';
-    return { outcome: 'no-effect', reason, otherRefs };
+    if (headSha === baseSha) {
+      return { outcome: 'no-effect', reason: 'no-commit', otherRefs };
+    }
+    return { outcome: 'hold', reason: 'branch-diverged-from-base', otherRefs };
   }
 
   // `ahead` is `true` here (`'unknown'`/`false` already returned above). A

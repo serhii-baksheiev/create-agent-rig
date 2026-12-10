@@ -307,7 +307,20 @@ describe('RP-619 D9 — unreadable session digest', () => {
 
     expect(result).toEqual(expect.objectContaining({ outcome: 'hold', stop: true }));
     expect(recordedTerminals).toEqual([
-      expect.objectContaining({ outcome: expect.objectContaining({ outcome: 'hold' }) }),
+      expect.objectContaining({
+        outcome: expect.objectContaining({
+          outcome: 'hold',
+          reason: 'digest-unreadable',
+          trackerProjection: 'pending',
+        }),
+      }),
+      expect.objectContaining({
+        outcome: expect.objectContaining({
+          outcome: 'hold',
+          reason: 'digest-unreadable',
+          trackerProjection: 'complete',
+        }),
+      }),
     ]);
     expect(journaledTerminals).toEqual([
       expect.objectContaining({
@@ -323,7 +336,7 @@ describe('RP-619 D9 — unreadable session digest', () => {
 });
 
 describe('RP-619 G14b — terminal journal failure', () => {
-  it('keeps the actual durable terminal record and stops when its terminal journal append rejects', async () => {
+  it('keeps ownership and stops when an unknown detached child has no report and its terminal journal append rejects', async () => {
     const { runAttempt } = await loadRunner();
     const attempts = await loadAttempts();
     const commonDir = await realpath(await mkdtemp(path.join(tmpdir(), 'runner-journal-failure-')));
@@ -337,15 +350,8 @@ describe('RP-619 G14b — terminal journal failure', () => {
             command === 'node' && args.includes('duplicate-work.mjs')
               ? { status: 0 }
               : { status: 0, pid: 42 },
-          wait: () => ({
-            status: 0,
-            survivors: {
-              status: 'unknown',
-              remaining: [],
-              processGroupEmpty: true,
-              outputFileScan: 'complete',
-            },
-          }),
+          wait: () => null,
+          detachedLiveness: () => 'unknown',
         },
         git: () => ({ status: 0, stdout: '' }),
         adapter: { comment: () => ({ ok: true, journalInstead: null }) },
@@ -355,7 +361,9 @@ describe('RP-619 G14b — terminal journal failure', () => {
           write: () => {
             armed = true;
           },
-          clear: () => {},
+          clear: () => {
+            throw new Error('unknown detached liveness must retain its unattended ownership');
+          },
         },
         realpath: async (candidate: string) => candidate,
         observer: {
@@ -377,7 +385,7 @@ describe('RP-619 G14b — terminal journal failure', () => {
         env: {},
       });
 
-      expect(result).toEqual(expect.objectContaining({ outcome: 'completed', stop: true }));
+      expect(result).toEqual(expect.objectContaining({ outcome: 'hold', stop: true }));
       expect(attempts.listRecords({ commonDir })).toEqual([
         expect.objectContaining({ item: ctx.item, terminal: expect.any(Object) }),
       ]);
@@ -385,16 +393,189 @@ describe('RP-619 G14b — terminal journal failure', () => {
       await removeFixture(commonDir);
     }
   });
+
+  it('stops after a rejected early hold-item terminal journal for both found-reaped and normal-exit no-report', async () => {
+    const { runAttempt } = await loadRunner();
+
+    for (const [suffix, checkResult] of [
+      [
+        'found-reaped',
+        {
+          survivors: {
+            status: 'found',
+            remaining: [],
+            processGroupEmpty: true,
+            outputFileScan: 'complete',
+          },
+        },
+      ],
+      ['no-report', null],
+    ] as const) {
+      const attempts = await loadAttempts();
+      const commonDir = await realpath(
+        await mkdtemp(path.join(tmpdir(), `runner-hold-journal-${suffix}-`)),
+      );
+      const ctx = { ...context(`RP-619-hold-journal-${suffix}`), commonDir };
+      let armed = false;
+      let journalAttempts = 0;
+
+      try {
+        const result = await runAttempt(ctx, {
+          child: {
+            run: (command: string, args: string[]) =>
+              command === 'node' && args.includes('duplicate-work.mjs')
+                ? { status: 0 }
+                : { status: 0, pid: 42 },
+            wait: () => checkResult,
+          },
+          git: () => ({ status: 0, stdout: '' }),
+          adapter: { comment: () => ({ ok: true }) },
+          attempts,
+          unattended: {
+            read: () => (armed ? { on: true, item: ctx.item, runDir: ctx.runDir } : { on: false }),
+            write: () => {
+              armed = true;
+            },
+            clear: () => {
+              armed = false;
+            },
+          },
+          realpath: async (candidate: string) => candidate,
+          observer: {
+            snapshot: () => ({ refs: {}, defaultBranch: 'master', defaultSha: ctx.baseSha }),
+            outcomeOf: () => ({ outcome: 'completed' }),
+          },
+          checks: { runOutsideChecks: () => ({ ran: true, results: [] }) },
+          readDigest: () => ({ init: { trusted: true, servers: [], count: 0 }, usage: {} }),
+          journal: {
+            hasTerminal: () => false,
+            appendTerminal: () => {
+              journalAttempts += 1;
+              throw new Error('journal unavailable');
+            },
+          },
+          now: () => '2026-12-10T00:00:00.000Z',
+          env: {},
+        });
+
+        expect(result).toEqual(expect.objectContaining({ outcome: 'hold', stop: true }));
+        expect(journalAttempts).toBe(1);
+        expect(attempts.listRecords({ commonDir })).toEqual([
+          expect.objectContaining({
+            item: ctx.item,
+            token: ctx.token,
+            terminal: expect.objectContaining({
+              outcome: expect.objectContaining({ stopClass: suffix }),
+            }),
+          }),
+        ]);
+      } finally {
+        await removeFixture(commonDir);
+      }
+    }
+  });
+});
+
+describe('RP-619 G16 — owned interrupt precedence over unknown detached liveness', () => {
+  it('records the original interrupted terminal when its owned SIGINT teardown races a missing report', async () => {
+    const { runAttempt } = await loadRunner();
+    const attempts = await loadAttempts();
+    const commonDir = await realpath(
+      await mkdtemp(path.join(tmpdir(), 'runner-interrupt-no-report-')),
+    );
+    const ctx = { ...context('RP-619-interrupt-no-report'), commonDir };
+    const journaled: unknown[] = [];
+    let armed = false;
+    let teardownCalls = 0;
+
+    try {
+      const result = await runAttempt(ctx, {
+        child: {
+          run: (command: string, args: string[]) =>
+            command === 'node' && args.includes('duplicate-work.mjs')
+              ? { status: 0 }
+              : { status: 0, pid: 42 },
+          wait: () => {
+            process.emit('SIGINT');
+            return null;
+          },
+          interrupt: (spawned: { pid: number }) => {
+            expect(spawned).toEqual({ status: 0, pid: 42 });
+            teardownCalls += 1;
+          },
+          detachedLiveness: () => 'unknown',
+        },
+        git: () => ({ status: 0, stdout: '' }),
+        adapter: { comment: () => ({ ok: true }) },
+        attempts,
+        unattended: {
+          read: () => (armed ? { on: true, item: ctx.item, runDir: ctx.runDir } : { on: false }),
+          write: () => {
+            armed = true;
+          },
+          clear: () => {
+            armed = false;
+          },
+        },
+        realpath: async (candidate: string) => candidate,
+        observer: {
+          snapshot: () => ({ refs: {}, defaultBranch: 'master', defaultSha: ctx.baseSha }),
+          outcomeOf: () => {
+            throw new Error('interrupt must not observe an outcome');
+          },
+        },
+        checks: {
+          runOutsideChecks: () => {
+            throw new Error('interrupt must not run outside checks');
+          },
+        },
+        readDigest: () => {
+          throw new Error('interrupt must not read a digest');
+        },
+        journal: {
+          hasTerminal: () => false,
+          appendTerminal: (entry: unknown) => {
+            journaled.push(entry);
+          },
+        },
+        now: () => '2026-12-10T00:00:00.000Z',
+        env: {},
+      });
+
+      expect(result).toEqual(
+        expect.objectContaining({ outcome: 'interrupted', reason: 'interrupted', stop: true }),
+      );
+      expect(teardownCalls).toBe(1);
+      expect(journaled).toEqual([
+        expect.objectContaining({
+          item: ctx.item,
+          token: ctx.token,
+          terminal: expect.objectContaining({
+            outcome: expect.objectContaining({
+              outcome: 'interrupted',
+              reason: 'interrupted',
+              stopClass: 'interrupted',
+            }),
+          }),
+        }),
+      ]);
+      expect(attempts.listRecords({ commonDir })).toEqual([]);
+    } finally {
+      await removeFixture(commonDir);
+    }
+  });
 });
 
 describe('RP-619 G14b — flag ownership changes before clear', () => {
-  it('holds and retains the attempt when the flag no longer belongs to this item instead of clearing or releasing it', async () => {
+  it('holds, journals, and retains the attempt when the flag no longer belongs to this item instead of clearing or releasing it', async () => {
     const { runAttempt } = await loadRunner();
     const attempts = await loadAttempts();
     const commonDir = await realpath(await mkdtemp(path.join(tmpdir(), 'runner-foreign-flag-')));
     const ctx = { ...context('RP-619-foreign-flag'), commonDir };
     let reads = 0;
     let clears = 0;
+    const journaled: unknown[] = [];
+    let terminalReconciliations = 0;
 
     try {
       const result = await runAttempt(ctx, {
@@ -415,7 +596,13 @@ describe('RP-619 G14b — flag ownership changes before clear', () => {
         },
         git: () => ({ status: 0, stdout: '' }),
         adapter: { comment: () => ({ ok: true, journalInstead: null }) },
-        attempts,
+        attempts: {
+          ...attempts,
+          reconcileTerminal: async (args: Parameters<typeof attempts.reconcileTerminal>[0]) => {
+            terminalReconciliations += 1;
+            return attempts.reconcileTerminal(args);
+          },
+        },
         unattended: {
           read: () => {
             reads += 1;
@@ -438,15 +625,225 @@ describe('RP-619 G14b — flag ownership changes before clear', () => {
           init: { trusted: true, servers: [], count: 0 },
           usage: { source: 'result', numTurns: 1 },
         }),
-        journal: { hasTerminal: () => false, appendTerminal: () => {} },
+        journal: {
+          hasTerminal: () => false,
+          appendTerminal: (entry: unknown) => {
+            journaled.push(entry);
+          },
+        },
         now: () => '2026-12-10T00:00:00.000Z',
         env: {},
       });
 
       expect(result).toEqual(expect.objectContaining({ outcome: 'hold', stop: true }));
       expect(clears).toBe(0);
+      expect(terminalReconciliations).toBe(0);
+      expect(journaled).toEqual([
+        expect.objectContaining({
+          item: ctx.item,
+          token: ctx.token,
+          terminal: expect.objectContaining({
+            outcome: expect.objectContaining({ outcome: 'hold' }),
+          }),
+        }),
+      ]);
       expect(attempts.listRecords({ commonDir })).toEqual([
-        expect.objectContaining({ item: ctx.item, token: ctx.token }),
+        expect.objectContaining({
+          item: ctx.item,
+          token: ctx.token,
+          terminal: expect.objectContaining({
+            outcome: expect.objectContaining({ outcome: 'hold' }),
+          }),
+        }),
+      ]);
+    } finally {
+      await removeFixture(commonDir);
+    }
+  });
+
+  it('durably journals an arm-verification HOLD while retaining the acquired record and leaving a foreign flag untouched', async () => {
+    const { runAttempt } = await loadRunner();
+    const attempts = await loadAttempts();
+    const commonDir = await realpath(await mkdtemp(path.join(tmpdir(), 'runner-arm-hold-')));
+    const ctx = { ...context('RP-619-arm-foreign'), commonDir };
+    const journaled: unknown[] = [];
+    const childCommands: string[] = [];
+    let clears = 0;
+    let terminalReconciliations = 0;
+    let reads = 0;
+
+    try {
+      const result = await runAttempt(ctx, {
+        child: {
+          run: (command: string, args: string[]) => {
+            childCommands.push(command);
+            return command === 'node' && args.includes('duplicate-work.mjs')
+              ? { status: 0 }
+              : { status: 0, pid: 42 };
+          },
+          wait: () => {
+            throw new Error('the check-run must not start after arm verification fails');
+          },
+        },
+        git: () => ({ status: 0, stdout: '' }),
+        adapter: { comment: () => ({ ok: true }) },
+        attempts: {
+          ...attempts,
+          reconcileTerminal: async (args: Parameters<typeof attempts.reconcileTerminal>[0]) => {
+            terminalReconciliations += 1;
+            return attempts.reconcileTerminal(args);
+          },
+        },
+        unattended: {
+          read: () => {
+            reads += 1;
+            return reads === 1
+              ? { on: false }
+              : { on: true, item: 'RP-619-foreign', runDir: '/foreign/run' };
+          },
+          write: () => {},
+          clear: () => {
+            clears += 1;
+          },
+        },
+        realpath: async (candidate: string) => candidate,
+        observer: {
+          snapshot: () => ({ refs: {}, defaultBranch: 'master', defaultSha: ctx.baseSha }),
+          outcomeOf: () => {
+            throw new Error('an unarmed attempt has no observed outcome');
+          },
+        },
+        checks: { runOutsideChecks: () => ({ ran: true, results: [] }) },
+        readDigest: () => ({ init: { trusted: true, servers: [], count: 0 }, usage: {} }),
+        journal: {
+          hasTerminal: () => false,
+          appendTerminal: (entry: unknown) => {
+            journaled.push(entry);
+          },
+        },
+        now: () => '2026-12-10T00:00:00.000Z',
+        env: {},
+      });
+
+      expect(result).toEqual(expect.objectContaining({ outcome: 'hold', stop: true }));
+      expect(childCommands).toEqual(['node']);
+      expect(clears).toBe(0);
+      expect(terminalReconciliations).toBe(0);
+      expect(journaled).toEqual([
+        expect.objectContaining({
+          item: ctx.item,
+          token: ctx.token,
+          terminal: expect.objectContaining({
+            outcome: expect.objectContaining({ outcome: 'hold' }),
+          }),
+        }),
+      ]);
+      expect(attempts.listRecords({ commonDir })).toEqual([
+        expect.objectContaining({
+          item: ctx.item,
+          token: ctx.token,
+          terminal: expect.objectContaining({
+            outcome: expect.objectContaining({ outcome: 'hold' }),
+          }),
+        }),
+      ]);
+    } finally {
+      await removeFixture(commonDir);
+    }
+  });
+
+  it('durably journals an early terminal HOLD while retaining its record when the owned flag changes before clear', async () => {
+    const { runAttempt } = await loadRunner();
+    const attempts = await loadAttempts();
+    const commonDir = await realpath(
+      await mkdtemp(path.join(tmpdir(), 'runner-early-clear-hold-')),
+    );
+    const ctx = { ...context('RP-619-early-clear-foreign'), commonDir };
+    const journaled: unknown[] = [];
+    let reads = 0;
+    let clears = 0;
+    let terminalReconciliations = 0;
+
+    try {
+      const result = await runAttempt(ctx, {
+        child: {
+          run: (command: string, args: string[]) =>
+            command === 'node' && args.includes('duplicate-work.mjs')
+              ? { status: 0 }
+              : { status: 0, pid: 42 },
+          wait: () => ({
+            survivors: {
+              status: 'unknown',
+              remaining: [],
+              processGroupEmpty: true,
+              outputFileScan: 'complete',
+            },
+          }),
+        },
+        git: () => ({ status: 0, stdout: '' }),
+        adapter: { comment: () => ({ ok: true }) },
+        attempts: {
+          ...attempts,
+          reconcileTerminal: async (args: Parameters<typeof attempts.reconcileTerminal>[0]) => {
+            terminalReconciliations += 1;
+            return attempts.reconcileTerminal(args);
+          },
+        },
+        unattended: {
+          read: () => {
+            reads += 1;
+            if (reads === 1) return { on: false };
+            if (reads === 2) return { on: true, item: ctx.item, runDir: ctx.runDir };
+            return { on: true, item: 'RP-619-foreign', runDir: '/foreign/run' };
+          },
+          write: () => {},
+          clear: () => {
+            clears += 1;
+          },
+        },
+        realpath: async (candidate: string) => candidate,
+        observer: {
+          snapshot: () => ({ refs: {}, defaultBranch: 'master', defaultSha: ctx.baseSha }),
+          outcomeOf: () => {
+            throw new Error('untrusted init must take the early terminal path');
+          },
+        },
+        checks: {
+          runOutsideChecks: () => {
+            throw new Error('untrusted init must not run outside checks');
+          },
+        },
+        readDigest: () => ({ init: { trusted: false, servers: ['foreign'], count: 1 }, usage: {} }),
+        journal: {
+          hasTerminal: () => false,
+          appendTerminal: (entry: unknown) => {
+            journaled.push(entry);
+          },
+        },
+        now: () => '2026-12-10T00:00:00.000Z',
+        env: {},
+      });
+
+      expect(result).toEqual(expect.objectContaining({ outcome: 'hold', stop: true }));
+      expect(clears).toBe(0);
+      expect(terminalReconciliations).toBe(0);
+      expect(journaled).toEqual([
+        expect.objectContaining({
+          item: ctx.item,
+          token: ctx.token,
+          terminal: expect.objectContaining({
+            outcome: expect.objectContaining({ outcome: 'hold' }),
+          }),
+        }),
+      ]);
+      expect(attempts.listRecords({ commonDir })).toEqual([
+        expect.objectContaining({
+          item: ctx.item,
+          token: ctx.token,
+          terminal: expect.objectContaining({
+            outcome: expect.objectContaining({ outcome: 'hold' }),
+          }),
+        }),
       ]);
     } finally {
       await removeFixture(commonDir);
@@ -537,6 +934,293 @@ describe('RP-619 G14b — tracker projection', () => {
       ]),
     );
   });
+
+  it('persists the observer, outside-check, and usage evidence in every normal terminal', async () => {
+    const { runAttempt } = await loadRunner();
+    const ctx = context('RP-619-terminal-evidence');
+    const observer = {
+      outcome: 'completed',
+      reason: 'pushed-ahead-checks-green',
+      branch: 'runner/evidence',
+    };
+    const checks = { ran: true, results: [{ name: 'dod-0', ok: true }] };
+    const usage = { source: 'result', numTurns: 2 };
+    let terminal: unknown;
+    let armed = false;
+
+    await runAttempt(ctx, {
+      child: {
+        run: (command: string, args: string[]) =>
+          command === 'node' && args.includes('duplicate-work.mjs')
+            ? { status: 0 }
+            : { status: 0, pid: 42 },
+        wait: () => ({
+          survivors: {
+            status: 'unknown',
+            remaining: [],
+            processGroupEmpty: true,
+            outputFileScan: 'complete',
+          },
+        }),
+      },
+      git: () => ({ status: 0, stdout: '' }),
+      adapter: { comment: () => ({ ok: true }) },
+      attempts: {
+        acquire: () => ({ ok: true }),
+        recordFlagIntent: () => {},
+        recordEffectStarted: () => {},
+        register: () => {},
+        recordTerminal: (entry: unknown) => {
+          terminal = entry;
+        },
+        reconcileTerminal: () => {},
+      },
+      unattended: {
+        read: () => (armed ? { on: true, item: ctx.item, runDir: ctx.runDir } : { on: false }),
+        write: () => {
+          armed = true;
+        },
+        clear: () => {},
+      },
+      realpath: async (candidate: string) => candidate,
+      observer: {
+        snapshot: () => ({ refs: {}, defaultBranch: 'master', defaultSha: ctx.baseSha }),
+        outcomeOf: () => observer,
+      },
+      checks: { runOutsideChecks: () => checks },
+      readDigest: () => ({ init: { trusted: true, servers: [], count: 0 }, usage }),
+      journal: { hasTerminal: () => false, appendTerminal: () => {} },
+      now: () => '2026-12-10T00:00:00.000Z',
+      env: {},
+    });
+
+    expect(terminal).toEqual(
+      expect.objectContaining({
+        outcome: expect.objectContaining({
+          observer,
+          checks,
+          usage,
+        }),
+      }),
+    );
+  });
+
+  it('persists pending normal-terminal projection before a plain failed comment, then retains it without journal release', async () => {
+    const { runAttempt } = await loadRunner();
+    const attempts = await loadAttempts();
+    const commonDir = await realpath(
+      await mkdtemp(path.join(tmpdir(), 'runner-terminal-comment-failure-')),
+    );
+    const ctx = { ...context('RP-619-terminal-comment-failure'), commonDir };
+    const comments: string[] = [];
+    let armed = false;
+    let terminalReconciliations = 0;
+    let journalAppends = 0;
+
+    try {
+      const result = await runAttempt(ctx, {
+        child: {
+          run: (command: string, args: string[]) =>
+            command === 'node' && args.includes('duplicate-work.mjs')
+              ? { status: 0 }
+              : { status: 0, pid: 42 },
+          wait: () => ({
+            survivors: {
+              status: 'unknown',
+              remaining: [],
+              processGroupEmpty: true,
+              outputFileScan: 'complete',
+            },
+          }),
+        },
+        git: () => ({ status: 0, stdout: '' }),
+        adapter: {
+          comment: (_ticket: unknown, body: string) => {
+            comments.push(body);
+            if (body === 'acquired') return { ok: true };
+            expect(attempts.listRecords({ commonDir })).toEqual([
+              expect.objectContaining({
+                item: ctx.item,
+                token: ctx.token,
+                terminal: expect.objectContaining({
+                  outcome: expect.objectContaining({ trackerProjection: 'pending' }),
+                }),
+              }),
+            ]);
+            return { ok: false };
+          },
+        },
+        attempts: {
+          ...attempts,
+          reconcileTerminal: async (args: Parameters<typeof attempts.reconcileTerminal>[0]) => {
+            terminalReconciliations += 1;
+            return attempts.reconcileTerminal(args);
+          },
+        },
+        unattended: {
+          read: () => (armed ? { on: true, item: ctx.item, runDir: ctx.runDir } : { on: false }),
+          write: () => {
+            armed = true;
+          },
+          clear: () => {
+            armed = false;
+          },
+        },
+        realpath: async (candidate: string) => candidate,
+        observer: {
+          snapshot: () => ({ refs: {}, defaultBranch: 'master', defaultSha: ctx.baseSha }),
+          outcomeOf: () => ({ outcome: 'completed', reason: 'pushed-ahead-checks-green' }),
+        },
+        checks: { runOutsideChecks: () => ({ ran: true, results: [{ name: 'dod-0', ok: true }] }) },
+        readDigest: () => ({
+          init: { trusted: true, servers: [], count: 0 },
+          usage: { source: 'result', numTurns: 1 },
+        }),
+        journal: {
+          hasTerminal: () => false,
+          appendTerminal: () => {
+            journalAppends += 1;
+          },
+        },
+        now: () => '2026-12-10T00:00:00.000Z',
+        env: {},
+      });
+
+      expect(result).toEqual(expect.objectContaining({ outcome: 'completed', stop: true }));
+      expect(comments).toEqual(['acquired', 'terminal: completed']);
+      expect(terminalReconciliations).toBe(0);
+      expect(journalAppends).toBe(0);
+      expect(attempts.listRecords({ commonDir })).toEqual([
+        expect.objectContaining({
+          item: ctx.item,
+          token: ctx.token,
+          terminal: expect.objectContaining({
+            outcome: expect.objectContaining({
+              outcome: 'completed',
+              trackerProjection: 'pending',
+            }),
+          }),
+        }),
+      ]);
+    } finally {
+      await removeFixture(commonDir);
+    }
+  });
+
+  it('persists pending early-terminal projection before false, missing, or thrown terminal acknowledgments and retains it', async () => {
+    const { runAttempt } = await loadRunner();
+
+    for (const [, suffix, reply] of [
+      ['plain failure', 'plain-failure', () => ({ ok: false })],
+      ['missing acknowledgment', 'missing-acknowledgment', () => undefined],
+      [
+        'thrown acknowledgment',
+        'thrown-acknowledgment',
+        () => {
+          throw new Error('tracker unavailable');
+        },
+      ],
+    ] as const) {
+      const attempts = await loadAttempts();
+      const commonDir = await realpath(
+        await mkdtemp(path.join(tmpdir(), `runner-early-projection-${suffix}-`)),
+      );
+      const ctx = { ...context(`RP-619-early-projection-${suffix}`), commonDir };
+      let armed = false;
+      let terminalReconciliations = 0;
+      let journalAppends = 0;
+
+      try {
+        const result = await runAttempt(ctx, {
+          child: {
+            run: (command: string, args: string[]) =>
+              command === 'node' && args.includes('duplicate-work.mjs')
+                ? { status: 0 }
+                : { status: 0, pid: 42 },
+            wait: () => ({
+              survivors: {
+                status: 'unknown',
+                remaining: [],
+                processGroupEmpty: true,
+                outputFileScan: 'complete',
+              },
+            }),
+          },
+          git: () => ({ status: 0, stdout: '' }),
+          adapter: {
+            comment: (_ticket: unknown, body: string) => {
+              if (body === 'acquired') return { ok: true };
+              expect(attempts.listRecords({ commonDir })).toEqual([
+                expect.objectContaining({
+                  item: ctx.item,
+                  token: ctx.token,
+                  terminal: expect.objectContaining({
+                    outcome: expect.objectContaining({ trackerProjection: 'pending' }),
+                  }),
+                }),
+              ]);
+              return reply();
+            },
+          },
+          attempts: {
+            ...attempts,
+            reconcileTerminal: async (args: Parameters<typeof attempts.reconcileTerminal>[0]) => {
+              terminalReconciliations += 1;
+              return attempts.reconcileTerminal(args);
+            },
+          },
+          unattended: {
+            read: () => (armed ? { on: true, item: ctx.item, runDir: ctx.runDir } : { on: false }),
+            write: () => {
+              armed = true;
+            },
+            clear: () => {
+              armed = false;
+            },
+          },
+          realpath: async (candidate: string) => candidate,
+          observer: {
+            snapshot: () => ({ refs: {}, defaultBranch: 'master', defaultSha: ctx.baseSha }),
+            outcomeOf: () => {
+              throw new Error('untrusted init must stay on the early terminal path');
+            },
+          },
+          checks: {
+            runOutsideChecks: () => {
+              throw new Error('untrusted init must not run outside checks');
+            },
+          },
+          readDigest: () => ({
+            init: { trusted: false, servers: ['foreign'], count: 1 },
+            usage: {},
+          }),
+          journal: {
+            hasTerminal: () => false,
+            appendTerminal: () => {
+              journalAppends += 1;
+            },
+          },
+          now: () => '2026-12-10T00:00:00.000Z',
+          env: {},
+        });
+
+        expect(result).toEqual(expect.objectContaining({ outcome: 'hold', stop: true }));
+        expect(terminalReconciliations).toBe(0);
+        expect(journalAppends).toBe(0);
+        expect(attempts.listRecords({ commonDir })).toEqual([
+          expect.objectContaining({
+            item: ctx.item,
+            token: ctx.token,
+            terminal: expect.objectContaining({
+              outcome: expect.objectContaining({ trackerProjection: 'pending' }),
+            }),
+          }),
+        ]);
+      } finally {
+        await removeFixture(commonDir);
+      }
+    }
+  });
 });
 
 describe('RP-619 G11 — duplicate-work admission', () => {
@@ -624,5 +1308,91 @@ describe('RP-619 G11 — duplicate-work admission', () => {
     } finally {
       await removeFixture(commonDir);
     }
+  });
+});
+
+describe('RP-619 review remediation — worktree admission failure', () => {
+  it('terminalizes a failed worktree add before any comment, flag arm, or check-run dispatch', async () => {
+    const { runAttempt } = await loadRunner();
+    const ctx = context('RP-619-worktree-add-failed');
+    const comments: string[] = [];
+    const terminal: unknown[] = [];
+    const journaled: unknown[] = [];
+    let flagsWritten = 0;
+    let checkRuns = 0;
+    let snapshots = 0;
+
+    const result = await runAttempt(ctx, {
+      child: {
+        run: (command: string, args: string[]) => {
+          if (command === 'node' && args.includes('duplicate-work.mjs')) return { status: 0 };
+          checkRuns += 1;
+          return { status: 0, pid: 42 };
+        },
+        wait: () => ({ status: 0 }),
+      },
+      git: () => ({ status: 1, stdout: 'worktree add refused' }),
+      adapter: {
+        comment: (_ticket: unknown, body: string) => {
+          comments.push(body);
+          return { ok: true };
+        },
+      },
+      attempts: {
+        acquire: () => ({ ok: true }),
+        recordFlagIntent: () => {},
+        recordEffectStarted: () => {},
+        register: () => {},
+        recordTerminal: (entry: unknown) => {
+          terminal.push(entry);
+        },
+        reconcileTerminal: ({
+          journal,
+        }: {
+          journal: { appendTerminal: (entry: unknown) => void };
+        }) => journal.appendTerminal({ terminal: terminal.at(-1) }),
+      },
+      unattended: {
+        read: () => ({ on: false }),
+        write: () => {
+          flagsWritten += 1;
+        },
+        clear: () => {},
+      },
+      realpath: async (candidate: string) => candidate,
+      observer: {
+        snapshot: () => {
+          snapshots += 1;
+          return { refs: {}, defaultBranch: 'master', defaultSha: ctx.baseSha };
+        },
+        outcomeOf: () => ({ outcome: 'completed' }),
+      },
+      checks: { runOutsideChecks: () => ({ ran: true, results: [] }) },
+      readDigest: () => ({ init: { trusted: true, servers: [], count: 0 }, usage: {} }),
+      journal: {
+        hasTerminal: () => false,
+        appendTerminal: (entry: unknown) => {
+          journaled.push(entry);
+        },
+      },
+      now: () => '2026-12-10T00:00:00.000Z',
+      env: {},
+    });
+
+    expect(result).toEqual(expect.objectContaining({ outcome: 'hold', stop: true }));
+    expect(comments).toEqual([]);
+    expect(flagsWritten).toBe(0);
+    expect(checkRuns).toBe(0);
+    expect(snapshots).toBe(0);
+    expect(terminal).toEqual([
+      expect.objectContaining({ outcome: expect.objectContaining({ outcome: 'hold' }) }),
+    ]);
+    expect(journaled).toEqual([
+      expect.objectContaining({
+        terminal: expect.objectContaining({
+          outcome: expect.objectContaining({ outcome: 'hold' }),
+        }),
+      }),
+    ]);
   });
 });

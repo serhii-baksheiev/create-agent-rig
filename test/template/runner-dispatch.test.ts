@@ -12,7 +12,7 @@ import { removeFixture } from '../helpers/remove-fixture.js';
  * one missing-module failure never hides the others.
  *
  * Pinned surface this file requires:
- *   buildClaudeArgv(config, { prompt, mcpConfigPath }) -> string[]
+ *   buildClaudeArgv(config, { mcpConfigPath }) -> string[]
  *     (throws an Error whose message is 'invalid-permission-mode' when
  *     config.permissionMode is anything other than 'acceptEdits' or 'auto' —
  *     this is the dispatch builder's own defence in depth, independent of
@@ -65,15 +65,15 @@ const emptyMcpConfigPath = async (): Promise<string> => {
 };
 
 describe('RP-619 G2 — buildClaudeArgv assembles the dispatch argv by hand-written contract', () => {
-  it('argv carries -p, stream-json --verbose, --max-turns, the permission mode, the allowlist and the empty MCP config', async () => {
+  it('argv carries print-mode -p without raw prompt text, stream-json --verbose, --max-turns, the permission mode, the allowlist and the empty MCP config', async () => {
     const { buildClaudeArgv } = await load();
     const mcpConfigPath = await emptyMcpConfigPath();
 
-    const argv = buildClaudeArgv(CONFIG, { prompt: 'do the thing', mcpConfigPath });
+    const rawPrompt = 'private tracker text must travel over stdin only';
+    const argv = buildClaudeArgv(CONFIG, { mcpConfigPath });
 
     expect(argv).toEqual([
       '-p',
-      'do the thing',
       '--output-format',
       'stream-json',
       '--verbose',
@@ -91,6 +91,7 @@ describe('RP-619 G2 — buildClaudeArgv assembles the dispatch argv by hand-writ
       '--mcp-config',
       mcpConfigPath,
     ]);
+    expect(argv.join('\u0000')).not.toContain(rawPrompt);
   });
 });
 
@@ -101,23 +102,14 @@ describe('RP-619 G2 — buildClaudeArgv refuses an unsafe permission mode, whate
 
     // 1. the mode the spec names as forbidden
     expect(() =>
-      buildClaudeArgv(
-        { ...CONFIG, permissionMode: 'bypassPermissions' },
-        {
-          prompt: 'x',
-          mcpConfigPath,
-        },
-      ),
+      buildClaudeArgv({ ...CONFIG, permissionMode: 'bypassPermissions' }, { mcpConfigPath }),
     ).toThrow('invalid-permission-mode');
 
     // 2. a nonsense value shaped like a flag rather than a mode name
     expect(() =>
       buildClaudeArgv(
         { ...CONFIG, permissionMode: '--dangerously-skip-permissions' },
-        {
-          prompt: 'x',
-          mcpConfigPath,
-        },
+        { mcpConfigPath },
       ),
     ).toThrow('invalid-permission-mode');
 
@@ -127,7 +119,7 @@ describe('RP-619 G2 — buildClaudeArgv refuses an unsafe permission mode, whate
     // resulting argv is the same as if it had not been present at all.
     const argv = buildClaudeArgv(
       { ...CONFIG, permissionMode: 'acceptEdits', dangerouslySkipPermissions: true },
-      { prompt: 'x', mcpConfigPath },
+      { mcpConfigPath },
     );
     const joined = argv.join(' ');
     expect(joined).not.toContain('bypassPermissions');
@@ -140,16 +132,12 @@ describe('RP-619 G2 — buildClaudeArgv never emits a bare --allowedTools with n
     const { buildClaudeArgv } = await load();
     const mcpConfigPath = await emptyMcpConfigPath();
 
-    const argv = buildClaudeArgv(
-      { ...CONFIG, allowedTools: [] },
-      { prompt: 'do the thing', mcpConfigPath },
-    );
+    const argv = buildClaudeArgv({ ...CONFIG, allowedTools: [] }, { mcpConfigPath });
 
     // Full hand-written argv, so neither an empty-string placeholder nor a
     // bare flag that swallows `--setting-sources` as its value can pass.
     expect(argv).toEqual([
       '-p',
-      'do the thing',
       '--output-format',
       'stream-json',
       '--verbose',
@@ -170,15 +158,12 @@ describe('RP-619 G2 — buildClaudeArgv carries --max-budget-usd only for a posi
   it('argv carries --max-budget-usd only when maxBudgetUsd is set to a positive number', async () => {
     const { buildClaudeArgv } = await load();
     const mcpConfigPath = await emptyMcpConfigPath();
-    const baseline = buildClaudeArgv(CONFIG, { prompt: 'do the thing', mcpConfigPath });
+    const baseline = buildClaudeArgv(CONFIG, { mcpConfigPath });
 
     // Positive: the flag and its value appear, and removing that pair
     // reproduces the baseline argv exactly — pins presence without
     // dictating position.
-    const withBudget = buildClaudeArgv(
-      { ...CONFIG, maxBudgetUsd: 2.5 },
-      { prompt: 'do the thing', mcpConfigPath },
-    );
+    const withBudget = buildClaudeArgv({ ...CONFIG, maxBudgetUsd: 2.5 }, { mcpConfigPath });
     const flagIndex = withBudget.indexOf('--max-budget-usd');
     expect(flagIndex).not.toBe(-1);
     expect(withBudget[flagIndex + 1]).toBe('2.5');
@@ -187,10 +172,7 @@ describe('RP-619 G2 — buildClaudeArgv carries --max-budget-usd only for a posi
 
     // Non-positive and absent: the flag never appears.
     for (const maxBudgetUsd of [null, 0, -5]) {
-      const argv = buildClaudeArgv(
-        { ...CONFIG, maxBudgetUsd },
-        { prompt: 'do the thing', mcpConfigPath },
-      );
+      const argv = buildClaudeArgv({ ...CONFIG, maxBudgetUsd }, { mcpConfigPath });
       expect(argv).not.toContain('--max-budget-usd');
     }
   });
@@ -201,9 +183,9 @@ describe('RP-619 G2 — argvDigest is a stable, independent fingerprint of one a
     const { buildClaudeArgv, argvDigest } = await load();
     const mcpConfigPath = await emptyMcpConfigPath();
 
-    const sameOne = buildClaudeArgv(CONFIG, { prompt: 'do the thing', mcpConfigPath });
-    const sameTwo = buildClaudeArgv(CONFIG, { prompt: 'do the thing', mcpConfigPath });
-    const different = buildClaudeArgv(CONFIG, { prompt: 'do a different thing', mcpConfigPath });
+    const sameOne = buildClaudeArgv(CONFIG, { mcpConfigPath });
+    const sameTwo = buildClaudeArgv(CONFIG, { mcpConfigPath });
+    const different = buildClaudeArgv({ ...CONFIG, maxTurns: 11 }, { mcpConfigPath });
 
     expect(argvDigest(sameOne)).toBe(argvDigest(sameTwo));
     expect(argvDigest(sameOne)).not.toBe(argvDigest(different));

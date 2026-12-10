@@ -16,16 +16,16 @@
  */
 import { execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync, realpathSync } from 'node:fs';
+import { chmodSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { withoutGitLocation } from '../git-env.mjs';
 import { recordEvent, readRun, endRun } from '../run-journal.mjs';
 import { brakeIsOn } from '../stop-flag.mjs';
 import { readStateForSelection } from '../run-state.mjs';
-import { commonDirOf, mainCheckoutRoot } from '../queue/checkout.mjs';
+import { attemptRecordPathOf, commonDirOf, mainCheckoutRoot } from '../queue/checkout.mjs';
 import { selectNext, stopConditionOf } from '../queue/core.mjs';
-import { loadConfig, optionsWithPlanPath, resolveAdapter } from '../queue/index.mjs';
+import { loadConfig, loadState, optionsWithPlanPath, resolveAdapter } from '../queue/index.mjs';
 import { parsePlan } from '../queue/plan-md.mjs';
 import * as attempts from './attempts.mjs';
 import { attributeDefaultMove } from './attribution.mjs';
@@ -173,6 +173,23 @@ export const main = async (_argv, { platform = process.platform, print } = {}) =
 export const runAttempt = async (ctx, ports) => {
   const duplicateEnv = { ...(ports.env ?? process.env) };
   delete duplicateEnv.RIG_RUN_DIR;
+  const retainTerminal = async (outcome) => {
+    await ports.attempts.recordTerminal({
+      commonDir: ctx.commonDir,
+      item: ctx.item,
+      token: ctx.token,
+      outcome,
+      now: ports.now(),
+    });
+    try {
+      if (!(await ports.journal.hasTerminal?.(ctx.token))) {
+        await ports.journal.appendTerminal({ token: ctx.token, item: ctx.item, terminal: { outcome } });
+      }
+    } catch {
+      return false;
+    }
+    return true;
+  };
   const duplicate = await ports.child.run('node', ['duplicate-work.mjs', ctx.item], { env: duplicateEnv });
   if (duplicate.status !== 0) {
     const reason = duplicate.status === 2 ? 'duplicate' : 'unverifiable';
@@ -193,7 +210,28 @@ export const runAttempt = async (ctx, ports) => {
     });
     return result;
   }
-  await ports.git(['worktree', 'add', ctx.worktree, ctx.branch]);
+  const worktreeAdded = await ports.git(['worktree', 'add', ctx.worktree, ctx.branch]);
+  if (worktreeAdded.status !== 0) {
+    const outcome = { outcome: 'hold', reason: 'worktree-add-failed' };
+    await ports.attempts.recordTerminal({
+      commonDir: ctx.commonDir,
+      item: ctx.item,
+      token: ctx.token,
+      outcome,
+      now: ports.now(),
+    });
+    try {
+      await ports.attempts.reconcileTerminal({
+        commonDir: ctx.commonDir,
+        item: ctx.item,
+        journal: ports.journal,
+        afterStep: () => {},
+      });
+    } catch {
+      // The durable terminal record is recovered at startup.
+    }
+    return { ...outcome, stop: true };
+  }
   const before = await ports.observer.snapshot();
   const projectComment = async (body) => {
     const projection = await ports.adapter.comment({ id: ctx.item }, body, { env: duplicateEnv });
@@ -203,6 +241,31 @@ export const runAttempt = async (ctx, ports) => {
         data: { item: ctx.item, journalInstead: projection.journalInstead },
       });
     }
+    return projection;
+  };
+  const projectTerminal = async (outcome) => {
+    await ports.attempts.recordTerminal({
+      commonDir: ctx.commonDir,
+      item: ctx.item,
+      token: ctx.token,
+      outcome: { ...outcome, trackerProjection: 'pending' },
+      now: ports.now(),
+    });
+    let projection;
+    try {
+      projection = await projectComment(`terminal: ${outcome.outcome}`);
+    } catch {
+      return false;
+    }
+    if (projection?.ok !== true && !projection?.journalInstead) return false;
+    await ports.attempts.recordTerminal({
+      commonDir: ctx.commonDir,
+      item: ctx.item,
+      token: ctx.token,
+      outcome: { ...outcome, trackerProjection: 'complete' },
+      now: ports.now(),
+    });
+    return true;
   };
   await projectComment('acquired');
 
@@ -226,7 +289,11 @@ export const runAttempt = async (ctx, ports) => {
       });
     },
   });
-  if (armed.verdict !== 'armed') return { outcome: 'hold', stop: false };
+  if (armed.verdict !== 'armed') {
+    const outcome = { outcome: 'hold', reason: 'unattended-flag-not-owned' };
+    await retainTerminal(outcome);
+    return { ...outcome, stop: true };
+  }
 
   let interrupted = false;
   const interrupt = () => {
@@ -239,6 +306,11 @@ export const runAttempt = async (ctx, ports) => {
     checkResult = await ports.child.wait(spawned);
   } finally {
     process.removeListener('SIGINT', interrupt);
+  }
+  if (!interrupted && checkResult === null && (await ports.child.detachedLiveness?.(spawned)) === 'unknown') {
+    const outcome = { outcome: 'hold', reason: 'detached-liveness-unknown' };
+    await retainTerminal(outcome);
+    return { ...outcome, stop: true };
   }
   const stopClass = stopClassOf(checkResult, { interrupted });
   let terminalOutcome;
@@ -269,16 +341,16 @@ export const runAttempt = async (ctx, ports) => {
       unattended: ports.unattended,
       realpath: ports.realpath,
     });
-    if (cleared.verdict !== 'cleared') return { outcome: 'hold', stop: true };
+    if (cleared.verdict !== 'cleared') {
+      const outcome = { outcome: 'hold', reason: 'unattended-flag-not-owned' };
+      await retainTerminal(outcome);
+      return { ...outcome, stop: true };
+    }
 
-    await ports.attempts.recordTerminal({
-      commonDir: ctx.commonDir,
-      item: ctx.item,
-      token: ctx.token,
-      outcome: terminalOutcome,
-      now: ports.now(),
-    });
-    await projectComment(`terminal: ${terminalOutcome.outcome}`);
+    if (!(await projectTerminal(terminalOutcome))) {
+      return { outcome: terminalOutcome.outcome, reason: terminalOutcome.reason, stop: true };
+    }
+    let terminalJournaled = true;
     try {
       await ports.attempts.reconcileTerminal({
         commonDir: ctx.commonDir,
@@ -287,12 +359,12 @@ export const runAttempt = async (ctx, ports) => {
         afterStep: () => {},
       });
     } catch {
-      // The durable terminal record remains for startup reconciliation; stop below.
+      terminalJournaled = false;
     }
     return {
       outcome: terminalOutcome.outcome,
       reason: terminalOutcome.reason,
-      stop: interrupted || (terminalOutcome.stopClass ? stopClass.action === 'stop-runner' : true),
+      stop: terminalJournaled === false || interrupted || (terminalOutcome.stopClass ? stopClass.action === 'stop-runner' : true),
     };
   }
 
@@ -309,16 +381,14 @@ export const runAttempt = async (ctx, ports) => {
     unattended: ports.unattended,
     realpath: ports.realpath,
   });
-  if (cleared.verdict !== 'cleared') return { outcome: 'hold', stop: true };
+  if (cleared.verdict !== 'cleared') {
+    const outcome = { outcome: 'hold', reason: 'unattended-flag-not-owned' };
+    await retainTerminal(outcome);
+    return { ...outcome, stop: true };
+  }
 
-  await ports.attempts.recordTerminal({
-    commonDir: ctx.commonDir,
-    item: ctx.item,
-    token: ctx.token,
-    outcome: { ...outcome, usage: digest.usage, stopClass: stopClass.class },
-    now: ports.now(),
-  });
-  await projectComment(`terminal: ${outcome.outcome}`);
+  const normalTerminal = { ...outcome, observer: outcome, checks, usage: digest.usage, stopClass: stopClass.class };
+  if (!(await projectTerminal(normalTerminal))) return { outcome: outcome.outcome, stop: true };
   try {
     await ports.attempts.reconcileTerminal({
       commonDir: ctx.commonDir,
@@ -332,7 +402,7 @@ export const runAttempt = async (ctx, ports) => {
   }
 };
 
-export const runLoop = async ({ adapter, selectNext, runAttempt, journal, preAttemptStop, config }) => {
+export const runLoop = async ({ adapter, selectNext, selectOptions, runAttempt, journal, preAttemptStop, config }) => {
   const attempted = [];
   let stop = false;
 
@@ -345,6 +415,7 @@ export const runLoop = async ({ adapter, selectNext, runAttempt, journal, preAtt
         ...ticket,
         labels: ticket.labels.filter((label) => label !== RUNNER_OWNED_LABEL),
       })),
+      selectOptions,
     );
     if (!selection.ticket) break;
 
@@ -367,7 +438,7 @@ export const runLoop = async ({ adapter, selectNext, runAttempt, journal, preAtt
 
 export const reconcileRunner = async (
   { commonDir },
-  { attempts, journal, isAlive, reconcileUnattended, now = () => new Date().toISOString() },
+  { attempts, journal, isAlive, reconcileUnattended, projectTerminal, now = () => new Date().toISOString() },
 ) => {
   const clearRecordedUnattended = async (record) => {
     if (typeof reconcileUnattended !== 'function') return { verdict: 'hold' };
@@ -381,7 +452,23 @@ export const reconcileRunner = async (
 
   for (const record of attempts.listRecords({ commonDir })) {
     if (record.terminal) {
+      if (record.terminal.outcome?.reason === 'detached-liveness-unknown') return { stop: true };
       if ((await clearRecordedUnattended(record)).verdict === 'hold') return { stop: true };
+      if (record.terminal.outcome?.trackerProjection === 'pending') {
+        if (typeof projectTerminal !== 'function') return { stop: true };
+        try {
+          await projectTerminal(record);
+          attempts.recordTerminal({
+            commonDir,
+            item: record.item,
+            token: record.token,
+            outcome: { ...record.terminal.outcome, trackerProjection: 'complete' },
+            now: now(),
+          });
+        } catch {
+          return { stop: true };
+        }
+      }
       await attempts.reconcileTerminal({ commonDir, item: record.item, journal, afterStep: () => {} });
       continue;
     }
@@ -507,6 +594,8 @@ const reconcileNativeUnattended = async (record) => {
 };
 
 const runCliAttempt = async ({ root, configPath, config, runDir, ticket, journal, queueAdapter, queueOptions }) => {
+  const commonDir = commonDirOf(root);
+  attemptRecordPathOf(commonDir, ticket.id);
   const token = randomUUID();
   const tokenPrefix = token.slice(0, 8);
   const branch = `runner/${ticket.id}-${tokenPrefix}`;
@@ -525,7 +614,7 @@ const runCliAttempt = async ({ root, configPath, config, runDir, ticket, journal
   mkdirSync(dirname(worktree), { recursive: true });
 
   const ctx = {
-    commonDir: commonDirOf(root),
+    commonDir,
     item: ticket.id,
     token,
     baseSha: base.stdout.trim(),
@@ -537,12 +626,14 @@ const runCliAttempt = async ({ root, configPath, config, runDir, ticket, journal
     allow: config.allow,
   };
   const prompt = buildPrompt(ticket.body ?? ticket.title, branch);
+  const promptFile = join(attemptDir, 'runner-prompt.txt');
+  writeFileSync(promptFile, prompt, { encoding: 'utf8', mode: 0o600 });
+  chmodSync(promptFile, 0o600);
   const effectStarted = {
     harness: 'claude',
     permissionMode: config.permissionMode,
     argvDigest: argvDigest(
       buildClaudeArgv(config, {
-        prompt,
         mcpConfigPath: join(attemptDir, 'empty-mcp.json'),
       }),
     ),
@@ -585,8 +676,8 @@ const runCliAttempt = async ({ root, configPath, config, runDir, ticket, journal
           attemptDir,
           '--config',
           configPath,
-          '--prompt',
-          prompt,
+          '--prompt-file',
+          promptFile,
         ],
         { cwd: worktree, env: flagEnv, stdio: 'inherit' },
       );
@@ -600,6 +691,7 @@ const runCliAttempt = async ({ root, configPath, config, runDir, ticket, journal
         )?.data ?? null
       );
     },
+    detachedLiveness: () => 'unknown',
     interrupt: (spawned) => {
       try {
         process.kill(spawned.pid, 'SIGINT');
@@ -624,7 +716,7 @@ const runCliAttempt = async ({ root, configPath, config, runDir, ticket, journal
         branchAhead,
         checks,
         planLine: plan.status === 0
-          ? { item: ticket.id, presentOnBranch: parsePlan(plan.stdout).some((candidate) => candidate.id === ticket.id) }
+          ? { item: ticket.id, presentOnBranch: parsePlan(plan.stdout).some((candidate) => candidate.raw === ticket.raw) }
           : null,
         defaultMove: attributeDefaultMove({
           git,
@@ -636,10 +728,19 @@ const runCliAttempt = async ({ root, configPath, config, runDir, ticket, journal
     },
   };
   const checks = {
-    runOutsideChecks: () =>
-      runOutsideChecks({
+    runOutsideChecks: () => {
+      const journalEvents = () => {
+        const run = readRun({ runDir: attemptDir });
+        return [...run.decisions, ...run.events];
+      };
+      return runOutsideChecks({
         git,
         spawn: (argv, options) => runChild(argv[0], argv.slice(1), options),
+        readCheckCursor: () => Math.max(0, ...journalEvents().map((event) => event.seq)),
+        readCheckResult: ({ name, afterSeq }) =>
+          journalEvents().find(
+            (event) => event.kind === 'check-result' && event.data?.name === name && event.seq > afterSeq,
+          ) ?? null,
         worktree,
         baseSha: ctx.baseSha,
         pushedHead: originSnapshot(root, defaultBranch).refs[branch] ?? '',
@@ -647,7 +748,8 @@ const runCliAttempt = async ({ root, configPath, config, runDir, ticket, journal
         attemptDir,
         timeoutS: config.checkTimeoutS,
         graceS: config.graceS,
-      }),
+      });
+    },
   };
   const result = await runAttempt(ctx, {
     child,
@@ -707,6 +809,31 @@ const runCli = async () => {
   const runDir = process.env.RIG_RUN_DIR ?? join(root, '.claude', 'runs', randomUUID());
   mkdirSync(runDir, { recursive: true });
   const journal = journalPort(runDir);
+  const queueState = loadState(join(root, '.claude', 'queue.state.json'));
+  const runState = readStateForSelection(runDir);
+  const currentActor =
+    typeof queueAdapter.currentActor === 'function' ? await queueAdapter.currentActor() : null;
+  const selectOptions = {
+    lastCompletedTier: queueState.lastCompletedTier ?? queueConfig.lastCompletedTier ?? null,
+    triggersFired: runState.triggersFired ?? queueConfig.triggersFired ?? null,
+    owner: queueConfig.options?.owner ?? null,
+    currentActor,
+    scope: queueConfig.options?.scope ?? null,
+  };
+  const projectTerminal = async (record) => {
+    const outcome = record.terminal?.outcome?.outcome;
+    if (typeof outcome !== 'string' || outcome === '') throw new Error('terminal projection has no outcome');
+    const projection = await queueAdapter.comment({ id: record.item }, `terminal: ${outcome}`, queueOptions);
+    if (projection?.journalInstead) {
+      await journal.recordEvent({
+        kind: 'attempt-comment',
+        data: { item: record.item, journalInstead: projection.journalInstead },
+      });
+    }
+    if (projection?.ok !== true && !projection?.journalInstead) {
+      throw new Error('terminal tracker projection failed');
+    }
+  };
   const commonDir = commonDirOf(root);
   if (attempts.listRecords({ commonDir }).length > 0) {
     const reconciliation = await reconcileRunner({ commonDir }, {
@@ -714,13 +841,20 @@ const runCli = async () => {
       journal,
       isAlive: isProcessAlive,
       reconcileUnattended: reconcileNativeUnattended,
+      projectTerminal,
     });
     if (reconciliation.stop) {
-      endRun({
-        runDir,
-        stop: attempts.listRecords({ commonDir }).length > 0 ? 'reconciliation-hold' : 'reconciliation-complete',
-        now: new Date().toISOString(),
-      });
+      const remaining = attempts.listRecords({ commonDir });
+      const pendingProjection = remaining.some(
+        (record) => record.terminal?.outcome?.trackerProjection === 'pending',
+      );
+      if (!pendingProjection) {
+        endRun({
+          runDir,
+          stop: remaining.length > 0 ? 'reconciliation-hold' : 'reconciliation-complete',
+          now: new Date().toISOString(),
+        });
+      }
       return;
     }
   }
@@ -739,6 +873,7 @@ const runCli = async () => {
       listEligible: () => queueAdapter.listEligible(queueOptions),
     },
     selectNext,
+    selectOptions,
     runAttempt: (ticket) =>
       runCliAttempt({
         root,

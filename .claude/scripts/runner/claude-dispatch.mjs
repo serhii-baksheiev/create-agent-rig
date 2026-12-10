@@ -39,27 +39,28 @@
 
 import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, open, readFile, realpath, writeFile } from 'node:fs/promises';
+import { isAbsolute, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ALLOWED_PERMISSION_MODES, loadRunnerConfig } from './config.mjs';
 
 const MAX_EVENTS_READ = 10000;
 const MAX_STREAM_LINE_BYTES = 64 * 1024;
+const MAX_PROMPT_BYTES = 64 * 1024;
 const UNTRUSTED_INIT = { trusted: false, servers: [], count: 0 };
 
 /**
  * @param {{ permissionMode: string, maxTurns: number, allowedTools: string[], maxBudgetUsd: number | null }} config
- * @param {{ prompt: string, mcpConfigPath: string }} options
+ * @param {{ mcpConfigPath: string }} options
  * @returns {string[]}
  */
-export function buildClaudeArgv(config, { prompt, mcpConfigPath }) {
+export function buildClaudeArgv(config, { mcpConfigPath }) {
   if (!ALLOWED_PERMISSION_MODES.includes(config.permissionMode)) {
     throw new Error('invalid-permission-mode');
   }
 
   const argv = [
     '-p',
-    prompt,
     '--output-format',
     'stream-json',
     '--verbose',
@@ -88,6 +89,38 @@ export function buildClaudeArgv(config, { prompt, mcpConfigPath }) {
 
   return argv;
 }
+
+const readAttemptPrompt = async (attemptDir, promptFile) => {
+  const promptStat = await lstat(promptFile);
+  if (!promptStat.isFile() || promptStat.isSymbolicLink()) {
+    throw new Error('prompt-must-be-regular-file');
+  }
+
+  const [attemptPath, promptPath] = await Promise.all([realpath(attemptDir), realpath(promptFile)]);
+  const promptRelative = relative(attemptPath, promptPath);
+  if (
+    promptRelative === '' ||
+    promptRelative === '..' ||
+    promptRelative.startsWith(`..${sep}`) ||
+    isAbsolute(promptRelative)
+  ) {
+    throw new Error('prompt-must-be-within-attempt');
+  }
+
+  const handle = await open(promptPath, 'r');
+  try {
+    const info = await handle.stat();
+    if (!info.isFile()) throw new Error('prompt-must-be-regular-file');
+    if (!Number.isSafeInteger(info.size) || info.size < 0 || info.size > MAX_PROMPT_BYTES) {
+      throw new Error('prompt-exceeds-64KiB-bound');
+    }
+    const bytes = Buffer.alloc(info.size);
+    await handle.read(bytes, 0, bytes.length, 0);
+    return bytes.toString('utf8');
+  } finally {
+    await handle.close();
+  }
+};
 
 /**
  * The runner has already selected the item and created its owned attempt
@@ -263,23 +296,31 @@ export function exceedsCeiling(usage, config) {
   return { exceeded: false, reason: null };
 }
 
-const runExec = async (attemptDir, configPath, prompt) => {
+const runExec = async (attemptDir, configPath, promptFile) => {
   const loaded = loadRunnerConfig(await readFile(configPath, 'utf8'));
   if (!loaded.ok) return 2;
   const { config } = loaded;
   await mkdir(attemptDir, { recursive: true });
+  let prompt;
+  try {
+    prompt = await readAttemptPrompt(attemptDir, promptFile);
+  } catch (error) {
+    process.stderr.write(`${error.message}\n`);
+    return 2;
+  }
   const mcpConfigPath = `${attemptDir}/empty-mcp.json`;
   await writeFile(mcpConfigPath, JSON.stringify({ mcpServers: {} }), 'utf8');
   const childEnv = Object.fromEntries(
-    Object.entries(process.env).filter(
-      ([name]) => name !== 'CLAUDECODE' && !name.startsWith('CLAUDE_') && !name.startsWith('RIG_'),
-    ),
+    ['PATH', 'HOME', 'TMPDIR', 'LANG']
+      .filter((name) => typeof process.env[name] === 'string')
+      .map((name) => [name, process.env[name]]),
   );
   childEnv.RIG_RUN_DIR = attemptDir;
-  const child = spawn('claude', buildClaudeArgv(config, { prompt, mcpConfigPath }), {
-    stdio: ['ignore', 'pipe', 'ignore'],
+  const child = spawn('claude', buildClaudeArgv(config, { mcpConfigPath }), {
+    stdio: ['pipe', 'pipe', 'ignore'],
     env: childEnv,
   });
+  child.stdin.end(prompt);
   const events = [];
   let init = null;
   let refused = false;
@@ -372,6 +413,6 @@ if (process.argv[1] === fileURLToPath(import.meta.url) && process.argv[2] === 'e
     args.length === 6 &&
     args[0] === '--attempt-dir' &&
     args[2] === '--config' &&
-    args[4] === '--prompt';
+    args[4] === '--prompt-file';
   process.exitCode = validArgs ? await runExec(args[1], args[3], args[5]) : 2;
 }

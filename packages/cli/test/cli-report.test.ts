@@ -865,9 +865,14 @@ describe('`--help` no longer claims the runner layer carries no files (RP-618 D8
     const runnerOption = run.stdout.slice(start, end).replace(/\s+/g, ' ');
 
     expect(runnerOption).toMatch(/Claude Code/i);
-    expect(runnerOption).toMatch(/macOS/i);
-    expect(runnerOption).toMatch(/pushed branch/i);
-    expect(runnerOption).toMatch(/green outside checks/i);
+    expect(runnerOption).toMatch(/macOS.*preview/i);
+    expect(runnerOption).toMatch(/win32|Windows/i);
+    expect(runnerOption).not.toMatch(/macOS-only/i);
+    expect(runnerOption).toMatch(/successful completion.*pushed branch/i);
+    expect(runnerOption).toMatch(/successful completion.*green outside checks/i);
+    expect(runnerOption).toMatch(/Attempts can also end without completion/i);
+    expect(runnerOption).not.toMatch(/other outcomes hold or fail/i);
+    expect(runnerOption).toMatch(/hold|failure/i);
     expect(runnerOption).not.toMatch(/two files/i);
     expect(runnerOption).not.toMatch(/hand-back/i);
   });

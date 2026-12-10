@@ -72,7 +72,7 @@ describe('RP-619 G16 — native runner CLI startup reconciliation', () => {
     await writeFile(path.join(root, 'PLAN.md'), '## Agent queue\n\n## Operator queue\n', 'utf8');
     await writeFile(
       path.join(root, '.claude', 'runner.json'),
-      JSON.stringify({ permissionMode: 'acceptEdits', maxTurns: 1 }),
+      JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }),
       'utf8',
     );
     await writeFile(
@@ -158,6 +158,210 @@ describe('RP-619 G16 — native runner CLI startup reconciliation', () => {
     await expect(readFile(claudeSpawnMarker, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
+  it('retries a pending terminal tracker projection before releasing its record, retaining it when the comment fails', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'runner-cli-reconcile-projection-'));
+    roots.push(root);
+    const runDir = path.join(root, 'fresh-run');
+    const bin = path.join(root, 'bin');
+    const claudeMarker = path.join(root, 'claude-spawned');
+    const commentCalls = path.join(root, 'terminal-comment-calls.jsonl');
+    const item = '8';
+    const attemptId = 'startup-pending-projection-id';
+
+    await run('git', ['init', '-q', root], { env: gitEnv() });
+    await cp(path.join(universal, '.claude'), path.join(root, '.claude'), { recursive: true });
+    await writeFile(path.join(root, 'PLAN.md'), '## Agent queue\n\n## Operator queue\n', 'utf8');
+    await writeFile(
+      path.join(root, '.claude', 'runner.json'),
+      JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }),
+      'utf8',
+    );
+    await writeFile(
+      path.join(root, '.claude', 'queue.json'),
+      JSON.stringify({ adapter: 'github-issues' }),
+      'utf8',
+    );
+    await mkdir(runDir, { recursive: true });
+    await mkdir(bin);
+    await writeFile(
+      path.join(bin, 'claude'),
+      `#!${process.execPath}\nimport { writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(claudeMarker)}, 'called');\n`,
+      'utf8',
+    );
+    await chmod(path.join(bin, 'claude'), 0o755);
+
+    const attempts = await loadAttempts();
+    const commonDir = attempts.commonDirOf(root);
+    attempts.acquire({
+      commonDir,
+      item,
+      token: attemptId,
+      baseSha: 'base',
+      branch: `runner/${item}`,
+      worktree: root,
+      now: '2026-12-10T00:00:00.000Z',
+    });
+    attempts.recordTerminal({
+      commonDir,
+      item,
+      token: attemptId,
+      outcome: {
+        outcome: 'hold',
+        reason: 'terminal-comment-needs-retry',
+        trackerProjection: 'pending',
+      },
+      now: '2026-12-10T00:01:00.000Z',
+    });
+
+    const gh = await stubCommand(
+      'gh',
+      `const fs = require('node:fs');
+       if (args[0] === 'issue' && args[1] === 'comment' && args[2] === '8') {
+         fs.appendFileSync(process.env.RUNNER_TERMINAL_COMMENT_CALLS, JSON.stringify(args) + '\\n');
+         if (process.env.RUNNER_FAIL_TERMINAL_COMMENT === '1') {
+           process.stderr.write('terminal comment refused\\n');
+           return { exitCode: 1 };
+         }
+         return {};
+       }
+       if (args[0] === 'issue' && args[1] === 'view' && args[2] === '8') {
+         return { stdout: JSON.stringify({ updatedAt: '2026-12-10T00:00:00.000Z' }) + '\\n' };
+       }
+       if (args[0] === 'issue' && args[1] === 'list') return { stdout: '[]\\n' };
+       process.stderr.write('unexpected gh invocation\\n');
+       return { exitCode: 1 };`,
+    );
+    const invoke = (failComment: boolean) =>
+      new Promise<{ code: number; stderr: string }>((resolve) => {
+        execFile(
+          process.execPath,
+          ['.claude/scripts/runner/runner.mjs'],
+          {
+            cwd: root,
+            env: {
+              ...gitEnv(),
+              ...gh.env,
+              HOME: path.join(root, 'home'),
+              USERPROFILE: path.join(root, 'home'),
+              PATH: `${bin}${path.delimiter}${gh.bin}${path.delimiter}${process.env.PATH ?? ''}`,
+              RIG_RUN_DIR: runDir,
+              RUNNER_TERMINAL_COMMENT_CALLS: commentCalls,
+              RUNNER_FAIL_TERMINAL_COMMENT: failComment ? '1' : '0',
+            },
+          },
+          (error, _stdout, stderr) =>
+            resolve({ code: error ? ((error as { code?: number }).code ?? 1) : 0, stderr }),
+        );
+      });
+
+    try {
+      const failed = await invoke(true);
+      if (process.platform === 'win32') {
+        expect(failed.code).not.toBe(0);
+        expect(failed.stderr).toMatch(/macOS|win32|unsupported/i);
+        return;
+      }
+
+      expect(failed.code).toBe(0);
+      expect(await readFile(commentCalls, 'utf8')).toContain('terminal: hold');
+      expect(attempts.listRecords({ commonDir })).toEqual([
+        expect.objectContaining({
+          item,
+          token: attemptId,
+          terminal: expect.objectContaining({
+            outcome: expect.objectContaining({ trackerProjection: 'pending' }),
+          }),
+        }),
+      ]);
+
+      const recovered = await invoke(false);
+      expect(recovered.code).toBe(0);
+      const comments = (await readFile(commentCalls, 'utf8'))
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line) as string[]);
+      expect(comments).toEqual([
+        ['issue', 'comment', '8', '--body', 'terminal: hold'],
+        ['issue', 'comment', '8', '--body', 'terminal: hold'],
+      ]);
+      expect(attempts.listRecords({ commonDir })).toEqual([]);
+      const events = (await readFile(path.join(runDir, 'events.jsonl'), 'utf8'))
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line));
+      expect(events.filter((event) => event.kind === 'item-selection')).toEqual([]);
+      expect(events.at(-1)).toMatchObject({ kind: 'run-end', stop: 'reconciliation-complete' });
+      await expect(readFile(claudeMarker, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+    } finally {
+      gh.restore();
+    }
+  });
+
+  it('retains an unresolved detached-liveness terminal across native startup recovery', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'runner-cli-reconcile-detached-unknown-'));
+    roots.push(root);
+    const runDir = path.join(root, 'fresh-run');
+    const item = 'RP-619-detached-unknown';
+    const attemptId = 'startup-detached-unknown-id';
+
+    await run('git', ['init', '-q', root], { env: gitEnv() });
+    await cp(path.join(universal, '.claude'), path.join(root, '.claude'), { recursive: true });
+    await writeFile(path.join(root, 'PLAN.md'), '## Agent queue\n\n## Operator queue\n', 'utf8');
+    await writeFile(
+      path.join(root, '.claude', 'runner.json'),
+      JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }),
+      'utf8',
+    );
+    await mkdir(runDir, { recursive: true });
+    const attempts = await loadAttempts();
+    const commonDir = attempts.commonDirOf(root);
+    attempts.acquire({
+      commonDir,
+      item,
+      token: attemptId,
+      baseSha: 'base',
+      branch: `runner/${item}`,
+      worktree: root,
+      now: '2026-12-10T00:00:00.000Z',
+    });
+    attempts.recordTerminal({
+      commonDir,
+      item,
+      token: attemptId,
+      outcome: { outcome: 'hold', reason: 'detached-liveness-unknown' },
+      now: '2026-12-10T00:01:00.000Z',
+    });
+    const env = {
+      ...gitEnv(),
+      HOME: path.join(root, 'home'),
+      USERPROFILE: path.join(root, 'home'),
+      RIG_RUN_DIR: runDir,
+    };
+    const result = await new Promise<{ code: number; stderr: string }>((resolve) => {
+      execFile(
+        process.execPath,
+        ['.claude/scripts/runner/runner.mjs'],
+        { cwd: root, env },
+        (error, _stdout, stderr) =>
+          resolve({ code: error ? ((error as { code?: number }).code ?? 1) : 0, stderr }),
+      );
+    });
+    if (process.platform === 'win32') {
+      expect(result.code).not.toBe(0);
+      return;
+    }
+    expect(result.code).toBe(0);
+    expect(attempts.listRecords({ commonDir })).toEqual([
+      expect.objectContaining({
+        item,
+        token: attemptId,
+        terminal: expect.objectContaining({
+          outcome: expect.objectContaining({ reason: 'detached-liveness-unknown' }),
+        }),
+      }),
+    ]);
+  });
+
   it('records a confirmed-dead registered check-run as interrupted, clears its owned flag, and stops before a new runner-owned item dispatches', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'runner-cli-reconcile-dead-'));
     roots.push(root);
@@ -180,7 +384,7 @@ describe('RP-619 G16 — native runner CLI startup reconciliation', () => {
     );
     await writeFile(
       path.join(root, '.claude', 'runner.json'),
-      JSON.stringify({ permissionMode: 'acceptEdits', maxTurns: 1 }),
+      JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }),
       'utf8',
     );
     await writeFile(path.join(root, 'baseline.txt'), 'baseline\n', 'utf8');
@@ -382,7 +586,7 @@ describe('RP-619 G16 — native runner CLI startup reconciliation', () => {
     );
     await writeFile(
       path.join(root, '.claude', 'runner.json'),
-      JSON.stringify({ permissionMode: 'acceptEdits', maxTurns: 1 }),
+      JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }),
       'utf8',
     );
     await writeFile(path.join(root, 'baseline.txt'), 'baseline\n', 'utf8');
@@ -578,7 +782,7 @@ describe('RP-619 G16 — native runner CLI startup reconciliation', () => {
     );
     await writeFile(
       path.join(root, '.claude', 'runner.json'),
-      JSON.stringify({ permissionMode: 'acceptEdits', maxTurns: 1 }),
+      JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }),
       'utf8',
     );
     await writeFile(path.join(root, 'baseline.txt'), 'baseline\n', 'utf8');
@@ -723,7 +927,7 @@ describe('RP-619 G16 — native runner CLI startup reconciliation', () => {
     );
     await writeFile(
       path.join(root, '.claude', 'runner.json'),
-      JSON.stringify({ permissionMode: 'acceptEdits', maxTurns: 1 }),
+      JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }),
       'utf8',
     );
     await writeFile(path.join(root, 'baseline.txt'), 'baseline\n', 'utf8');

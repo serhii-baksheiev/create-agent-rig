@@ -38,7 +38,7 @@ describe('RP-619 runner CLI native run directory', () => {
     await writeFile(path.join(root, 'PLAN.md'), '## Agent queue\n\n## Operator queue\n', 'utf8');
     await writeFile(
       path.join(root, '.claude', 'runner.json'),
-      JSON.stringify({ permissionMode: 'acceptEdits', maxTurns: 1 }),
+      JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }),
       'utf8',
     );
 

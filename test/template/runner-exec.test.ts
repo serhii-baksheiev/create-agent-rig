@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -11,7 +11,7 @@ import { removeFixture } from '../helpers/remove-fixture.js';
  * executable. The CLI contract deliberately has a small surface:
  *
  *   node claude-dispatch.mjs exec --attempt-dir <dir> --config <runner.json>
- *     --prompt <text>
+ *     --prompt-file <attempt-local path>
  *
  * A fixture-owned Node preload redirects only the dispatcher's `claude`
  * child to a test script. It preserves the real child PID, kill behavior,
@@ -45,19 +45,33 @@ afterEach(async () => {
 });
 
 type Run = { code: number; stdout: string; stderr: string };
-const invoke = (args: string[], env: NodeJS.ProcessEnv, timeout?: number): Promise<Run> =>
-  new Promise((resolve) => {
+const invoke = async (args: string[], env: NodeJS.ProcessEnv, timeout?: number): Promise<Run> => {
+  const promptIndex = args.indexOf('--prompt');
+  const effectiveArgs = [...args];
+  if (promptIndex >= 0) {
+    const attemptIndex = args.indexOf('--attempt-dir');
+    const attemptDir = attemptIndex >= 0 ? args[attemptIndex + 1] : undefined;
+    const prompt = args[promptIndex + 1];
+    if (!attemptDir || prompt === undefined)
+      throw new Error('fixture prompt requires an attempt directory and text');
+    const promptFile = path.join(attemptDir, '.fixture-prompt.txt');
+    await mkdir(attemptDir, { recursive: true });
+    await writeFile(promptFile, prompt, { encoding: 'utf8', mode: 0o600 });
+    effectiveArgs.splice(promptIndex, 2, '--prompt-file', promptFile);
+  }
+  return new Promise((resolve) => {
     execFile(
       process.execPath,
-      [dispatch, ...args],
+      [dispatch, ...effectiveArgs],
       { env, maxBuffer: 128 * 1024, timeout },
       (error, stdout, stderr) => {
         resolve({ code: error ? ((error as { code?: number }).code ?? 1) : 0, stdout, stderr });
       },
     );
   });
+};
 
-const SUCCESS_CONFIG = { permissionMode: 'acceptEdits', maxTurns: 1, allowedMcpServers: [] };
+const SUCCESS_CONFIG = { permissionMode: 'auto', maxTurns: 1, allowedMcpServers: [] };
 
 const fixture = async (
   events: string,
@@ -77,12 +91,12 @@ const fixture = async (
   await writeFile(eventsPath, events, 'utf8');
   await writeFile(
     fixtureScript,
-    `import { readFileSync, writeFileSync } from 'node:fs';\nif (process.env.RUNNER_EXEC_MARKER) writeFileSync(process.env.RUNNER_EXEC_MARKER, 'spawned');\nif (process.env.RUNNER_EXEC_PID_MARKER) writeFileSync(process.env.RUNNER_EXEC_PID_MARKER, String(process.pid));\nif (process.env.RUNNER_EXEC_ARGV) writeFileSync(process.env.RUNNER_EXEC_ARGV, JSON.stringify(process.argv.slice(2)));\nif (process.env.RUNNER_EXEC_ENV) writeFileSync(process.env.RUNNER_EXEC_ENV, JSON.stringify({ CLAUDECODE: process.env.CLAUDECODE ?? null, CLAUDE_TEST_SENTINEL: process.env.CLAUDE_TEST_SENTINEL ?? null, RIG_FOREIGN_SENTINEL: process.env.RIG_FOREIGN_SENTINEL ?? null, RIG_RUN_DIR: process.env.RIG_RUN_DIR ?? null }));\nprocess.stdout.write(readFileSync(process.env.RUNNER_EXEC_EVENTS_FILE, 'utf8'));${hold ? 'setInterval(() => {}, 1000);' : ''}`,
+    `import { readFileSync, writeFileSync } from 'node:fs';\nif (process.env.RUNNER_EXEC_MARKER) writeFileSync(process.env.RUNNER_EXEC_MARKER, 'spawned');\nif (process.env.RUNNER_EXEC_PID_MARKER) writeFileSync(process.env.RUNNER_EXEC_PID_MARKER, String(process.pid));\nif (process.env.RUNNER_EXEC_ARGV) writeFileSync(process.env.RUNNER_EXEC_ARGV, JSON.stringify(process.argv.slice(2)));\nif (process.env.RUNNER_EXEC_STDIN) writeFileSync(process.env.RUNNER_EXEC_STDIN, readFileSync(0, 'utf8'));\nif (process.env.RUNNER_EXEC_ENV) writeFileSync(process.env.RUNNER_EXEC_ENV, JSON.stringify({ CLAUDECODE: process.env.CLAUDECODE ?? null, CLAUDE_TEST_SENTINEL: process.env.CLAUDE_TEST_SENTINEL ?? null, RIG_FOREIGN_SENTINEL: process.env.RIG_FOREIGN_SENTINEL ?? null, RIG_RUN_DIR: process.env.RIG_RUN_DIR ?? null, PATH: process.env.PATH ?? null, HOME: process.env.HOME ?? null, TMPDIR: process.env.TMPDIR ?? null, LANG: process.env.LANG ?? null, GITHUB_TOKEN: process.env.GITHUB_TOKEN ?? null, JIRA_API_TOKEN: process.env.JIRA_API_TOKEN ?? null, AWS_SECRET_ACCESS_KEY: process.env.AWS_SECRET_ACCESS_KEY ?? null }));\nprocess.stdout.write(readFileSync(process.env.RUNNER_EXEC_EVENTS_FILE, 'utf8'));${hold ? 'setInterval(() => {}, 1000);' : ''}`,
     'utf8',
   );
   await writeFile(
     preload,
-    `import { createRequire, syncBuiltinESMExports } from 'node:module';\nconst require = createRequire(import.meta.url);\nconst childProcess = require('node:child_process');\nconst originalSpawn = childProcess.spawn;\nconst fixtureScript = process.env.RUNNER_EXEC_FIXTURE_SCRIPT;\nchildProcess.spawn = (command, args, options) => command === 'claude' ? originalSpawn(process.execPath, [fixtureScript, ...args], options) : originalSpawn(command, args, options);\nsyncBuiltinESMExports();\n`,
+    `import { createRequire, syncBuiltinESMExports } from 'node:module';\nconst require = createRequire(import.meta.url);\nconst childProcess = require('node:child_process');\nconst originalSpawn = childProcess.spawn;\nconst fixtureScript = process.env.RUNNER_EXEC_FIXTURE_SCRIPT;\nconst fixtureEnv = Object.fromEntries(Object.entries(process.env).filter(([name]) => name.startsWith('RUNNER_EXEC_')));\nchildProcess.spawn = (command, args, options) => command === 'claude' ? originalSpawn(process.execPath, [fixtureScript, ...args], { ...options, env: { ...options.env, ...fixtureEnv } }) : originalSpawn(command, args, options);\nsyncBuiltinESMExports();\n`,
     'utf8',
   );
   // Forward slashes and quotes are required in NODE_OPTIONS on Windows.
@@ -505,10 +519,13 @@ describe('RP-619 G15 — exec mode reduces a trusted completed stream', () => {
 });
 
 describe('RP-619 G15 — exec mode gives Claude an isolated runner environment', () => {
-  it('does not inherit Claude or foreign Rig variables, while assigning the attempt run directory', async () => {
+  it('does not inherit ambient credentials, Claude or foreign Rig variables, while preserving the minimal execution context', async () => {
     const events = `${JSON.stringify({ type: 'system', subtype: 'init', mcp_servers: [] })}\n`;
     const { root, attemptDir, configPath, env } = await fixture(events);
     const environmentPath = path.join(root, 'claude-environment.json');
+    const essentialPath = path.join(root, 'fake-bin');
+    const essentialHome = path.join(root, 'fake-home');
+    const essentialTmp = path.join(root, 'fake-tmp');
 
     const result = await invoke(
       ['exec', '--attempt-dir', attemptDir, '--config', configPath, '--prompt', 'x'],
@@ -518,6 +535,13 @@ describe('RP-619 G15 — exec mode gives Claude an isolated runner environment',
         CLAUDE_TEST_SENTINEL: 'synthetic-claude-variable',
         RIG_FOREIGN_SENTINEL: 'synthetic-rig-variable',
         RIG_RUN_DIR: '/synthetic/foreign-run',
+        PATH: essentialPath,
+        HOME: essentialHome,
+        TMPDIR: essentialTmp,
+        LANG: 'C',
+        GITHUB_TOKEN: ['synthetic', 'github', 'credential'].join('-'),
+        JIRA_API_TOKEN: ['synthetic', 'jira', 'credential'].join('-'),
+        AWS_SECRET_ACCESS_KEY: ['synthetic', 'aws', 'credential'].join('-'),
         RUNNER_EXEC_ENV: environmentPath,
       },
     );
@@ -528,6 +552,109 @@ describe('RP-619 G15 — exec mode gives Claude an isolated runner environment',
       CLAUDE_TEST_SENTINEL: null,
       RIG_FOREIGN_SENTINEL: null,
       RIG_RUN_DIR: attemptDir,
+      PATH: essentialPath,
+      HOME: essentialHome,
+      TMPDIR: essentialTmp,
+      LANG: 'C',
+      GITHUB_TOKEN: null,
+      JIRA_API_TOKEN: null,
+      AWS_SECRET_ACCESS_KEY: null,
     });
+  });
+});
+
+describe('RP-619 security — exec mode carries private prompts outside argv', () => {
+  it('passes the exact private prompt over stdin while neither the spawned Claude argv nor the dispatcher command line contains it', async () => {
+    const events = `${JSON.stringify({ type: 'system', subtype: 'init', mcp_servers: [] })}\n`;
+    const { root, attemptDir, configPath, env } = await fixture(events);
+    const privatePrompt = 'private tracker body: account notes that must not enter argv';
+    const promptFile = path.join(attemptDir, 'runner-prompt.txt');
+    const argvPath = path.join(root, 'claude-argv.json');
+    const stdinPath = path.join(root, 'claude-stdin.txt');
+    await mkdir(attemptDir, { recursive: true });
+    await writeFile(promptFile, privatePrompt, { encoding: 'utf8', mode: 0o600 });
+
+    const result = await invoke(
+      ['exec', '--attempt-dir', attemptDir, '--config', configPath, '--prompt-file', promptFile],
+      { ...env, RUNNER_EXEC_ARGV: argvPath, RUNNER_EXEC_STDIN: stdinPath },
+    );
+
+    expect(result.code).toBe(0);
+    expect(result.stdout).not.toContain(privatePrompt);
+    const argv = JSON.parse(await readFile(argvPath, 'utf8')) as string[];
+    expect(argv).not.toContain(privatePrompt);
+    expect(argv.join('\u0000')).not.toContain(privatePrompt);
+    await expect(readFile(stdinPath, 'utf8')).resolves.toBe(privatePrompt);
+  });
+});
+
+describe('RP-619 security — exec mode confines private prompt files to the owned attempt', () => {
+  it('refuses a prompt file outside the attempt directory before spawning Claude and names the containment failure', async () => {
+    const events = `${JSON.stringify({ type: 'system', subtype: 'init', mcp_servers: [] })}\n`;
+    const { root, attemptDir, configPath, env } = await fixture(events);
+    const outsidePrompt = path.join(root, 'outside-prompt.txt');
+    const marker = path.join(root, 'claude-spawned');
+    await writeFile(outsidePrompt, 'private prompt outside the attempt', {
+      encoding: 'utf8',
+      mode: 0o600,
+    });
+
+    const result = await invoke(
+      ['exec', '--attempt-dir', attemptDir, '--config', configPath, '--prompt-file', outsidePrompt],
+      { ...env, RUNNER_EXEC_MARKER: marker },
+    );
+
+    expect(result.code).toBe(2);
+    expect(result.stderr).toMatch(/prompt.*attempt|attempt.*prompt/i);
+    expect(result.stdout).not.toContain('private prompt outside the attempt');
+    await expect(readFile(marker, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('refuses an attempt-local symlink before spawning Claude and names the regular-file failure', async () => {
+    const events = `${JSON.stringify({ type: 'system', subtype: 'init', mcp_servers: [] })}\n`;
+    const { root, attemptDir, configPath, env } = await fixture(events);
+    const outsidePrompt = path.join(root, 'outside-prompt.txt');
+    const linkedPrompt = path.join(attemptDir, 'linked-prompt.txt');
+    const marker = path.join(root, 'claude-spawned');
+    await mkdir(attemptDir, { recursive: true });
+    await writeFile(outsidePrompt, 'private prompt through symlink', {
+      encoding: 'utf8',
+      mode: 0o600,
+    });
+    await symlink(outsidePrompt, linkedPrompt);
+
+    const result = await invoke(
+      ['exec', '--attempt-dir', attemptDir, '--config', configPath, '--prompt-file', linkedPrompt],
+      { ...env, RUNNER_EXEC_MARKER: marker },
+    );
+
+    expect(result.code).toBe(2);
+    expect(result.stderr).toMatch(/prompt.*regular|regular.*prompt/i);
+    expect(result.stdout).not.toContain('private prompt through symlink');
+    await expect(readFile(marker, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('refuses a prompt file over 64 KiB before spawning Claude without relaying its contents', async () => {
+    const events = `${JSON.stringify({ type: 'system', subtype: 'init', mcp_servers: [] })}\n`;
+    const { root, attemptDir, configPath, env } = await fixture(events);
+    const promptFile = path.join(attemptDir, 'oversized-prompt.txt');
+    const marker = path.join(root, 'claude-spawned');
+    const privatePrefix = 'private-prompt-over-bound';
+    await mkdir(attemptDir, { recursive: true });
+    await writeFile(promptFile, `${privatePrefix}${'x'.repeat(64 * 1024)}`, {
+      encoding: 'utf8',
+      mode: 0o600,
+    });
+
+    const result = await invoke(
+      ['exec', '--attempt-dir', attemptDir, '--config', configPath, '--prompt-file', promptFile],
+      { ...env, RUNNER_EXEC_MARKER: marker },
+    );
+
+    expect(result.code).toBe(2);
+    expect(result.stderr).toMatch(/prompt.*(?:64|size|bound)|(?:64|size|bound).*prompt/i);
+    expect(result.stdout).not.toContain(privatePrefix);
+    expect(result.stderr).not.toContain(privatePrefix);
+    await expect(readFile(marker, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
   });
 });

@@ -85,7 +85,7 @@ describe('RP-619 — runner CLI respects the configured queue adapter', () => {
     );
     await writeFile(
       path.join(root, '.claude', 'runner.json'),
-      JSON.stringify({ permissionMode: 'acceptEdits', maxTurns: 1 }),
+      JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }),
       'utf8',
     );
     await writeFile(
@@ -167,6 +167,221 @@ describe('RP-619 — runner CLI respects the configured queue adapter', () => {
     expect(events.at(-1)).toMatchObject({ kind: 'run-end', stop: 'queue-empty' });
   });
 
+  it('applies persisted elevated spacing before creating an attempt for a runner-owned issue', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'runner-cli-adapter-native-scope-'));
+    roots.push(root);
+    const runDir = path.join(root, '.claude', 'runs', 'native-scope');
+    const bin = path.join(root, 'bin');
+    const claudeMarker = path.join(root, 'claude-invoked');
+    const ghCalls = path.join(root, 'gh-calls.jsonl');
+    const origin = path.join(root, 'origin.git');
+    const issue = {
+      number: 8,
+      title: 'spaced elevated runner issue',
+      body: 'This issue must wait for a normal item after an elevated completion.',
+      state: 'OPEN',
+      labels: [{ name: 'runner-owned' }, { name: 'human-review' }],
+      url: 'https://example.invalid/issues/8',
+      createdAt: '2026-12-10T00:00:00.000Z',
+      updatedAt: '2026-12-10T00:00:00.000Z',
+      comments: [],
+      assignees: [],
+    };
+
+    await run('git', ['init', '-q', root], { env: gitEnv() });
+    await cp(path.join(universal, '.claude'), path.join(root, '.claude'), { recursive: true });
+    await writeFile(path.join(root, 'PLAN.md'), '## Agent queue\n\n## Operator queue\n', 'utf8');
+    await writeFile(
+      path.join(root, '.claude', 'runner.json'),
+      JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }),
+      'utf8',
+    );
+    await writeFile(
+      path.join(root, '.claude', 'queue.json'),
+      JSON.stringify({ adapter: 'github-issues' }),
+      'utf8',
+    );
+    await writeFile(
+      path.join(root, '.claude', 'hooks', 'dod-checks.json'),
+      JSON.stringify(['node -e "process.exit(0)"']),
+      'utf8',
+    );
+    await run('git', ['-C', root, 'config', 'user.name', 'Runner scope fixture'], {
+      env: gitEnv(),
+    });
+    await run('git', ['-C', root, 'config', 'user.email', 'runner-scope@example.invalid'], {
+      env: gitEnv(),
+    });
+    await run('git', ['-C', root, 'add', '.'], { env: gitEnv() });
+    await run('git', ['-C', root, 'commit', '-qm', 'baseline'], { env: gitEnv() });
+    await run('git', ['init', '--bare', '-q', origin], { env: gitEnv() });
+    await run('git', ['-C', root, 'remote', 'add', 'origin', origin], { env: gitEnv() });
+    await run('git', ['-C', root, 'push', '-u', 'origin', 'HEAD'], { env: gitEnv() });
+    await mkdir(runDir, { recursive: true });
+    await writeFile(
+      path.join(root, '.claude', 'queue.state.json'),
+      JSON.stringify({ lastCompletedTier: 'elevated' }),
+      'utf8',
+    );
+    await mkdir(bin);
+    await writeFile(
+      path.join(bin, 'claude'),
+      `#!${process.execPath}\nimport { execFileSync } from 'node:child_process';\nimport { writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(claudeMarker)}, 'called');\nprocess.stdout.write(${JSON.stringify(fakeStream)});\nwriteFileSync('runner-change.txt', 'completed\\n');\nexecFileSync('git', ['add', 'runner-change.txt']);\nexecFileSync('git', ['commit', '-m', 'runner scope fixture']);\nexecFileSync('git', ['push', 'origin', 'HEAD']);\n`,
+      'utf8',
+    );
+    await chmod(path.join(bin, 'claude'), 0o755);
+
+    const gh = await stubCommand(
+      'gh',
+      `require('node:fs').appendFileSync(process.env.RUNNER_GH_CALLS, JSON.stringify(args) + '\\n');
+       const issue = ${JSON.stringify(issue)};
+       if (args[0] === 'issue' && args[1] === 'list') {
+         const state = args[args.indexOf('--state') + 1];
+         return { stdout: JSON.stringify(state === 'open' ? [issue] : []) + '\\n' };
+       }
+       if (args[0] === 'issue' && args[1] === 'comment' && args[2] === '8') return {};
+       if (args[0] === 'issue' && args[1] === 'view' && args[2] === '8' && args.includes('updatedAt')) {
+         return { stdout: JSON.stringify({ updatedAt: issue.updatedAt }) + '\\n' };
+       }
+       if (args[0] === 'api') {
+         process.stderr.write('none of the git remotes configured for this repository point to a known GitHub host\\n');
+         return { exitCode: 1 };
+       }
+       process.stderr.write('unexpected gh invocation\\n');
+       return { exitCode: 1 };`,
+    );
+    let result: Result;
+    try {
+      result = await invoke(root, {
+        ...process.env,
+        ...gh.env,
+        HOME: path.join(root, 'home'),
+        USERPROFILE: path.join(root, 'home'),
+        PATH: `${bin}${path.delimiter}${gh.bin}${path.delimiter}${process.env.PATH ?? ''}`,
+        RIG_RUN_DIR: runDir,
+        RUNNER_GH_CALLS: ghCalls,
+      });
+    } finally {
+      gh.restore();
+    }
+
+    const output = `${result!.stdout}\n${result!.stderr}`;
+    if (process.platform === 'win32') {
+      expect(result!.code).not.toBe(0);
+      expect(output).toMatch(/macOS|win32|unsupported/i);
+      return;
+    }
+
+    expect(result!.code, output).toBe(0);
+    expect(await fileText(claudeMarker)).toBeNull();
+    expect(await attemptEntries(root)).toEqual([]);
+    await expect(readdir(path.join(root, '.claude', 'worktrees'))).rejects.toMatchObject({
+      code: 'ENOENT',
+    });
+    const events = (await readFile(path.join(runDir, 'events.jsonl'), 'utf8'))
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as { kind: string });
+    expect(events.filter((event) => event.kind === 'attempt-terminal')).toEqual([]);
+  });
+
+  it('applies a fired auto trigger before selecting an otherwise unrestricted runner-owned issue', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'runner-cli-adapter-trigger-'));
+    roots.push(root);
+    const runDir = path.join(root, '.claude', 'runs', 'trigger');
+    const bin = path.join(root, 'bin');
+    const claudeMarker = path.join(root, 'claude-invoked');
+    const origin = path.join(root, 'origin.git');
+    const issue = {
+      number: 12,
+      title: 'triggered runner issue',
+      body: 'Dispatch is authorized by this run state only.',
+      state: 'OPEN',
+      labels: [{ name: 'runner-owned' }, { name: 'trigger-auto' }],
+      comments: [],
+      assignees: [],
+      createdAt: '2026-12-10T00:00:00.000Z',
+      updatedAt: '2026-12-10T00:00:00.000Z',
+    };
+
+    await run('git', ['init', '-q', root], { env: gitEnv() });
+    await cp(path.join(universal, '.claude'), path.join(root, '.claude'), { recursive: true });
+    await writeFile(path.join(root, 'PLAN.md'), '## Agent queue\n\n## Operator queue\n', 'utf8');
+    await writeFile(
+      path.join(root, '.claude', 'runner.json'),
+      JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }),
+      'utf8',
+    );
+    await writeFile(
+      path.join(root, '.claude', 'queue.json'),
+      JSON.stringify({ adapter: 'github-issues' }),
+      'utf8',
+    );
+    await writeFile(
+      path.join(root, '.claude', 'hooks', 'dod-checks.json'),
+      JSON.stringify(['node -e "process.exit(0)"']),
+      'utf8',
+    );
+    await run('git', ['-C', root, 'config', 'user.name', 'Runner trigger fixture'], {
+      env: gitEnv(),
+    });
+    await run('git', ['-C', root, 'config', 'user.email', 'runner-trigger@example.invalid'], {
+      env: gitEnv(),
+    });
+    await run('git', ['-C', root, 'add', '.'], { env: gitEnv() });
+    await run('git', ['-C', root, 'commit', '-qm', 'baseline'], { env: gitEnv() });
+    await run('git', ['init', '--bare', '-q', origin], { env: gitEnv() });
+    await run('git', ['-C', root, 'remote', 'add', 'origin', origin], { env: gitEnv() });
+    await run('git', ['-C', root, 'push', '-u', 'origin', 'HEAD'], { env: gitEnv() });
+    await mkdir(runDir, { recursive: true });
+    await writeFile(
+      path.join(runDir, 'state.json'),
+      JSON.stringify({ triggersFired: { '12': true } }),
+      'utf8',
+    );
+    await mkdir(bin);
+    await writeFile(
+      path.join(bin, 'claude'),
+      `#!${process.execPath}\nimport { execFileSync } from 'node:child_process';\nimport { writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(claudeMarker)}, 'called');\nprocess.stdout.write(${JSON.stringify(fakeStream)});\nwriteFileSync('runner-change.txt', 'completed\\n');\nexecFileSync('git', ['add', 'runner-change.txt']);\nexecFileSync('git', ['commit', '-m', 'runner trigger fixture']);\nexecFileSync('git', ['push', 'origin', 'HEAD']);\n`,
+      'utf8',
+    );
+    await chmod(path.join(bin, 'claude'), 0o755);
+    const gh = await stubCommand(
+      'gh',
+      `const issue = ${JSON.stringify(issue)};
+       if (args[0] === 'issue' && args[1] === 'list') {
+         const state = args[args.indexOf('--state') + 1];
+         return { stdout: JSON.stringify(state === 'open' ? [issue] : []) + '\\n' };
+       }
+       if (args[0] === 'issue' && args[1] === 'comment' && args[2] === '12') return {};
+       if (args[0] === 'issue' && args[1] === 'view' && args[2] === '12') {
+         return { stdout: JSON.stringify({ updatedAt: issue.updatedAt }) + '\\n' };
+       }
+       if (args[0] === 'api') { process.stderr.write('none of the git remotes configured for this repository point to a known GitHub host\\n'); return { exitCode: 1 }; }
+       return { exitCode: 1 };`,
+    );
+    let result: Result;
+    try {
+      result = await invoke(root, {
+        ...process.env,
+        ...gh.env,
+        HOME: path.join(root, 'home'),
+        USERPROFILE: path.join(root, 'home'),
+        PATH: `${bin}${path.delimiter}${gh.bin}${path.delimiter}${process.env.PATH ?? ''}`,
+        RIG_RUN_DIR: runDir,
+      });
+    } finally {
+      gh.restore();
+    }
+
+    if (process.platform === 'win32') {
+      expect(result!.code).not.toBe(0);
+      return;
+    }
+    expect(result!.code).toBe(0);
+    expect(await fileText(claudeMarker)).toBe('called');
+  });
+
   it('refuses a scoped plan-md configuration before selecting its runner-owned PLAN item or changing the root', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'runner-cli-adapter-scope-'));
     roots.push(root);
@@ -182,7 +397,7 @@ describe('RP-619 — runner CLI respects the configured queue adapter', () => {
     await writeFile(path.join(root, 'PLAN.md'), plan, 'utf8');
     await writeFile(
       path.join(root, '.claude', 'runner.json'),
-      JSON.stringify({ permissionMode: 'acceptEdits', maxTurns: 1 }),
+      JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }),
       'utf8',
     );
     await writeFile(
@@ -246,7 +461,7 @@ describe('RP-619 — runner CLI respects the configured queue adapter', () => {
     expect(refs.some((ref) => ref.startsWith('runner/'))).toBe(false);
   });
 
-  it('uses configured github-issues comments for a runner-owned issue attempt without mutating the issue status', async () => {
+  it('uses configured GitHub owner, actor, and scope policy before attempting an eligible runner-owned issue', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'runner-cli-adapter-issue-'));
     roots.push(root);
     const runDir = path.join(root, '.claude', 'runs', 'adapter-issue');
@@ -261,12 +476,17 @@ describe('RP-619 — runner CLI respects the configured queue adapter', () => {
       title: 'configured GitHub runner item',
       body: 'Use the configured adapter.',
       state: 'OPEN',
-      labels: [{ name: 'runner-owned' }],
+      labels: [
+        { name: 'runner-owned' },
+        { name: 'owner-create-agent-rig' },
+        { name: 'rel-1.8.0' },
+        { name: 'trigger-auto' },
+      ],
       url: 'https://example.invalid/issues/7',
       createdAt: '2026-12-10T00:00:00.000Z',
       updatedAt: '2026-12-10T00:00:00.000Z',
       comments: [],
-      assignees: [],
+      assignees: [{ login: 'runner-account' }],
     };
 
     await run('git', ['init', '-q', root], { env: gitEnv() });
@@ -274,12 +494,15 @@ describe('RP-619 — runner CLI respects the configured queue adapter', () => {
     await writeFile(path.join(root, 'PLAN.md'), plan, 'utf8');
     await writeFile(
       path.join(root, '.claude', 'runner.json'),
-      JSON.stringify({ permissionMode: 'acceptEdits', maxTurns: 1 }),
+      JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }),
       'utf8',
     );
     await writeFile(
       path.join(root, '.claude', 'queue.json'),
-      JSON.stringify({ adapter: 'github-issues' }),
+      JSON.stringify({
+        adapter: 'github-issues',
+        options: { owner: 'create-agent-rig', scope: { labels: ['rel-1.8.0'] } },
+      }),
       'utf8',
     );
     await writeFile(
@@ -299,6 +522,11 @@ describe('RP-619 — runner CLI respects the configured queue adapter', () => {
     await run('git', ['-C', root, 'remote', 'add', 'origin', origin], { env: gitEnv() });
     await run('git', ['-C', root, 'push', '-u', 'origin', 'HEAD'], { env: gitEnv() });
     await mkdir(runDir, { recursive: true });
+    await writeFile(
+      path.join(runDir, 'state.json'),
+      JSON.stringify({ triggersFired: { '7': true } }),
+      'utf8',
+    );
     await mkdir(bin);
     await writeFile(
       path.join(bin, 'claude'),
@@ -319,6 +547,7 @@ describe('RP-619 — runner CLI respects the configured queue adapter', () => {
        if (args[0] === 'issue' && args[1] === 'view' && args[2] === '7' && args.includes('updatedAt')) {
          return { stdout: JSON.stringify({ updatedAt: issue.updatedAt }) + '\\n' };
        }
+       if (args[0] === 'api' && args[1] === 'user') return { stdout: 'runner-account\\n' };
        if (args[0] === 'api') {
          process.stderr.write('none of the git remotes configured for this repository point to a known GitHub host\\n');
          return { exitCode: 1 };
@@ -352,6 +581,7 @@ describe('RP-619 — runner CLI respects the configured queue adapter', () => {
     }
 
     expect(result!.code).toBe(0);
+    expect(await fileText(claudeMarker)).toBe('called');
     const calls = ((await fileText(ghCalls)) ?? '')
       .trim()
       .split('\n')
@@ -365,7 +595,6 @@ describe('RP-619 — runner CLI respects the configured queue adapter', () => {
     expect(
       calls.filter((args) => args[0] === 'issue' && ['edit', 'close'].includes(args[1] ?? '')),
     ).toEqual([]);
-    expect(await fileText(claudeMarker)).toBe('called');
     expect(await attemptEntries(root)).toEqual([]);
 
     const refs = (

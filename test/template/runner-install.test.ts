@@ -38,7 +38,7 @@ describe('RP-619 G20 — shipped runner configuration', () => {
     expect(result).toMatchObject({
       ok: true,
       config: {
-        permissionMode: 'acceptEdits',
+        permissionMode: 'auto',
         allowedTools: [],
         allowedMcpServers: [],
         maxAttemptsPerRun: 1,

@@ -71,8 +71,10 @@ Options
                     journal, revalidation, claim-records, and the PR-lifecycle
                     helpers) — see init below; default is the core layer only.
   --layer runner    also install the experimental runner layer, which implies
-                    the workflow layer — a Claude Code, macOS-only preview
-                    that ends at a pushed branch with green outside checks.
+                    the workflow layer — a Claude Code macOS preview; win32
+                    is refused. Successful completion requires a pushed branch
+                    with green outside checks. Attempts can also end without
+                    completion, including holds or failures.
                     "workflow" and "runner" are the accepted names — process/
                     Core installs unconditionally and is never named.
                     Repeatable; repeating the same name is harmless.

@@ -1,4 +1,4 @@
 {
-  "permissionMode": "acceptEdits",
+  "permissionMode": "auto",
   "maxTurns": 20
 }

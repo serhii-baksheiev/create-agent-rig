@@ -59,7 +59,7 @@ describe('RP-619 G14a — runAttempt', () => {
     };
 
     const checks = { ran: true, results: [{ name: 'dod-0', ok: true }] };
-    let terminalPersisted = false;
+    let terminalProjectionAcknowledged = false;
     const result = await runAttempt(ctx, {
       child: {
         run: (
@@ -106,12 +106,17 @@ describe('RP-619 G14a — runAttempt', () => {
         recordFlagIntent: () => calls.push('intent'),
         recordEffectStarted: () => calls.push('effect-started'),
         register: () => calls.push('register'),
-        recordTerminal: () => {
-          terminalPersisted = true;
-          calls.push('terminal-in-store');
+        recordTerminal: ({ outcome }: { outcome: { trackerProjection?: string } }) => {
+          if (outcome.trackerProjection === 'pending') {
+            calls.push('terminal-pending-in-store');
+            return;
+          }
+          expect(outcome.trackerProjection).toBe('complete');
+          terminalProjectionAcknowledged = true;
+          calls.push('terminal-projection-ack-in-store');
         },
         reconcileTerminal: ({ journal }: { journal: { appendTerminal: () => void } }) => {
-          expect(terminalPersisted).toBe(true);
+          expect(terminalProjectionAcknowledged).toBe(true);
           journal.appendTerminal();
           calls.push('release');
         },
@@ -172,8 +177,9 @@ describe('RP-619 G14a — runAttempt', () => {
       'outside-checks',
       'observe',
       'clear',
-      'terminal-in-store',
+      'terminal-pending-in-store',
       'comment-terminal',
+      'terminal-projection-ack-in-store',
       'journal',
       'release',
     ]);
@@ -431,5 +437,41 @@ describe('RP-619 G14a — runLoop', () => {
 
     expect(result).toEqual({ attempted: ['RP-619-first'], stop: false });
     expect(dispatched).toEqual(['RP-619-first']);
+  });
+
+  it('forwards every configured core selection constraint before dispatching a runner-owned item', async () => {
+    const { runLoop } = await loadRunner();
+    const ticket = {
+      id: 'RP-619-configured-selection',
+      labels: ['runner-owned'],
+      state: 'open',
+      tier: 'normal',
+      blockedBy: [],
+      priority: 0,
+    };
+    const selectOptions = {
+      owner: 'create-agent-rig',
+      currentActor: { id: 'runner-account' },
+      scope: ['RP'],
+      triggersFired: { 'RP-619-configured-selection': 'auto' },
+      lastCompletedTier: 'normal',
+    };
+    let receivedOptions: unknown;
+
+    const result = await runLoop({
+      adapter: { listEligible: () => [ticket] },
+      selectOptions,
+      selectNext: (candidates: (typeof ticket)[], options: unknown) => {
+        receivedOptions = options;
+        return { ticket: candidates[0] ?? null, skipped: [] };
+      },
+      preAttemptStop: () => null,
+      runAttempt: async () => ({ outcome: 'hold', stop: true }),
+      journal: { endRun: () => {} },
+      config: { maxAttemptsPerRun: 1 },
+    });
+
+    expect(result).toEqual({ attempted: ['RP-619-configured-selection'], stop: true });
+    expect(receivedOptions).toEqual(selectOptions);
   });
 });

@@ -109,7 +109,11 @@ export function loadRunnerConfig(text) {
     return { ok: false, reason: 'invalid-max-budget-usd' };
   }
 
-  if (!isStringList(config.allowedTools) || config.allowedTools.some((tool) => tool.startsWith('-'))) {
+  if (
+    !isStringList(config.allowedTools) ||
+    config.allowedTools.some((tool) => tool.startsWith('-')) ||
+    (config.permissionMode === 'acceptEdits' && config.allowedTools.length === 0)
+  ) {
     return { ok: false, reason: 'invalid-allowed-tools' };
   }
 

@@ -537,6 +537,9 @@ describe('RP-619 G6 — outcomeOf: branchAhead ancestry', () => {
       planLine: null,
       defaultMove: 'none',
     });
-    expect(diverged).toMatchObject({ outcome: 'no-effect' });
+    // An absent attempt branch is the only no-effect outcome. A branch was
+    // pushed here, so failed ancestry is a visible HOLD for investigation,
+    // rather than an assertion that no runner effect happened at all.
+    expect(diverged).toMatchObject({ outcome: 'hold', reason: 'branch-diverged-from-base' });
   });
 });

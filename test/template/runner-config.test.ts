@@ -31,7 +31,7 @@ const runnerDir = path.join(universal, '.claude', 'scripts', 'runner');
 const configModuleUrl = pathToFileURL(path.join(runnerDir, 'config.mjs')).href;
 const load = () => import(configModuleUrl);
 
-const MINIMAL = { permissionMode: 'acceptEdits', maxTurns: 10 };
+const MINIMAL = { permissionMode: 'auto', maxTurns: 10 };
 
 describe('RP-619 G1 — loadRunnerConfig refuses an unsafe or unreadable permission mode', () => {
   it('refuses permissionMode bypassPermissions, and any mode other than acceptEdits or auto, while accepting both of those', async () => {
@@ -51,11 +51,34 @@ describe('RP-619 G1 — loadRunnerConfig refuses an unsafe or unreadable permiss
     // The two modes the spec permits must both pass this one rule (other
     // rules may still refuse them, but never for this reason).
     const acceptEdits = loadRunnerConfig(
-      JSON.stringify({ ...MINIMAL, permissionMode: 'acceptEdits' }),
+      JSON.stringify({
+        ...MINIMAL,
+        permissionMode: 'acceptEdits',
+        allowedTools: ['Edit'],
+      }),
     );
     expect(acceptEdits.ok).toBe(true);
     const auto = loadRunnerConfig(JSON.stringify({ ...MINIMAL, permissionMode: 'auto' }));
     expect(auto.ok).toBe(true);
+  });
+});
+
+describe('RP-619 G1 — acceptEdits requires its explicit tool allowlist', () => {
+  it('refuses absent or empty allowedTools for acceptEdits while allowing auto with its empty default', async () => {
+    const { loadRunnerConfig } = await load();
+
+    const missing = loadRunnerConfig(
+      JSON.stringify({ permissionMode: 'acceptEdits', maxTurns: 1 }),
+    );
+    expect(missing).toEqual({ ok: false, reason: 'invalid-allowed-tools' });
+
+    const empty = loadRunnerConfig(
+      JSON.stringify({ permissionMode: 'acceptEdits', maxTurns: 1, allowedTools: [] }),
+    );
+    expect(empty).toEqual({ ok: false, reason: 'invalid-allowed-tools' });
+
+    const auto = loadRunnerConfig(JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }));
+    expect(auto).toMatchObject({ ok: true, config: { allowedTools: [], permissionMode: 'auto' } });
   });
 });
 
@@ -164,14 +187,14 @@ describe('RP-619 G1 — loadRunnerConfig accepts only safe string allowlists', (
   });
 });
 
-describe('RP-619 G1 — loadRunnerConfig accepts a minimal valid config and fills the documented defaults', () => {
+describe('RP-619 G1 — loadRunnerConfig accepts an auto minimal config and fills the documented defaults', () => {
   // Chosen defaults (not sourced from any existing file — none ships one
   // yet): empty allow-lists for the three list-shaped keys (an explicit,
   // narrow allowlist is the spec's own requirement, never an implicit
   // wide-open one), no spending cap, one attempt per run, and the
   // timeout/grace numbers `tools/experiments/rp615` already used on this
   // same fixture (600s session timeout, 20s grace, 300s per outside check).
-  it('accepts { permissionMode, maxTurns } alone and fills every other closed key with its default', async () => {
+  it('accepts auto with maxTurns alone and fills every other closed key with its default', async () => {
     const { loadRunnerConfig } = await load();
 
     const result = loadRunnerConfig(JSON.stringify(MINIMAL));
@@ -179,7 +202,7 @@ describe('RP-619 G1 — loadRunnerConfig accepts a minimal valid config and fill
     expect(result).toEqual({
       ok: true,
       config: {
-        permissionMode: 'acceptEdits',
+        permissionMode: 'auto',
         maxTurns: 10,
         allowedTools: [],
         allowedMcpServers: [],

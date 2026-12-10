@@ -455,4 +455,99 @@ describe('RP-619 G16 — startup reconciliation', () => {
       await removeFixture(commonDir);
     }
   });
+
+  it('retries a recorded failed terminal projection before journal release, retaining the record when the retry fails', async () => {
+    const [{ reconcileRunner }, attempts] = await Promise.all([loadRunner(), loadAttempts()]);
+    const commonDir = await realpath(
+      await mkdtemp(path.join(tmpdir(), 'runner-reconcile-projection-retry-')),
+    );
+    const item = 'RP-619-terminal-projection-retry';
+    const order: string[] = [];
+    let projectionAttempts = 0;
+    try {
+      attempts.acquire({
+        commonDir,
+        item,
+        token: 'p1',
+        baseSha: 'base',
+        branch: 'runner/p1',
+        worktree: '/fake/worktree',
+        now: '2026-12-10T00:00:00.000Z',
+      });
+      attempts.recordTerminal({
+        commonDir,
+        item,
+        token: 'p1',
+        outcome: {
+          outcome: 'hold',
+          reason: 'tracker-projection-failed',
+          trackerProjection: 'pending',
+        },
+        now: '2026-12-10T00:01:00.000Z',
+      });
+
+      const first = await reconcileRunner(
+        { commonDir },
+        {
+          attempts: {
+            ...attempts,
+            reconcileTerminal: async (args: Parameters<typeof attempts.reconcileTerminal>[0]) => {
+              const result = await attempts.reconcileTerminal(args);
+              order.push('release');
+              return result;
+            },
+          },
+          journal: { hasTerminal: () => false, appendTerminal: () => order.push('journal') },
+          reconcileUnattended: async () => ({ verdict: 'cleared' }),
+          projectTerminal: async () => {
+            projectionAttempts += 1;
+            order.push('projection');
+            throw new Error('tracker still unavailable');
+          },
+          isAlive: () => false,
+        },
+      );
+
+      expect(first).toEqual(expect.objectContaining({ stop: true }));
+      expect(projectionAttempts).toBe(1);
+      expect(order).toEqual(['projection']);
+      expect(attempts.listRecords({ commonDir })).toEqual([
+        expect.objectContaining({
+          item,
+          token: 'p1',
+          terminal: expect.objectContaining({
+            outcome: expect.objectContaining({ trackerProjection: 'pending' }),
+          }),
+        }),
+      ]);
+
+      const second = await reconcileRunner(
+        { commonDir },
+        {
+          attempts: {
+            ...attempts,
+            reconcileTerminal: async (args: Parameters<typeof attempts.reconcileTerminal>[0]) => {
+              const result = await attempts.reconcileTerminal(args);
+              order.push('release');
+              return result;
+            },
+          },
+          journal: { hasTerminal: () => false, appendTerminal: () => order.push('journal') },
+          reconcileUnattended: async () => ({ verdict: 'cleared' }),
+          projectTerminal: async () => {
+            projectionAttempts += 1;
+            order.push('projection');
+          },
+          isAlive: () => false,
+        },
+      );
+
+      expect(second).toEqual(expect.objectContaining({ stop: true }));
+      expect(projectionAttempts).toBe(2);
+      expect(order).toEqual(['projection', 'projection', 'journal', 'release']);
+      expect(attempts.listRecords({ commonDir })).toEqual([]);
+    } finally {
+      await removeFixture(commonDir);
+    }
+  });
 });

@@ -24,9 +24,6 @@ const unattendedFlagUrl = pathToFileURL(
 const dispatchUrl = pathToFileURL(
   path.join(universal, '.claude', 'scripts', 'runner', 'claude-dispatch.mjs'),
 ).href;
-const runnerConfigUrl = pathToFileURL(
-  path.join(universal, '.claude', 'scripts', 'runner', 'config.mjs'),
-).href;
 const run = promisify(execFile);
 // Plan.md assigns stable line-order ids; the first runner-owned line is `1`.
 const ITEM = '1';
@@ -132,6 +129,7 @@ const makeFixture = async () => {
   const bin = path.join(root, 'bin');
   const claudePidMarker = path.join(root, 'fake-claude.pid');
   const claudePromptMarker = path.join(root, 'fake-claude-prompt');
+  const claudeArgvMarker = path.join(root, 'fake-claude-argv.json');
   const invocations = path.join(root, 'fake-claude-invocations');
   const attemptRecord = path.join(root, '.git', 'rig-runner', 'attempts', `${ITEM}.json`);
 
@@ -144,7 +142,7 @@ const makeFixture = async () => {
   );
   await writeFile(
     path.join(root, '.claude', 'runner.json'),
-    `${JSON.stringify({ permissionMode: 'acceptEdits', maxTurns: 1 })}\n`,
+    `${JSON.stringify({ permissionMode: 'acceptEdits', maxTurns: 1, allowedTools: ['Read'] })}\n`,
     'utf8',
   );
   await writeFile(path.join(root, 'baseline.txt'), 'baseline\n', 'utf8');
@@ -163,7 +161,7 @@ const makeFixture = async () => {
   await mkdir(bin);
   await writeFile(
     path.join(bin, 'claude'),
-    `#!${process.execPath}\nimport { appendFileSync, writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(claudePidMarker)}, String(process.pid));\nconst promptIndex = process.argv.indexOf('-p');\nif (promptIndex >= 0) writeFileSync(${JSON.stringify(claudePromptMarker)}, process.argv[promptIndex + 1] ?? '');\nappendFileSync(${JSON.stringify(invocations)}, 'called\\n');\nprocess.stdout.write('${JSON.stringify({ type: 'system', subtype: 'init', mcp_servers: [], tools: [] })}\\n');\nsetInterval(() => {}, 1_000);\n`,
+    `#!${process.execPath}\nimport { appendFileSync, readFileSync, writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(claudePidMarker)}, String(process.pid));\nwriteFileSync(${JSON.stringify(claudePromptMarker)}, readFileSync(0, 'utf8'));\nwriteFileSync(${JSON.stringify(claudeArgvMarker)}, JSON.stringify(process.argv.slice(2)));\nappendFileSync(${JSON.stringify(invocations)}, 'called\\n');\nprocess.stdout.write('${JSON.stringify({ type: 'system', subtype: 'init', mcp_servers: [], tools: [] })}\\n');\nsetInterval(() => {}, 1_000);\n`,
     'utf8',
   );
   await chmod(path.join(bin, 'claude'), 0o755);
@@ -173,6 +171,7 @@ const makeFixture = async () => {
     runDir,
     claudePidMarker,
     claudePromptMarker,
+    claudeArgvMarker,
     invocations,
     attemptRecord,
     env: {
@@ -270,37 +269,22 @@ describe('RP-619 G16 — runner CLI interrupt', () => {
         expect(prompt).toMatch(/do not.*\bclaim\b/i);
         expect(prompt).toMatch(/do not.*\brelabel\b/i);
         expect(prompt).toMatch(/do not.*\bclose\b/i);
-        const [{ buildClaudeArgv, argvDigest }, { loadRunnerConfig }] = await Promise.all([
-          import(dispatchUrl) as Promise<{
-            buildClaudeArgv: (
-              config: Record<string, unknown>,
-              input: { prompt: string; mcpConfigPath: string },
-            ) => string[];
-            argvDigest: (argv: string[]) => string;
-          }>,
-          import(runnerConfigUrl) as Promise<{
-            loadRunnerConfig: (
-              text: string,
-            ) => { ok: true; config: Record<string, unknown> } | { ok: false };
-          }>,
-        ]);
-        const loadedConfig = loadRunnerConfig(
-          await readFile(path.join(rig.root, '.claude', 'runner.json'), 'utf8'),
-        );
-        expect(loadedConfig.ok).toBe(true);
-        if (!loadedConfig.ok) throw new Error('fixture runner config was rejected');
-        const expectedArgvDigest = argvDigest(
-          buildClaudeArgv(loadedConfig.config, {
-            prompt,
-            mcpConfigPath: path.join(rig.runDir, 'attempts', token as string, 'empty-mcp.json'),
-          }),
-        );
+        const claudeArgv = JSON.parse(
+          await waitUntil('captured native Claude argv', async () =>
+            fileText(rig.claudeArgvMarker),
+          ),
+        ) as string[];
+        expect(claudeArgv).not.toContain(prompt);
+        expect(claudeArgv.join('\u0000')).not.toContain(prompt);
+        const { argvDigest } = (await import(dispatchUrl)) as {
+          argvDigest: (argv: string[]) => string;
+        };
         expect(record.effectStarted).toEqual(
           expect.objectContaining({
             token,
             harness: 'claude',
             permissionMode: 'acceptEdits',
-            argvDigest: expectedArgvDigest,
+            argvDigest: argvDigest(claudeArgv),
             maxTurns: 1,
           }),
         );

@@ -29,6 +29,12 @@ import { removeFixture } from '../helpers/remove-fixture.js';
  *   - `spawn` is `(argv: string[], options: { cwd, env }) => { status:
  *     number }` — the one-call-per-command port this file fakes to pin the
  *     exact `check-run` invocation, never a real child process;
+ *   - `readCheckCursor` is `({ attemptDir }) => last journal sequence` before
+ *     each spawn, and `readCheckResult` is `({ attemptDir, name, afterSeq })
+ *     => native check-result event | null` after it. A zero check-run exit is
+ *     green only when its own named report has a sequence strictly after that
+ *     cursor and proves the process group and output scan are safe; an older
+ *     report, including one with the same name, can never stand in for it;
  *   - `checkRun` is the absolute path to `check-run.mjs`, used to build each
  *     command's argv (`node <checkRun> --name dod-<n> --timeout <timeoutS>
  *     --grace <graceS> -- /bin/sh -c <cmd>` — RP-619.md item e plus the
@@ -120,6 +126,28 @@ const recordingSpawn = (answers: Array<{ status: number } | Error>) => {
   return { spawn, calls };
 };
 
+const cleanCheckCursor = () => 0;
+const cleanCheckResult = ({
+  name,
+  afterSeq,
+}: {
+  attemptDir: string;
+  name: string;
+  afterSeq: number;
+}) => ({
+  seq: afterSeq + 1,
+  kind: 'check-result',
+  data: {
+    name,
+    survivors: {
+      status: 'unknown',
+      remaining: [],
+      processGroupEmpty: true,
+      outputFileScan: 'complete',
+    },
+  },
+});
+
 const roots: string[] = [];
 afterEach(async () => {
   while (roots.length > 0) {
@@ -187,6 +215,8 @@ describe('RP-619 G8 — runOutsideChecks: dod-checks.json is read at baseSha', (
     const result = await runOutsideChecks({
       git: gitPort,
       spawn,
+      readCheckCursor: cleanCheckCursor,
+      readCheckResult: cleanCheckResult,
       worktree,
       baseSha,
       pushedHead,
@@ -354,6 +384,8 @@ describe('RP-619 G8 — runOutsideChecks: asynchronous check-run port', () => {
         'show sha-base0001:.claude/hooks/dod-checks.json': { status: 0, stdout: '["pnpm test"]' },
       }),
       spawn,
+      readCheckCursor: cleanCheckCursor,
+      readCheckResult: cleanCheckResult,
       worktree: '/fake/worktree',
       baseSha: 'sha-base0001',
       pushedHead: 'sha-head0001',
@@ -384,6 +416,8 @@ describe('RP-619 G8 — runOutsideChecks: the exact check-run invocation', () =>
     const result = await runOutsideChecks({
       git,
       spawn,
+      readCheckCursor: cleanCheckCursor,
+      readCheckResult: cleanCheckResult,
       worktree: '/fake/worktree',
       baseSha: 'sha-base0001',
       pushedHead: 'sha-head0001',
@@ -458,6 +492,8 @@ describe('RP-619 G8 — runOutsideChecks: a red or unrunnable check', () => {
     const result = await runOutsideChecks({
       git,
       spawn,
+      readCheckCursor: cleanCheckCursor,
+      readCheckResult: cleanCheckResult,
       worktree: '/fake/worktree',
       baseSha: 'sha-base0001',
       pushedHead: 'sha-head0001',
@@ -486,6 +522,231 @@ describe('RP-619 G8 — runOutsideChecks: a red or unrunnable check', () => {
   });
 });
 
+describe('RP-619 security — runOutsideChecks reads each named native report', () => {
+  it('does not mark a zero-exit check green when its matching report names a surviving process', async () => {
+    const { runOutsideChecks } = await load();
+    const reportQueries: Array<{ attemptDir: string; name: string; afterSeq: number }> = [];
+    const attemptDir = '/fake/attempt-dir';
+    const staleCleanReport = {
+      seq: 17,
+      kind: 'check-result',
+      data: {
+        name: 'dod-earlier',
+        survivors: {
+          status: 'unknown',
+          remaining: [],
+          processGroupEmpty: true,
+          outputFileScan: 'complete',
+        },
+      },
+    };
+    const matchingSurvivorReport = {
+      seq: 18,
+      kind: 'check-result',
+      data: {
+        name: 'dod-0',
+        survivors: {
+          status: 'found',
+          remaining: [{ pid: 4242 }],
+          processGroupEmpty: false,
+          outputFileScan: 'complete',
+        },
+      },
+    };
+    const readCheckResult = ({
+      attemptDir: queriedAttemptDir,
+      name,
+      afterSeq,
+    }: {
+      attemptDir: string;
+      name: string;
+      afterSeq: number;
+    }) => {
+      reportQueries.push({ attemptDir: queriedAttemptDir, name, afterSeq });
+      return name === matchingSurvivorReport.data.name ? matchingSurvivorReport : staleCleanReport;
+    };
+
+    const result = await runOutsideChecks({
+      git: fakeGit({
+        'status --porcelain': { status: 0, stdout: '' },
+        'rev-parse HEAD': { status: 0, stdout: 'sha-head0001\n' },
+        'show sha-base0001:.claude/hooks/dod-checks.json': { status: 0, stdout: '["pnpm test"]\n' },
+      }),
+      spawn: recordingSpawn([{ status: 0 }]).spawn,
+      readCheckCursor: ({ attemptDir: queriedAttemptDir }: { attemptDir: string }) => {
+        expect(queriedAttemptDir).toBe(attemptDir);
+        return staleCleanReport.seq;
+      },
+      readCheckResult,
+      worktree: '/fake/worktree',
+      baseSha: 'sha-base0001',
+      pushedHead: 'sha-head0001',
+      checkRun: CHECK_RUN_PATH,
+      attemptDir,
+      timeoutS: 300,
+      graceS: 20,
+    });
+
+    expect(reportQueries).toEqual([{ attemptDir, name: 'dod-0', afterSeq: staleCleanReport.seq }]);
+    expect(result).toEqual({
+      ran: true,
+      results: [{ name: 'dod-0', ok: false, reason: 'check-run-survivors' }],
+    });
+  });
+
+  it('does not mark a zero-exit check green when its matching survivor scan is unavailable', async () => {
+    const { runOutsideChecks } = await load();
+    const attemptDir = '/fake/attempt-dir';
+    const result = await runOutsideChecks({
+      git: fakeGit({
+        'status --porcelain': { status: 0, stdout: '' },
+        'rev-parse HEAD': { status: 0, stdout: 'sha-head0001\n' },
+        'show sha-base0001:.claude/hooks/dod-checks.json': { status: 0, stdout: '["pnpm test"]\n' },
+      }),
+      spawn: recordingSpawn([{ status: 0 }]).spawn,
+      readCheckCursor: () => 0,
+      readCheckResult: ({
+        attemptDir: queriedAttemptDir,
+        name,
+        afterSeq,
+      }: {
+        attemptDir: string;
+        name: string;
+        afterSeq: number;
+      }) => {
+        expect({ attemptDir: queriedAttemptDir, name, afterSeq }).toEqual({
+          attemptDir,
+          name: 'dod-0',
+          afterSeq: 0,
+        });
+        return {
+          seq: 1,
+          kind: 'check-result',
+          data: {
+            name,
+            survivors: {
+              status: 'unknown',
+              remaining: [],
+              processGroupEmpty: null,
+              outputFileScan: 'unavailable',
+            },
+          },
+        };
+      },
+      worktree: '/fake/worktree',
+      baseSha: 'sha-base0001',
+      pushedHead: 'sha-head0001',
+      checkRun: CHECK_RUN_PATH,
+      attemptDir,
+      timeoutS: 300,
+      graceS: 20,
+    });
+
+    expect(result).toEqual({
+      ran: true,
+      results: [{ name: 'dod-0', ok: false, reason: 'check-run-survivor-scan-unavailable' }],
+    });
+  });
+
+  it('does not mark a zero-exit check green when the native reader has no matching report', async () => {
+    const { runOutsideChecks } = await load();
+    const result = await runOutsideChecks({
+      git: fakeGit({
+        'status --porcelain': { status: 0, stdout: '' },
+        'rev-parse HEAD': { status: 0, stdout: 'sha-head0001\n' },
+        'show sha-base0001:.claude/hooks/dod-checks.json': { status: 0, stdout: '["pnpm test"]\n' },
+      }),
+      spawn: recordingSpawn([{ status: 0 }]).spawn,
+      readCheckCursor: () => 0,
+      readCheckResult: ({
+        attemptDir,
+        name,
+        afterSeq,
+      }: {
+        attemptDir: string;
+        name: string;
+        afterSeq: number;
+      }) => {
+        expect({ attemptDir, name, afterSeq }).toEqual({
+          attemptDir: '/fake/attempt-dir',
+          name: 'dod-0',
+          afterSeq: 0,
+        });
+        return null;
+      },
+      worktree: '/fake/worktree',
+      baseSha: 'sha-base0001',
+      pushedHead: 'sha-head0001',
+      checkRun: CHECK_RUN_PATH,
+      attemptDir: '/fake/attempt-dir',
+      timeoutS: 300,
+      graceS: 20,
+    });
+
+    expect(result).toEqual({
+      ran: true,
+      results: [{ name: 'dod-0', ok: false, reason: 'check-run-report-missing' }],
+    });
+  });
+
+  it('does not accept a stale same-name report that predates the current check-run spawn', async () => {
+    const { runOutsideChecks } = await load();
+    const staleEvent = {
+      seq: 41,
+      kind: 'check-result',
+      data: {
+        name: 'dod-0',
+        survivors: {
+          status: 'unknown',
+          remaining: [],
+          processGroupEmpty: true,
+          outputFileScan: 'complete',
+        },
+      },
+    };
+    const result = await runOutsideChecks({
+      git: fakeGit({
+        'status --porcelain': { status: 0, stdout: '' },
+        'rev-parse HEAD': { status: 0, stdout: 'sha-head0001\n' },
+        'show sha-base0001:.claude/hooks/dod-checks.json': { status: 0, stdout: '["pnpm test"]\n' },
+      }),
+      spawn: recordingSpawn([{ status: 0 }]).spawn,
+      readCheckCursor: ({ attemptDir }: { attemptDir: string }) => {
+        expect(attemptDir).toBe('/fake/attempt-dir');
+        return staleEvent.seq;
+      },
+      readCheckResult: ({
+        attemptDir,
+        name,
+        afterSeq,
+      }: {
+        attemptDir: string;
+        name: string;
+        afterSeq: number;
+      }) => {
+        expect({ attemptDir, name, afterSeq }).toEqual({
+          attemptDir: '/fake/attempt-dir',
+          name: 'dod-0',
+          afterSeq: staleEvent.seq,
+        });
+        return staleEvent;
+      },
+      worktree: '/fake/worktree',
+      baseSha: 'sha-base0001',
+      pushedHead: 'sha-head0001',
+      checkRun: CHECK_RUN_PATH,
+      attemptDir: '/fake/attempt-dir',
+      timeoutS: 300,
+      graceS: 20,
+    });
+
+    expect(result).toEqual({
+      ran: true,
+      results: [{ name: 'dod-0', ok: false, reason: 'check-run-report-stale' }],
+    });
+  });
+});
+
 describe('RP-619 G8 — runOutsideChecks: a HEAD that is not the pushed head', () => {
   it('a worktree HEAD different from the pushed head is not checked', async () => {
     const { runOutsideChecks } = await load();
@@ -498,6 +759,8 @@ describe('RP-619 G8 — runOutsideChecks: a HEAD that is not the pushed head', (
     const result = await runOutsideChecks({
       git,
       spawn,
+      readCheckCursor: cleanCheckCursor,
+      readCheckResult: cleanCheckResult,
       worktree: '/fake/worktree',
       baseSha: 'sha-base0001',
       pushedHead: 'sha-head0001',

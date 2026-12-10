@@ -11,6 +11,8 @@ export async function runOutsideChecks({
   attemptDir,
   timeoutS,
   graceS,
+  readCheckCursor,
+  readCheckResult,
 }) {
   const dirty = git(['status', '--porcelain'], { cwd: worktree });
   if (dirty.status !== 0 || dirty.stdout.trim() !== '') {
@@ -43,6 +45,9 @@ export async function runOutsideChecks({
   const results = [];
   for (const [index, command] of commands.entries()) {
     const name = `dod-${index}`;
+    const afterSeq = typeof readCheckCursor === 'function'
+      ? await readCheckCursor({ attemptDir })
+      : null;
     try {
       const result = await spawn(
         [
@@ -61,9 +66,39 @@ export async function runOutsideChecks({
         ],
         { cwd: worktree, env: { ...process.env, RIG_RUN_DIR: attemptDir } },
       );
-      results.push(result.status === 0
-        ? { name, ok: true }
-        : { name, ok: false, reason: `check-run-exit-${result.status}` });
+      if (result.status !== 0) {
+        results.push({ name, ok: false, reason: `check-run-exit-${result.status}` });
+        continue;
+      }
+
+      const report = typeof readCheckResult === 'function' && afterSeq !== null
+        ? await readCheckResult({ attemptDir, name, afterSeq })
+        : null;
+      if (report === null || report === undefined) {
+        results.push({ name, ok: false, reason: 'check-run-report-missing' });
+        continue;
+      }
+      if (!Number.isSafeInteger(report.seq) || report.seq <= afterSeq) {
+        results.push({ name, ok: false, reason: 'check-run-report-stale' });
+        continue;
+      }
+      const survivors = report.kind === 'check-result' && report.data?.name === name
+        ? report.data.survivors
+        : null;
+      if (!survivors || typeof survivors !== 'object' || !Array.isArray(survivors.remaining)) {
+        results.push({ name, ok: false, reason: 'check-run-report-missing' });
+      } else if (
+        survivors.outputFileScan === 'unavailable' ||
+        survivors.outputFileScan === 'failed'
+      ) {
+        results.push({ name, ok: false, reason: 'check-run-survivor-scan-unavailable' });
+      } else if (survivors.remaining.length > 0 || survivors.processGroupEmpty === false) {
+        results.push({ name, ok: false, reason: 'check-run-survivors' });
+      } else if (survivors.outputFileScan !== 'complete' || survivors.processGroupEmpty !== true) {
+        results.push({ name, ok: false, reason: 'check-run-report-missing' });
+      } else {
+        results.push({ name, ok: true });
+      }
     } catch (error) {
       results.push({ name, ok: false, reason: `check-run-unavailable: ${error.message}` });
     }

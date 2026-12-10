@@ -11,7 +11,7 @@ import {
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
 import { gitEnv } from '../../packages/cli/src/lib/git-env.js';
@@ -29,6 +29,10 @@ import { stubCommand } from '../helpers/stub-command.js';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const universal = path.join(repoRoot, 'templates', 'agent-os', 'universal');
+const unattendedFlagModuleUrl = pathToFileURL(
+  path.join(universal, '.claude', 'scripts', 'unattended-flag.mjs'),
+).href;
+const loadUnattended = () => import(unattendedFlagModuleUrl);
 const roots: string[] = [];
 const DOD_COMMAND = 'node -e "process.exit(0)"';
 const FAKE_INIT = { type: 'system', subtype: 'init', mcp_servers: [], tools: [] };
@@ -194,8 +198,62 @@ describe('RP-619 — runner.mjs CLI configuration gate', () => {
     expect(await attemptEntries(rig.root)).toEqual([]);
   });
 
+  it('refuses a traversal tracker id before creating an attempt directory, worktree, or record', async () => {
+    const rig = await fixture(JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }), {
+      attempt: true,
+    });
+    await writeFile(
+      path.join(rig.root, '.claude', 'queue.json'),
+      JSON.stringify({
+        adapter: 'github-issues',
+        options: {
+          issues: [
+            {
+              number: '../escape',
+              title: 'must never become a filesystem path',
+              body: '',
+              state: 'OPEN',
+              labels: [{ name: 'runner-owned' }],
+              comments: [],
+              assignees: [],
+              createdAt: '2026-12-10T00:00:00Z',
+              updatedAt: '2026-12-10T00:00:00Z',
+            },
+          ],
+        },
+      }),
+      'utf8',
+    );
+    await writeFile(
+      path.join(rig.bin, 'gh'),
+      `#!${process.execPath}\nprocess.stdout.write('runner-account\\n');\n`,
+      'utf8',
+    );
+    await chmod(path.join(rig.bin, 'gh'), 0o755);
+
+    const result = await invoke(rig.root, rig.env);
+    const output = `${result.stdout}\n${result.stderr}`;
+
+    if (process.platform === 'win32') {
+      expect(result.code).not.toBe(0);
+      expect(output).toMatch(/macOS|win32|unsupported/i);
+      return;
+    }
+
+    expect(result.code).not.toBe(0);
+    expect(output).toMatch(/invalid.*(?:item|ticket|id)|(?:item|ticket|id).*invalid/i);
+    expect(await fileText(rig.marker)).toBeNull();
+    expect(await attemptEntries(rig.root)).toEqual([]);
+    await expect(readdir(path.join(rig.runDir, 'attempts'))).rejects.toMatchObject({
+      code: 'ENOENT',
+    });
+    await expect(readdir(path.join(rig.root, '.claude', 'worktrees'))).rejects.toMatchObject({
+      code: 'ENOENT',
+    });
+  });
+
   it('records queue-empty in one native journal for a valid empty local plan without creating an attempt or invoking Claude', async () => {
-    const rig = await fixture(JSON.stringify({ permissionMode: 'acceptEdits', maxTurns: 1 }));
+    const rig = await fixture(JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }));
     const result = await invoke(rig.root, rig.env);
     const output = `${result.stdout}\n${result.stderr}`;
 
@@ -218,7 +276,7 @@ describe('RP-619 — runner.mjs CLI configuration gate', () => {
   });
 
   it('takes one runner-owned plan item through a native duplicate check, pushed branch, outside check, and completed terminal journal', async () => {
-    const rig = await fixture(JSON.stringify({ permissionMode: 'acceptEdits', maxTurns: 1 }), {
+    const rig = await fixture(JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }), {
       attempt: true,
       plan: '## Agent queue\n- ship runner fixture [runner-owned]\n\n## Operator queue\n- leave this untouched\n',
     });
@@ -337,13 +395,147 @@ describe('RP-619 — runner.mjs CLI configuration gate', () => {
         }),
       ]),
     );
+    const runnerSessionCheck = checks.find(
+      ({ event }) => typeof event.data?.name === 'string' && event.data.name.startsWith('runner-'),
+    );
+    expect(runnerSessionCheck).toBeDefined();
+    expect(String(runnerSessionCheck?.event.data?.command)).not.toContain('ship runner fixture');
     expect(
       allEvents.filter(({ file, event }) => file === mainJournal && event.kind === 'check-result'),
     ).toEqual([]);
   });
 
+  it('counts removal of the selected first plan line as completed while preserving an unselected runner-owned line', async () => {
+    const rig = await fixture(JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }), {
+      attempt: true,
+      plan: '## Agent queue\n- selected first [runner-owned]\n- preserve second [runner-owned]\n\n## Operator queue\n',
+    });
+    const gh = await stubCommand(
+      'gh',
+      "process.stderr.write('none of the git remotes configured for this repository point to a known GitHub host\\n'); return { exitCode: 1 };",
+    );
+    let result: Result;
+    try {
+      result = await invoke(rig.root, {
+        ...rig.env,
+        ...gh.env,
+        PATH: `${rig.bin}${path.delimiter}${gh.bin}${path.delimiter}${process.env.PATH ?? ''}`,
+      });
+    } finally {
+      gh.restore();
+    }
+
+    const output = `${result!.stdout}\n${result!.stderr}`;
+    if (process.platform === 'win32') {
+      expect(result!.code).not.toBe(0);
+      expect(output).toMatch(/macOS|win32|unsupported/i);
+      return;
+    }
+
+    expect(result!.code, output).toBe(0);
+    const refs = (
+      await run(
+        'git',
+        ['--git-dir', rig.origin, 'for-each-ref', '--format=%(refname:short)', 'refs/heads/'],
+        { env: gitEnv() },
+      )
+    ).stdout
+      .split('\n')
+      .filter(Boolean);
+    const runnerBranch = refs.find((ref) => ref.startsWith('runner/'));
+    expect(runnerBranch).toBeDefined();
+    const pushedPlan = (
+      await run('git', ['--git-dir', rig.origin, 'show', `${runnerBranch}:PLAN.md`], {
+        env: gitEnv(),
+      })
+    ).stdout;
+    expect(pushedPlan).not.toContain('selected first');
+    expect(pushedPlan).toContain('preserve second [runner-owned]');
+
+    const terminal = (await journalEventsBelow(rig.runDir)).find(
+      ({ file, event }) =>
+        file === path.join(rig.runDir, 'events.jsonl') && event.kind === 'attempt-terminal',
+    );
+    expect(terminal?.event.data).toMatchObject({ outcome: 'completed' });
+  });
+
+  it('retains native ownership when check-run exits cleanly without the required runner report', async () => {
+    const rig = await fixture(
+      JSON.stringify({ permissionMode: 'auto', maxTurns: 1, maxAttemptsPerRun: 2 }),
+      {
+        attempt: true,
+        plan: '## Agent queue\n- first reportless item [runner-owned]\n- second must not dispatch [runner-owned]\n\n## Operator queue\n',
+      },
+    );
+    const checkRunCalls = path.join(rig.root, 'check-run-calls');
+    await writeFile(
+      path.join(rig.root, '.claude', 'scripts', 'check-run.mjs'),
+      `import { mkdirSync, writeFileSync, appendFileSync } from 'node:fs';
+import { join } from 'node:path';
+const childArgs = process.argv.slice(process.argv.indexOf('--') + 1);
+const attemptDir = childArgs[childArgs.indexOf('--attempt-dir') + 1];
+mkdirSync(attemptDir, { recursive: true });
+writeFileSync(join(attemptDir, 'session-digest.json'), JSON.stringify({ init: { trusted: true, servers: [], count: 0 }, usage: { source: 'result', numTurns: 1 } }));
+appendFileSync(${JSON.stringify(checkRunCalls)}, 'ran\\n');
+process.exit(0);
+`,
+      'utf8',
+    );
+
+    const gh = await stubCommand(
+      'gh',
+      "process.stderr.write('none of the git remotes configured for this repository point to a known GitHub host\\n'); return { exitCode: 1 };",
+    );
+    try {
+      let result: Result;
+      try {
+        result = await invoke(rig.root, {
+          ...rig.env,
+          ...gh.env,
+          PATH: `${rig.bin}${path.delimiter}${gh.bin}${path.delimiter}${process.env.PATH ?? ''}`,
+        });
+      } finally {
+        gh.restore();
+      }
+      if (process.platform === 'win32') {
+        expect(result!.code).not.toBe(0);
+        return;
+      }
+
+      expect(result!.code).toBe(0);
+      const records = await attemptEntries(rig.root);
+      expect(records).toHaveLength(1);
+      const recordFile = records[0];
+      if (!recordFile) throw new Error('owned attempt record missing');
+      const record = JSON.parse(
+        await readFile(path.join(rig.root, '.git', 'rig-runner', 'attempts', recordFile), 'utf8'),
+      ) as { item: string; worktree: string; terminal?: { outcome?: { reason?: string } } };
+      expect(record).toMatchObject({
+        terminal: { outcome: { reason: 'detached-liveness-unknown' } },
+      });
+      const { readUnattended } = await loadUnattended();
+      expect(readUnattended({ ...rig.env, CLAUDE_PROJECT_DIR: record.worktree })).toMatchObject({
+        on: true,
+        item: record.item,
+      });
+      expect((await readFile(checkRunCalls, 'utf8')).trim().split('\n')).toHaveLength(1);
+    } finally {
+      const records = await attemptEntries(rig.root);
+      const recordFile = records.length === 1 ? records[0] : null;
+      if (recordFile) {
+        const record = JSON.parse(
+          await readFile(path.join(rig.root, '.git', 'rig-runner', 'attempts', recordFile), 'utf8'),
+        ) as { worktree?: unknown };
+        if (typeof record.worktree === 'string') {
+          const { clearUnattended } = await loadUnattended();
+          clearUnattended({ ...rig.env, CLAUDE_PROJECT_DIR: record.worktree });
+        }
+      }
+    }
+  });
+
   it('holds when the attempt moves origin default while the main checkout is on a feature branch', async () => {
-    const rig = await fixture(JSON.stringify({ permissionMode: 'acceptEdits', maxTurns: 1 }), {
+    const rig = await fixture(JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }), {
       attempt: true,
       pushOriginDefault: true,
       plan: '## Agent queue\n- move the origin default [runner-owned]\n\n## Operator queue\n',
@@ -436,7 +628,7 @@ describe('RP-619 — runner.mjs CLI configuration gate', () => {
   });
 
   it('runs a native attempt from a generated rig whose filesystem path contains a space', async () => {
-    const rig = await fixture(JSON.stringify({ permissionMode: 'acceptEdits', maxTurns: 1 }), {
+    const rig = await fixture(JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }), {
       attempt: true,
       directoryPrefix: 'runner cli-',
       plan: '## Agent queue\n- preserve filesystem paths [runner-owned]\n\n## Operator queue\n',
