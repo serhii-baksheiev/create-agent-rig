@@ -671,6 +671,7 @@ describe('readUnattended: what the flag file says, or that it cannot be read', (
       ['.claude/settings.json', false],
       ['.claude/queue.json', false],
       ['.claude/queue.board', false],
+      ['.claude/runner.json', false],
       ['.claude/scripts/', true],
       ['.claude/rules/', false],
       ['.claude/skills/', false],

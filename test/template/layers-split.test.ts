@@ -153,17 +153,21 @@ describe('layers.json — the core/workflow split (RP-180)', () => {
   // (the item-f survivor-class table) joined it too. RP-619 G6:
   // `observer.mjs` (the attempt-branch observer outcome) joined it too.
   // RP-619 G7: `attribution.mjs` (default-branch-move attribution) joined it
-  // too.
-  it('ships `runner` as exactly its own seven files, overlapping neither other layer', async () => {
+  // too. RP-619 G8 adds `checks.mjs` for outside checks at the pushed head.
+  // RP-619 G20 adds the opt-in runner configuration itself: core and workflow
+  // installs must not receive a file that enables runner execution.
+  it('ships `runner` as exactly its own nine files, overlapping neither other layer', async () => {
     const manifest = await layers();
     expect(manifest.runner).toEqual([
       '.claude/scripts/runner/attempts.mjs',
       '.claude/scripts/runner/attribution.mjs',
+      '.claude/scripts/runner/checks.mjs',
       '.claude/scripts/runner/claude-dispatch.mjs',
       '.claude/scripts/runner/config.mjs',
       '.claude/scripts/runner/observer.mjs',
       '.claude/scripts/runner/runner.mjs',
       '.claude/scripts/runner/stop-class.mjs',
+      '.claude/runner.json',
     ]);
     const process_ = manifest.process ?? [];
     const workflow = manifest.workflow ?? [];

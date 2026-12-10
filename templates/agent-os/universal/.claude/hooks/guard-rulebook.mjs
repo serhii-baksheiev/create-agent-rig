@@ -3,7 +3,7 @@
 // the current item's allow-list (AR-51).
 //
 // The rulebook is the set of files that decide what this session may do — hooks
-// and settings wiring, the queue config and selector, all scripts, rules, skills
+// and settings wiring, the queue config and selector, the runner config, all scripts, rules, skills
 // and agents, the `.codex/` configuration, the integrity manifest,
 // `.claude/doctor-exemptions.json`, the revalidation detection contract
 // `.rig/revalidation.json` — but not the claim records beside it under

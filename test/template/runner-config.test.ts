@@ -96,6 +96,74 @@ describe('RP-619 G1 — loadRunnerConfig refuses a missing or non-positive-integ
   });
 });
 
+describe('RP-619 G1 — loadRunnerConfig validates every numeric execution bound', () => {
+  it('refuses invalid timeout, grace, attempt and budget values while retaining the documented valid boundary values', async () => {
+    const { loadRunnerConfig } = await load();
+
+    // Each row changes one field from a valid base. The three deadline/count
+    // fields must be positive whole seconds/attempts; grace may additionally
+    // be zero. JSON permits 1e999 and JSON.parse turns it into Infinity, so
+    // that row proves budget is finite as well as positive.
+    const invalid = [
+      ['timeoutS', 0],
+      ['checkTimeoutS', 1.5],
+      ['maxAttemptsPerRun', -1],
+      ['graceS', -1],
+      ['graceS', 0.5],
+      ['maxBudgetUsd', 0],
+      ['maxBudgetUsd', -0.01],
+    ] as const;
+    for (const [field, value] of invalid) {
+      expect(loadRunnerConfig(JSON.stringify({ ...MINIMAL, [field]: value })).ok).toBe(false);
+    }
+    expect(
+      loadRunnerConfig('{"permissionMode":"acceptEdits","maxTurns":10,"maxBudgetUsd":1e999}').ok,
+    ).toBe(false);
+
+    const valid = loadRunnerConfig(
+      JSON.stringify({
+        ...MINIMAL,
+        timeoutS: 1,
+        checkTimeoutS: 1,
+        maxAttemptsPerRun: 1,
+        graceS: 0,
+        maxBudgetUsd: null,
+      }),
+    );
+    expect(valid.ok).toBe(true);
+    expect(loadRunnerConfig(JSON.stringify({ ...MINIMAL, maxBudgetUsd: 0.01 })).ok).toBe(true);
+  });
+});
+
+describe('RP-619 G1 — loadRunnerConfig accepts only safe string allowlists', () => {
+  it('refuses non-string list entries and an allowedTools entry that could be parsed as a Claude flag', async () => {
+    const { loadRunnerConfig } = await load();
+
+    // A string array is required for every allowlist. The final case is
+    // still a string array: it isolates the extra CLI-injection rule from
+    // the list-shape rule.
+    for (const config of [
+      { ...MINIMAL, allowedTools: ['Edit', 1] },
+      { ...MINIMAL, allowedMcpServers: ['fixture', null] },
+      { ...MINIMAL, allow: 'fixture' },
+      { ...MINIMAL, allowedTools: ['--max-turns'] },
+    ]) {
+      expect(loadRunnerConfig(JSON.stringify(config)).ok).toBe(false);
+    }
+
+    expect(
+      loadRunnerConfig(
+        JSON.stringify({
+          ...MINIMAL,
+          allowedTools: ['Edit'],
+          allowedMcpServers: ['fixture'],
+          allow: ['fixture'],
+        }),
+      ).ok,
+    ).toBe(true);
+  });
+});
+
 describe('RP-619 G1 — loadRunnerConfig accepts a minimal valid config and fills the documented defaults', () => {
   // Chosen defaults (not sourced from any existing file — none ships one
   // yet): empty allow-lists for the three list-shaped keys (an explicit,

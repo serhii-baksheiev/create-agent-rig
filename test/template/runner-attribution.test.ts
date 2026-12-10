@@ -199,3 +199,38 @@ describe('RP-619 G7 — attributeDefaultMove: unreadable evidence', () => {
     expect(result).not.toBe('external');
   });
 });
+
+describe('RP-619 — attributeDefaultMove: the reflog read cap fails closed', () => {
+  it('a reflog longer than the read cap that does not show the new sha is unknown, never external', async () => {
+    const { attributeDefaultMove } = await load();
+
+    // A fake git port, not the real binary: this pins the module's own
+    // `MAX_REFLOG_LINES` cap (today 10000, `attribution.mjs`) deterministically,
+    // without spawning a real git history thousands of commits deep just to
+    // grow its reflog past that size. The module currently slices the reflog
+    // to the cap and then checks membership, so a sha that genuinely never
+    // appears anywhere in an over-cap reflog reads as `'external'` today —
+    // the invariants.md rule is that a bound being hit must fail CLOSED
+    // rather than let a truncated view stand in for a complete one, so a
+    // reflog whose own line count exceeds the cap must answer `'unknown'`
+    // here, never affirmatively `'external'`, regardless of whether the
+    // missing sha would also have been missing from the untruncated log.
+    const reflogLines = Array.from({ length: 10001 }, (_, i) => `sha-reflog-${i}`);
+    const fakeGit = (args: string[]) => {
+      if (args[0] === 'reflog') {
+        return { status: 0, stdout: `${reflogLines.join('\n')}\n` };
+      }
+      throw new Error(`unexpected git call in this fake: ${args.join(' ')}`);
+    };
+
+    const result = await attributeDefaultMove({
+      git: fakeGit,
+      worktree: '/fake/worktree/not-read-by-this-fake',
+      oldSha: 'sha-old0001',
+      newSha: 'sha-new-not-in-reflog',
+    });
+
+    expect(result).toBe('unknown');
+    expect(result).not.toBe('external');
+  });
+});

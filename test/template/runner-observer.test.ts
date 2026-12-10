@@ -461,6 +461,55 @@ describe('RP-619 G6 — outcomeOf: contradictory ancestry inputs', () => {
   });
 });
 
+describe('RP-619 G6 — outcomeOf: the ref-compare cap fails closed', () => {
+  it('more refs than the compare cap is recorded as truncated and never completed', async () => {
+    const { outcomeOf } = await load();
+
+    // `computeOtherRefs` (observer.mjs) caps the number of ref keys it
+    // compares at `MAX_REFS_COMPARED` (today 10000) by slicing the union of
+    // before/after keys and otherwise saying nothing — a caller reading
+    // `otherRefs` today cannot tell a complete comparison from one that
+    // silently dropped refs past the cap. The invariants.md bounded-work
+    // rule is that hitting a cap must fail CLOSED, never pass through as if
+    // nothing were cut: this fixture's ref set is one bigger than the cap,
+    // and `outcomeOf` must both say so (`otherRefsTruncated: true`) and
+    // refuse to call the result `completed` on the strength of a
+    // comparison it knows is incomplete — even though every other input
+    // here (branch pushed ahead, checks green, no plan-md line, no
+    // default-branch move) is exactly the shape that earns `completed`
+    // everywhere else in this file.
+    const manyRefs: Record<string, string> = {};
+    for (let i = 0; i < 10005; i += 1) {
+      manyRefs[`extra-ref-${i}`] = `sha-extra-${i}`;
+    }
+
+    const before = {
+      refs: { master: BASE_SHA, ...manyRefs },
+      defaultBranch: 'master',
+      defaultSha: BASE_SHA,
+    };
+    const after = {
+      refs: { master: BASE_SHA, [ATTEMPT_BRANCH]: 'sha-head0001', ...manyRefs },
+      defaultBranch: 'master',
+      defaultSha: BASE_SHA,
+    };
+
+    const result = outcomeOf({
+      before,
+      after,
+      baseSha: BASE_SHA,
+      attemptBranch: ATTEMPT_BRANCH,
+      branchAhead: true,
+      checks: GREEN_CHECKS,
+      planLine: null,
+      defaultMove: 'none',
+    });
+
+    expect(result.otherRefsTruncated).toBe(true);
+    expect(result.outcome).not.toBe('completed');
+  });
+});
+
 describe('RP-619 G6 — outcomeOf: branchAhead ancestry', () => {
   it('an attempt branch whose ancestry against the base is unknown, or that does not descend from it, is never completed', async () => {
     const { outcomeOf } = await load();

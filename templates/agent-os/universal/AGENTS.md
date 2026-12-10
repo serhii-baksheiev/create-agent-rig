@@ -152,6 +152,13 @@ external / owner-directed lanes), and `run-state.mjs` (the deploy
 HEALTHY/REGRESSION verdict autonomy.md's "Post-deploy verification"
 describes) — plus the run journal, revalidation and claim-records.
 
+## The opt-in runner layer
+
+`create-agent-rig init --layer runner` installs the runner layer and the
+workflow layer it implies. Its `.claude/runner.json` configuration is absent
+from Core-only and workflow-only installs, but remains a protected rulebook
+path whenever an unattended session is armed.
+
 **A queue claim is advisory, not a lock.** Selecting an item through the
 adapter records that a session took it up; nothing about the mechanism is
 transactional, and nothing prevents two sessions from claiming the same item

@@ -49,6 +49,11 @@ const isPlainObject = (value) =>
 const isPositiveInteger = (value) =>
   typeof value === 'number' && Number.isInteger(value) && value > 0;
 
+const isNonNegativeInteger = (value) =>
+  typeof value === 'number' && Number.isInteger(value) && value >= 0;
+
+const isStringList = (value) => Array.isArray(value) && value.every((entry) => typeof entry === 'string');
+
 /**
  * @param {string} text
  * @returns {{ ok: true, config: Record<string, unknown> } | { ok: false, reason: string }}
@@ -79,11 +84,42 @@ export function loadRunnerConfig(text) {
     return { ok: false, reason: 'invalid-max-turns' };
   }
 
-  return {
-    ok: true,
-    config: {
-      ...RUNNER_CONFIG_DEFAULTS,
-      ...parsed,
-    },
-  };
+  const config = { ...RUNNER_CONFIG_DEFAULTS, ...parsed };
+
+  if (!isPositiveInteger(config.timeoutS)) {
+    return { ok: false, reason: 'invalid-timeout-s' };
+  }
+
+  if (!isNonNegativeInteger(config.graceS)) {
+    return { ok: false, reason: 'invalid-grace-s' };
+  }
+
+  if (!isPositiveInteger(config.checkTimeoutS)) {
+    return { ok: false, reason: 'invalid-check-timeout-s' };
+  }
+
+  if (!isPositiveInteger(config.maxAttemptsPerRun)) {
+    return { ok: false, reason: 'invalid-max-attempts-per-run' };
+  }
+
+  if (
+    config.maxBudgetUsd !== null &&
+    !(typeof config.maxBudgetUsd === 'number' && Number.isFinite(config.maxBudgetUsd) && config.maxBudgetUsd > 0)
+  ) {
+    return { ok: false, reason: 'invalid-max-budget-usd' };
+  }
+
+  if (!isStringList(config.allowedTools) || config.allowedTools.some((tool) => tool.startsWith('-'))) {
+    return { ok: false, reason: 'invalid-allowed-tools' };
+  }
+
+  if (!isStringList(config.allowedMcpServers)) {
+    return { ok: false, reason: 'invalid-allowed-mcp-servers' };
+  }
+
+  if (!isStringList(config.allow)) {
+    return { ok: false, reason: 'invalid-allow' };
+  }
+
+  return { ok: true, config };
 }

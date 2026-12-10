@@ -1,0 +1,435 @@
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { describe, expect, it } from 'vitest';
+
+/**
+ * RP-619 G11 + G14a — one runner attempt and the enclosing loop.
+ *
+ * Minimal runner surface:
+ *   runAttempt(ctx, ports) -> Promise<{ outcome: string, stop: boolean }>
+ *   runLoop(ports) -> Promise<{ attempted: string[], stop: boolean }>
+ *
+ * `ctx` fixes the attempt identity (`commonDir`, `item`, `token`, `baseSha`,
+ * `branch`, `worktree`, `runDir`, `attemptDir`, `config`). `ports` uses the
+ * shapes already present in the runner: `child.run(command, args, options)`
+ * reports a native `{ status }`, `git(args, { cwd })` reports `{ status,
+ * stdout }`, `adapter.comment` is the only tracker projection, `attempts`
+ * supplies the existing durable-record operations, `unattended` is the G10
+ * flag port, and `journal` owns terminal append/release recovery. Observer
+ * and outside-check helpers are injected as their existing pure input/output
+ * shapes. `runLoop` receives `adapter.listEligible`, `selectNext` and an
+ * attempt seam so it can filter already-attempted ids before each selection;
+ * it invokes `preAttemptStop` before that seam and honours
+ * `config.maxAttemptsPerRun`. `journal.endRun` belongs only after that loop
+ * has ended. Child options
+ * receive an environment with caller `RIG_RUN_DIR`
+ * stripped; exit status, never child output or foreign journal data, decides
+ * duplicate-work.
+ */
+
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+const runnerModuleUrl = pathToFileURL(
+  path.join(
+    repoRoot,
+    'templates',
+    'agent-os',
+    'universal',
+    '.claude',
+    'scripts',
+    'runner',
+    'runner.mjs',
+  ),
+).href;
+const loadRunner = () => import(runnerModuleUrl);
+
+describe('RP-619 G14a — runAttempt', () => {
+  it('records a completed attempt in durable order from duplicate-work through terminal release', async () => {
+    const { runAttempt } = await loadRunner();
+    const calls: string[] = [];
+    const ctx = {
+      commonDir: '/fake/common',
+      item: 'RP-619-loop',
+      token: 't1',
+      baseSha: 'base-sha',
+      branch: 'runner/RP-619-loop-t1',
+      worktree: '/fake/worktree',
+      runDir: '/fake/run',
+      attemptDir: '/fake/attempt',
+      config: { timeoutS: 30, graceS: 5, maxTurns: 4, maxBudgetUsd: null, allow: [] },
+    };
+
+    const checks = { ran: true, results: [{ name: 'dod-0', ok: true }] };
+    let terminalPersisted = false;
+    const result = await runAttempt(ctx, {
+      child: {
+        run: (
+          command: string,
+          args: string[],
+          options: { env: Record<string, string | undefined> },
+        ) => {
+          if (command === 'node' && args.includes('duplicate-work.mjs')) {
+            calls.push('duplicate');
+            expect(options.env.RIG_RUN_DIR).toBeUndefined();
+            return { status: 0 };
+          }
+          calls.push('spawn');
+          return { status: 0, pid: 42 };
+        },
+        wait: () => {
+          calls.push('wait');
+          return {
+            status: 0,
+            survivors: {
+              status: 'unknown',
+              remaining: [],
+              processGroupEmpty: true,
+              outputFileScan: 'complete',
+            },
+          };
+        },
+      },
+      git: (args: string[]) => {
+        if (args[0] === 'worktree') calls.push('worktree');
+        return { status: 0, stdout: '' };
+      },
+      adapter: {
+        comment: (_ticket: { id: string }, body: string) => {
+          calls.push(body.includes('acquired') ? 'comment-acquired' : 'comment-terminal');
+          return { ok: true, journalInstead: null };
+        },
+      },
+      attempts: {
+        acquire: () => {
+          calls.push('acquire');
+          return { ok: true, record: {} };
+        },
+        recordFlagIntent: () => calls.push('intent'),
+        recordEffectStarted: () => calls.push('effect-started'),
+        register: () => calls.push('register'),
+        recordTerminal: () => {
+          terminalPersisted = true;
+          calls.push('terminal-in-store');
+        },
+        reconcileTerminal: ({ journal }: { journal: { appendTerminal: () => void } }) => {
+          expect(terminalPersisted).toBe(true);
+          journal.appendTerminal();
+          calls.push('release');
+        },
+      },
+      unattended: {
+        read: () =>
+          calls.includes('arm') ? { on: true, item: ctx.item, runDir: ctx.runDir } : { on: false },
+        write: () => calls.push('arm'),
+        clear: () => calls.push('clear'),
+      },
+      realpath: async (candidate: string) => candidate,
+      observer: {
+        snapshot: () => {
+          calls.push('snapshot');
+          return { refs: {}, defaultBranch: 'master', defaultSha: ctx.baseSha };
+        },
+        outcomeOf: (input: { checks: unknown }) => {
+          expect(input.checks).toBe(checks);
+          calls.push('observe');
+          return { outcome: 'completed', reason: 'pushed-ahead-checks-green' };
+        },
+      },
+      checks: {
+        runOutsideChecks: () => {
+          calls.push('outside-checks');
+          return checks;
+        },
+      },
+      readDigest: () => {
+        calls.push('digest');
+        return {
+          init: { trusted: true, servers: [], count: 0 },
+          usage: { source: 'result', numTurns: 1 },
+        };
+      },
+      journal: {
+        hasTerminal: () => false,
+        appendTerminal: () => calls.push('journal'),
+      },
+      now: () => '2026-12-10T00:00:00.000Z',
+      env: { RIG_RUN_DIR: '/caller-owned-run' },
+    });
+
+    expect(result).toEqual({ outcome: 'completed', stop: false });
+    expect(calls).toEqual([
+      'duplicate',
+      'acquire',
+      'worktree',
+      'snapshot',
+      'comment-acquired',
+      'intent',
+      'arm',
+      'effect-started',
+      'spawn',
+      'register',
+      'wait',
+      'digest',
+      'outside-checks',
+      'observe',
+      'clear',
+      'terminal-in-store',
+      'comment-terminal',
+      'journal',
+      'release',
+    ]);
+  });
+
+  it('maps native duplicate-work exit 2 to a durable duplicate terminal without acquiring an attempt', async () => {
+    const { runAttempt } = await loadRunner();
+    let acquired = 0;
+    let attemptStoreTerminal = 0;
+    let releases = 0;
+    let journalTerminal: unknown;
+
+    const result = await runAttempt(
+      {
+        commonDir: '/fake/common',
+        item: 'RP-619-duplicate',
+        token: 'd2',
+        baseSha: 'base-sha',
+        branch: 'runner/RP-619-duplicate-d2',
+        worktree: '/fake/worktree',
+        runDir: '/fake/run',
+        attemptDir: '/fake/attempt',
+        config: { timeoutS: 30, graceS: 5, maxTurns: 4, maxBudgetUsd: null, allow: [] },
+      },
+      {
+        child: {
+          run: (
+            _command: string,
+            args: string[],
+            options: { env: Record<string, string | undefined> },
+          ) => {
+            expect(args).toContain('duplicate-work.mjs');
+            expect(options.env.RIG_RUN_DIR).toBeUndefined();
+            return { status: 2, stdout: '{"verdict":"clean"}' };
+          },
+        },
+        attempts: {
+          acquire: () => {
+            acquired += 1;
+            return { ok: true, record: {} };
+          },
+          recordTerminal: () => {
+            attemptStoreTerminal += 1;
+          },
+          reconcileTerminal: () => {
+            releases += 1;
+          },
+        },
+        journal: {
+          hasTerminal: () => false,
+          appendTerminal: () => {},
+          recordEvent: (entry: unknown) => {
+            journalTerminal = entry;
+          },
+        },
+        env: { RIG_RUN_DIR: '/caller-owned-run' },
+        now: () => '2026-12-10T00:00:00.000Z',
+      },
+    );
+
+    expect(result).toEqual({ outcome: 'hold', reason: 'duplicate', stop: false });
+    expect(acquired).toBe(0);
+    expect(attemptStoreTerminal).toBe(0);
+    expect(releases).toBe(0);
+    expect(journalTerminal).toEqual(
+      expect.objectContaining({
+        kind: 'attempt-terminal',
+        data: expect.objectContaining({
+          outcome: 'hold',
+          reason: 'duplicate',
+          duplicateExitStatus: 2,
+        }),
+      }),
+    );
+  });
+
+  it('maps native duplicate-work exit 3 to a durable unverifiable terminal without acquiring an attempt', async () => {
+    const { runAttempt } = await loadRunner();
+    let acquired = 0;
+    let attemptStoreTerminal = 0;
+    let releases = 0;
+    let journalTerminal: unknown;
+
+    const result = await runAttempt(
+      {
+        commonDir: '/fake/common',
+        item: 'RP-619-unverifiable',
+        token: 'u3',
+        baseSha: 'base-sha',
+        branch: 'runner/RP-619-unverifiable-u3',
+        worktree: '/fake/worktree',
+        runDir: '/fake/run',
+        attemptDir: '/fake/attempt',
+        config: { timeoutS: 30, graceS: 5, maxTurns: 4, maxBudgetUsd: null, allow: [] },
+      },
+      {
+        child: {
+          run: (
+            _command: string,
+            args: string[],
+            options: { env: Record<string, string | undefined> },
+          ) => {
+            expect(args).toContain('duplicate-work.mjs');
+            expect(options.env.RIG_RUN_DIR).toBeUndefined();
+            return { status: 3, stdout: '{"verdict":"clean"}' };
+          },
+        },
+        attempts: {
+          acquire: () => {
+            acquired += 1;
+            return { ok: true, record: {} };
+          },
+          recordTerminal: () => {
+            attemptStoreTerminal += 1;
+          },
+          reconcileTerminal: () => {
+            releases += 1;
+          },
+        },
+        journal: {
+          hasTerminal: () => false,
+          appendTerminal: () => {},
+          recordEvent: (entry: unknown) => {
+            journalTerminal = entry;
+          },
+        },
+        env: { RIG_RUN_DIR: '/caller-owned-run' },
+        now: () => '2026-12-10T00:00:00.000Z',
+      },
+    );
+
+    expect(result).toEqual({ outcome: 'hold', reason: 'unverifiable', stop: true });
+    expect(acquired).toBe(0);
+    expect(attemptStoreTerminal).toBe(0);
+    expect(releases).toBe(0);
+    expect(journalTerminal).toEqual(
+      expect.objectContaining({
+        kind: 'attempt-terminal',
+        data: expect.objectContaining({
+          outcome: 'hold',
+          reason: 'unverifiable',
+          duplicateExitStatus: 3,
+        }),
+      }),
+    );
+  });
+});
+
+describe('RP-619 G14a — runLoop', () => {
+  it('filters an attempted runner-owned id before reselection and ends the run only after the loop exits', async () => {
+    const { runLoop } = await loadRunner();
+    const calls: string[] = [];
+    const ticket = {
+      id: 'RP-619-once',
+      labels: ['runner-owned'],
+      state: 'open',
+      tier: 'normal',
+      blockedBy: [],
+      priority: 0,
+    };
+
+    const result = await runLoop({
+      adapter: {
+        listEligible: () => {
+          calls.push('list');
+          return [ticket]; // The tracker status and ownership label remain unchanged after terminal HOLD.
+        },
+      },
+      selectNext: (candidates: (typeof ticket)[]) => {
+        calls.push(`select:${candidates.map((candidate) => candidate.id).join(',')}`);
+        return { ticket: candidates[0] ?? null, skipped: [] };
+      },
+      runAttempt: async (selected: typeof ticket) => {
+        expect(calls).not.toContain('end-run');
+        calls.push(`attempt:${selected.id}`);
+        return { outcome: 'hold', stop: false };
+      },
+      journal: {
+        endRun: () => {
+          expect(calls).toContain('attempt:RP-619-once');
+          calls.push('end-run');
+        },
+      },
+      config: { maxAttemptsPerRun: 2 },
+    });
+
+    expect(result).toEqual({ attempted: ['RP-619-once'], stop: false });
+    expect(calls).toEqual([
+      'list',
+      'select:RP-619-once',
+      'attempt:RP-619-once',
+      'list',
+      'select:',
+      'end-run',
+    ]);
+  });
+
+  it('runs the pre-attempt stop check before dispatching a selected item', async () => {
+    const { runLoop } = await loadRunner();
+    const calls: string[] = [];
+    const ticket = {
+      id: 'RP-619-braked',
+      labels: ['runner-owned'],
+      state: 'open',
+      tier: 'normal',
+      blockedBy: [],
+      priority: 0,
+    };
+
+    const result = await runLoop({
+      adapter: { listEligible: () => [ticket] },
+      selectNext: () => ({ ticket, skipped: [] }),
+      preAttemptStop: ({ candidates }: { candidates: number }) => {
+        calls.push(`stop:${candidates}`);
+        return { kind: 'kill-switch' };
+      },
+      runAttempt: () => {
+        throw new Error('must not dispatch after a pre-attempt stop');
+      },
+      journal: { endRun: () => calls.push('end-run') },
+      config: { maxAttemptsPerRun: 1 },
+    });
+
+    expect(result).toEqual({ attempted: [], stop: true });
+    expect(calls).toEqual(['stop:1', 'end-run']);
+  });
+
+  it('honours maxAttemptsPerRun before a second eligible item can dispatch', async () => {
+    const { runLoop } = await loadRunner();
+    const first = {
+      id: 'RP-619-first',
+      labels: ['runner-owned'],
+      state: 'open',
+      tier: 'normal',
+      blockedBy: [],
+      priority: 0,
+    };
+    const second = { ...first, id: 'RP-619-second', priority: 1 };
+    const dispatched: string[] = [];
+
+    const result = await runLoop({
+      adapter: { listEligible: () => [first, second] },
+      selectNext: (candidates: (typeof first)[]) => ({
+        ticket: candidates[0] ?? null,
+        skipped: [],
+      }),
+      preAttemptStop: () => null,
+      runAttempt: async (ticket: typeof first) => {
+        dispatched.push(ticket.id);
+        return { outcome: 'hold', stop: false };
+      },
+      journal: { endRun: () => {} },
+      config: { maxAttemptsPerRun: 1 },
+    });
+
+    expect(result).toEqual({ attempted: ['RP-619-first'], stop: false });
+    expect(dispatched).toEqual(['RP-619-first']);
+  });
+});

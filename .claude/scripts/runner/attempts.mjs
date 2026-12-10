@@ -24,6 +24,7 @@ import {
   fsyncSync,
   mkdirSync,
   openSync,
+  readdirSync,
   readFileSync,
   renameSync,
   rmSync,
@@ -46,6 +47,7 @@ const isAttemptRecordShape = (value) =>
   value !== null &&
   typeof value === 'object' &&
   !Array.isArray(value) &&
+  typeof value.item === 'string' &&
   typeof value.token === 'string';
 
 /**
@@ -188,6 +190,71 @@ export const register = ({ commonDir, item, token, checkRunPid, startTime }) => 
     throw new Error(`cannot register ${item}: token does not match the record on disk`);
   }
   writeRecordSync(commonDir, item, { ...existing.record, registration: { checkRunPid, startTime } });
+};
+
+export const listRecords = ({ commonDir }) => {
+  const attemptsDir = dirname(attemptRecordPathOf(commonDir, 'RP-0'));
+  let names;
+  try {
+    names = readdirSync(attemptsDir);
+  } catch (error) {
+    if (error?.code === 'ENOENT') return [];
+    throw error;
+  }
+  return names
+    .filter((name) => name.endsWith('.json'))
+    .map((name) => {
+      const item = name.slice(0, -'.json'.length);
+      const read = readRecord(commonDir, item);
+      if (read.status !== 'ok' || read.record.item !== item) {
+        throw new Error(`attempt record ${name} is unreadable`);
+      }
+      return read.record;
+    })
+    .sort((left, right) => left.item.localeCompare(right.item));
+};
+
+export const recordFlagIntent = ({ commonDir, item, token, flagIntent }) => {
+  const read = readRecord(commonDir, item);
+  if (read.status !== 'ok') throw new Error(`cannot record flag intent for ${item}`);
+  if (read.record.token !== token) throw new Error(`cannot record flag intent for ${item}: token mismatch`);
+  const record = { ...read.record, flagIntent };
+  writeRecordSync(commonDir, item, record);
+  return record;
+};
+
+export const recordTerminal = ({ commonDir, item, token, outcome, now }) => {
+  const read = readRecord(commonDir, item);
+  if (read.status !== 'ok') throw new Error(`cannot record terminal for ${item}`);
+  if (read.record.token !== token) throw new Error(`cannot record terminal for ${item}: token mismatch`);
+  const record = { ...read.record, terminal: { outcome, at: now } };
+  writeRecordSync(commonDir, item, record);
+  return record;
+};
+
+export const TERMINAL_STEPS = ['store', 'journal', 'release'];
+
+export const reconcileTerminal = async ({ commonDir, item, journal, afterStep }) => {
+  const read = readRecord(commonDir, item);
+  if (read.status === 'absent') return;
+  if (read.status === 'unreadable') {
+    throw new Error(`cannot reconcile terminal record for ${item}: unreadable`);
+  }
+  const record = read.record;
+  if (!record.terminal) {
+    throw new Error(`cannot reconcile terminal record for ${item}: terminal marker is missing`);
+  }
+
+  afterStep('store');
+  if (!record.terminalJournaled) {
+    if (!(await journal.hasTerminal(record.token))) {
+      await journal.appendTerminal({ token: record.token, item, terminal: record.terminal });
+    }
+    afterStep('journal');
+    writeRecordSync(commonDir, item, { ...record, terminalJournaled: true });
+  }
+  release({ commonDir, item });
+  afterStep('release');
 };
 
 /**

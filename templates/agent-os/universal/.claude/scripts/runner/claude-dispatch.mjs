@@ -1,7 +1,9 @@
 /**
  * Claude Code dispatch argv, digest, init-event inspection and usage/ceiling
- * checks (RP-619 plan section 1, groups G2-G4). This module only assembles
- * the argv and interprets streamed events; it does not spawn anything itself.
+ * checks (RP-619 plan section 1, groups G2-G4). The exported helpers assemble
+ * argv and interpret streamed events; the `exec` CLI below spawns the Claude
+ * child only after validating its small CLI surface. Its live-stream behavior
+ * is pinned by `test/template/runner-exec.test.ts` (G15).
  *
  * Pinned by `test/template/runner-dispatch.test.ts` (absent in a generated
  * rig):
@@ -36,9 +38,14 @@
  */
 
 import { createHash } from 'node:crypto';
-import { ALLOWED_PERMISSION_MODES } from './config.mjs';
+import { spawn } from 'node:child_process';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
+import { ALLOWED_PERMISSION_MODES, loadRunnerConfig } from './config.mjs';
 
 const MAX_EVENTS_READ = 10000;
+const MAX_STREAM_LINE_BYTES = 64 * 1024;
+const UNTRUSTED_INIT = { trusted: false, servers: [], count: 0 };
 
 /**
  * @param {{ permissionMode: string, maxTurns: number, allowedTools: string[], maxBudgetUsd: number | null }} config
@@ -235,4 +242,114 @@ export function exceedsCeiling(usage, config) {
   }
 
   return { exceeded: false, reason: null };
+}
+
+const runExec = async (attemptDir, configPath, prompt) => {
+  const loaded = loadRunnerConfig(await readFile(configPath, 'utf8'));
+  if (!loaded.ok) return 2;
+  const { config } = loaded;
+  await mkdir(attemptDir, { recursive: true });
+  const mcpConfigPath = `${attemptDir}/empty-mcp.json`;
+  await writeFile(mcpConfigPath, JSON.stringify({ mcpServers: {} }), 'utf8');
+  const childEnv = Object.fromEntries(
+    Object.entries(process.env).filter(
+      ([name]) => name !== 'CLAUDECODE' && !name.startsWith('CLAUDE_') && !name.startsWith('RIG_'),
+    ),
+  );
+  childEnv.RIG_RUN_DIR = attemptDir;
+  const child = spawn('claude', buildClaudeArgv(config, { prompt, mcpConfigPath }), {
+    stdio: ['ignore', 'pipe', 'ignore'],
+    env: childEnv,
+  });
+  const events = [];
+  let init = null;
+  let refused = false;
+  let pendingLine = Buffer.alloc(0);
+
+  const refuse = () => {
+    if (refused) return;
+    events.length = 0;
+    refused = true;
+    init = null;
+    child.kill();
+  };
+
+  const readLine = (rawLine) => {
+    if (refused) return;
+    const line = rawLine.at(-1) === 0x0d ? rawLine.subarray(0, -1) : rawLine;
+    if (line.length > MAX_STREAM_LINE_BYTES) {
+      refuse();
+      return;
+    }
+    let event;
+    try {
+      event = JSON.parse(line.toString('utf8'));
+    } catch {
+      refuse();
+      return;
+    }
+    if (events.length >= MAX_EVENTS_READ) {
+      refuse();
+      return;
+    }
+    events.push(event);
+    if (init === null) {
+      init = inspectInit(event, config.allowedMcpServers);
+      if (!init.trusted) {
+        refused = true;
+        child.kill();
+      }
+    }
+  };
+
+  child.stdout.on('data', (chunk) => {
+    if (refused) return;
+    let start = 0;
+    while (start < chunk.length) {
+      const newline = chunk.indexOf(0x0a, start);
+      if (newline === -1) {
+        const remainder = chunk.subarray(start);
+        if (pendingLine.length + remainder.length > MAX_STREAM_LINE_BYTES) {
+          refuse();
+        } else {
+          pendingLine = Buffer.concat([pendingLine, remainder]);
+        }
+        return;
+      }
+
+      const segment = chunk.subarray(start, newline);
+      const lineLength = pendingLine.length + segment.length;
+      const endsWithCarriageReturn =
+        segment.length > 0 ? segment.at(-1) === 0x0d : pendingLine.at(-1) === 0x0d;
+      if (lineLength - (endsWithCarriageReturn ? 1 : 0) > MAX_STREAM_LINE_BYTES) {
+        refuse();
+        return;
+      }
+      readLine(pendingLine.length === 0 ? segment : Buffer.concat([pendingLine, segment]));
+      pendingLine = Buffer.alloc(0);
+      if (refused) return;
+      start = newline + 1;
+    }
+  });
+
+  await new Promise((resolve) => child.once('close', resolve));
+  if (!refused && pendingLine.length > 0) readLine(pendingLine);
+  const digestInit = init ?? UNTRUSTED_INIT;
+  const usage = usageOf(events);
+  await writeFile(
+    `${attemptDir}/session-digest.json`,
+    JSON.stringify({ init: digestInit, usage, subtype: usage.subtype ?? null }),
+    'utf8',
+  );
+  return !refused && digestInit.trusted ? 0 : 3;
+};
+
+if (process.argv[1] === fileURLToPath(import.meta.url) && process.argv[2] === 'exec') {
+  const args = process.argv.slice(3);
+  const validArgs =
+    args.length === 6 &&
+    args[0] === '--attempt-dir' &&
+    args[2] === '--config' &&
+    args[4] === '--prompt';
+  process.exitCode = validArgs ? await runExec(args[1], args[3], args[5]) : 2;
 }

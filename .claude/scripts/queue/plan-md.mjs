@@ -79,6 +79,7 @@ const MARKERS = {
   parked: /\[parked\]/i,
   frozen: /\[frozen\]/i,
   later: /\[later\]/i,
+  runnerOwned: /\[runner-owned\]/i,
 };
 
 const LIFECYCLE_MARKERS = [
@@ -118,10 +119,13 @@ export const parsePlan = (plan) => {
     const match = /^\s*[-*]\s+(.*\S)\s*$/.exec(line);
     if (!match) continue;
     const raw = match[1];
-    const labels = LIFECYCLE_MARKERS.filter(([, marker]) => marker.test(raw)).map(([label]) => label);
+    const labels = [
+      ...LIFECYCLE_MARKERS.filter(([, marker]) => marker.test(raw)).map(([label]) => label),
+      ...(MARKERS.runnerOwned.test(raw) ? ['runner-owned'] : []),
+    ];
     const title = raw
       .replace(
-        /\[(elevated|triage|trigger-auto|trigger-human|keep-core|re-scope|obsolete|parked|frozen|later|owner:[^\]\s]+)\]/gi,
+        /\[(elevated|triage|trigger-auto|trigger-human|keep-core|re-scope|obsolete|parked|frozen|later|runner-owned|owner:[^\]\s]+)\]/gi,
         '',
       )
       .replace(/\s+/g, ' ')

@@ -41,9 +41,11 @@ const MAX_REFS_COMPARED = 10000;
  * @returns {{ name: string, from: string | null, to: string | null }[]}
  */
 function computeOtherRefs(before, after, attemptBranch) {
-  const keys = [...new Set([...Object.keys(before.refs), ...Object.keys(after.refs)])]
-    .filter((key) => key !== attemptBranch)
-    .slice(0, MAX_REFS_COMPARED);
+  const allKeys = [...new Set([...Object.keys(before.refs), ...Object.keys(after.refs)])].filter(
+    (key) => key !== attemptBranch,
+  );
+  const truncated = allKeys.length > MAX_REFS_COMPARED;
+  const keys = allKeys.slice(0, MAX_REFS_COMPARED);
 
   const changed = [];
   for (const key of keys) {
@@ -54,7 +56,10 @@ function computeOtherRefs(before, after, attemptBranch) {
     }
   }
 
-  return changed.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  return {
+    refs: changed.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)),
+    truncated,
+  };
 }
 
 /**
@@ -82,7 +87,11 @@ export function outcomeOf({
   planLine,
   defaultMove,
 }) {
-  const otherRefs = computeOtherRefs(before, after, attemptBranch);
+  const { refs: otherRefs, truncated: otherRefsTruncated } = computeOtherRefs(before, after, attemptBranch);
+
+  if (otherRefsTruncated) {
+    return { outcome: 'hold', reason: 'other-refs-truncated', otherRefs, otherRefsTruncated: true };
+  }
 
   if (defaultMove === 'attempt') {
     return { outcome: 'hold', reason: 'default-branch-moved-by-attempt', otherRefs };

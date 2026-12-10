@@ -1,16 +1,43 @@
 /**
- * The runner's own selection restriction and hand-back (RP-618 — design note
- * v2 c25502, item c).
+ * The Claude Code runner loop and its selection/hand-back kernel (RP-618,
+ * RP-619 — design note v2 c25502).
  * All upstream test pointers in this script name the generator suite, absent in a generated rig.
  *
  * The runner never calls `next`, `claim` or `continuation` — it lists items
  * through `adapter.listEligible` plus the pure core selection, restricted to
- * the opt-in label below (PR 3, RP-619, wires the listing; this module only
- * states the restriction and hand-back).
+ * the opt-in label below. The CLI binds the configured adapter, attempt
+ * store, check-run process, outside checks and native journal. Startup
+ * reconciliation runs before selection; SIGINT stops the owned check-run.
+ * The hand-back kernel is exported here; its tracker CLI is a later slice.
+ *
+ * Runtime wiring: test/template/runner-cli.test.ts; startup reconciliation:
+ * test/template/runner-cli-reconcile.test.ts; owned interruption:
+ * test/template/runner-interrupt.test.ts.
  */
+import { execFileSync, spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { mkdirSync, readFileSync, realpathSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { withoutGitLocation } from '../git-env.mjs';
+import { recordEvent, readRun, endRun } from '../run-journal.mjs';
+import { brakeIsOn } from '../stop-flag.mjs';
+import { readStateForSelection } from '../run-state.mjs';
+import { commonDirOf, mainCheckoutRoot } from '../queue/checkout.mjs';
+import { selectNext, stopConditionOf } from '../queue/core.mjs';
+import { loadConfig, optionsWithPlanPath, resolveAdapter } from '../queue/index.mjs';
+import { parsePlan } from '../queue/plan-md.mjs';
+import * as attempts from './attempts.mjs';
+import { attributeDefaultMove } from './attribution.mjs';
+import { argvDigest, buildClaudeArgv, exceedsCeiling } from './claude-dispatch.mjs';
+import { runOutsideChecks } from './checks.mjs';
+import { loadRunnerConfig } from './config.mjs';
+import { outcomeOf } from './observer.mjs';
 import { release } from './attempts.mjs';
+import { clearUnattended, readUnattended, writeUnattended } from '../unattended-flag.mjs';
+import { stopClassOf } from './stop-class.mjs';
 
-/** Nothing carries this today (design note v2, item c) — it is opt-in. */
+/** Explicit opt-in to runner mode (design note v2, item c). */
 export const RUNNER_OWNED_LABEL = 'runner-owned';
 
 /** Is this ticket the runner's to work? The bare topic label `runner` is not. */
@@ -79,3 +106,600 @@ export const handBack = async (ctx, ports) => {
 
   return { ok: true };
 };
+
+export const runUnattendedAttempt = async (ctx, ports) => {
+  const { item, runDir, allow } = ctx;
+  if (ports.unattended.read().on) return { verdict: 'hold' };
+
+  await ports.attempts.recordFlagIntent({ ...ctx, flagIntent: { item, runDir } });
+  await ports.unattended.write({ item, runDir, allow });
+
+  const armed = ports.unattended.read();
+  if (armed.on !== true || armed.item !== item || armed.runDir !== runDir) {
+    return { verdict: 'hold' };
+  }
+
+  await ports.run();
+  return { verdict: 'armed' };
+};
+
+export const clearUnattendedAttempt = async (ctx, ports) => {
+  const armed = ports.unattended.read();
+  if (armed.on !== true || armed.item !== ctx.item) return { verdict: 'hold' };
+
+  const [flagRunDir, attemptRunDir] = await Promise.all([ports.realpath(armed.runDir), ports.realpath(ctx.runDir)]);
+  if (flagRunDir !== attemptRunDir) return { verdict: 'hold' };
+
+  await ports.unattended.clear();
+  return { verdict: 'cleared' };
+};
+
+export const selectRunnerItems = async ({ adapter, selectOptions }, { selectNext }) => {
+  const owned = (await adapter.listEligible()).filter(runnerEligible);
+  const selectable = owned.map((ticket) => ({
+    ...ticket,
+    labels: ticket.labels.filter((label) => label !== RUNNER_OWNED_LABEL),
+  }));
+  const selection = selectNext(selectable, selectOptions);
+  return {
+    ...selection,
+    ticket: selection.ticket ? owned.find((ticket) => ticket.id === selection.ticket.id) ?? null : null,
+  };
+};
+
+export const preAttemptStop = async ({ candidates }, { brakeIsOn, readRunState, stopConditionOf }) => {
+  let runState;
+  try {
+    runState = await readRunState();
+  } catch (error) {
+    return { kind: 'run-state-unreadable', success: false, why: error.message };
+  }
+  return stopConditionOf({
+    ...runState,
+    candidates,
+    killSwitch: (await brakeIsOn()) || runState.killSwitch === true,
+  });
+};
+
+export const main = async (_argv, { platform = process.platform, print } = {}) => {
+  if (platform === 'win32') {
+    const result = { ok: false, reason: 'win32-unsupported' };
+    print?.('runner is supported on macOS, not win32\n');
+    return result;
+  }
+  return { ok: true };
+};
+
+export const runAttempt = async (ctx, ports) => {
+  const duplicateEnv = { ...(ports.env ?? process.env) };
+  delete duplicateEnv.RIG_RUN_DIR;
+  const duplicate = await ports.child.run('node', ['duplicate-work.mjs', ctx.item], { env: duplicateEnv });
+  if (duplicate.status !== 0) {
+    const reason = duplicate.status === 2 ? 'duplicate' : 'unverifiable';
+    const result = { outcome: 'hold', reason, stop: duplicate.status !== 2 };
+    await ports.journal.recordEvent({
+      kind: 'attempt-terminal',
+      data: { item: ctx.item, token: ctx.token, outcome: result.outcome, reason, duplicateExitStatus: duplicate.status },
+    });
+    return result;
+  }
+
+  const acquired = await ports.attempts.acquire({ ...ctx, now: ports.now() });
+  if (!acquired.ok) {
+    const result = { outcome: 'hold', reason: 'exists', stop: false };
+    await ports.journal.recordEvent({
+      kind: 'attempt-terminal',
+      data: { item: ctx.item, token: ctx.token, outcome: result.outcome, reason: result.reason },
+    });
+    return result;
+  }
+  await ports.git(['worktree', 'add', ctx.worktree, ctx.branch]);
+  const before = await ports.observer.snapshot();
+  const projectComment = async (body) => {
+    const projection = await ports.adapter.comment({ id: ctx.item }, body, { env: duplicateEnv });
+    if (projection?.journalInstead) {
+      await ports.journal.recordEvent?.({
+        kind: 'attempt-comment',
+        data: { item: ctx.item, journalInstead: projection.journalInstead },
+      });
+    }
+  };
+  await projectComment('acquired');
+
+  let spawned;
+  const armed = await runUnattendedAttempt(ctx, {
+    attempts: ports.attempts,
+    unattended: ports.unattended,
+    run: async () => {
+      await ports.attempts.recordEffectStarted({
+        commonDir: ctx.commonDir,
+        item: ctx.item,
+        effectStarted: { token: ctx.token, ...ports.effectStarted },
+      });
+      spawned = await ports.child.run('check-run', [], { env: ports.env ?? process.env });
+      await ports.attempts.register({
+        commonDir: ctx.commonDir,
+        item: ctx.item,
+        token: ctx.token,
+        checkRunPid: spawned.pid,
+        startTime: ports.now(),
+      });
+    },
+  });
+  if (armed.verdict !== 'armed') return { outcome: 'hold', stop: false };
+
+  let interrupted = false;
+  const interrupt = () => {
+    interrupted = true;
+    ports.child.interrupt?.(spawned);
+  };
+  process.once('SIGINT', interrupt);
+  let checkResult;
+  try {
+    checkResult = await ports.child.wait(spawned);
+  } finally {
+    process.removeListener('SIGINT', interrupt);
+  }
+  const stopClass = stopClassOf(checkResult, { interrupted });
+  let terminalOutcome;
+  let digest;
+  if (interrupted) {
+    terminalOutcome = { outcome: 'interrupted', reason: 'interrupted', stopClass: stopClass.class };
+  } else {
+    try {
+      digest = await ports.readDigest();
+    } catch {
+      terminalOutcome = { outcome: 'hold', reason: 'digest-unreadable' };
+    }
+    if (!terminalOutcome) {
+      if (digest.init?.trusted !== true) {
+        terminalOutcome = { outcome: 'hold', init: digest.init };
+      } else {
+        const ceiling = exceedsCeiling(digest.usage, ctx.config);
+        if (ceiling.exceeded) terminalOutcome = { outcome: 'hold', reason: ceiling.reason };
+      }
+      if (!terminalOutcome && stopClass.action !== 'continue') {
+        terminalOutcome = { outcome: 'hold', reason: stopClass.class, stopClass: stopClass.class, usage: digest.usage };
+      }
+    }
+  }
+
+  if (terminalOutcome) {
+    const cleared = await clearUnattendedAttempt(ctx, {
+      unattended: ports.unattended,
+      realpath: ports.realpath,
+    });
+    if (cleared.verdict !== 'cleared') return { outcome: 'hold', stop: true };
+
+    await ports.attempts.recordTerminal({
+      commonDir: ctx.commonDir,
+      item: ctx.item,
+      token: ctx.token,
+      outcome: terminalOutcome,
+      now: ports.now(),
+    });
+    await projectComment(`terminal: ${terminalOutcome.outcome}`);
+    try {
+      await ports.attempts.reconcileTerminal({
+        commonDir: ctx.commonDir,
+        item: ctx.item,
+        journal: ports.journal,
+        afterStep: () => {},
+      });
+    } catch {
+      // The durable terminal record remains for startup reconciliation; stop below.
+    }
+    return {
+      outcome: terminalOutcome.outcome,
+      reason: terminalOutcome.reason,
+      stop: interrupted || (terminalOutcome.stopClass ? stopClass.action === 'stop-runner' : true),
+    };
+  }
+
+  const checks = await ports.checks.runOutsideChecks();
+  const outcome = await ports.observer.outcomeOf({
+    before,
+    baseSha: ctx.baseSha,
+    attemptBranch: ctx.branch,
+    checks,
+    digest,
+  });
+
+  const cleared = await clearUnattendedAttempt(ctx, {
+    unattended: ports.unattended,
+    realpath: ports.realpath,
+  });
+  if (cleared.verdict !== 'cleared') return { outcome: 'hold', stop: true };
+
+  await ports.attempts.recordTerminal({
+    commonDir: ctx.commonDir,
+    item: ctx.item,
+    token: ctx.token,
+    outcome: { ...outcome, usage: digest.usage, stopClass: stopClass.class },
+    now: ports.now(),
+  });
+  await projectComment(`terminal: ${outcome.outcome}`);
+  try {
+    await ports.attempts.reconcileTerminal({
+      commonDir: ctx.commonDir,
+      item: ctx.item,
+      journal: ports.journal,
+      afterStep: () => {},
+    });
+    return { outcome: outcome.outcome, stop: false };
+  } catch {
+    return { outcome: outcome.outcome, stop: true };
+  }
+};
+
+export const runLoop = async ({ adapter, selectNext, runAttempt, journal, preAttemptStop, config }) => {
+  const attempted = [];
+  let stop = false;
+
+  while (!stop && attempted.length < config.maxAttemptsPerRun) {
+    const original = (await adapter.listEligible()).filter(
+      (ticket) => runnerEligible(ticket) && !attempted.includes(ticket.id),
+    );
+    const selection = selectNext(
+      original.map((ticket) => ({
+        ...ticket,
+        labels: ticket.labels.filter((label) => label !== RUNNER_OWNED_LABEL),
+      })),
+    );
+    if (!selection.ticket) break;
+
+    const preStop = await preAttemptStop?.({ candidates: original.length });
+    if (preStop) {
+      stop = true;
+      break;
+    }
+
+    const ticket = original.find((candidate) => candidate.id === selection.ticket.id);
+    if (!ticket) break;
+    attempted.push(ticket.id);
+    const result = await runAttempt(ticket);
+    stop = result.stop === true;
+  }
+
+  await journal.endRun();
+  return { attempted, stop };
+};
+
+export const reconcileRunner = async ({ commonDir }, { attempts, journal, isAlive, now = () => new Date().toISOString() }) => {
+  for (const record of attempts.listRecords({ commonDir })) {
+    if (record.terminal) {
+      await attempts.reconcileTerminal({ commonDir, item: record.item, journal, afterStep: () => {} });
+      continue;
+    }
+
+    const reconciliation = attempts.reconcile({ commonDir, item: record.item, now: now(), isAlive });
+    if (reconciliation.verdict !== 'interrupted') return { stop: true };
+
+    attempts.recordTerminal({
+      commonDir,
+      item: record.item,
+      token: record.token,
+      outcome: {
+        outcome: 'interrupted',
+        reason: reconciliation.reason,
+        observed: reconciliation.observed,
+      },
+      now: now(),
+    });
+    await attempts.reconcileTerminal({ commonDir, item: record.item, journal, afterStep: () => {} });
+  }
+  return { stop: true };
+};
+
+const gitResult = (args, cwd) => {
+  try {
+    return {
+      status: 0,
+      stdout: execFileSync('git', args, {
+        cwd,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: withoutGitLocation(),
+      }),
+    };
+  } catch (error) {
+    return { status: Number.isInteger(error.status) ? error.status : 1, stdout: String(error.stdout ?? '') };
+  }
+};
+
+const originSnapshot = (root, defaultBranch) => {
+  const remote = gitResult(['ls-remote', '--refs', 'origin'], root);
+  if (remote.status !== 0) throw new Error('could not list origin refs');
+  const refs = {};
+  for (const line of remote.stdout.split('\n')) {
+    const [sha, ref] = line.split('\t');
+    if (sha && ref) refs[ref.replace(/^refs\/heads\//, '')] = sha;
+  }
+  return { refs, defaultBranch, defaultSha: refs[defaultBranch] ?? null };
+};
+
+const waitFor = (child) =>
+  new Promise((resolve, reject) => {
+    child.once('error', reject);
+    child.once('close', (status) => resolve({ status: Number.isInteger(status) ? status : 1 }));
+  });
+
+const runChild = (command, args, options = {}) => waitFor(spawn(command, args, options));
+
+const journalPort = (runDir) => ({
+  recordEvent: (entry) => recordEvent({ runDir, ...entry, now: new Date().toISOString() }),
+  hasTerminal: (token) =>
+    readRun({ runDir }).events.some((event) => event.kind === 'attempt-terminal' && event.data?.token === token),
+  appendTerminal: ({ token, item, terminal }) =>
+    recordEvent({
+      runDir,
+      kind: 'attempt-terminal',
+      data: {
+        token,
+        item,
+        ...(typeof terminal.outcome === 'object' ? terminal.outcome : { outcome: terminal.outcome }),
+      },
+      now: new Date().toISOString(),
+    }),
+});
+
+const isProcessAlive = (pid) => {
+  if (!Number.isInteger(pid) || pid <= 0) return true;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code !== 'ESRCH';
+  }
+};
+
+const runCliAttempt = async ({ root, configPath, config, runDir, ticket, journal, queueAdapter, queueOptions }) => {
+  const token = randomUUID();
+  const tokenPrefix = token.slice(0, 8);
+  const branch = `runner/${ticket.id}-${tokenPrefix}`;
+  const worktree = join(root, '.claude', 'worktrees', `runner-${ticket.id}-${tokenPrefix}`);
+  const attemptDir = join(runDir, 'attempts', token);
+  const base = gitResult(['rev-parse', 'HEAD'], root);
+  const defaultRef = gitResult(['ls-remote', '--symref', 'origin', 'HEAD'], root);
+  const defaultBranch = defaultRef.stdout
+    .split('\n')
+    .map((line) => line.match(/^ref:\s+refs\/heads\/([^\s]+)\s+HEAD$/)?.[1])
+    .find(Boolean);
+  if (base.status !== 0 || base.stdout.trim() === '' || defaultRef.status !== 0 || !defaultBranch) {
+    throw new Error('could not resolve the attempt base branch');
+  }
+  mkdirSync(attemptDir, { recursive: true });
+  mkdirSync(dirname(worktree), { recursive: true });
+
+  const ctx = {
+    commonDir: commonDirOf(root),
+    item: ticket.id,
+    token,
+    baseSha: base.stdout.trim(),
+    branch,
+    worktree,
+    runDir: attemptDir,
+    attemptDir,
+    config,
+    allow: config.allow,
+  };
+  const effectStarted = {
+    harness: 'claude',
+    permissionMode: config.permissionMode,
+    argvDigest: argvDigest(
+      buildClaudeArgv(config, {
+        prompt: ticket.body ?? ticket.title,
+        mcpConfigPath: join(attemptDir, 'empty-mcp.json'),
+      }),
+    ),
+    maxTurns: config.maxTurns,
+  };
+  const git = (args, options = {}) => {
+    if (args[0] === 'worktree' && args[1] === 'add') {
+      return gitResult(['worktree', 'add', '-b', branch, worktree, ctx.baseSha], root);
+    }
+    return gitResult(args, options.cwd ?? root);
+  };
+  const flagEnvBase = { ...withoutGitLocation() };
+  delete flagEnvBase.RIG_RUN_DIR;
+  const flagEnv = { ...flagEnvBase, CLAUDE_PROJECT_DIR: worktree, RIG_RUN_DIR: attemptDir };
+  const child = {
+    run: (command, args, options = {}) => {
+      if (command === 'node' && args.includes('duplicate-work.mjs')) {
+        return runChild(
+          process.execPath,
+          [fileURLToPath(new URL('../duplicate-work.mjs', import.meta.url)), '--ticket', ticket.id],
+          { cwd: root, env: options.env, stdio: 'ignore' },
+        );
+      }
+      if (command !== 'check-run') throw new Error(`unsupported runner child: ${command}`);
+      const spawned = spawn(
+        process.execPath,
+        [
+          fileURLToPath(new URL('../check-run.mjs', import.meta.url)),
+          '--name',
+          `runner-${token}`,
+          '--timeout',
+          String(config.timeoutS),
+          '--grace',
+          String(config.graceS),
+          '--',
+          process.execPath,
+          fileURLToPath(new URL('./claude-dispatch.mjs', import.meta.url)),
+          'exec',
+          '--attempt-dir',
+          attemptDir,
+          '--config',
+          configPath,
+          '--prompt',
+          ticket.body ?? ticket.title,
+        ],
+        { cwd: worktree, env: flagEnv, stdio: 'inherit' },
+      );
+      return Promise.resolve(spawned);
+    },
+    wait: async (spawned) => {
+      await waitFor(spawned);
+      return (
+        readRun({ runDir: attemptDir }).events.find(
+          (event) => event.kind === 'check-result' && event.data?.name === `runner-${token}`,
+        )?.data ?? null
+      );
+    },
+    interrupt: (spawned) => {
+      try {
+        process.kill(spawned.pid, 'SIGINT');
+      } catch (error) {
+        if (error?.code !== 'ESRCH') throw error;
+      }
+    },
+  };
+  const observer = {
+    snapshot: () => originSnapshot(root, defaultBranch),
+    outcomeOf: ({ before, baseSha, attemptBranch, checks }) => {
+      const after = originSnapshot(root, defaultBranch);
+      const pushedHead = after.refs[attemptBranch];
+      const ancestry = pushedHead ? gitResult(['merge-base', '--is-ancestor', baseSha, pushedHead], worktree) : null;
+      const branchAhead = ancestry === null ? false : ancestry.status === 0 ? true : ancestry.status === 1 ? false : 'unknown';
+      const plan = pushedHead ? gitResult(['show', `${pushedHead}:PLAN.md`], worktree) : { status: 1, stdout: '' };
+      return outcomeOf({
+        before,
+        after,
+        baseSha,
+        attemptBranch,
+        branchAhead,
+        checks,
+        planLine: plan.status === 0
+          ? { item: ticket.id, presentOnBranch: parsePlan(plan.stdout).some((candidate) => candidate.id === ticket.id) }
+          : null,
+        defaultMove: attributeDefaultMove({
+          git,
+          worktree,
+          oldSha: before.defaultSha,
+          newSha: after.defaultSha,
+        }),
+      });
+    },
+  };
+  const checks = {
+    runOutsideChecks: () =>
+      runOutsideChecks({
+        git,
+        spawn: (argv, options) => runChild(argv[0], argv.slice(1), options),
+        worktree,
+        baseSha: ctx.baseSha,
+        pushedHead: originSnapshot(root, defaultBranch).refs[branch] ?? '',
+        checkRun: fileURLToPath(new URL('../check-run.mjs', import.meta.url)),
+        attemptDir,
+        timeoutS: config.checkTimeoutS,
+        graceS: config.graceS,
+      }),
+  };
+  const result = await runAttempt(ctx, {
+    child,
+    git,
+    adapter: {
+      comment: (commentTicket, body, options = {}) =>
+        queueAdapter.comment(commentTicket, body, { ...queueOptions, ...options }),
+    },
+    attempts,
+    unattended: {
+      read: () => readUnattended(flagEnv),
+      write: (entry) => writeUnattended(entry, flagEnv),
+      clear: () => clearUnattended(flagEnv),
+    },
+    realpath: realpathSync,
+    observer,
+    checks,
+    readDigest: () => JSON.parse(readFileSync(join(attemptDir, 'session-digest.json'), 'utf8')),
+    effectStarted,
+    journal,
+    now: () => new Date().toISOString(),
+    env: withoutGitLocation(),
+  });
+  return result;
+};
+
+const runCli = async () => {
+  const platform = await main(process.argv.slice(2), {
+    print: (message) => process.stderr.write(message),
+  });
+  if (!platform.ok) {
+    process.exitCode = 1;
+    return;
+  }
+
+  const root = mainCheckoutRoot(process.cwd());
+  const configPath = join(root, '.claude', 'runner.json');
+  const loaded = loadRunnerConfig(readFileSync(configPath, 'utf8'));
+  if (!loaded.ok) {
+    process.stderr.write(`invalid runner config at ${configPath}: ${loaded.reason}\n`);
+    process.exitCode = 2;
+    return;
+  }
+
+  const queueConfigPath = join(root, '.claude', 'queue.json');
+  const queueConfig = loadConfig(queueConfigPath);
+  const queueAdapter = await resolveAdapter(queueConfig.adapter ?? 'plan-md');
+  if (
+    queueConfig.options?.scope !== undefined &&
+    queueConfig.options.scope !== null &&
+    queueAdapter.supportsScope === false
+  ) {
+    throw new Error(`${queueAdapter.name} does not support options.scope`);
+  }
+  const queueOptions = optionsWithPlanPath(queueConfig.options, queueConfigPath);
+
+  const runDir = process.env.RIG_RUN_DIR ?? join(root, '.claude', 'runs', randomUUID());
+  mkdirSync(runDir, { recursive: true });
+  const journal = journalPort(runDir);
+  const commonDir = commonDirOf(root);
+  if (attempts.listRecords({ commonDir }).length > 0) {
+    await reconcileRunner({ commonDir }, { attempts, journal, isAlive: isProcessAlive });
+    if (attempts.listRecords({ commonDir }).length > 0) {
+      endRun({ runDir, stop: 'reconciliation-hold', now: new Date().toISOString() });
+      return;
+    }
+  }
+  const items = await queueAdapter.listEligible(queueOptions);
+  if (items.length === 0) {
+    endRun({
+      runDir,
+      stop: 'queue-empty',
+      now: new Date().toISOString(),
+    });
+    return;
+  }
+
+  await runLoop({
+    adapter: {
+      listEligible: () => queueAdapter.listEligible(queueOptions),
+    },
+    selectNext,
+    runAttempt: (ticket) =>
+      runCliAttempt({
+        root,
+        configPath,
+        config: loaded.config,
+        runDir,
+        ticket,
+        journal,
+        queueAdapter,
+        queueOptions,
+      }),
+    journal: { endRun: () => endRun({ runDir, stop: 'runner-complete', now: new Date().toISOString() }) },
+    preAttemptStop: ({ candidates }) =>
+      preAttemptStop(
+        { candidates },
+        { brakeIsOn, readRunState: () => readStateForSelection(runDir), stopConditionOf },
+      ),
+    config: loaded.config,
+  });
+};
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  runCli().catch((error) => {
+    process.stderr.write(`${error.message}\n`);
+    process.exitCode = 1;
+  });
+}

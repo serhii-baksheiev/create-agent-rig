@@ -1,0 +1,497 @@
+import { execFile } from 'node:child_process';
+import {
+  chmod,
+  cp,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  realpath,
+  writeFile,
+} from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { afterEach, describe, expect, it } from 'vitest';
+import { gitEnv } from '../../packages/cli/src/lib/git-env.js';
+import { removeFixture } from '../helpers/remove-fixture.js';
+import { stubCommand } from '../helpers/stub-command.js';
+
+/**
+ * RP-619 — the actual runner entry point, not injected loop ports.
+ *
+ * Every invocation is exactly `node .claude/scripts/runner/runner.mjs` from a
+ * private copied template rig. The only configuration source is that rig's
+ * main-checkout `.claude/runner.json`; `RIG_RUN_DIR` is the pre-created native
+ * journal directory already used by the loop contract, never a CLI flag.
+ */
+
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+const universal = path.join(repoRoot, 'templates', 'agent-os', 'universal');
+const roots: string[] = [];
+const DOD_COMMAND = 'node -e "process.exit(0)"';
+const FAKE_INIT = { type: 'system', subtype: 'init', mcp_servers: [], tools: [] };
+const FAKE_RESULT = {
+  type: 'result',
+  subtype: 'success',
+  usage: { input_tokens: 1, output_tokens: 1 },
+  num_turns: 1,
+};
+const FAKE_CLAUDE_STREAM = `${JSON.stringify(FAKE_INIT)}\n${JSON.stringify(FAKE_RESULT)}\n`;
+
+afterEach(async () => {
+  while (roots.length > 0) {
+    const root = roots.pop();
+    if (root) await removeFixture(root);
+  }
+});
+
+type Result = { code: number; stdout: string; stderr: string };
+const run = promisify(execFile);
+const invoke = (cwd: string, env: NodeJS.ProcessEnv): Promise<Result> =>
+  new Promise((resolve) => {
+    execFile(
+      process.execPath,
+      ['.claude/scripts/runner/runner.mjs'],
+      { cwd, env, maxBuffer: 128 * 1024 },
+      (error, stdout, stderr) =>
+        resolve({ code: error ? ((error as { code?: number }).code ?? 1) : 0, stdout, stderr }),
+    );
+  });
+
+type FixtureOptions = {
+  plan?: string;
+  attempt?: boolean;
+  pushOriginDefault?: boolean;
+  directoryPrefix?: string;
+};
+const fixture = async (
+  runnerConfig: string,
+  {
+    plan = '## Agent queue\n\n## Operator queue\n',
+    attempt = false,
+    pushOriginDefault = false,
+    directoryPrefix = 'runner-cli-',
+  }: FixtureOptions = {},
+) => {
+  const root = await mkdtemp(path.join(tmpdir(), directoryPrefix));
+  roots.push(root);
+  await run('git', ['init', '-q', root], { env: gitEnv() });
+  await cp(path.join(universal, '.claude'), path.join(root, '.claude'), { recursive: true });
+  await writeFile(path.join(root, 'PLAN.md'), plan, 'utf8');
+  await writeFile(path.join(root, '.claude', 'runner.json'), runnerConfig, 'utf8');
+  const origin = path.join(root, 'origin.git');
+  if (attempt) {
+    await writeFile(
+      path.join(root, '.claude', 'hooks', 'dod-checks.json'),
+      `${JSON.stringify([DOD_COMMAND])}\n`,
+    );
+    await writeFile(path.join(root, 'baseline.txt'), 'baseline\n', 'utf8');
+    await run('git', ['-C', root, 'config', 'user.name', 'Runner CLI fixture'], { env: gitEnv() });
+    await run('git', ['-C', root, 'config', 'user.email', 'runner-fixture@example.invalid'], {
+      env: gitEnv(),
+    });
+    await run('git', ['-C', root, 'add', '.'], { env: gitEnv() });
+    await run('git', ['-C', root, 'commit', '-qm', 'baseline'], { env: gitEnv() });
+    await run('git', ['init', '--bare', '-q', origin], { env: gitEnv() });
+    await run('git', ['-C', root, 'remote', 'add', 'origin', origin], { env: gitEnv() });
+    await run('git', ['-C', root, 'push', '-u', 'origin', 'HEAD'], { env: gitEnv() });
+  }
+  const runDir = path.join(root, '.claude', 'runs', 'cli');
+  await mkdir(runDir, { recursive: true });
+  const marker = path.join(root, 'claude-invoked');
+  const bin = path.join(root, 'bin');
+  await mkdir(bin);
+  const originDefault = attempt
+    ? (
+        await run('git', ['--git-dir', origin, 'symbolic-ref', '--short', 'HEAD'], {
+          env: gitEnv(),
+        })
+      ).stdout.trim()
+    : '';
+  await writeFile(
+    path.join(bin, 'claude'),
+    `#!${process.execPath}\nimport { execFileSync } from 'node:child_process';\nimport { readFileSync, writeFileSync } from 'node:fs';\nconst stream = ${JSON.stringify(FAKE_CLAUDE_STREAM)};\nwriteFileSync(${JSON.stringify(marker)}, 'called');\nprocess.stdout.write(stream);\nconst plan = readFileSync('PLAN.md', 'utf8').split('\\n');\nconst selected = plan.findIndex((line) => /\\[runner-owned\\]/i.test(line));\nif (selected >= 0) plan.splice(selected, 1);\nwriteFileSync('PLAN.md', plan.join('\\n'));\nwriteFileSync('runner-change.txt', 'completed\\n');\nexecFileSync('git', ['add', 'PLAN.md', 'runner-change.txt']);\nexecFileSync('git', ['commit', '-m', 'runner fixture']);\nexecFileSync('git', ['push', 'origin', 'HEAD']);\n${pushOriginDefault ? `execFileSync('git', ['push', 'origin', 'HEAD:${originDefault}']);\n` : ''}`,
+    'utf8',
+  );
+  await chmod(path.join(bin, 'claude'), 0o755);
+  return {
+    root,
+    runDir,
+    marker,
+    origin,
+    bin,
+    env: {
+      ...process.env,
+      HOME: path.join(root, 'home'),
+      USERPROFILE: path.join(root, 'home'),
+      PATH: `${bin}${path.delimiter}${process.env.PATH ?? ''}`,
+      RIG_RUN_DIR: runDir,
+    },
+  };
+};
+
+const fileText = async (file: string) => {
+  try {
+    return await readFile(file, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  }
+};
+
+const attemptEntries = async (root: string) => {
+  try {
+    return await readdir(path.join(root, '.git', 'rig-runner', 'attempts'));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw error;
+  }
+};
+
+type JournalEvent = { kind: string; data?: Record<string, unknown>; stop?: string };
+const journalEventsBelow = async (
+  dir: string,
+): Promise<Array<{ file: string; event: JournalEvent }>> => {
+  let entries;
+  try {
+    entries = await readdir(dir, { withFileTypes: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw error;
+  }
+  const found = await Promise.all(
+    entries.map(async (entry) => {
+      const child = path.join(dir, entry.name);
+      if (entry.isDirectory()) return journalEventsBelow(child);
+      if (entry.name !== 'events.jsonl') return [];
+      const text = await readFile(child, 'utf8');
+      return text
+        .trim()
+        .split('\n')
+        .filter(Boolean)
+        .map((line) => ({ file: child, event: JSON.parse(line) as JournalEvent }));
+    }),
+  );
+  return found.flat();
+};
+
+describe('RP-619 — runner.mjs CLI configuration gate', () => {
+  it('refuses an invalid main-checkout runner.json before any dispatch', async () => {
+    const rig = await fixture('{not-json');
+    const result = await invoke(rig.root, rig.env);
+    const output = `${result.stdout}\n${result.stderr}`;
+
+    if (process.platform === 'win32') {
+      expect(result.code).not.toBe(0);
+      expect(output).toMatch(/macOS|win32|unsupported/i);
+    } else {
+      expect(result.code).toBe(2);
+      expect(output).toMatch(/runner\.json|invalid|config/i);
+    }
+    expect(await fileText(rig.marker)).toBeNull();
+    expect(await attemptEntries(rig.root)).toEqual([]);
+  });
+
+  it('records queue-empty in one native journal for a valid empty local plan without creating an attempt or invoking Claude', async () => {
+    const rig = await fixture(JSON.stringify({ permissionMode: 'acceptEdits', maxTurns: 1 }));
+    const result = await invoke(rig.root, rig.env);
+    const output = `${result.stdout}\n${result.stderr}`;
+
+    if (process.platform === 'win32') {
+      expect(result.code).not.toBe(0);
+      expect(output).toMatch(/macOS|win32|unsupported/i);
+      expect(await fileText(path.join(rig.runDir, 'events.jsonl'))).toBeNull();
+    } else {
+      expect(result.code).toBe(0);
+      const rawEvents = await fileText(path.join(rig.runDir, 'events.jsonl'));
+      expect(rawEvents).not.toBeNull();
+      const events = rawEvents!
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line) as { kind: string; stop?: string });
+      expect(events.at(-1)).toMatchObject({ kind: 'run-end', stop: 'queue-empty' });
+    }
+    expect(await fileText(rig.marker)).toBeNull();
+    expect(await attemptEntries(rig.root)).toEqual([]);
+  });
+
+  it('takes one runner-owned plan item through a native duplicate check, pushed branch, outside check, and completed terminal journal', async () => {
+    const rig = await fixture(JSON.stringify({ permissionMode: 'acceptEdits', maxTurns: 1 }), {
+      attempt: true,
+      plan: '## Agent queue\n- ship runner fixture [runner-owned]\n\n## Operator queue\n- leave this untouched\n',
+    });
+    expect(
+      JSON.parse(
+        await readFile(path.join(rig.root, '.claude', 'hooks', 'dod-checks.json'), 'utf8'),
+      ),
+    ).toEqual([DOD_COMMAND]);
+    const fakeSource = await readFile(path.join(rig.bin, 'claude'), 'utf8');
+    const streamLiteral = fakeSource.match(/^const stream = (.+);$/m)?.[1];
+    expect(
+      streamLiteral,
+      'fake Claude must materialize its stream as one JSON string literal',
+    ).toBeDefined();
+    const emitted = JSON.parse(streamLiteral!) as string;
+    expect(
+      emitted
+        .split('\n')
+        .filter(Boolean)
+        .map((line) => JSON.parse(line)),
+    ).toEqual([FAKE_INIT, FAKE_RESULT]);
+    const gh = await stubCommand(
+      'gh',
+      "process.stderr.write('none of the git remotes configured for this repository point to a known GitHub host\\n'); return { exitCode: 1 };",
+    );
+    let result: Result;
+    try {
+      result = await invoke(rig.root, {
+        ...rig.env,
+        ...gh.env,
+        PATH: `${rig.bin}${path.delimiter}${gh.bin}${path.delimiter}${process.env.PATH ?? ''}`,
+      });
+    } finally {
+      gh.restore();
+    }
+    const output = `${result!.stdout}\n${result!.stderr}`;
+
+    if (process.platform === 'win32') {
+      expect(result!.code).not.toBe(0);
+      expect(output).toMatch(/macOS|win32|unsupported/i);
+      expect(await fileText(rig.marker)).toBeNull();
+      expect(await journalEventsBelow(rig.runDir)).toEqual([]);
+      return;
+    }
+
+    expect(result!.code).toBe(0);
+    expect(await fileText(rig.marker)).toBe('called');
+    const mainPlan = await readFile(path.join(rig.root, 'PLAN.md'), 'utf8');
+    expect(mainPlan).toContain('ship runner fixture [runner-owned]');
+    expect(mainPlan).toContain('leave this untouched');
+
+    const refs = (
+      await run(
+        'git',
+        ['--git-dir', rig.origin, 'for-each-ref', '--format=%(refname:short)', 'refs/heads/'],
+        { env: gitEnv() },
+      )
+    ).stdout
+      .split('\n')
+      .filter(Boolean);
+    const runnerBranch = refs.find((ref) => ref.startsWith('runner/'));
+    expect(runnerBranch).toBeDefined();
+    const branchMatch = runnerBranch?.match(/^runner\/1-([0-9a-f]{8})$/);
+    expect(branchMatch).not.toBeNull();
+    const token = branchMatch![1];
+    const worktreePaths = (
+      await run('git', ['-C', rig.root, 'worktree', 'list', '--porcelain'], { env: gitEnv() })
+    ).stdout
+      .split('\n')
+      .filter((line) => line.startsWith('worktree '))
+      .map((line) => line.slice('worktree '.length));
+    const canonicalRoot = await realpath(rig.root);
+    const ownedWorktree = path.join(canonicalRoot, '.claude', 'worktrees', `runner-1-${token}`);
+    expect(worktreePaths).toContain(ownedWorktree);
+    expect(await readFile(path.join(ownedWorktree, 'runner-change.txt'), 'utf8')).toBe(
+      'completed\n',
+    );
+    const attemptPlan = (
+      await run('git', ['--git-dir', rig.origin, 'show', `${runnerBranch}:PLAN.md`], {
+        env: gitEnv(),
+      })
+    ).stdout;
+    expect(attemptPlan).not.toContain('ship runner fixture');
+    expect(attemptPlan).toContain('leave this untouched');
+    const pushedFiles = (
+      await run('git', ['--git-dir', rig.origin, 'ls-tree', '-r', '--name-only', runnerBranch!], {
+        env: gitEnv(),
+      })
+    ).stdout;
+    expect(pushedFiles).toContain('runner-change.txt');
+
+    const allEvents = await journalEventsBelow(rig.runDir);
+    const mainJournal = path.join(rig.runDir, 'events.jsonl');
+    const terminal = allEvents.find(
+      ({ file, event }) => file === mainJournal && event.kind === 'attempt-terminal',
+    );
+    expect(terminal?.event.data).toMatchObject({ outcome: 'completed', usage: expect.any(Object) });
+    const checks = allEvents.filter(({ event }) => event.kind === 'check-result');
+    expect(checks).toHaveLength(2);
+    expect(checks).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          file: expect.stringContaining(`${path.sep}attempts${path.sep}`),
+          event: expect.objectContaining({
+            data: expect.objectContaining({ name: 'dod-0', outcome: 'pass' }),
+          }),
+        }),
+        expect.objectContaining({
+          file: expect.stringContaining(`${path.sep}attempts${path.sep}`),
+          event: expect.objectContaining({
+            data: expect.objectContaining({
+              name: expect.stringMatching(/^runner-/),
+              outcome: 'pass',
+            }),
+          }),
+        }),
+      ]),
+    );
+    expect(
+      allEvents.filter(({ file, event }) => file === mainJournal && event.kind === 'check-result'),
+    ).toEqual([]);
+  });
+
+  it('holds when the attempt moves origin default while the main checkout is on a feature branch', async () => {
+    const rig = await fixture(JSON.stringify({ permissionMode: 'acceptEdits', maxTurns: 1 }), {
+      attempt: true,
+      pushOriginDefault: true,
+      plan: '## Agent queue\n- move the origin default [runner-owned]\n\n## Operator queue\n',
+    });
+    const originDefault = (
+      await run('git', ['--git-dir', rig.origin, 'symbolic-ref', '--short', 'HEAD'], {
+        env: gitEnv(),
+      })
+    ).stdout.trim();
+    const defaultBefore = (
+      await run('git', ['--git-dir', rig.origin, 'rev-parse', `refs/heads/${originDefault}`], {
+        env: gitEnv(),
+      })
+    ).stdout.trim();
+    await run('git', ['-C', rig.root, 'switch', '-qc', 'fixture-feature'], { env: gitEnv() });
+    expect(
+      (
+        await run('git', ['-C', rig.root, 'branch', '--show-current'], { env: gitEnv() })
+      ).stdout.trim(),
+    ).toBe('fixture-feature');
+
+    const gh = await stubCommand(
+      'gh',
+      "process.stderr.write('none of the git remotes configured for this repository point to a known GitHub host\\n'); return { exitCode: 1 };",
+    );
+    let result: Result;
+    try {
+      result = await invoke(rig.root, {
+        ...rig.env,
+        ...gh.env,
+        PATH: `${rig.bin}${path.delimiter}${gh.bin}${path.delimiter}${process.env.PATH ?? ''}`,
+      });
+    } finally {
+      gh.restore();
+    }
+
+    const output = `${result!.stdout}\n${result!.stderr}`;
+    if (process.platform === 'win32') {
+      expect(result!.code).not.toBe(0);
+      expect(output).toMatch(/macOS|win32|unsupported/i);
+      expect(await fileText(rig.marker)).toBeNull();
+      return;
+    }
+
+    expect(result!.code).toBe(0);
+    expect(await fileText(rig.marker)).toBe('called');
+    const refs = (
+      await run(
+        'git',
+        ['--git-dir', rig.origin, 'for-each-ref', '--format=%(refname:short)', 'refs/heads/'],
+        { env: gitEnv() },
+      )
+    ).stdout
+      .split('\n')
+      .filter(Boolean);
+    const runnerBranch = refs.find((ref) => ref.startsWith('runner/'));
+    expect(runnerBranch).toBeDefined();
+    const [runnerHead, defaultAfter] = await Promise.all(
+      [runnerBranch!, originDefault].map(async (ref) =>
+        (
+          await run('git', ['--git-dir', rig.origin, 'rev-parse', `refs/heads/${ref}`], {
+            env: gitEnv(),
+          })
+        ).stdout.trim(),
+      ),
+    );
+    expect(defaultAfter).not.toBe(defaultBefore);
+    expect(defaultAfter).toBe(runnerHead);
+
+    const allEvents = await journalEventsBelow(rig.runDir);
+    const mainJournal = path.join(rig.runDir, 'events.jsonl');
+    const terminal = allEvents.find(
+      ({ file, event }) => file === mainJournal && event.kind === 'attempt-terminal',
+    );
+    expect(terminal?.event.data).toMatchObject({
+      outcome: 'hold',
+      reason: 'default-branch-moved-by-attempt',
+      otherRefs: expect.arrayContaining([
+        expect.objectContaining({ name: originDefault, from: defaultBefore, to: runnerHead }),
+      ]),
+    });
+    expect(
+      allEvents.some(
+        ({ event }) =>
+          event.kind === 'check-result' &&
+          event.data?.name === 'dod-0' &&
+          event.data?.outcome === 'pass',
+      ),
+    ).toBe(true);
+  });
+
+  it('runs a native attempt from a generated rig whose filesystem path contains a space', async () => {
+    const rig = await fixture(JSON.stringify({ permissionMode: 'acceptEdits', maxTurns: 1 }), {
+      attempt: true,
+      directoryPrefix: 'runner cli-',
+      plan: '## Agent queue\n- preserve filesystem paths [runner-owned]\n\n## Operator queue\n',
+    });
+    expect(rig.root).toContain(' ');
+
+    const gh = await stubCommand(
+      'gh',
+      "process.stderr.write('none of the git remotes configured for this repository point to a known GitHub host\\n'); return { exitCode: 1 };",
+    );
+    let result: Result;
+    try {
+      result = await invoke(rig.root, {
+        ...rig.env,
+        ...gh.env,
+        PATH: `${rig.bin}${path.delimiter}${gh.bin}${path.delimiter}${process.env.PATH ?? ''}`,
+      });
+    } finally {
+      gh.restore();
+    }
+
+    const output = `${result!.stdout}\n${result!.stderr}`;
+    if (process.platform === 'win32') {
+      expect(result!.code).not.toBe(0);
+      expect(output).toMatch(/macOS|win32|unsupported/i);
+      expect(await fileText(rig.marker)).toBeNull();
+      return;
+    }
+
+    expect(result!.code).toBe(0);
+    expect(await fileText(rig.marker)).toBe('called');
+    const refs = (
+      await run(
+        'git',
+        ['--git-dir', rig.origin, 'for-each-ref', '--format=%(refname:short)', 'refs/heads/'],
+        { env: gitEnv() },
+      )
+    ).stdout
+      .split('\n')
+      .filter(Boolean);
+    expect(refs.some((ref) => /^runner\/1-[0-9a-f]{8}$/.test(ref))).toBe(true);
+
+    const allEvents = await journalEventsBelow(rig.runDir);
+    const mainJournal = path.join(rig.runDir, 'events.jsonl');
+    expect(
+      allEvents.find(({ file, event }) => file === mainJournal && event.kind === 'attempt-terminal')
+        ?.event.data,
+    ).toMatchObject({ outcome: 'completed' });
+    expect(
+      allEvents.some(
+        ({ event }) =>
+          event.kind === 'check-result' &&
+          event.data?.name === 'dod-0' &&
+          event.data?.outcome === 'pass',
+      ),
+    ).toBe(true);
+  });
+});

@@ -39,8 +39,11 @@ export function attributeDefaultMove({ git, worktree, oldSha, newSha }) {
   const shas = result.stdout
     .split('\n')
     .map((line) => line.trim())
-    .filter((line) => line.length > 0)
-    .slice(0, MAX_REFLOG_LINES);
+    .filter((line) => line.length > 0);
+
+  if (shas.length > MAX_REFLOG_LINES) {
+    return 'unknown';
+  }
 
   return shas.includes(newSha) ? 'attempt' : 'external';
 }

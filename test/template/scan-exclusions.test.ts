@@ -251,6 +251,9 @@ describe('the scanners that can reach .claude/ use the shared list, and the rest
       'preflight-authority.test.ts', // RP-343: walks its own temp fixture
       'release-evidence.test.ts',
       'run-journal.test.ts',
+      'runner-cli-run-dir.test.ts', // RP-619: walks a private mkdtemp fixture
+      'runner-cli.test.ts', // RP-619: recursively reads only a private mkdtemp fixture
+      'runner-interrupt.test.ts', // RP-619: inspects a private mkdtemp fixture's attempt directory
       'token-report.test.ts',
       'tracker-credentials-correspondence.test.ts',
     ]);
