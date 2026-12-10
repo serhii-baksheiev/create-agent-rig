@@ -29,7 +29,7 @@ import { loadConfig, optionsWithPlanPath, resolveAdapter } from '../queue/index.
 import { parsePlan } from '../queue/plan-md.mjs';
 import * as attempts from './attempts.mjs';
 import { attributeDefaultMove } from './attribution.mjs';
-import { argvDigest, buildClaudeArgv, exceedsCeiling } from './claude-dispatch.mjs';
+import { argvDigest, buildClaudeArgv, buildPrompt, exceedsCeiling } from './claude-dispatch.mjs';
 import { runOutsideChecks } from './checks.mjs';
 import { loadRunnerConfig } from './config.mjs';
 import { outcomeOf } from './observer.mjs';
@@ -483,12 +483,13 @@ const runCliAttempt = async ({ root, configPath, config, runDir, ticket, journal
     config,
     allow: config.allow,
   };
+  const prompt = buildPrompt(ticket.body ?? ticket.title, branch);
   const effectStarted = {
     harness: 'claude',
     permissionMode: config.permissionMode,
     argvDigest: argvDigest(
       buildClaudeArgv(config, {
-        prompt: ticket.body ?? ticket.title,
+        prompt,
         mcpConfigPath: join(attemptDir, 'empty-mcp.json'),
       }),
     ),
@@ -532,7 +533,7 @@ const runCliAttempt = async ({ root, configPath, config, runDir, ticket, journal
           '--config',
           configPath,
           '--prompt',
-          ticket.body ?? ticket.title,
+          prompt,
         ],
         { cwd: worktree, env: flagEnv, stdio: 'inherit' },
       );

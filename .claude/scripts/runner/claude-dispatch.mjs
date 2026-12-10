@@ -90,6 +90,25 @@ export function buildClaudeArgv(config, { prompt, mcpConfigPath }) {
 }
 
 /**
+ * The runner has already selected the item and created its owned attempt
+ * branch. The session's job ends with a pushed branch; PR, review, merge and
+ * tracker lifecycle remain outside this runner slice.
+ *
+ * @param {string} item
+ * @param {string} branch
+ * @returns {string}
+ */
+export function buildPrompt(item, branch) {
+  return [
+    item,
+    `You are already working in the owned current branch ${branch}. Work only in this checkout.`,
+    'Follow the project TDD workflow and run the relevant checks. After checks pass, commit the task changes and push the current branch to origin, then stop.',
+    'For a selected Agent queue item, remove only its selected line from PLAN.md on the attempt branch. Preserve other Agent queue items and the main PLAN.md in the main checkout.',
+    'Do not open a pull request, run a review gate, merge, claim, relabel, or close the item. Do not modify the default branch or the main checkout.',
+  ].join('\n\n');
+}
+
+/**
  * @param {string[]} argv
  * @returns {string}
  */

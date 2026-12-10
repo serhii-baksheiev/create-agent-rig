@@ -131,6 +131,7 @@ const makeFixture = async () => {
   const runDir = path.join(root, '.claude', 'runs', 'interrupt');
   const bin = path.join(root, 'bin');
   const claudePidMarker = path.join(root, 'fake-claude.pid');
+  const claudePromptMarker = path.join(root, 'fake-claude-prompt');
   const invocations = path.join(root, 'fake-claude-invocations');
   const attemptRecord = path.join(root, '.git', 'rig-runner', 'attempts', `${ITEM}.json`);
 
@@ -162,7 +163,7 @@ const makeFixture = async () => {
   await mkdir(bin);
   await writeFile(
     path.join(bin, 'claude'),
-    `#!${process.execPath}\nimport { appendFileSync, writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(claudePidMarker)}, String(process.pid));\nappendFileSync(${JSON.stringify(invocations)}, 'called\\n');\nprocess.stdout.write('${JSON.stringify({ type: 'system', subtype: 'init', mcp_servers: [], tools: [] })}\\n');\nsetInterval(() => {}, 1_000);\n`,
+    `#!${process.execPath}\nimport { appendFileSync, writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(claudePidMarker)}, String(process.pid));\nconst promptIndex = process.argv.indexOf('-p');\nif (promptIndex >= 0) writeFileSync(${JSON.stringify(claudePromptMarker)}, process.argv[promptIndex + 1] ?? '');\nappendFileSync(${JSON.stringify(invocations)}, 'called\\n');\nprocess.stdout.write('${JSON.stringify({ type: 'system', subtype: 'init', mcp_servers: [], tools: [] })}\\n');\nsetInterval(() => {}, 1_000);\n`,
     'utf8',
   );
   await chmod(path.join(bin, 'claude'), 0o755);
@@ -171,6 +172,7 @@ const makeFixture = async () => {
     root,
     runDir,
     claudePidMarker,
+    claudePromptMarker,
     invocations,
     attemptRecord,
     env: {
@@ -249,6 +251,25 @@ describe('RP-619 G16 — runner CLI interrupt', () => {
 
         const token = record.token;
         expect(typeof token).toBe('string');
+        const prompt = await waitUntil('captured native Claude prompt', async () =>
+          fileText(rig.claudePromptMarker),
+        );
+        expect(prompt).toContain(ITEM_TITLE);
+        expect(prompt).toContain(String(record.branch));
+        expect(prompt).toMatch(/current.*branch|branch.*current/i);
+        expect(prompt).toMatch(/\bcommit\b/i);
+        expect(prompt).toMatch(/\bpush\b/i);
+        expect(prompt).toMatch(/after.*check/i);
+        expect(prompt).toMatch(/selected.*(?:Agent queue|PLAN)/i);
+        expect(prompt).toMatch(/attempt branch/i);
+        expect(prompt).toMatch(/preserve.*other/i);
+        expect(prompt).toMatch(/main.*PLAN|main.*checkout/i);
+        expect(prompt).toMatch(/do not.*(?:pull request|\bPR\b)/i);
+        expect(prompt).toMatch(/do not.*\bmerge\b/i);
+        expect(prompt).toMatch(/do not.*\bgate\b/i);
+        expect(prompt).toMatch(/do not.*\bclaim\b/i);
+        expect(prompt).toMatch(/do not.*\brelabel\b/i);
+        expect(prompt).toMatch(/do not.*\bclose\b/i);
         const [{ buildClaudeArgv, argvDigest }, { loadRunnerConfig }] = await Promise.all([
           import(dispatchUrl) as Promise<{
             buildClaudeArgv: (
@@ -270,7 +291,7 @@ describe('RP-619 G16 — runner CLI interrupt', () => {
         if (!loadedConfig.ok) throw new Error('fixture runner config was rejected');
         const expectedArgvDigest = argvDigest(
           buildClaudeArgv(loadedConfig.config, {
-            prompt: ITEM_TITLE,
+            prompt,
             mcpConfigPath: path.join(rig.runDir, 'attempts', token as string, 'empty-mcp.json'),
           }),
         );
