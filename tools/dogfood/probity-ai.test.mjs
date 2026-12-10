@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { access } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { test } from 'vitest';
+import { test, vi } from 'vitest';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const configPath = path.join(repoRoot, 'probity.config.mjs');
@@ -156,5 +156,59 @@ test('creates isolated bounded Codex validators that preserve valid verdicts and
     await Promise.all([...directories].map((directory) => assert.rejects(access(directory))));
   } finally {
     Object.defineProperty(AbortSignal, 'timeout', { configurable: true, value: originalTimeout });
+  }
+});
+
+test('removes only Claude project context from the Codex validator child environment', async () => {
+  const projectDirectory = '/private/tmp/unrelated-claude-project';
+  const controlVariable = 'PROBITY_VALIDATOR_ENV_CONTROL';
+  const originalProjectDirectory = process.env.CLAUDE_PROJECT_DIR;
+  const originalControlValue = process.env[controlVariable];
+  let constructorEnvironment;
+  let workingDirectory;
+
+  process.env.CLAUDE_PROJECT_DIR = projectDirectory;
+  process.env[controlVariable] = 'preserved-control-value';
+  vi.resetModules();
+  vi.doMock('@openai/codex-sdk', () => ({
+    Codex: class {
+      constructor(options) {
+        constructorEnvironment = options?.env ?? process.env;
+      }
+
+      startThread(options) {
+        workingDirectory = options.workingDirectory;
+        return {
+          async run() {
+            return { finalResponse: '{"kind":"pass","reason":""}' };
+          },
+        };
+      }
+    },
+  }));
+
+  try {
+    const { createProbityAi } = await import('./probity-ai.mjs');
+    const verdict = await createProbityAi().reason('validate this exact prompt');
+
+    assert.deepEqual(verdict, { kind: 'pass', reason: '' });
+    assert.equal(Object.hasOwn(constructorEnvironment, 'CLAUDE_PROJECT_DIR'), false);
+    assert.equal(constructorEnvironment[controlVariable], 'preserved-control-value');
+    assert.equal(process.env.CLAUDE_PROJECT_DIR, projectDirectory);
+    assert.equal(process.env[controlVariable], 'preserved-control-value');
+    await assert.rejects(access(workingDirectory));
+  } finally {
+    if (originalProjectDirectory === undefined) {
+      delete process.env.CLAUDE_PROJECT_DIR;
+    } else {
+      process.env.CLAUDE_PROJECT_DIR = originalProjectDirectory;
+    }
+    if (originalControlValue === undefined) {
+      delete process.env[controlVariable];
+    } else {
+      process.env[controlVariable] = originalControlValue;
+    }
+    vi.doUnmock('@openai/codex-sdk');
+    vi.resetModules();
   }
 });
