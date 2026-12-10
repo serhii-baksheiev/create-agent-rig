@@ -514,7 +514,12 @@ describe('block-no-verify: spellings outside the flag-text scan (RP-522, stated 
 describe('block-no-verify: a vertical tab, form feed or carriage return where the marker expects a space still lets bash end the heredoc early (RP-522a, round 3)', () => {
   it("still refuses when a vertical tab, form feed or carriage return sits where the heredoc marker's space would", async () => {
     // A no-break space (U+00A0) is not a blank to bash either.
-    const wschars: Record<string, string> = { vt: '\v', ff: '\f', cr: '\r', nbsp: ' ' };
+    const wschars: Record<string, string> = {
+      vt: '\v',
+      ff: '\f',
+      cr: '\r',
+      nbsp: String.fromCharCode(0xa0),
+    };
     const commands: string[] = [];
     for (const ws of Object.values(wschars)) {
       for (const flag of [NO_VERIFY, DASH_N]) {
