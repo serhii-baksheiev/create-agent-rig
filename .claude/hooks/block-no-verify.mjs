@@ -97,7 +97,7 @@ const FIRST_LINE_CAT =
  * the heredoc body", and › "still refuses when a backslash-newline in an
  * unquoted body joins into the terminator".
  *
- * A command containing any C0 control character other than tab or newline
+ * A command containing any control character other than tab or newline
  * is never masked at all. See the same file › "a control character other
  * than tab or newline anywhere in the command disables heredoc masking".
  */
