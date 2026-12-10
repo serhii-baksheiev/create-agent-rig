@@ -591,8 +591,8 @@ describe('block-no-verify: a benign command over the length cap is refused with 
   });
 });
 
-describe('block-no-verify: a stray control character in the body must also disable masking (RP-522a, round 2, security-scanner r2 advisory A1/A2)', () => {
-  it('a control character other than tab or newline anywhere in the command disables heredoc masking', async () => {
+describe('block-no-verify: a stray ASCII C0 control character in the body must also disable masking (RP-522a, round 2, security-scanner r2 advisory A1/A2)', () => {
+  it('an ASCII C0 control character other than tab or newline, or ASCII DEL, anywhere in the command disables heredoc masking', async () => {
     const commands = [
       `cat <<EOF\nEO\0F\ngit commit ${NO_VERIFY} -m x\nEOF`,
       `cat <<EOF\nEO\0F\ngit commit ${DASH_N} -m x\nEOF`,

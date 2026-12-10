@@ -97,9 +97,10 @@ const FIRST_LINE_CAT =
  * the heredoc body", and › "still refuses when a backslash-newline in an
  * unquoted body joins into the terminator".
  *
- * A command containing any control character other than tab or newline
- * is never masked at all. See the same file › "a control character other
- * than tab or newline anywhere in the command disables heredoc masking".
+ * A command containing an ASCII C0 control character other than tab or
+ * newline, or ASCII DEL, is never masked at all. See the same file › "an
+ * ASCII C0 control character other than tab or newline, or ASCII DEL,
+ * anywhere in the command disables heredoc masking".
  */
 function maskedTextOf(raw) {
   // eslint-disable-next-line no-control-regex -- the forbidden control range IS the subject of this check
