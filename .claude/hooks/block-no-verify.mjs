@@ -37,11 +37,12 @@
 // D — allowed by design, this text scan cannot see it: `NV=`, `$GIT`,
 //     `xargs`.
 // Heredoc text is treated as data only in the two first-line shapes named
-// above, and only when the heredoc is the whole command; any other heredoc
-// is scanned whole, so a flag mentioned inside one is still refused. See
-// test/template/no-verify-drift-scope.test.ts (absent in a generated rig) ›
-// "still refuses when the heredoc body is fed to something that executes
-// or re-reads it".
+// above, and only when the heredoc is the whole command. Any other heredoc
+// remains in the normal text scan, which strips quoted strings and looks only
+// for recognised `git commit` or `git push` segments. It does not parse nested
+// shell strings, so `bash -c "git commit --no-verify -m x"` is allowed,
+// including inside another heredoc. It also does not connect tool calls: a
+// `cat > x.sh` call may write a command that a later call executes.
 import { readHookInput, refusalText, shellCommandOf } from './lib/hook-input.mjs';
 import { SHELL_TOOLS } from '../scripts/lib/shell-tools.mjs';
 

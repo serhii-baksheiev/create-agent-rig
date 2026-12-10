@@ -53,6 +53,7 @@ const bash = (command: string) => ({
 
 const NO_VERIFY = '--no-' + 'verify';
 const DASH_N = '-' + 'n';
+const ASCII_DEL = String.fromCharCode(0x7f);
 
 describe('block-no-verify: a heredoc BODY is data, never a command (RP-522)', () => {
   it('allows a commit message that merely mentions --no-verify or -n inside a heredoc body', async () => {
@@ -598,6 +599,10 @@ describe('block-no-verify: a stray ASCII C0 control character in the body must a
       `cat <<EOF\nEO\0F\ngit commit ${DASH_N} -m x\nEOF`,
       `cat <<EOF\nEOF\r\ngit commit ${NO_VERIFY} -m x\nEOF`,
       `cat <<EOF\nEOF\r\ngit commit ${DASH_N} -m x\nEOF`,
+      // Keep the real terminator intact: without the DEL guard, these bodies
+      // would be masked and the hook would incorrectly allow the bypass.
+      `cat <<EOF\ngit commit ${NO_VERIFY} -m x${ASCII_DEL}\nEOF`,
+      `cat <<EOF\ngit commit ${DASH_N} -m x${ASCII_DEL}\nEOF`,
     ];
     for (const command of commands) {
       const result = await runHook('block-no-verify.mjs', bash(command));
