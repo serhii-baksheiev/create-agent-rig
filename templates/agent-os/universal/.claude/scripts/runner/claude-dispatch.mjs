@@ -312,7 +312,7 @@ const runExec = async (attemptDir, configPath, promptFile) => {
   const mcpConfigPath = `${attemptDir}/empty-mcp.json`;
   await writeFile(mcpConfigPath, JSON.stringify({ mcpServers: {} }), 'utf8');
   const childEnv = Object.fromEntries(
-    ['PATH', 'HOME', 'TMPDIR', 'LANG']
+    ['PATH', 'HOME', 'TMPDIR', 'LANG', 'USER']
       .filter((name) => typeof process.env[name] === 'string')
       .map((name) => [name, process.env[name]]),
   );

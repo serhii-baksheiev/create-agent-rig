@@ -91,7 +91,7 @@ const fixture = async (
   await writeFile(eventsPath, events, 'utf8');
   await writeFile(
     fixtureScript,
-    `import { readFileSync, writeFileSync } from 'node:fs';\nif (process.env.RUNNER_EXEC_MARKER) writeFileSync(process.env.RUNNER_EXEC_MARKER, 'spawned');\nif (process.env.RUNNER_EXEC_PID_MARKER) writeFileSync(process.env.RUNNER_EXEC_PID_MARKER, String(process.pid));\nif (process.env.RUNNER_EXEC_ARGV) writeFileSync(process.env.RUNNER_EXEC_ARGV, JSON.stringify(process.argv.slice(2)));\nif (process.env.RUNNER_EXEC_STDIN) writeFileSync(process.env.RUNNER_EXEC_STDIN, readFileSync(0, 'utf8'));\nif (process.env.RUNNER_EXEC_ENV) writeFileSync(process.env.RUNNER_EXEC_ENV, JSON.stringify({ CLAUDECODE: process.env.CLAUDECODE ?? null, CLAUDE_TEST_SENTINEL: process.env.CLAUDE_TEST_SENTINEL ?? null, RIG_FOREIGN_SENTINEL: process.env.RIG_FOREIGN_SENTINEL ?? null, RIG_RUN_DIR: process.env.RIG_RUN_DIR ?? null, PATH: process.env.PATH ?? null, HOME: process.env.HOME ?? null, TMPDIR: process.env.TMPDIR ?? null, LANG: process.env.LANG ?? null, GITHUB_TOKEN: process.env.GITHUB_TOKEN ?? null, JIRA_API_TOKEN: process.env.JIRA_API_TOKEN ?? null, AWS_SECRET_ACCESS_KEY: process.env.AWS_SECRET_ACCESS_KEY ?? null }));\nprocess.stdout.write(readFileSync(process.env.RUNNER_EXEC_EVENTS_FILE, 'utf8'));${hold ? 'setInterval(() => {}, 1000);' : ''}`,
+    `import { readFileSync, writeFileSync } from 'node:fs';\nif (process.env.RUNNER_EXEC_MARKER) writeFileSync(process.env.RUNNER_EXEC_MARKER, 'spawned');\nif (process.env.RUNNER_EXEC_PID_MARKER) writeFileSync(process.env.RUNNER_EXEC_PID_MARKER, String(process.pid));\nif (process.env.RUNNER_EXEC_ARGV) writeFileSync(process.env.RUNNER_EXEC_ARGV, JSON.stringify(process.argv.slice(2)));\nif (process.env.RUNNER_EXEC_STDIN) writeFileSync(process.env.RUNNER_EXEC_STDIN, readFileSync(0, 'utf8'));\nif (process.env.RUNNER_EXEC_USER) writeFileSync(process.env.RUNNER_EXEC_USER, process.env.USER ?? '');\nif (process.env.RUNNER_EXEC_ENV) writeFileSync(process.env.RUNNER_EXEC_ENV, JSON.stringify({ CLAUDECODE: process.env.CLAUDECODE ?? null, CLAUDE_TEST_SENTINEL: process.env.CLAUDE_TEST_SENTINEL ?? null, RIG_FOREIGN_SENTINEL: process.env.RIG_FOREIGN_SENTINEL ?? null, RIG_RUN_DIR: process.env.RIG_RUN_DIR ?? null, PATH: process.env.PATH ?? null, HOME: process.env.HOME ?? null, TMPDIR: process.env.TMPDIR ?? null, LANG: process.env.LANG ?? null, GITHUB_TOKEN: process.env.GITHUB_TOKEN ?? null, JIRA_API_TOKEN: process.env.JIRA_API_TOKEN ?? null, AWS_SECRET_ACCESS_KEY: process.env.AWS_SECRET_ACCESS_KEY ?? null }));\nprocess.stdout.write(readFileSync(process.env.RUNNER_EXEC_EVENTS_FILE, 'utf8'));${hold ? 'setInterval(() => {}, 1000);' : ''}`,
     'utf8',
   );
   await writeFile(
@@ -560,6 +560,25 @@ describe('RP-619 G15 — exec mode gives Claude an isolated runner environment',
       JIRA_API_TOKEN: null,
       AWS_SECRET_ACCESS_KEY: null,
     });
+  });
+
+  it('preserves USER as the native authentication locator without inheriting the ambient environment', async () => {
+    const events = `${JSON.stringify({ type: 'system', subtype: 'init', mcp_servers: [] })}\n`;
+    const { root, attemptDir, configPath, env } = await fixture(events);
+    const userPath = path.join(root, 'claude-user');
+    const nativeAuthLocator = 'runner-exec-native-auth-locator';
+
+    const result = await invoke(
+      ['exec', '--attempt-dir', attemptDir, '--config', configPath, '--prompt', 'x'],
+      {
+        ...env,
+        USER: nativeAuthLocator,
+        RUNNER_EXEC_USER: userPath,
+      },
+    );
+
+    expect(result.code).toBe(0);
+    await expect(readFile(userPath, 'utf8')).resolves.toBe(nativeAuthLocator);
   });
 });
 
