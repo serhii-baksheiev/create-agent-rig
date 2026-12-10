@@ -625,6 +625,9 @@ describe('reconcile-external-prs CLI — the --input path stays compatible witho
       scriptPath('lib/secrets.mjs'),
       path.join(dir, '.claude', 'scripts', 'lib', 'secrets.mjs'),
     );
+    // RP-531: both scripts also import the shared gh-child timeout bound
+    // from lib/gh.mjs — copied for the same reason as lib/secrets.mjs above.
+    await copyFile(scriptPath('lib/gh.mjs'), path.join(dir, '.claude', 'scripts', 'lib', 'gh.mjs'));
     await writeFile(path.join(dir, 'CLAUDE.md'), '```elevated-paths\ninfra/\n```\n');
     return dir;
   }

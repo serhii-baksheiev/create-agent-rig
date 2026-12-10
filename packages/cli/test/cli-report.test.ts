@@ -841,6 +841,20 @@ describe('a customised-but-readable AGENTS.md conflict is QUIET — no rescue fi
   });
 });
 
+// Controller decision D8 (RP-618 gate-round-1): the runner layer stopped
+// carrying no files once this PR added `runner/attempts.mjs` and
+// `runner/runner.mjs` to it (the item's owner addition on RP-618, comment
+// 25522). The top-level `--help` text in `src/index.ts` was not updated to
+// match, and still reads as if `--layer runner` installs nothing.
+describe('`--help` no longer claims the runner layer carries no files (RP-618 D8)', () => {
+  it('top-level --help does not say the runner layer "carries no files yet"', async () => {
+    const run = await runCli(repo, ['--help']);
+
+    expect(run.code, run.stderr).toBe(0);
+    expect(run.stdout).not.toMatch(/carries no files/i);
+  });
+});
+
 // RP-239 (onboarding-friction triage, comment 20140), finding A1: no
 // subcommand accepts `--help` today — each one falls through to whatever
 // that subcommand does with an argument it does not recognise (a

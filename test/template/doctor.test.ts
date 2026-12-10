@@ -282,6 +282,64 @@ describe('the CLI audits a rig on disk', () => {
     expect(parsed.layers).toEqual(['process', 'workflow']);
   });
 
+  // RP-618 owner addition (c25522): doctor knew only `process` and
+  // `workflow`, so a rig installed with `--layer runner` printed
+  // "(+1 unrecognised entry)" for its own, legitimate layer. `runner` joins
+  // the known set; this does not touch the no-`layers`-key default above,
+  // which stays exactly `["process","workflow"]`.
+  it('a manifest naming `process`, `workflow` and `runner` reports no unrecognised entry', async () => {
+    const dir = await rig();
+    await writeFile(
+      path.join(dir, '.claude', '.rig-manifest.json'),
+      manifest(
+        {
+          '.claude/hooks/guard-a.mjs': sha256('export const a = 1;\n'),
+          '.claude/hooks/guard-b.mjs': sha256('something else'),
+        },
+        ['process', 'workflow', 'runner'],
+      ),
+    );
+    // The owner's own sentence is about the rendered report, not `--json`
+    // (whose `layersUnrecognisedCount` key spells the word with a capital
+    // `U`, so a case-sensitive `/unrecognised/` check against it would pass
+    // vacuously regardless of the count). Check the plain report too.
+    const plain = await run(['--root', dir]);
+    expect(plain.stdout).not.toMatch(/unrecognised/);
+
+    const { stdout } = await run(['--root', dir, '--json']);
+    const parsed = JSON.parse(stdout);
+    expect(parsed.layers).toEqual(['process', 'workflow', 'runner']);
+    expect(parsed.layersUnrecognisedCount).toBe(0);
+  });
+
+  // The proof that `runner` specifically became known, not that the count
+  // moved for some other reason: with `runner` and one genuinely unknown
+  // entry together, exactly ONE is unrecognised — never two, which is what
+  // today's code (treating `runner` as unknown too) actually reports. Read
+  // from `--json` rather than the rendered line, deliberately: this does not
+  // pin whether `runner` prints with an `(experimental)` suffix or in what
+  // order — only that it is counted as known.
+  it('a manifest naming `runner` alongside one genuine unknown reports exactly one unrecognised entry', async () => {
+    const dir = await rig();
+    await writeFile(
+      path.join(dir, '.claude', '.rig-manifest.json'),
+      manifest(
+        {
+          '.claude/hooks/guard-a.mjs': sha256('export const a = 1;\n'),
+          '.claude/hooks/guard-b.mjs': sha256('something else'),
+        },
+        ['process', 'workflow', 'runner', 'a-forged-layer-name'],
+      ),
+    );
+    const plain = await run(['--root', dir]);
+    expect(plain.stdout).toMatch(/\(\+1 unrecognised entry\)/);
+
+    const { stdout } = await run(['--root', dir, '--json']);
+    const parsed = JSON.parse(stdout);
+    expect(parsed.layers.sort()).toEqual(['process', 'runner', 'workflow']);
+    expect(parsed.layersUnrecognisedCount).toBe(1);
+  });
+
   it('never describes cooperative board assignment as a transactional lock', async () => {
     const dir = await rig();
     const { stdout } = await run(['--root', dir]);

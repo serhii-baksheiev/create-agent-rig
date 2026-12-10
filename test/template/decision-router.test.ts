@@ -1499,7 +1499,7 @@ describe('a project that declares no elevated path is refused, never routed', ()
     // a pass is the one failure a gate's own journal must not produce.
     const project = await temp('router-nodecl-');
     const scripts = path.join(project, '.claude', 'scripts');
-    await mkdir(scripts, { recursive: true });
+    await mkdir(path.join(scripts, 'lib'), { recursive: true });
     for (const name of [
       'decision-router.mjs',
       'detect-missed-gate.mjs',
@@ -1508,6 +1508,9 @@ describe('a project that declares no elevated path is refused, never routed', ()
     ]) {
       await copyFile(path.join(scriptsDir, name), path.join(scripts, name));
     }
+    // RP-531: detect-missed-gate.mjs imports the shared gh-child timeout
+    // bound from lib/gh.mjs — copied so an installed project resolves it.
+    await copyFile(path.join(scriptsDir, 'lib', 'gh.mjs'), path.join(scripts, 'lib', 'gh.mjs'));
     await writeFile(path.join(project, 'CLAUDE.md'), '# a project that declares nothing\n');
 
     const env = withoutGitLocation();

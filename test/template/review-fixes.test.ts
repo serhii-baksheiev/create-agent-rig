@@ -396,10 +396,16 @@ describe('the sweeps survive a malformed field, as both files promise', () => {
 
   it('a non-array input is a diagnosis, not a stack trace', async () => {
     const dir = await mkdtemp(path.join(tmpdir(), 'badinput-'));
-    await mkdir(path.join(dir, '.claude', 'scripts'), { recursive: true });
+    await mkdir(path.join(dir, '.claude', 'scripts', 'lib'), { recursive: true });
     await copyFile(
       path.join(scriptsDir, 'detect-missed-gate.mjs'),
       path.join(dir, '.claude', 'scripts', 'detect-missed-gate.mjs'),
+    );
+    // RP-531: detect-missed-gate.mjs imports the shared gh-child timeout
+    // bound from lib/gh.mjs — copied so an installed project resolves it.
+    await copyFile(
+      path.join(scriptsDir, 'lib', 'gh.mjs'),
+      path.join(dir, '.claude', 'scripts', 'lib', 'gh.mjs'),
     );
     await writeFile(path.join(dir, 'CLAUDE.md'), '```elevated-paths\ninfra/\n```\n');
     for (const content of ['{"not":"an array"}', 'not json at all']) {

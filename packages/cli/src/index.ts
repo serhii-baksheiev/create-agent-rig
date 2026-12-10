@@ -71,7 +71,9 @@ Options
                     journal, revalidation, claim-records, and the PR-lifecycle
                     helpers) — see init below; default is the core layer only.
   --layer runner    also install the experimental runner layer, which implies
-                    the workflow layer; it carries no files yet.
+                    the workflow layer — its own two files, shared with
+                    neither other layer: the attempt record store, and the
+                    runner's own selection restriction and hand-back.
                     "workflow" and "runner" are the accepted names — process/
                     Core installs unconditionally and is never named.
                     Repeatable; repeating the same name is harmless.

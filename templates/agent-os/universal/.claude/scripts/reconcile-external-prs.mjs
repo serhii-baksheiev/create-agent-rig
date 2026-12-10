@@ -30,6 +30,7 @@ import { elevatedPathsIn, laneOf, readDeclaredPaths } from './detect-missed-gate
 // The one credential vocabulary (`guard-secret-file`, the commit sweep and this
 // diagnostic all read it): a second list of token shapes here would drift.
 import { SECRET_VALUE_PATTERNS } from './lib/secrets.mjs';
+import { GH_CHILD_TIMEOUT_MS } from './lib/gh.mjs';
 
 /**
  * The audit trail for work that already happened: a record born **closed**.
@@ -235,7 +236,11 @@ const MAX_PRS = 100;
 
 /** The default runner: one `gh` child, stdout as text, a thrown error otherwise. */
 const execGh = (file, args) =>
-  execFileSync(file, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  execFileSync(file, args, {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+    timeout: GH_CHILD_TIMEOUT_MS,
+  });
 
 /** A base record the rest of this script can read: an object with a positive PR number. */
 const isPrRecord = (row) =>
