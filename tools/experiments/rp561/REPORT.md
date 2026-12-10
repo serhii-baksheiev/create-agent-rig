@@ -25,12 +25,12 @@ root, and documents it as persistent project guidance. It also falls back to
 
 ## Evidence and version boundary
 
-| Item                        | Observed, pinned evidence                                                                                                                                                                                                                                                               | Assessment consequence                                                                                                          |
-| --------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| Rig projection              | Local static read at `b3e619d6`: `templates/agent-os/universal/.claude/` has six agent definitions and nine skills; `.codex/` has six agents and hooks; `.agents/skills/` has nine skills. `find` found **zero** OpenCode payload paths.                                                | No shipped OpenCode projection exists.                                                                                          |
-| Rig integration declaration | `.rig/integrations.json` declares selected `@nizos/probity` **1.10.1** for `claude-code` and `codex` only. The worktree has no installed `node_modules/@nizos/probity/package.json`.                                                                                                    | A project declaration is not installed-metadata proof and does not include OpenCode.                                            |
-| OpenCode                    | Current public docs read 2026-12-11 describe **V2** and say V1 plugins do not run in V2; the docs do not provide an exact CLI release in the evidence used here.                                                                                                                        | Pin an exact `@opencode/cli` release before any later design or probe; version-specific behavior is otherwise unknown.          |
-| Probity                     | npm's public package page listed stable **1.10.1** (and canary releases) when read. Upstream Probity PR [#65](https://github.com/nizos/probity/pull/65) is still **open**, proposes an OpenCode vendor, and its own text says it was pinned to a fork/branch until merged and released. | There is no evidence that released 1.10.1 supports OpenCode. Do not treat the open PR or a canary as upstream released support. |
+| Item                        | Observed, pinned evidence                                                                                                                                                                                                                                                                                                                                                                                                    | Assessment consequence                                                                                                             |
+| --------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| Rig projection              | Local static read at `b3e619d6`: `templates/agent-os/universal/.claude/` has six agent definitions and nine skills; `.codex/` has six agents and hooks; `.agents/skills/` has nine skills. `find` found **zero** OpenCode paths within `templates/agent-os/universal/`; repository RP-615 experiments are outside that shipped payload scope.                                                                                | No shipped OpenCode projection exists.                                                                                             |
+| Rig integration declaration | `.rig/integrations.json` declares selected `@nizos/probity` **1.10.1** for `claude-code` and `codex` only. The earlier observation found no installed `node_modules/@nizos/probity/package.json`; the current static read finds packaged metadata at that path with version **1.10.1** and no OpenCode reference in the packaged metadata or files. No runtime proof was collected.                                          | A project declaration is not installed-metadata proof and does not include OpenCode.                                               |
+| OpenCode                    | Current public docs read 2026-12-11 describe **V2** and say V1 plugins do not run in V2; the docs do not provide an exact CLI release in the evidence used here.                                                                                                                                                                                                                                                             | Pin an exact `@opencode/cli` release before any later design or probe; version-specific behavior is otherwise unknown.             |
+| Probity                     | npm's public package page listed stable **1.10.1** (and canary releases) when read. The current local static read of packaged **1.10.1** metadata and files found no OpenCode reference. Upstream Probity PR [#65](https://github.com/nizos/probity/pull/65) is still **open**, proposes an OpenCode vendor, and its own text says it was pinned to a fork/branch until merged and released. No runtime proof was collected. | Do not treat the open PR or a canary as upstream released support; the packaged static read does not establish runtime capability. |
 
 The upstream sources are intentionally version-sensitive: OpenCode V2 changed
 the plugin API and server/client contracts, while retaining many file-based
@@ -58,18 +58,20 @@ forbids an execution probe.
 
 The distinction is material:
 
-- **Local declaration:** Probity 1.10.1 is selected only for `claude-code` and
-  `codex`; the package is absent in this worktree, so installed metadata cannot
-  confirm any vendor capability.
+- **Local declaration and packaged metadata:** Probity 1.10.1 is selected only
+  for `claude-code` and `codex`. The earlier observation found the package
+  absent; the current static read of `node_modules/@nizos/probity/package.json`
+  finds version 1.10.1. No OpenCode reference was found in its packaged metadata
+  or files, which is not runtime proof of vendor capability.
 - **Released public material:** the public npm page identifies 1.10.1 as the
   stable tag at observation time. It does not establish OpenCode support.
 - **Upstream source state:** Probity PR #65 is open and advertises an OpenCode
   vendor/adapter. An open PR is prospective source evidence, not release
   support or runtime proof.
 
-Therefore **upstream released Probity support for OpenCode is unavailable on
-the evidence reviewed**. This is not a claim that it cannot exist in a later
-release; it is a boundary on what this assessment may assert.
+Therefore the passive evidence does not establish Probity runtime support for
+OpenCode. This is not a claim that it cannot exist in a later release; it is a
+boundary on what this assessment may assert.
 
 ## Alternatives
 
@@ -101,7 +103,8 @@ experiment. The required runtime proof remains outside RP-561's passive scope.
   queried through a local runtime.
 - No OpenCode hook, permission, skill, agent, usage, doctor, or platform path
   was executed; all parity beyond the documented interface is unknown.
-- No released Probity OpenCode support was found. The open upstream PR is not
+- The current packaged Probity 1.10.1 static read found no OpenCode reference
+  in metadata or files; it is not runtime proof. The open upstream PR is not
   adequate substitute evidence.
 - The admission-run Jira capture referenced by the handoff is not present in
   this worktree; this report relies on the received RP-561 scope/activation and
