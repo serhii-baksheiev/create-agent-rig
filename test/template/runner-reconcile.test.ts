@@ -7,8 +7,8 @@ import { removeFixture } from '../helpers/remove-fixture.js';
 
 /**
  * RP-619 G16 / D6 — startup reconciliation has one small runner surface:
- * `reconcileRunner({ commonDir }, { attempts, journal, unattended, isAlive,
- * runAttempt }) -> { stop: boolean }`. It uses the existing attempts store's
+ * `reconcileRunner({ commonDir }, { attempts, journal, reconcileUnattended,
+ * isAlive, runAttempt }) -> { stop: boolean }`. It uses the existing attempts store's
  * `listRecords`, `reconcile`, `recordTerminal`, and `reconcileTerminal`; it
  * never acquires or retries an item while reconciling. A nonterminal record
  * that cannot prove a dead registered check-run remains HOLD and is retained.
@@ -41,6 +41,36 @@ const attemptsUrl = pathToFileURL(
 ).href;
 const loadRunner = () => import(runnerUrl);
 const loadAttempts = () => import(attemptsUrl);
+
+const acquireRegisteredDeadAttempt = ({
+  attempts,
+  commonDir,
+  item,
+  token,
+}: {
+  attempts: Awaited<ReturnType<typeof loadAttempts>>;
+  commonDir: string;
+  item: string;
+  token: string;
+}) => {
+  attempts.acquire({
+    commonDir,
+    item,
+    token,
+    baseSha: 'base',
+    branch: `runner/${token}`,
+    worktree: '/fake/worktree',
+    now: '2026-12-10T00:00:00.000Z',
+  });
+  attempts.register({
+    commonDir,
+    item,
+    token,
+    checkRunPid: 42,
+    startTime: '2026-12-10T00:00:01.000Z',
+  });
+  return attempts.listRecords({ commonDir })[0];
+};
 
 describe('RP-619 G16 — startup reconciliation', () => {
   it('holds an unregistered attempt in place without acquiring or retrying it, including when a foreign unattended flag exists', async () => {
@@ -94,11 +124,202 @@ describe('RP-619 G16 — startup reconciliation', () => {
     }
   });
 
+  it('retains a confirmed-dead attempt when no unattended reconciliation capability is provided', async () => {
+    const [{ reconcileRunner }, attempts] = await Promise.all([loadRunner(), loadAttempts()]);
+    const commonDir = await realpath(
+      await mkdtemp(path.join(tmpdir(), 'runner-reconcile-no-port-')),
+    );
+    const item = 'RP-619-no-unattended-port';
+    const journaled: unknown[] = [];
+    let terminalReconciliations = 0;
+    try {
+      const original = acquireRegisteredDeadAttempt({ attempts, commonDir, item, token: 'np1' });
+
+      const result = await reconcileRunner(
+        { commonDir },
+        {
+          attempts: {
+            ...attempts,
+            reconcileTerminal: async (args: Parameters<typeof attempts.reconcileTerminal>[0]) => {
+              terminalReconciliations += 1;
+              return attempts.reconcileTerminal(args);
+            },
+          },
+          journal: {
+            hasTerminal: () => false,
+            appendTerminal: (entry: unknown) => {
+              journaled.push(entry);
+            },
+          },
+          isAlive: (pid: number) => pid !== 42,
+          now: () => '2026-12-10T00:02:00.000Z',
+        },
+      );
+
+      expect(result).toEqual(expect.objectContaining({ stop: true }));
+      expect(journaled).toEqual([]);
+      expect(terminalReconciliations).toBe(0);
+      expect(attempts.listRecords({ commonDir })).toEqual([original]);
+    } finally {
+      await removeFixture(commonDir);
+    }
+  });
+
+  it('retains a confirmed-dead attempt when unattended reconciliation holds', async () => {
+    const [{ reconcileRunner }, attempts] = await Promise.all([loadRunner(), loadAttempts()]);
+    const commonDir = await realpath(
+      await mkdtemp(path.join(tmpdir(), 'runner-reconcile-port-hold-')),
+    );
+    const item = 'RP-619-unattended-hold';
+    const journaled: unknown[] = [];
+    const reconciledRecords: unknown[] = [];
+    let terminalReconciliations = 0;
+    try {
+      const original = acquireRegisteredDeadAttempt({ attempts, commonDir, item, token: 'uh1' });
+
+      const result = await reconcileRunner(
+        { commonDir },
+        {
+          attempts: {
+            ...attempts,
+            reconcileTerminal: async (args: Parameters<typeof attempts.reconcileTerminal>[0]) => {
+              terminalReconciliations += 1;
+              return attempts.reconcileTerminal(args);
+            },
+          },
+          journal: {
+            hasTerminal: () => false,
+            appendTerminal: (entry: unknown) => {
+              journaled.push(entry);
+            },
+          },
+          reconcileUnattended: async (record: unknown) => {
+            reconciledRecords.push(record);
+            return { verdict: 'hold' };
+          },
+          isAlive: (pid: number) => pid !== 42,
+          now: () => '2026-12-10T00:02:00.000Z',
+        },
+      );
+
+      expect(result).toEqual(expect.objectContaining({ stop: true }));
+      expect(reconciledRecords).toEqual([original]);
+      expect(journaled).toEqual([]);
+      expect(terminalReconciliations).toBe(0);
+      expect(attempts.listRecords({ commonDir })).toEqual([original]);
+    } finally {
+      await removeFixture(commonDir);
+    }
+  });
+
+  it('retains a confirmed-dead attempt when unattended reconciliation throws', async () => {
+    const [{ reconcileRunner }, attempts] = await Promise.all([loadRunner(), loadAttempts()]);
+    const commonDir = await realpath(
+      await mkdtemp(path.join(tmpdir(), 'runner-reconcile-port-throw-')),
+    );
+    const item = 'RP-619-unattended-throw';
+    const journaled: unknown[] = [];
+    const reconciledRecords: unknown[] = [];
+    let terminalReconciliations = 0;
+    try {
+      const original = acquireRegisteredDeadAttempt({ attempts, commonDir, item, token: 'ut1' });
+
+      const result = await reconcileRunner(
+        { commonDir },
+        {
+          attempts: {
+            ...attempts,
+            reconcileTerminal: async (args: Parameters<typeof attempts.reconcileTerminal>[0]) => {
+              terminalReconciliations += 1;
+              return attempts.reconcileTerminal(args);
+            },
+          },
+          journal: {
+            hasTerminal: () => false,
+            appendTerminal: (entry: unknown) => {
+              journaled.push(entry);
+            },
+          },
+          reconcileUnattended: async (record: unknown) => {
+            reconciledRecords.push(record);
+            throw new Error('unattended reconciliation cannot prove ownership');
+          },
+          isAlive: (pid: number) => pid !== 42,
+          now: () => '2026-12-10T00:02:00.000Z',
+        },
+      );
+
+      expect(result).toEqual(expect.objectContaining({ stop: true }));
+      expect(reconciledRecords).toEqual([original]);
+      expect(journaled).toEqual([]);
+      expect(terminalReconciliations).toBe(0);
+      expect(attempts.listRecords({ commonDir })).toEqual([original]);
+    } finally {
+      await removeFixture(commonDir);
+    }
+  });
+
+  it('retains an already-terminal attempt when unattended reconciliation holds', async () => {
+    const [{ reconcileRunner }, attempts] = await Promise.all([loadRunner(), loadAttempts()]);
+    const commonDir = await realpath(
+      await mkdtemp(path.join(tmpdir(), 'runner-reconcile-terminal-hold-')),
+    );
+    const item = 'RP-619-terminal-unattended-hold';
+    const journaled: unknown[] = [];
+    const reconciledRecords: unknown[] = [];
+    let terminalReconciliations = 0;
+    try {
+      acquireRegisteredDeadAttempt({ attempts, commonDir, item, token: 'th1' });
+      attempts.recordTerminal({
+        commonDir,
+        item,
+        token: 'th1',
+        outcome: { outcome: 'hold', reason: 'journal-failed' },
+        now: '2026-12-10T00:01:00.000Z',
+      });
+      const original = attempts.listRecords({ commonDir })[0];
+
+      const result = await reconcileRunner(
+        { commonDir },
+        {
+          attempts: {
+            ...attempts,
+            reconcileTerminal: async (args: Parameters<typeof attempts.reconcileTerminal>[0]) => {
+              terminalReconciliations += 1;
+              return attempts.reconcileTerminal(args);
+            },
+          },
+          journal: {
+            hasTerminal: () => false,
+            appendTerminal: (entry: unknown) => {
+              journaled.push(entry);
+            },
+          },
+          reconcileUnattended: async (record: unknown) => {
+            reconciledRecords.push(record);
+            return { verdict: 'hold' };
+          },
+          isAlive: () => false,
+        },
+      );
+
+      expect(result).toEqual(expect.objectContaining({ stop: true }));
+      expect(reconciledRecords).toEqual([original]);
+      expect(journaled).toEqual([]);
+      expect(terminalReconciliations).toBe(0);
+      expect(attempts.listRecords({ commonDir })).toEqual([original]);
+    } finally {
+      await removeFixture(commonDir);
+    }
+  });
+
   it('records a confirmed-dead owned attempt as interrupted, journals it, and stops without an automatic retry', async () => {
     const [{ reconcileRunner }, attempts] = await Promise.all([loadRunner(), loadAttempts()]);
     const commonDir = await realpath(await mkdtemp(path.join(tmpdir(), 'runner-reconcile-dead-')));
     const item = 'RP-619-dead';
     const journaled: unknown[] = [];
+    const reconciliationOrder: string[] = [];
+    let reconciledRecord: unknown;
     let retried = 0;
     try {
       attempts.acquire({
@@ -117,18 +338,29 @@ describe('RP-619 G16 — startup reconciliation', () => {
         checkRunPid: 42,
         startTime: '2026-12-10T00:00:01.000Z',
       });
+      const original = attempts.listRecords({ commonDir })[0];
 
       const result = await reconcileRunner(
         { commonDir },
         {
-          attempts,
+          attempts: {
+            ...attempts,
+            reconcileTerminal: async (args: Parameters<typeof attempts.reconcileTerminal>[0]) => {
+              reconciliationOrder.push('release');
+              return attempts.reconcileTerminal(args);
+            },
+          },
           journal: {
             hasTerminal: () => false,
             appendTerminal: (entry: unknown) => {
               journaled.push(entry);
             },
           },
-          unattended: { read: () => ({ on: true, item, runDir: '/fake/run' }), clear: () => {} },
+          reconcileUnattended: async (record: unknown) => {
+            reconciliationOrder.push('unattended');
+            reconciledRecord = record;
+            return { verdict: 'absent' };
+          },
           isAlive: (pid: number) => pid !== 42,
           runAttempt: () => {
             retried += 1;
@@ -138,6 +370,8 @@ describe('RP-619 G16 — startup reconciliation', () => {
       );
 
       expect(result).toEqual(expect.objectContaining({ stop: true }));
+      expect(reconciledRecord).toEqual(original);
+      expect(reconciliationOrder).toEqual(['unattended', 'release']);
       expect(retried).toBe(0);
       expect(journaled).toEqual([
         expect.objectContaining({
@@ -161,6 +395,8 @@ describe('RP-619 G16 — startup reconciliation', () => {
     );
     const item = 'RP-619-terminal-retry';
     let appends = 0;
+    const reconciliationOrder: string[] = [];
+    let reconciledRecord: unknown;
     let retried = 0;
     try {
       attempts.acquire({
@@ -179,18 +415,29 @@ describe('RP-619 G16 — startup reconciliation', () => {
         outcome: { outcome: 'hold', reason: 'journal-failed' },
         now: '2026-12-10T00:01:00.000Z',
       });
+      const original = attempts.listRecords({ commonDir })[0];
 
       const result = await reconcileRunner(
         { commonDir },
         {
-          attempts,
+          attempts: {
+            ...attempts,
+            reconcileTerminal: async (args: Parameters<typeof attempts.reconcileTerminal>[0]) => {
+              reconciliationOrder.push('release');
+              return attempts.reconcileTerminal(args);
+            },
+          },
           journal: {
             hasTerminal: (token: string) => token === 'j1',
             appendTerminal: () => {
               appends += 1;
             },
           },
-          unattended: { read: () => ({ on: false }), clear: () => {} },
+          reconcileUnattended: async (record: unknown) => {
+            reconciliationOrder.push('unattended');
+            reconciledRecord = record;
+            return { verdict: 'cleared' };
+          },
           isAlive: () => false,
           runAttempt: () => {
             retried += 1;
@@ -199,6 +446,8 @@ describe('RP-619 G16 — startup reconciliation', () => {
       );
 
       expect(result).toEqual(expect.objectContaining({ stop: true }));
+      expect(reconciledRecord).toEqual(original);
+      expect(reconciliationOrder).toEqual(['unattended', 'release']);
       expect(appends).toBe(0);
       expect(retried).toBe(0);
       expect(attempts.listRecords({ commonDir })).toEqual([]);

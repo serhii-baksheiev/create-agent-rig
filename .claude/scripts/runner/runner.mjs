@@ -365,15 +365,31 @@ export const runLoop = async ({ adapter, selectNext, runAttempt, journal, preAtt
   return { attempted, stop };
 };
 
-export const reconcileRunner = async ({ commonDir }, { attempts, journal, isAlive, now = () => new Date().toISOString() }) => {
+export const reconcileRunner = async (
+  { commonDir },
+  { attempts, journal, isAlive, reconcileUnattended, now = () => new Date().toISOString() },
+) => {
+  const clearRecordedUnattended = async (record) => {
+    if (typeof reconcileUnattended !== 'function') return { verdict: 'hold' };
+    try {
+      const result = await reconcileUnattended(record);
+      return result?.verdict === 'absent' || result?.verdict === 'cleared' ? result : { verdict: 'hold' };
+    } catch {
+      return { verdict: 'hold' };
+    }
+  };
+
   for (const record of attempts.listRecords({ commonDir })) {
     if (record.terminal) {
+      if ((await clearRecordedUnattended(record)).verdict === 'hold') return { stop: true };
       await attempts.reconcileTerminal({ commonDir, item: record.item, journal, afterStep: () => {} });
       continue;
     }
 
     const reconciliation = attempts.reconcile({ commonDir, item: record.item, now: now(), isAlive });
     if (reconciliation.verdict !== 'interrupted') return { stop: true };
+
+    if ((await clearRecordedUnattended(record)).verdict === 'hold') return { stop: true };
 
     attempts.recordTerminal({
       commonDir,
@@ -451,6 +467,43 @@ const isProcessAlive = (pid) => {
   } catch (error) {
     return error?.code !== 'ESRCH';
   }
+};
+
+const reconcileNativeUnattended = async (record) => {
+  if (typeof record.worktree !== 'string' || record.worktree.trim() === '') {
+    return { verdict: 'hold' };
+  }
+  const flagEnv = { ...withoutGitLocation(), CLAUDE_PROJECT_DIR: record.worktree };
+  const armed = readUnattended(flagEnv);
+  if (armed.on === false) return { verdict: 'absent' };
+
+  const intent = record.flagIntent;
+  if (
+    !intent ||
+    intent.item !== record.item ||
+    typeof intent.runDir !== 'string' ||
+    intent.runDir.trim() === ''
+  ) {
+    return { verdict: 'hold' };
+  }
+
+  let worktree;
+  try {
+    worktree = realpathSync(record.worktree);
+  } catch {
+    return { verdict: 'hold' };
+  }
+  const ownedFlagEnv = { ...withoutGitLocation(), CLAUDE_PROJECT_DIR: worktree };
+  return clearUnattendedAttempt(
+    { item: record.item, runDir: intent.runDir },
+    {
+      unattended: {
+        read: () => readUnattended(ownedFlagEnv),
+        clear: () => clearUnattended(ownedFlagEnv),
+      },
+      realpath: realpathSync,
+    },
+  );
 };
 
 const runCliAttempt = async ({ root, configPath, config, runDir, ticket, journal, queueAdapter, queueOptions }) => {
@@ -656,9 +709,18 @@ const runCli = async () => {
   const journal = journalPort(runDir);
   const commonDir = commonDirOf(root);
   if (attempts.listRecords({ commonDir }).length > 0) {
-    await reconcileRunner({ commonDir }, { attempts, journal, isAlive: isProcessAlive });
-    if (attempts.listRecords({ commonDir }).length > 0) {
-      endRun({ runDir, stop: 'reconciliation-hold', now: new Date().toISOString() });
+    const reconciliation = await reconcileRunner({ commonDir }, {
+      attempts,
+      journal,
+      isAlive: isProcessAlive,
+      reconcileUnattended: reconcileNativeUnattended,
+    });
+    if (reconciliation.stop) {
+      endRun({
+        runDir,
+        stop: attempts.listRecords({ commonDir }).length > 0 ? 'reconciliation-hold' : 'reconciliation-complete',
+        now: new Date().toISOString(),
+      });
       return;
     }
   }
