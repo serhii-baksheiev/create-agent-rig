@@ -7,8 +7,9 @@
  *
  * Pinned by `test/template/runner-dispatch.test.ts` (absent in a generated
  * rig):
- *   › "argv carries -p, stream-json --verbose, --max-turns, the permission
- *     mode, the allowlist and the empty MCP config"
+ *   › "argv carries print-mode -p without raw prompt text, stream-json
+ *     --verbose, --max-turns, the permission mode, the allowlist and the empty
+ *     MCP config"
  *   › "argv never contains bypassPermissions or a dangerously-skip flag,
  *     whatever the config says"
  *   › "argv omits --allowedTools when the allowlist is empty, and never

@@ -170,6 +170,17 @@ export const main = async (_argv, { platform = process.platform, print } = {}) =
   return { ok: true };
 };
 
+const hasCompleteCleanSurvivorReceipt = (checkResult) => {
+  const survivors = checkResult?.survivors;
+  return (
+    (survivors?.status === 'found' || survivors?.status === 'unknown') &&
+    Array.isArray(survivors.remaining) &&
+    survivors.remaining.length === 0 &&
+    survivors.processGroupEmpty === true &&
+    survivors.outputFileScan === 'complete'
+  );
+};
+
 export const runAttempt = async (ctx, ports) => {
   const duplicateEnv = { ...(ports.env ?? process.env) };
   delete duplicateEnv.RIG_RUN_DIR;
@@ -267,7 +278,17 @@ export const runAttempt = async (ctx, ports) => {
     });
     return true;
   };
-  await projectComment('acquired');
+  let acquisitionProjection;
+  try {
+    acquisitionProjection = await projectComment('acquired');
+  } catch {
+    acquisitionProjection = null;
+  }
+  if (acquisitionProjection?.ok !== true && !acquisitionProjection?.journalInstead) {
+    const outcome = { outcome: 'hold', reason: 'acquisition-projection-failed' };
+    await retainTerminal(outcome);
+    return { ...outcome, stop: true };
+  }
 
   let spawned;
   const armed = await runUnattendedAttempt(ctx, {
@@ -307,12 +328,12 @@ export const runAttempt = async (ctx, ports) => {
   } finally {
     process.removeListener('SIGINT', interrupt);
   }
+  const stopClass = stopClassOf(checkResult, { interrupted });
   if (!interrupted && checkResult === null && (await ports.child.detachedLiveness?.(spawned)) === 'unknown') {
-    const outcome = { outcome: 'hold', reason: 'detached-liveness-unknown' };
+    const outcome = { outcome: 'hold', reason: 'detached-liveness-unknown', stopClass: stopClass.class };
     await retainTerminal(outcome);
     return { ...outcome, stop: true };
   }
-  const stopClass = stopClassOf(checkResult, { interrupted });
   let terminalOutcome;
   let digest;
   if (interrupted) {
@@ -337,12 +358,19 @@ export const runAttempt = async (ctx, ports) => {
   }
 
   if (terminalOutcome) {
+    if (!terminalOutcome.stopClass) terminalOutcome = { ...terminalOutcome, stopClass: stopClass.class };
+    const cleanInterruptedReceipt = interrupted && hasCompleteCleanSurvivorReceipt(checkResult);
+    const primaryReceiptRequiresOwnership = !interrupted && stopClass.action === 'stop-runner';
+    if ((interrupted && !cleanInterruptedReceipt) || primaryReceiptRequiresOwnership) {
+      await retainTerminal(terminalOutcome);
+      return { ...terminalOutcome, stop: true };
+    }
     const cleared = await clearUnattendedAttempt(ctx, {
       unattended: ports.unattended,
       realpath: ports.realpath,
     });
     if (cleared.verdict !== 'cleared') {
-      const outcome = { outcome: 'hold', reason: 'unattended-flag-not-owned' };
+      const outcome = { outcome: 'hold', reason: 'unattended-flag-not-owned', stopClass: stopClass.class };
       await retainTerminal(outcome);
       return { ...outcome, stop: true };
     }
@@ -364,7 +392,11 @@ export const runAttempt = async (ctx, ports) => {
     return {
       outcome: terminalOutcome.outcome,
       reason: terminalOutcome.reason,
-      stop: terminalJournaled === false || interrupted || (terminalOutcome.stopClass ? stopClass.action === 'stop-runner' : true),
+      stop:
+        terminalJournaled === false ||
+        interrupted ||
+        terminalOutcome.reason !== stopClass.class ||
+        stopClass.action === 'stop-runner',
     };
   }
 
@@ -376,18 +408,30 @@ export const runAttempt = async (ctx, ports) => {
     checks,
     digest,
   });
+  const outsideCheckRequiresOwnership = checks.results.some((check) =>
+    [
+      'check-run-survivors',
+      'check-run-survivor-scan-unavailable',
+      'check-run-report-missing',
+      'check-run-report-stale',
+    ].includes(check.reason) || check.reason?.startsWith('check-run-unavailable:'),
+  );
+  const normalTerminal = { ...outcome, observer: outcome, checks, usage: digest.usage, stopClass: stopClass.class };
+  if (outsideCheckRequiresOwnership) {
+    await retainTerminal(normalTerminal);
+    return { outcome: outcome.outcome, stop: true };
+  }
 
   const cleared = await clearUnattendedAttempt(ctx, {
     unattended: ports.unattended,
     realpath: ports.realpath,
   });
   if (cleared.verdict !== 'cleared') {
-    const outcome = { outcome: 'hold', reason: 'unattended-flag-not-owned' };
+    const outcome = { outcome: 'hold', reason: 'unattended-flag-not-owned', stopClass: stopClass.class };
     await retainTerminal(outcome);
     return { ...outcome, stop: true };
   }
 
-  const normalTerminal = { ...outcome, observer: outcome, checks, usage: digest.usage, stopClass: stopClass.class };
   if (!(await projectTerminal(normalTerminal))) return { outcome: outcome.outcome, stop: true };
   try {
     await ports.attempts.reconcileTerminal({
@@ -440,6 +484,7 @@ export const reconcileRunner = async (
   { commonDir },
   { attempts, journal, isAlive, reconcileUnattended, projectTerminal, now = () => new Date().toISOString() },
 ) => {
+  let retainedFoundReapedHold = false;
   const clearRecordedUnattended = async (record) => {
     if (typeof reconcileUnattended !== 'function') return { verdict: 'hold' };
     try {
@@ -453,6 +498,10 @@ export const reconcileRunner = async (
   for (const record of attempts.listRecords({ commonDir })) {
     if (record.terminal) {
       if (record.terminal.outcome?.reason === 'detached-liveness-unknown') return { stop: true };
+      if (record.terminal.outcome?.stopClass === 'found-reaped') {
+        retainedFoundReapedHold = true;
+        continue;
+      }
       if ((await clearRecordedUnattended(record)).verdict === 'hold') return { stop: true };
       if (record.terminal.outcome?.trackerProjection === 'pending') {
         if (typeof projectTerminal !== 'function') return { stop: true };
@@ -491,7 +540,7 @@ export const reconcileRunner = async (
     });
     await attempts.reconcileTerminal({ commonDir, item: record.item, journal, afterStep: () => {} });
   }
-  return { stop: true };
+  return { stop: !retainedFoundReapedHold };
 };
 
 const gitResult = (args, cwd) => {
@@ -573,6 +622,16 @@ const reconcileNativeUnattended = async (record) => {
   ) {
     return { verdict: 'hold' };
   }
+
+  let ownedReceipt;
+  try {
+    ownedReceipt = readRun({ runDir: intent.runDir }).events.find(
+      (event) => event.kind === 'check-result' && event.data?.name === `runner-${record.token}`,
+    )?.data;
+  } catch {
+    return { verdict: 'hold' };
+  }
+  if (!hasCompleteCleanSurvivorReceipt(ownedReceipt)) return { verdict: 'hold' };
 
   let worktree;
   try {
@@ -858,6 +917,12 @@ const runCli = async () => {
       return;
     }
   }
+  const heldItems = new Set(
+    attempts
+      .listRecords({ commonDir })
+      .filter((record) => record.terminal?.outcome?.stopClass === 'found-reaped')
+      .map((record) => record.item),
+  );
   const items = await queueAdapter.listEligible(queueOptions);
   if (items.length === 0) {
     endRun({
@@ -870,7 +935,7 @@ const runCli = async () => {
 
   await runLoop({
     adapter: {
-      listEligible: () => queueAdapter.listEligible(queueOptions),
+      listEligible: async () => (await queueAdapter.listEligible(queueOptions)).filter((ticket) => !heldItems.has(ticket.id)),
     },
     selectNext,
     selectOptions,

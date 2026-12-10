@@ -355,6 +355,8 @@ describe('RP-619 G8 — runOutsideChecks: non-runnable DoD entries', () => {
     const result = await runOutsideChecks({
       git: gitFor([' ']),
       spawn: whitespace.spawn,
+      readCheckCursor: cleanCheckCursor,
+      readCheckResult: cleanCheckResult,
       ...commonArgs,
     });
     expect(result).toEqual({

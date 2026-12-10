@@ -487,6 +487,7 @@ describe('RP-619 G16 — owned interrupt precedence over unknown detached livene
     const journaled: unknown[] = [];
     let armed = false;
     let teardownCalls = 0;
+    let clearCalls = 0;
 
     try {
       const result = await runAttempt(ctx, {
@@ -514,7 +515,7 @@ describe('RP-619 G16 — owned interrupt precedence over unknown detached livene
             armed = true;
           },
           clear: () => {
-            armed = false;
+            clearCalls += 1;
           },
         },
         realpath: async (candidate: string) => candidate,
@@ -546,6 +547,7 @@ describe('RP-619 G16 — owned interrupt precedence over unknown detached livene
         expect.objectContaining({ outcome: 'interrupted', reason: 'interrupted', stop: true }),
       );
       expect(teardownCalls).toBe(1);
+      expect(clearCalls).toBe(0);
       expect(journaled).toEqual([
         expect.objectContaining({
           item: ctx.item,
@@ -559,6 +561,93 @@ describe('RP-619 G16 — owned interrupt precedence over unknown detached livene
           }),
         }),
       ]);
+      expect(attempts.listRecords({ commonDir })).toEqual([
+        expect.objectContaining({
+          item: ctx.item,
+          token: ctx.token,
+          terminal: expect.objectContaining({
+            outcome: expect.objectContaining({
+              outcome: 'interrupted',
+              reason: 'interrupted',
+              stopClass: 'interrupted',
+            }),
+          }),
+        }),
+      ]);
+    } finally {
+      await removeFixture(commonDir);
+    }
+  });
+
+  it('releases a retained interrupted attempt only after its owned check returns a fresh complete clean survivor receipt', async () => {
+    const { runAttempt } = await loadRunner();
+    const attempts = await loadAttempts();
+    const commonDir = await realpath(
+      await mkdtemp(path.join(tmpdir(), 'runner-interrupt-clean-receipt-')),
+    );
+    const ctx = { ...context('RP-619-interrupt-clean-receipt'), commonDir };
+    let armed = false;
+    let teardownCalls = 0;
+
+    try {
+      const result = await runAttempt(ctx, {
+        child: {
+          run: (command: string, args: string[]) =>
+            command === 'node' && args.includes('duplicate-work.mjs')
+              ? { status: 0 }
+              : { status: 0, pid: 42 },
+          wait: () => {
+            process.emit('SIGINT');
+            return {
+              survivors: {
+                status: 'unknown',
+                remaining: [],
+                processGroupEmpty: true,
+                outputFileScan: 'complete',
+              },
+            };
+          },
+          interrupt: () => {
+            teardownCalls += 1;
+          },
+        },
+        git: () => ({ status: 0, stdout: '' }),
+        adapter: { comment: () => ({ ok: true }) },
+        attempts,
+        unattended: {
+          read: () => (armed ? { on: true, item: ctx.item, runDir: ctx.runDir } : { on: false }),
+          write: () => {
+            armed = true;
+          },
+          clear: () => {
+            armed = false;
+          },
+        },
+        realpath: async (candidate: string) => candidate,
+        observer: {
+          snapshot: () => ({ refs: {}, defaultBranch: 'master', defaultSha: ctx.baseSha }),
+          outcomeOf: () => {
+            throw new Error('interrupt must not observe an outcome');
+          },
+        },
+        checks: {
+          runOutsideChecks: () => {
+            throw new Error('interrupt must not run outside checks');
+          },
+        },
+        readDigest: () => {
+          throw new Error('interrupt must not read a digest');
+        },
+        journal: { hasTerminal: () => false, appendTerminal: () => {} },
+        now: () => '2026-12-10T00:00:00.000Z',
+        env: {},
+      });
+
+      expect(result).toEqual(
+        expect.objectContaining({ outcome: 'interrupted', reason: 'interrupted', stop: true }),
+      );
+      expect(teardownCalls).toBe(1);
+      expect(armed).toBe(false);
       expect(attempts.listRecords({ commonDir })).toEqual([]);
     } finally {
       await removeFixture(commonDir);

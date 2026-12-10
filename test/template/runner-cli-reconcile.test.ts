@@ -425,12 +425,24 @@ describe('RP-619 G16 — native runner CLI startup reconciliation', () => {
 
     const attempts = await loadAttempts();
     const commonDir = attempts.commonDirOf(root);
-    const completedChild = spawn(process.execPath, ['-e', ''], { stdio: 'ignore' });
-    const checkRunPid = completedChild.pid;
-    await new Promise<void>((resolve, reject) => {
-      completedChild.once('error', reject);
-      completedChild.once('close', () => resolve());
-    });
+    const checkRun = spawn(
+      process.execPath,
+      [
+        path.join(root, '.claude', 'scripts', 'check-run.mjs'),
+        '--name',
+        `runner-${attemptId}`,
+        '--timeout',
+        '30',
+        '--grace',
+        '1',
+        '--',
+        process.execPath,
+        '-e',
+        '',
+      ],
+      { cwd: root, env: { ...gitEnv(), RIG_RUN_DIR: priorAttemptDir }, stdio: 'ignore' },
+    );
+    const checkRunPid = checkRun.pid;
     expect(Number.isInteger(checkRunPid)).toBe(true);
 
     attempts.acquire({
@@ -466,6 +478,30 @@ describe('RP-619 G16 — native runner CLI startup reconciliation', () => {
       token: attemptId,
       flagIntent: { item, runDir: priorAttemptDir },
     });
+    await new Promise<void>((resolve, reject) => {
+      checkRun.once('error', reject);
+      checkRun.once('close', (status) => {
+        if (status === 0) resolve();
+        else reject(new Error(`clean check-run exited ${status}`));
+      });
+    });
+    const receiptEvents = (await readFile(path.join(priorAttemptDir, 'events.jsonl'), 'utf8'))
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line));
+    expect(receiptEvents).toEqual([
+      expect.objectContaining({
+        kind: 'check-result',
+        data: expect.objectContaining({
+          name: `runner-${attemptId}`,
+          survivors: expect.objectContaining({
+            remaining: [],
+            processGroupEmpty: true,
+            outputFileScan: 'complete',
+          }),
+        }),
+      }),
+    ]);
 
     const preloadForOptions = preload.replace(/\\\\/g, '/');
     const homePreloadForOptions = homePreload.replace(/\\\\/g, '/');

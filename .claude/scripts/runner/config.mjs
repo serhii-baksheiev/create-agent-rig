@@ -10,8 +10,8 @@
  *   › "refuses an unknown key, and leaves the minimal valid config unaffected"
  *   › "refuses a missing maxTurns, and every non-positive-integer shape,
  *     while a positive integer passes"
- *   › "accepts { permissionMode, maxTurns } alone and fills every other
- *     closed key with its default"
+ *   › "refuses absent or empty allowedTools for acceptEdits while allowing auto
+ *     with its empty default"
  *   › "refuses invalid JSON and every valid-JSON shape that is not a plain
  *     object"
  */

@@ -66,41 +66,49 @@ export async function runOutsideChecks({
         ],
         { cwd: worktree, env: { ...process.env, RIG_RUN_DIR: attemptDir } },
       );
+      const canReadReport = typeof readCheckResult === 'function' && afterSeq !== null;
+      const report = canReadReport
+        ? await readCheckResult({ attemptDir, name, afterSeq })
+        : null;
+      let receiptReason = null;
+      if (!canReadReport || report === null || report === undefined) {
+        receiptReason = 'check-run-report-missing';
+      } else if (!Number.isSafeInteger(report.seq) || report.seq <= afterSeq) {
+        receiptReason = 'check-run-report-stale';
+      }
+      const survivors = receiptReason === null && report.kind === 'check-result' && report.data?.name === name
+        ? report.data.survivors
+        : null;
+      if (receiptReason === null && (!survivors || typeof survivors !== 'object' || !Array.isArray(survivors.remaining))) {
+        receiptReason = 'check-run-report-missing';
+      } else if (receiptReason === null && result.status !== 0 && survivors.remaining.length > 0) {
+        receiptReason = 'check-run-survivors';
+      } else if (
+        receiptReason === null &&
+        (survivors.outputFileScan === 'unavailable' || survivors.outputFileScan === 'failed')
+      ) {
+        receiptReason = 'check-run-survivor-scan-unavailable';
+      } else if (receiptReason === null && (survivors.remaining.length > 0 || survivors.processGroupEmpty === false)) {
+        receiptReason = 'check-run-survivors';
+      } else if (
+        receiptReason === null &&
+        (survivors.outputFileScan !== 'complete' || survivors.processGroupEmpty !== true)
+      ) {
+        receiptReason = 'check-run-report-missing';
+      }
+
+      if (receiptReason !== null) {
+        results.push({ name, ok: false, reason: receiptReason });
+        break;
+      }
       if (result.status !== 0) {
         results.push({ name, ok: false, reason: `check-run-exit-${result.status}` });
         continue;
       }
-
-      const report = typeof readCheckResult === 'function' && afterSeq !== null
-        ? await readCheckResult({ attemptDir, name, afterSeq })
-        : null;
-      if (report === null || report === undefined) {
-        results.push({ name, ok: false, reason: 'check-run-report-missing' });
-        continue;
-      }
-      if (!Number.isSafeInteger(report.seq) || report.seq <= afterSeq) {
-        results.push({ name, ok: false, reason: 'check-run-report-stale' });
-        continue;
-      }
-      const survivors = report.kind === 'check-result' && report.data?.name === name
-        ? report.data.survivors
-        : null;
-      if (!survivors || typeof survivors !== 'object' || !Array.isArray(survivors.remaining)) {
-        results.push({ name, ok: false, reason: 'check-run-report-missing' });
-      } else if (
-        survivors.outputFileScan === 'unavailable' ||
-        survivors.outputFileScan === 'failed'
-      ) {
-        results.push({ name, ok: false, reason: 'check-run-survivor-scan-unavailable' });
-      } else if (survivors.remaining.length > 0 || survivors.processGroupEmpty === false) {
-        results.push({ name, ok: false, reason: 'check-run-survivors' });
-      } else if (survivors.outputFileScan !== 'complete' || survivors.processGroupEmpty !== true) {
-        results.push({ name, ok: false, reason: 'check-run-report-missing' });
-      } else {
-        results.push({ name, ok: true });
-      }
+      results.push({ name, ok: true });
     } catch (error) {
       results.push({ name, ok: false, reason: `check-run-unavailable: ${error.message}` });
+      break;
     }
   }
 
