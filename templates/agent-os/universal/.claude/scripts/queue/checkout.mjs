@@ -190,8 +190,8 @@ export const attemptRecordPathOf = (commonDir, item) => {
  * refusing source dirt" and › "treats the current counter temp write as
  * internal state, while refusing other dirty paths" (RP-521), and › "treats
  * only the current untracked counter reclaim marker as internal state"
- * (RP-544) pin the exact exception. A tracked change, another counter's lock
- * or reclaim marker, or any other untracked path still refuses the round.
+ * pin the exact exception. A tracked change, another counter's lock or
+ * reclaim marker, or any other untracked path still refuses the round.
  */
 const JOURNAL_ENTRY = /^\?\? journal\/\d{4}-\d{2}\.md$/;
 

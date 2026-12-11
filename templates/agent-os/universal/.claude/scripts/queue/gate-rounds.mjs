@@ -378,11 +378,14 @@ const tryReclaimCounterLock = (lock) => {
 };
 
 const releaseCounterLock = ({ lock, owner }) => {
+  let lockOwner;
   try {
-    if (readFileSync(lock, 'utf8') === owner) rmSync(lock, { force: true });
+    lockOwner = readFileSync(lock, 'utf8');
   } catch {
     // Gone or replaced: this caller no longer owns anything to release.
+    return;
   }
+  if (lockOwner === owner) rmSync(lock, { force: true });
 };
 
 const withCounterLock = (file, work) => {
@@ -407,7 +410,12 @@ const withCounterLock = (file, work) => {
       if (attempt < COUNTER_LOCK_ATTEMPTS) pause(COUNTER_LOCK_BACKOFF_MS);
     }
   }
-  if (!held) throw new Error(`${lock} remained held while recording a gate round; nothing was counted.`);
+  if (!held) {
+    throw new Error(
+      `${lock} remained held while recording a gate round; cannot prove its owner is absent. ` +
+        'Inspect the owner and diagnose the lock state with an operator before continuing; nothing was counted.',
+    );
+  }
   try {
     return work();
   } finally {
