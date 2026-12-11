@@ -182,14 +182,15 @@ export const attemptRecordPathOf = (commonDir, item) => {
  * a generated rig) › "passes gate-round on an untracked journal/YYYY-MM.md, and
  * counts the round" (RP-450).
  *
- * A second gate-round process can briefly leave the current counter's lock or
- * decimal-PID write temp untracked. Those are counter state, not source dirt;
+ * A second gate-round process can briefly leave the current counter's lock,
+ * exact reclaim marker, or decimal-PID write temp untracked. Those are counter
+ * state, not source dirt;
  * `gate-round-evidence.test.ts` (absent in a generated rig) › "treats the
  * counter lock held by another reservation as internal state, while still
  * refusing source dirt" and › "treats the current counter temp write as
  * internal state, while refusing other dirty paths" (RP-521) pin the exact
- * exception. A tracked change, another counter's lock, or any other untracked
- * path still refuses the round.
+ * exception. A tracked change, another counter's lock or reclaim marker, or
+ * any other untracked path still refuses the round.
  */
 const JOURNAL_ENTRY = /^\?\? journal\/\d{4}-\d{2}\.md$/;
 
@@ -200,6 +201,7 @@ const currentCounterArtifact = (root, counterPath) => {
   const prefix = `?? ${withinRoot}.`;
   return (line) =>
     line === `${prefix}lock` ||
+    line === `${prefix}lock.reclaim` ||
     (line.startsWith(prefix) && /^[1-9]\d*\.tmp$/.test(line.slice(prefix.length)));
 };
 
@@ -217,8 +219,8 @@ const currentCounterArtifact = (root, counterPath) => {
  *
  * Bounded: two git calls, each with a timeout, and the porcelain output is
  * read only for lines other than that entry or an explicitly supplied current
- * counter's lock or decimal-PID temp. The upstream question has one catch for three
- * states — a detached HEAD, a branch with no upstream, an upstream that is
+ * counter's lock, exact reclaim marker, or decimal-PID temp. The upstream question has
+ * one catch for three states — a detached HEAD, a branch with no upstream, an upstream that is
  * gone — and names none of them apart; the refusal is right for all three.
  */
 export const checkoutIsShippable = (root, { counterPath } = {}) => {

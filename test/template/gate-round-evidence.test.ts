@@ -891,6 +891,60 @@ syncBuiltinESMExports();
     }
   });
 
+  it('treats only the current untracked counter reclaim marker as internal state', async () => {
+    const value = await newFixture();
+    const runDir = await mkdtemp(path.join(tmpdir(), 'rp544-current-reclaim-marker-'));
+    roots.push(runDir);
+    const repo = path.dirname(path.dirname(value.configPath));
+    const counterPath = value.configPath.replace(/(\.json)?$/, '.gate-rounds.json');
+    const reclaimPath = `${counterPath}.lock.reclaim`;
+    const foreignReclaimPath = path.join(repo, '.claude', 'foreign.gate-rounds.json.lock.reclaim');
+    const lookalikeReclaimPath = `${reclaimPath}.tmp`;
+    const receiptKey = `\u0000rig:gate-round-evidence:${JSON.stringify([value.branch, 'retained-receipt'])}`;
+    const counterContents = JSON.stringify({ [value.branch]: 2, [receiptKey]: 1 });
+    const args = ['gate-round', '--check', '--branch', value.branch, '--config', value.configPath];
+    const env = { ...process.env, RIG_RUN_DIR: runDir };
+    const check = () => run(args, env);
+
+    await writeFile(counterPath, counterContents);
+    const baseline = await check();
+
+    await writeFile(reclaimPath, 'reclaiming\n');
+    const reclaimStatus = git(repo, ['status', '--porcelain', '--untracked-files=all']);
+    const currentReclaim = await check();
+    await unlink(reclaimPath);
+
+    await writeFile(foreignReclaimPath, 'foreign reclaim\n');
+    const foreignReclaim = await check();
+    await unlink(foreignReclaimPath);
+
+    await writeFile(lookalikeReclaimPath, 'lookalike reclaim\n');
+    const lookalikeReclaim = await check();
+    await unlink(lookalikeReclaimPath);
+
+    await writeFile(reclaimPath, 'tracked reclaim\n');
+    git(repo, ['add', reclaimPath]);
+    git(repo, ['commit', '-q', '-m', 'track current counter reclaim marker']);
+    git(repo, ['push', '-q']);
+    await writeFile(reclaimPath, 'changed tracked reclaim\n');
+    const trackedReclaim = await check();
+    await writeFile(reclaimPath, 'tracked reclaim\n');
+
+    await writeFile(path.join(repo, 'unrelated-source.txt'), 'source dirt\n');
+    const sourceDirt = await check();
+    await unlink(path.join(repo, 'unrelated-source.txt'));
+
+    expect(baseline.code, baseline.stderr).toBe(0);
+    expect(reclaimStatus).toBe('?? .claude/queue.gate-rounds.json.lock.reclaim');
+    expect(currentReclaim.code, currentReclaim.stderr).toBe(0);
+    for (const result of [foreignReclaim, lookalikeReclaim, trackedReclaim, sourceDirt]) {
+      expect(result.code).toBe(1);
+      expect(result.stderr).toMatch(/working tree is dirty/i);
+    }
+    expect(await readFile(counterPath, 'utf8')).toBe(counterContents);
+    expect(await counterAt(value.configPath, value.branch)).toBe(2);
+  });
+
   it('refuses to resume a reservation token from a different declared run', async () => {
     const value = await newFixture();
     const ownerRun = await mkdtemp(path.join(tmpdir(), 'rp521-reservation-owner-'));
