@@ -372,18 +372,32 @@ describe("unattended-flag.mjs list — read-only inventory of this project's che
   });
 
   it('a flag with no recorded `root` field is noted as having none, and is not called orphaned', async () => {
+    const noRootMarker = '/rp641-fixture/no-root-a';
+    const orphanRoot = '/rp641-fixture/orphan-a';
+    const orphanBasename = scopedFlagName(orphanRoot);
+    expect(scopedFlagName(noRootMarker) < orphanBasename).toBe(true);
     await writeScopedFlag(undefined, 'RP-NOROOT', {
-      basenameOverride: scopedFlagName('no-root-marker'),
+      basenameOverride: scopedFlagName(noRootMarker),
+    });
+    // Keep an adjacent, separately-classified record in the same inventory.
+    // The assertion below must describe RP-NOROOT's row only: a broad output
+    // window can otherwise borrow "orphaned" from this next record.
+    await writeScopedFlag(orphanRoot, 'RP-ADJACENT-ORPHAN', {
+      basenameOverride: orphanBasename,
     });
     const result = await runCli(['list'], home);
     expect(result.code, result.stderr).toBe(0);
     const idx = result.stdout.indexOf('RP-NOROOT');
     expect(idx, result.stdout).toBeGreaterThan(-1);
-    const window = result.stdout.slice(idx, idx + 400);
-    expect(window).toMatch(
+    const orphanIdx = result.stdout.indexOf('RP-ADJACENT-ORPHAN');
+    expect(orphanIdx, result.stdout).toBeGreaterThan(idx);
+    const orphanLine = result.stdout.slice(orphanIdx).split('\n')[0];
+    expect(orphanLine).toMatch(/orphaned/i);
+    const noRootLine = result.stdout.slice(idx).split('\n')[0];
+    expect(noRootLine).toMatch(
       /no recorded root|no root recorded|root[^\n]{0,20}(unknown|absent|missing)/i,
     );
-    expect(window).not.toMatch(/orphaned/i);
+    expect(noRootLine).not.toMatch(/orphaned/i);
   });
 
   it("a no-root flag's line names its exact flag file path, so an operator can inspect and remove it by path", async () => {
