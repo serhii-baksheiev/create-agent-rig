@@ -8,9 +8,19 @@ harness probe was used.
 
 ## User need
 
-**Assessment assumption, not an observed user cohort:** people who prefer
-OpenCode would need the same _project guidance_ that current Rig users receive,
-and may later expect the same safety and workflow assurances.
+**Documented owner product goal, not observed external demand:** the owner made
+OpenCode support a stated goal in RP-561 comment 25455, and recorded that
+RP-603 needs this item's third-projection research. That comment's initial
+executor-only shape was subsequently superseded: RP-561 comment 25546 sets a full third harness as the later,
+unassigned target, while retaining an executor-under-runner stage planned for
+1.10.0. Full support is explicitly not a condition of 1.8.0, 1.9.0, or 1.10.0.
+
+There is no observed external user, customer, cohort, usage rate, or demand
+measurement in the evidence reviewed here. The concrete technical need behind
+the owner goal is instead protective parity: RP-538 and RP-615 found that
+OpenCode does not run Rig hooks, so a future supported path must separately
+cover guard/refusal behavior, including shell as well as edit actions. This is
+not evidence that a native integration is ready or approved.
 
 Those assurances include rules, guarded file/shell actions, reusable skills,
 role-separated review, doctor evidence, usage records, and cross-platform
@@ -81,14 +91,40 @@ boundary on what this assessment may assert.
 | Kernel-dispatched OpenCode candidate VS-6 | A plausible future place to centralize guard/authority semantics and reduce duplicate harness-specific logic. | Requires a version-pinned OpenCode V2 adapter/plugin, an event/permission mapping, projection/install/doctor/usage contract, cross-platform tests, and a released Probity decision. The present repository contains no VS-6 implementation evidence in this assessment scope. | **Keep as a candidate only.** Do not construct or select it from this research item.                                        |
 | No OpenCode support                       | Preserves the current two-harness contract and avoids an untested security/maintenance claim.                 | Users receive no native OpenCode integration beyond independently following repository guidance.                                                                                                                                                                              | **Current native-support position.** Retain until a separately authorized, version-pinned compatibility slice has evidence. |
 
-## Maintenance surface and bounded recommendation
+## Planning envelope, maintenance surface and bounded recommendation
 
 The maintenance obligations would include upstream V2 API changes; plugin
 lifecycle and version pinning; guard/refusal semantics; a third projection;
 role and permission mappings; doctor and usage contracts; platform behavior;
-and Probity vendor release tracking. No source reviewed quantifies
-implementation effort, token use, model cost, or steady-state support cost, so
-all economics remain **UNKNOWN**.
+and Probity vendor release tracking.
+
+**Low-confidence engineering planning estimate — not a measured cost or an
+implementation approval.** The ranges assume one experienced engineer, a
+pinned OpenCode V2 release, a settled Probity decision, reuse of existing guard
+scripts rather than a second implementation, and macOS/Linux/Windows coverage.
+They exclude waiting on upstream APIs or releases, provider/model spend, and
+runtime-probe remediation.
+
+| Work package for full parity                 |      Planning range | Why it is included                                                                                                                                          |
+| -------------------------------------------- | ------------------: | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Projection, contract and generator/docs work |  7–12 engineer-days | A third generated projection, six-role/permission mapping, install and ownership/doctor contracts, and the sync/pack documentation that keeps them coupled. |
+| Safety, roles and lifecycle work             | 12–25 engineer-days | Equivalent guard/refusal paths, role routing, stop/authority/usage and unattended behavior; the existing hook files do not prove those OpenCode semantics.  |
+| Tests, CI and platform evidence              |  6–13 engineer-days | Blocking tests plus macOS/Linux/Windows coverage for the projection and protective paths.                                                                   |
+
+An executor-under-runner slice is **10–20 engineer-days**: repository guidance,
+the two executor roles, and the required protective paths observed from outside
+the runner. Full third-harness parity is an **additional 25–50 engineer-days**,
+for a combined **35–70 engineer-day** planning envelope. These are engineering
+assumptions grounded in the current six-role, hook, projection and three-OS
+surfaces; they are not runtime-proven estimates, a delivery commitment, or an
+adoption forecast.
+
+Under stable upstream APIs, ordinary supported-release drift is estimated at
+**1–3 engineer-days per release** for contract review, projection drift and
+three-OS rechecks. A changed hook model, new guard semantics, or any other
+scope-changing upstream behavior is a separate work package, not covered by
+that range. Annual maintenance, provider/model cost, and per-user cost remain
+**UNKNOWN** because no evidence measures them.
 
 **Recommendation:** retain no native OpenCode support now. Publish, if desired,
 only the accurate `AGENTS.md` guidance-only position. Reconsider VS-6 only
