@@ -683,6 +683,65 @@ describe('RP-597 — NUL-bearing content remains inside the secret-scan contract
     expectNoCredentialValueIn(result.out, CLOUD_ACCESS_KEY);
   }, 20_000);
 
+  it('finishes independently for word-prefixed NUL input that is clean and input that recovers a finding', async () => {
+    // One NUL per candidate makes a normal-size fixture hide this growth.  The
+    // files are intentionally several megabytes: a CI credential gate must not
+    // become removable because a tracked input can stall it.  Keep each shape
+    // assembled — this source is itself scanned by the validator.
+    const benignRepeats = 160_000;
+    const recoveredRepeats = 200_000;
+    const benign = `x${CLOUD_ACCESS_KEY}.\0`.repeat(benignRepeats);
+    const recovered = `x${CLOUD_ACCESS_KEY.slice(0, 10)}\0${CLOUD_ACCESS_KEY.slice(10)}.`.repeat(
+      recoveredRepeats,
+    );
+    expect(Buffer.byteLength(benign)).toBeGreaterThan(3_500_000);
+    expect(Buffer.byteLength(recovered)).toBeGreaterThan(3_500_000);
+
+    const benignDir = await temporaryRepo();
+    const recoveredDir = await temporaryRepo();
+    await put(benignDir, 'fixtures/nul-word-prefix-benign.dat', benign);
+    await put(recoveredDir, 'fixtures/nul-word-prefix-recovered.dat', recovered);
+    await Promise.all([
+      git(benignDir, ['add', '--', 'fixtures/nul-word-prefix-benign.dat']),
+      git(recoveredDir, ['add', '--', 'fixtures/nul-word-prefix-recovered.dat']),
+    ]);
+
+    // Run each path separately.  If the clean input times out first, the
+    // recovery input still has to answer; one quadratic path cannot mask the
+    // other.  The fixture is one logical line so the recovery phase proves the
+    // finding and its true line without serialising every repeated match.
+    const timed = (cwd: string) =>
+      runNodeTimed(validator, {
+        cwd,
+        env: withoutGitLocation(),
+        timeout: 20_000,
+        maxBuffer: 16 * 1024 * 1024,
+      });
+    const benignRun = await timed(benignDir);
+    const recoveredRun = await timed(recoveredDir);
+    const benignResult = { code: benignRun.code, out: benignRun.stdout + benignRun.stderr };
+    const recoveredResult = {
+      code: recoveredRun.code,
+      out: recoveredRun.stdout + recoveredRun.stderr,
+    };
+
+    expect(
+      { benign: benignResult.code, recovered: recoveredResult.code },
+      `${benignResult.out}\n${recoveredResult.out}`,
+    ).toEqual({ benign: 0, recovered: 1 });
+    expect(benignResult.out).toMatch(/clean — 1 tracked file\(s\) scanned, no credential found/i);
+    expect(recoveredResult.out).toMatch(
+      /^fixtures\/nul-word-prefix-recovered\.dat:1 — cloud-access-key$/m,
+    );
+    expect(
+      recoveredResult.out.match(
+        /^fixtures\/nul-word-prefix-recovered\.dat:\d+ — cloud-access-key$/gm,
+      ),
+    ).toHaveLength(1);
+    expect(recoveredResult.out).toMatch(/\b1 finding\(s\)/);
+    expectNoCredentialValueIn(recoveredResult.out, CLOUD_ACCESS_KEY);
+  }, 60_000);
+
   it('reports the true line of a UTF-16 credential shape below other lines, once per finding', async () => {
     const dir = await temporaryRepo();
     await put(dir, 'fixtures/wide-lines.dat', utf16(`first\nsecond\n${CLOUD_ACCESS_KEY}\n`, 'le'));

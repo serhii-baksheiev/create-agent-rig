@@ -310,11 +310,18 @@ const nulSplitFindings = (utf8) => {
     if (!entry.pattern.source.startsWith('\\b')) continue;
     const flags = `${entry.pattern.flags.replaceAll('g', '').replaceAll('y', '')}g`;
     const relaxed = new RegExp(entry.pattern.source.slice(2), flags);
+    let nulPosition = 0;
+    let line = 1;
+    let nextLine = normalized.indexOf('\n');
     for (let match = relaxed.exec(normalized); match !== null; match = relaxed.exec(normalized)) {
       const [candidate] = match;
-      const crossesNul = nulPositions.some(
-        (position) => match.index < position && position < match.index + candidate.length,
-      );
+      while (nulPosition < nulPositions.length && nulPositions[nulPosition] <= match.index)
+        nulPosition += 1;
+      const crossesNul = nulPositions[nulPosition] < match.index + candidate.length;
+      while (nextLine !== -1 && nextLine < match.index) {
+        line += 1;
+        nextLine = normalized.indexOf('\n', nextLine + 1);
+      }
       if (
         crossesNul &&
         findSecretValues(candidate, { limit: NO_SCAN_LIMIT }).some(
@@ -323,7 +330,7 @@ const nulSplitFindings = (utf8) => {
       )
         findings.push({
           id: entry.id,
-          line: normalized.slice(0, match.index).split('\n').length,
+          line,
         });
     }
   }
