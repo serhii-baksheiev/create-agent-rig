@@ -963,49 +963,49 @@ describe('the counter is shared with every worktree, and on Windows a reader can
     }
   });
 
-  it('refuses an unprovable or live lock owner without changing the counter, receipt, or reservation', async () => {
-    const root = await mkdtemp(path.join(tmpdir(), 'rp544-unprovable-counter-lock-'));
-    const roundsPath = path.join(root, 'gate-rounds.json');
-    const lockPath = `${roundsPath}.lock`;
-    const branch = 'fix/rp-544-unprovable-owner';
-    const reservationToken = ['pending', 'rp544', 'unprovable'].join('-');
-    const reservation = {
-      branch,
-      head: 'abcdef0123456789',
-      runDir: 'run-rp544-unprovable',
-      seqFloor: 1,
-      token: reservationToken,
-      ticket: null,
-      authorizationHead: null,
-    };
-    const receiptKey = `\u0000rig:gate-round-evidence:${JSON.stringify([branch, 'seed-receipt'])}`;
-    const reservationKey = `\u0000rig:gate-round-reservation:${JSON.stringify([
-      reservation.branch,
-      reservation.head,
-      reservation.runDir,
-      reservation.seqFloor,
-      reservation.token,
-      reservation.ticket,
-      reservation.authorizationHead,
-    ])}`;
-    const seeded = { [branch]: 1, [receiptKey]: 1, [reservationKey]: 1 };
-    const before = JSON.stringify(seeded);
-    const owners = [
-      { label: 'unprovable', value: 'unattributable-owner' },
-      { label: 'live', value: `${process.pid}:${'cafe'.repeat(4)}` },
-    ];
+  it.each([
+    ['unprovable', 'unattributable-owner'],
+    ['live', `${process.pid}:${'cafe'.repeat(4)}`],
+  ])(
+    'refuses a %s lock owner without changing the counter, receipt, or reservation',
+    async (label, owner) => {
+      const root = await mkdtemp(path.join(tmpdir(), 'rp544-unprovable-counter-lock-'));
+      const roundsPath = path.join(root, 'gate-rounds.json');
+      const lockPath = `${roundsPath}.lock`;
+      const branch = 'fix/rp-544-unprovable-owner';
+      const reservationToken = ['pending', 'rp544', 'unprovable'].join('-');
+      const reservation = {
+        branch,
+        head: 'abcdef0123456789',
+        runDir: 'run-rp544-unprovable',
+        seqFloor: 1,
+        token: reservationToken,
+        ticket: null,
+        authorizationHead: null,
+      };
+      const receiptKey = `\u0000rig:gate-round-evidence:${JSON.stringify([branch, 'seed-receipt'])}`;
+      const reservationKey = `\u0000rig:gate-round-reservation:${JSON.stringify([
+        reservation.branch,
+        reservation.head,
+        reservation.runDir,
+        reservation.seqFloor,
+        reservation.token,
+        reservation.ticket,
+        reservation.authorizationHead,
+      ])}`;
+      const seeded = { [branch]: 1, [receiptKey]: 1, [reservationKey]: 1 };
+      const before = JSON.stringify(seeded);
 
-    try {
-      const {
-        gateRoundEvidenceRecorded,
-        gateRoundReservationFor,
-        gateRoundsFor,
-        recordEvidenceGateRound,
-      } = await load('gate-rounds.mjs');
+      try {
+        const {
+          gateRoundEvidenceRecorded,
+          gateRoundReservationFor,
+          gateRoundsFor,
+          recordEvidenceGateRound,
+        } = await load('gate-rounds.mjs');
 
-      for (const owner of owners) {
         await writeFile(roundsPath, before);
-        await writeFile(lockPath, owner.value);
+        await writeFile(lockPath, owner);
         expect(
           () =>
             recordEvidenceGateRound({
@@ -1014,29 +1014,29 @@ describe('the counter is shared with every worktree, and on Windows a reader can
               evidenceIdentity: 'must-not-count',
               max: 2,
             }),
-          owner.label,
+          label,
         ).toThrow(/remained held/);
-        expect(await readFile(roundsPath, 'utf8'), owner.label).toBe(before);
-        expect(await readFile(lockPath, 'utf8'), owner.label).toBe(owner.value);
-        expect(existsSync(`${lockPath}.reclaim`), owner.label).toBe(false);
-        expect(gateRoundsFor({ branch, roundsPath }), owner.label).toBe(1);
+        expect(await readFile(roundsPath, 'utf8'), label).toBe(before);
+        expect(await readFile(lockPath, 'utf8'), label).toBe(owner);
+        expect(existsSync(`${lockPath}.reclaim`), label).toBe(false);
+        expect(gateRoundsFor({ branch, roundsPath }), label).toBe(1);
         expect(
           gateRoundEvidenceRecorded({ branch, roundsPath, evidenceIdentity: 'seed-receipt' }),
-          owner.label,
+          label,
         ).toBe(true);
         expect(
           gateRoundEvidenceRecorded({ branch, roundsPath, evidenceIdentity: 'must-not-count' }),
-          owner.label,
+          label,
         ).toBe(false);
         expect(
           gateRoundReservationFor({ branch, roundsPath, token: reservation.token }),
-          owner.label,
+          label,
         ).toEqual({ ...reservation, key: reservationKey });
+      } finally {
+        await removeFixture(root);
       }
-    } finally {
-      await removeFixture(root);
-    }
-  });
+    },
+  );
 
   it('gives an unprovable owner a bounded actionable refusal without changing counter state', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'rp544-actionable-counter-owner-'));
