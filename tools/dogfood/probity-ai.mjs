@@ -5,7 +5,13 @@ import { Codex } from '@openai/codex-sdk';
 
 const validatorTimeoutMs = 40_000;
 
-export function createProbityAi({ codex = new Codex() } = {}) {
+export function createProbityAi({ codex } = {}) {
+  if (codex === undefined) {
+    const env = { ...process.env };
+    delete env.CLAUDE_PROJECT_DIR;
+    codex = new Codex({ env });
+  }
+
   return {
     async reason(prompt) {
       let workingDirectory;

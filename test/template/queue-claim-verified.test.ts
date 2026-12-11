@@ -1,6 +1,6 @@
 import { execFile, execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -185,6 +185,11 @@ const runGithubClaimChild = (
     );
   });
 };
+
+const fixturePersistTemps = async (statePath: string): Promise<string[]> =>
+  (await readdir(path.dirname(statePath))).filter(
+    (entry) => entry.startsWith(`${path.basename(statePath)}.`) && entry.endsWith('.tmp'),
+  );
 
 // --- a small in-memory fake Jira, behind a stubbed fetch --------------------
 
@@ -1045,6 +1050,11 @@ const installGhFake = async (state: {
   foreignAssignee?: string;
   nativeDuplicateWorkMutation?: 'close' | 'label-in-progress' | 'updated-at';
   nativeUpdatedAt?: string;
+  persistRenameFault?: {
+    write: 'issue-edit' | 'duplicate-work';
+    code: 'EPERM' | 'EIO';
+    failures: number | 'always';
+  };
   // Round2 B1 decision: two controllers under the SAME GitHub account race
   // through the final authority read→write window. The file-backed barrier
   // below admits both real child processes only after each has reached that
@@ -1071,10 +1081,47 @@ const installGhFake = async (state: {
     fs.appendFileSync(logPath, args.join(' ') + '\\n');
     let state = JSON.parse(fs.readFileSync(statePath, 'utf8'));
     let writeSequence = 0;
-    const persist = () => {
+    const persist = (write) => {
       const temporaryPath = statePath + '.' + process.pid + '.' + (++writeSequence) + '.tmp';
       fs.writeFileSync(temporaryPath, JSON.stringify(state));
-      fs.renameSync(temporaryPath, statePath);
+      const fault = state.persistRenameFault;
+      const faultPath = statePath + '.persist-rename-fault';
+      const tracePath = fault?.write === write ? statePath + '.persist-rename-trace' : undefined;
+      for (let attempt = 1; ; attempt += 1) {
+        if (tracePath) fs.appendFileSync(tracePath, write + ':attempt\\n');
+        let injected;
+        if (fault && fault.write === write) {
+          const remaining =
+            fault.failures === 'always'
+              ? 'always'
+              : fs.existsSync(faultPath)
+                ? Number(fs.readFileSync(faultPath, 'utf8'))
+                : fault.failures;
+          if (remaining === 'always' || remaining > 0) {
+            if (remaining !== 'always') fs.writeFileSync(faultPath, String(remaining - 1));
+            fs.appendFileSync(tracePath, write + ':' + fault.code + '\\n');
+            injected = new Error('injected ' + fault.code + ' while replacing fixture state');
+            injected.code = fault.code;
+          }
+        }
+        try {
+          if (injected) throw injected;
+          fs.renameSync(temporaryPath, statePath);
+        } catch (error) {
+          if (error?.code === 'EPERM' && attempt < 20) {
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+            continue;
+          }
+          try {
+            fs.unlinkSync(temporaryPath);
+          } catch {
+            // Preserve the original persistence error when cleanup also fails.
+          }
+          throw error;
+        }
+        if (tracePath) fs.appendFileSync(tracePath, write + ':renamed\\n');
+        return;
+      }
     };
 
     if (args[0] === 'issue' && args[1] === 'view') {
@@ -1151,7 +1198,7 @@ const installGhFake = async (state: {
           });
           mutated = true;
         }
-        if (mutated) persist();
+        if (mutated) persist('issue-edit');
         return { stdout: '' };
       } finally {
         if (editLock) fs.rmdirSync(editLock);
@@ -1183,7 +1230,7 @@ const installGhFake = async (state: {
         state.updatedAt = state.nativeUpdatedAt;
         mutated = true;
       }
-      if (mutated) persist();
+      if (mutated) persist('duplicate-work');
       return state.duplicateWorkPulls ? { stdout: '[]\\n' } : { stdout: JSON.stringify(state.events) + '\\n' };
     }
     if (args[0] === 'api' && String(args[1] || '').startsWith('repos/')) {
@@ -1634,6 +1681,123 @@ describe('github-issues claim() is verified and stale-selection safe (RP-220)', 
         ).toMatchObject({ ok: false, claimed: false, reason: 'claim-contended' });
       });
     });
+  });
+
+  it('retries a transient EPERM from issue-edit persistence and atomically replaces fixture state', async () => {
+    installed = await installGhFake({
+      state: 'OPEN',
+      labels: [],
+      updatedAt: T0,
+      login: 'me',
+      events: [],
+      ownEventAt: bump(T0, 1000),
+      duplicateWorkPulls: true,
+      persistRenameFault: { write: 'issue-edit', code: 'EPERM', failures: 1 },
+    });
+    const ticket = neutralTicket({ id: '42', updatedAt: T0 });
+    const root = await bootstrapProject(ticket, 'in-progress');
+    const runDir = await nativeSelectionFor(root, ticket, T0);
+
+    const child = await runGithubClaimChild(ticket, root, runDir);
+
+    expect(child.code, child.stderr).toBe(0);
+    expect(JSON.parse(child.stdout)).toMatchObject({ ok: true, claimed: true });
+    const persisted = JSON.parse(await readFile(installed.statePath, 'utf8')) as {
+      labels: string[];
+    };
+    expect(persisted.labels).toContain('in-progress');
+    expect(await fixturePersistTemps(installed.statePath)).toEqual([]);
+    expect(await readFile(`${installed.statePath}.persist-rename-trace`, 'utf8')).toBe(
+      'issue-edit:attempt\nissue-edit:EPERM\nissue-edit:attempt\nissue-edit:renamed\n',
+    );
+  });
+
+  it('retries a transient EPERM from duplicate-work persistence and atomically replaces fixture state', async () => {
+    installed = await installGhFake({
+      state: 'OPEN',
+      labels: [],
+      updatedAt: T0,
+      login: 'me',
+      events: [],
+      ownEventAt: bump(T0, 1000),
+      duplicateWorkPulls: true,
+      nativeDuplicateWorkMutation: 'updated-at',
+      nativeUpdatedAt: bump(T0, 1000),
+      persistRenameFault: { write: 'duplicate-work', code: 'EPERM', failures: 1 },
+    });
+    const ticket = neutralTicket({ id: '42', updatedAt: T0 });
+    const root = await bootstrapProject(ticket, 'in-progress');
+    const runDir = await nativeSelectionFor(root, ticket, T0);
+
+    const child = await runGithubClaimChild(ticket, root, runDir);
+
+    expect(child.code, child.stderr).toBe(0);
+    expect(JSON.parse(child.stdout)).toMatchObject({
+      ok: false,
+      claimed: false,
+      reason: 'claim-stale',
+    });
+    const persisted = JSON.parse(await readFile(installed.statePath, 'utf8')) as {
+      updatedAt: string;
+    };
+    expect(persisted.updatedAt).toBe(bump(T0, 1000));
+    expect(await fixturePersistTemps(installed.statePath)).toEqual([]);
+    expect(await readFile(`${installed.statePath}.persist-rename-trace`, 'utf8')).toBe(
+      'duplicate-work:attempt\nduplicate-work:EPERM\nduplicate-work:attempt\nduplicate-work:renamed\n',
+    );
+  });
+
+  it('bounds a permanent EPERM from issue-edit persistence, fails closed, and removes its temp state', async () => {
+    installed = await installGhFake({
+      state: 'OPEN',
+      labels: [],
+      updatedAt: T0,
+      login: 'me',
+      events: [],
+      ownEventAt: bump(T0, 1000),
+      duplicateWorkPulls: true,
+      persistRenameFault: { write: 'issue-edit', code: 'EPERM', failures: 'always' },
+    });
+    const ticket = neutralTicket({ id: '42', updatedAt: T0 });
+    const root = await bootstrapProject(ticket, 'in-progress');
+    const runDir = await nativeSelectionFor(root, ticket, T0);
+
+    const child = await runGithubClaimChild(ticket, root, runDir);
+
+    expect(child.code).not.toBe(0);
+    expect(JSON.parse(await readFile(installed.statePath, 'utf8'))).toMatchObject({ labels: [] });
+    expect(await fixturePersistTemps(installed.statePath)).toEqual([]);
+    const trace = await readFile(`${installed.statePath}.persist-rename-trace`, 'utf8');
+    const attempts = trace.match(/^issue-edit:attempt$/gm)?.length ?? 0;
+    expect(attempts).toBeGreaterThan(1);
+    expect(attempts).toBeLessThanOrEqual(20);
+    expect(trace).toMatch(/issue-edit:EPERM/);
+    expect(trace).not.toMatch(/issue-edit:renamed/);
+  });
+
+  it('fails closed without retrying a non-EPERM rename failure and removes its temp state', async () => {
+    installed = await installGhFake({
+      state: 'OPEN',
+      labels: [],
+      updatedAt: T0,
+      login: 'me',
+      events: [],
+      ownEventAt: bump(T0, 1000),
+      duplicateWorkPulls: true,
+      persistRenameFault: { write: 'issue-edit', code: 'EIO', failures: 'always' },
+    });
+    const ticket = neutralTicket({ id: '42', updatedAt: T0 });
+    const root = await bootstrapProject(ticket, 'in-progress');
+    const runDir = await nativeSelectionFor(root, ticket, T0);
+
+    const child = await runGithubClaimChild(ticket, root, runDir);
+
+    expect(child.code).not.toBe(0);
+    expect(JSON.parse(await readFile(installed.statePath, 'utf8'))).toMatchObject({ labels: [] });
+    expect(await fixturePersistTemps(installed.statePath)).toEqual([]);
+    expect(await readFile(`${installed.statePath}.persist-rename-trace`, 'utf8')).toBe(
+      'issue-edit:attempt\nissue-edit:EIO\n',
+    );
   });
 
   // round2.md "Decision on B1": the truthful semantics for GitHub are
