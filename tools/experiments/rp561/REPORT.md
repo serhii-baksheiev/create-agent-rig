@@ -153,38 +153,16 @@ allow/block; session-start rules; reviewer fresh context/model pin; unattended
 rulebook control; usage/doctor evidence; and Windows. Several cannot be
 specified honestly until the exact-version feasibility gaps close.
 
-The maintenance obligations would include upstream V2 API changes; plugin
-lifecycle and version pinning; guard/refusal semantics; a third projection;
-role and permission mappings; doctor and usage contracts; platform behavior;
-and Probity vendor release tracking.
+The maintenance obligations include upstream V2 API changes; plugin lifecycle
+and version pinning; guard/refusal semantics; a third projection; role and
+permission mappings; doctor and usage contracts; platform behavior; and
+Probity vendor release tracking. The conditional file/test/case/OS inventory
+above is the standing-cost evidence this passive assessment can support.
 
-**Low-confidence engineering planning estimate — not a measured cost or an
-implementation approval.** The ranges assume one experienced engineer, a
-pinned OpenCode V2 release, a settled Probity decision, reuse of existing guard
-scripts rather than a second implementation, and macOS/Linux/Windows coverage.
-They exclude waiting on upstream APIs or releases, provider/model spend, and
-runtime-probe remediation.
-
-| Work package for full parity                 |      Planning range | Why it is included                                                                                                                                          |
-| -------------------------------------------- | ------------------: | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Projection, contract and generator/docs work |  7–12 engineer-days | A third generated projection, six-role/permission mapping, install and ownership/doctor contracts, and the sync/pack documentation that keeps them coupled. |
-| Safety, roles and lifecycle work             | 12–25 engineer-days | Equivalent guard/refusal paths, role routing, stop/authority/usage and unattended behavior; the existing hook files do not prove those OpenCode semantics.  |
-| Tests, CI and platform evidence              |  6–13 engineer-days | Blocking tests plus macOS/Linux/Windows coverage for the projection and protective paths.                                                                   |
-
-An executor-under-runner slice is **10–20 engineer-days**: repository guidance,
-the two executor roles, and the required protective paths observed from outside
-the runner. Full third-harness parity is an **additional 25–50 engineer-days**,
-for a combined **35–70 engineer-day** planning envelope. These are
-**LOW-confidence engineering assumptions** grounded in the measured six-role,
-hook, projection and three-OS surfaces; they are not runtime-proven estimates,
-a delivery commitment, a lower-cost claim, or an adoption forecast.
-
-Under stable upstream APIs, ordinary supported-release drift is estimated at
-**1–3 engineer-days per release** for contract review, projection drift and
-three-OS rechecks. A changed hook model, new guard semantics, or any other
-scope-changing upstream behavior is a separate work package, not covered by
-that range. Annual maintenance, provider/model cost, and per-user cost remain
-**UNKNOWN** because no evidence measures them.
+**Time cost is UNKNOWN.** Engineer-day, release-drift, provider/model-spend,
+and annual-maintenance figures cannot be established without an approved
+implementation plan and runtime evidence for the currently open feasibility
+gaps. No time estimate is implied by the conditional file or test counts.
 
 **Recommendation:** retain no native OpenCode support now. The 1.10 executor
 remains the owner-directed, runner-observed future stage, contingent on RP-610;
