@@ -369,7 +369,10 @@ const tryReclaimCounterLock = (lock) => {
       rmSync(marker, { force: true });
     } catch {
       // A stranded marker is deliberately fail-closed rather than another lock
-      // ownership judgement with its own reclaim race.
+      // ownership judgement with its own reclaim race; `gate-rounds.test.ts`
+      // (absent in a generated rig) › "recovers a killed writer lock without
+      // losing the counter, receipt, reservation, or remaining cap" exercises
+      // that refusal.
     }
   }
 };

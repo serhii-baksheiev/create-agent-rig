@@ -1,7 +1,7 @@
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { cp, mkdir, mkdtemp, readFile, readdir, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -892,6 +892,42 @@ describe('the counter is shared with every worktree, and on Windows a reader can
         gateRoundsFor,
         recordEvidenceGateRound,
       } = await load('gate-rounds.mjs');
+
+      // A dead canonical owner is ordinarily reclaimable. Its already-present
+      // reclaim marker instead means another reclaimer may be between proving
+      // that owner dead and releasing the lock, so this writer must spend its
+      // existing bounded attempts refusing without changing any gate state.
+      const reclaimMarker = `${lockPath}.reclaim`;
+      await writeFile(reclaimMarker, 'stranded test marker\n');
+      expect(() =>
+        recordEvidenceGateRound({
+          branch,
+          roundsPath,
+          evidenceIdentity: 'must-not-count-through-stranded-reclaim',
+          max: 2,
+        }),
+      ).toThrow(/remained held/);
+      expect(await readFile(roundsPath, 'utf8')).toBe(JSON.stringify(seeded));
+      expect(await readFile(lockPath, 'utf8')).toBe(owner);
+      expect(existsSync(reclaimMarker)).toBe(true);
+      expect(gateRoundsFor({ branch, roundsPath })).toBe(1);
+      expect(
+        gateRoundEvidenceRecorded({ branch, roundsPath, evidenceIdentity: 'seed-receipt' }),
+      ).toBe(true);
+      expect(
+        gateRoundEvidenceRecorded({
+          branch,
+          roundsPath,
+          evidenceIdentity: 'must-not-count-through-stranded-reclaim',
+        }),
+      ).toBe(false);
+      expect(gateRoundReservationFor({ branch, roundsPath, token: reservation.token })).toEqual({
+        ...reservation,
+        key: seedReservation,
+      });
+
+      // Removing only the marker restores the ordinary dead-owner recovery.
+      await rm(reclaimMarker);
       expect(
         recordEvidenceGateRound({
           branch,
