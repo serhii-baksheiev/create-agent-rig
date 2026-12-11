@@ -784,7 +784,7 @@ syncBuiltinESMExports();
         'const writeFileSync = fs.writeFileSync;',
         'fs.writeFileSync = (file, ...rest) => {',
         '  const result = writeFileSync(file, ...rest);',
-        "  if (file.startsWith(`${process.env.RP521_COUNTER_PATH}.`) && file.endsWith('.tmp')) {",
+        "  if (typeof file === 'string' && file.startsWith(`${process.env.RP521_COUNTER_PATH}.`) && file.endsWith('.tmp')) {",
         "    fs.writeFileSync(process.env.RP521_TEMP_MARKER, 'written\\n');",
         '    const started = Date.now();',
         '    while (!fs.existsSync(process.env.RP521_TEMP_RELEASE)) {',
