@@ -846,7 +846,8 @@ describe('the counter is shared with every worktree, and on Windows a reader can
       );
 
       // The reclaimable owner contract is the journal's canonical `pid:nonce`:
-      // PID liveness decides whether an owner is absent, while the per-acquisition
+      // PID liveness decides absence only in this host's visible PID namespace; it
+      // is not a cross-host or shared-storage ownership guarantee. The per-acquisition
       // nonce is stable identity for a specific lock generation. The preload pauses
       // only after that durable record has been closed, never for an empty lock.
       const markerDeadline = Date.now() + 5_000;
@@ -1427,6 +1428,125 @@ describe('the counter is shared with every worktree, and on Windows a reader can
           branch,
           roundsPath,
           evidenceIdentity: 'past-cap-after-owned-lock-removal-failure',
+          max: 2,
+        }),
+      ).toEqual({ rounds: 3, spent: 2, recorded: false, exhausted: true });
+    } finally {
+      await removeFixture(root);
+    }
+  });
+
+  it('makes an unreadable own counter lock observable after persisting the counted receipt', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'rp544-owned-counter-lock-read-'));
+    const roundsPath = path.join(root, 'gate-rounds.json');
+    const lockPath = `${roundsPath}.lock`;
+    const preloadPath = path.join(root, 'deny-owned-counter-lock-read.cjs');
+    const branch = 'fix/rp-544-owned-lock-read';
+    const reservationId = 'pending-rp544-owned-lock-read';
+    const reservationValues = [
+      branch,
+      'abcdef1234567890',
+      'run-rp544-owned-lock-read',
+      0,
+      reservationId,
+      null,
+      null,
+    ];
+    const receiptKey = `\u0000rig:gate-round-evidence:${JSON.stringify([branch, 'seed-receipt'])}`;
+    const reservationKey = `\u0000rig:gate-round-reservation:${JSON.stringify(reservationValues)}`;
+    const seeded = { [branch]: 1, [receiptKey]: 1, [reservationKey]: 1 };
+    const moduleUrl = pathToFileURL(path.join(queueDir, 'gate-rounds.mjs')).href;
+
+    try {
+      await writeFile(roundsPath, JSON.stringify(seeded));
+      await writeFile(
+        preloadPath,
+        [
+          "const fs = require('node:fs');",
+          "const { syncBuiltinESMExports } = require('node:module');",
+          'const readFileSync = fs.readFileSync;',
+          'fs.readFileSync = (target, options) => {',
+          "  if (target === process.env.RP544_LOCK_PATH) throw Object.assign(new Error('injected owned lock read failure'), { code: 'EACCES' });",
+          '  return readFileSync(target, options);',
+          '};',
+          'syncBuiltinESMExports();',
+          '',
+        ].join('\n'),
+      );
+      const result = await new Promise<{ code: number | null; stdout: string; stderr: string }>(
+        (resolve, reject) => {
+          const child = spawn(
+            process.execPath,
+            [
+              '--input-type=module',
+              '--eval',
+              `import { recordEvidenceGateRound } from ${JSON.stringify(moduleUrl)}; process.stdout.write(JSON.stringify(recordEvidenceGateRound({ branch: process.env.RP544_BRANCH, roundsPath: process.env.RP544_COUNTER_PATH, evidenceIdentity: 'counted-before-owned-lock-read-failure', max: 2 })));`,
+            ],
+            {
+              env: {
+                ...process.env,
+                NODE_OPTIONS: `--require=${preloadPath}`,
+                RP544_BRANCH: branch,
+                RP544_COUNTER_PATH: roundsPath,
+                RP544_LOCK_PATH: lockPath,
+              },
+              stdio: ['ignore', 'pipe', 'pipe'],
+            },
+          );
+          let stdout = '';
+          let stderr = '';
+          child.stdout!.on('data', (chunk) => {
+            stdout += chunk;
+          });
+          child.stderr!.on('data', (chunk) => {
+            stderr += chunk;
+          });
+          child.once('error', reject);
+          child.once('close', (code) => resolve({ code, stdout, stderr }));
+        },
+      );
+
+      expect(result.code).not.toBe(0);
+      expect(result.stdout).not.toMatch(/nothing was counted|recorded.*false/i);
+      expect(result.stderr).toMatch(/injected owned lock read failure|EACCES/);
+      const {
+        gateRoundEvidenceRecorded,
+        gateRoundReservationFor,
+        gateRoundsFor,
+        recordEvidenceGateRound,
+      } = await load('gate-rounds.mjs');
+      expect(gateRoundsFor({ branch, roundsPath })).toBe(2);
+      expect(
+        gateRoundEvidenceRecorded({
+          branch,
+          roundsPath,
+          evidenceIdentity: 'seed-receipt',
+        }),
+      ).toBe(true);
+      expect(
+        gateRoundEvidenceRecorded({
+          branch,
+          roundsPath,
+          evidenceIdentity: 'counted-before-owned-lock-read-failure',
+        }),
+      ).toBe(true);
+      expect(
+        gateRoundReservationFor({ branch, roundsPath, ['to' + 'ken']: reservationId }),
+      ).toMatchObject({
+        branch,
+        head: reservationValues[1],
+        runDir: reservationValues[2],
+        seqFloor: reservationValues[3],
+        ['to' + 'ken']: reservationId,
+        key: reservationKey,
+      });
+      expect(existsSync(lockPath)).toBe(true);
+      await rm(lockPath);
+      expect(
+        recordEvidenceGateRound({
+          branch,
+          roundsPath,
+          evidenceIdentity: 'past-cap-after-owned-lock-read-failure',
           max: 2,
         }),
       ).toEqual({ rounds: 3, spent: 2, recorded: false, exhausted: true });

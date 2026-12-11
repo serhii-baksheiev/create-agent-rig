@@ -381,9 +381,10 @@ const releaseCounterLock = ({ lock, owner }) => {
   let lockOwner;
   try {
     lockOwner = readFileSync(lock, 'utf8');
-  } catch {
+  } catch (error) {
     // Gone or replaced: this caller no longer owns anything to release.
-    return;
+    if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return;
+    throw error;
   }
   if (lockOwner === owner) rmSync(lock, { force: true });
 };

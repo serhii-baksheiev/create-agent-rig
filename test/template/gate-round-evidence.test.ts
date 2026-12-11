@@ -1179,6 +1179,205 @@ syncBuiltinESMExports();
     expect(await readFile(lockPath, 'utf8')).toBe(beforeLock);
   });
 
+  it('reports persisted counter state when owned lock cleanup fails after consuming a fan-out', async () => {
+    const value = await newFixture();
+    const runDir = await mkdtemp(path.join(tmpdir(), 'rp544-cli-owned-lock-removal-'));
+    roots.push(runDir);
+    const env = { ...process.env, RIG_RUN_DIR: runDir };
+    const args = ['gate-round', '--branch', value.branch, '--config', value.configPath];
+    const reservation = await reserve(args, env);
+    await fanOut({
+      runDir,
+      headSha: value.head,
+      reviewers: ['code-reviewer'],
+      why: `gate-round reservation: ${reservation}`,
+    });
+    const counterPath = value.configPath.replace(/(\.json)?$/, '.gate-rounds.json');
+    const lockPath = `${counterPath}.lock`;
+    const preload = path.join(value.root, 'fail-owned-counter-lock-removal.cjs');
+    await writeFile(
+      preload,
+      [
+        "const fs = require('node:fs');",
+        "const { syncBuiltinESMExports } = require('node:module');",
+        'const rmSync = fs.rmSync;',
+        'fs.rmSync = (target, options) => {',
+        "  if (target === process.env.RP544_LOCK_PATH) throw Object.assign(new Error('injected owned lock removal failure'), { code: 'EPERM' });",
+        '  return rmSync(target, options);',
+        '};',
+        'syncBuiltinESMExports();',
+        '',
+      ].join('\n'),
+    );
+
+    const result = await run([...args, '--reservation', reservation], {
+      ...env,
+      NODE_OPTIONS: `--require=${preload}`,
+      RP544_LOCK_PATH: lockPath,
+    });
+
+    expect(result.code).toBe(1);
+    expect(result.stderr).toMatch(/persist|uncertain|may.*count/i);
+    expect(result.stderr).toMatch(/inspect.*(?:counter|receipt)|(?:counter|receipt).*inspect/i);
+    expect(result.stderr).not.toMatch(/retrying costs nothing|before any round is counted/i);
+    expect(await counterAt(value.configPath, value.branch)).toBe(1);
+    const stored = JSON.parse(await readFile(counterPath, 'utf8')) as Record<string, unknown>;
+    expect(
+      Object.entries(stored).some(
+        ([key, count]) =>
+          key.startsWith('\u0000rig:gate-round-evidence:') &&
+          key.includes(value.branch) &&
+          count === 1,
+      ),
+    ).toBe(true);
+    expect(existsSync(lockPath)).toBe(true);
+  });
+
+  it('reports a persisted reservation when owned lock cleanup fails after reserving', async () => {
+    const value = await newFixture();
+    const runDir = await mkdtemp(path.join(tmpdir(), 'rp544-cli-owned-lock-reserve-'));
+    roots.push(runDir);
+    const env = { ...process.env, RIG_RUN_DIR: runDir };
+    const args = ['gate-round', '--branch', value.branch, '--config', value.configPath];
+    const counterPath = value.configPath.replace(/(\.json)?$/, '.gate-rounds.json');
+    const lockPath = `${counterPath}.lock`;
+    const preload = path.join(value.root, 'fail-owned-reservation-lock-removal.cjs');
+    await writeFile(
+      preload,
+      [
+        "const fs = require('node:fs');",
+        "const { syncBuiltinESMExports } = require('node:module');",
+        'const rmSync = fs.rmSync;',
+        'fs.rmSync = (target, options) => {',
+        "  if (target === process.env.RP544_LOCK_PATH) throw Object.assign(new Error('injected owned lock removal failure'), { code: 'EPERM' });",
+        '  return rmSync(target, options);',
+        '};',
+        'syncBuiltinESMExports();',
+        '',
+      ].join('\n'),
+    );
+
+    const result = await run([...args, '--reserve'], {
+      ...env,
+      NODE_OPTIONS: `--require=${preload}`,
+      RP544_LOCK_PATH: lockPath,
+    });
+
+    expect(result.code).toBe(1);
+    expect(result.stderr).toMatch(/persist|uncertain|may.*count/i);
+    expect(result.stderr).toMatch(
+      /inspect.*(?:counter|reservation)|(?:counter|reservation).*inspect/i,
+    );
+    expect(result.stderr).not.toMatch(/retrying costs nothing|before any round is counted/i);
+    expect(await counterAt(value.configPath, value.branch)).toBe(0);
+    const stored = JSON.parse(await readFile(counterPath, 'utf8')) as Record<string, unknown>;
+    expect(
+      Object.entries(stored).some(
+        ([key, count]) => key.startsWith('\u0000rig:gate-round-reservation:') && count === 1,
+      ),
+    ).toBe(true);
+    expect(existsSync(lockPath)).toBe(true);
+  });
+
+  it('reports a persisted released reservation when owned lock cleanup fails after releasing', async () => {
+    const value = await newFixture();
+    const runDir = await mkdtemp(path.join(tmpdir(), 'rp544-cli-owned-lock-release-'));
+    roots.push(runDir);
+    const env = { ...process.env, RIG_RUN_DIR: runDir };
+    const args = ['gate-round', '--branch', value.branch, '--config', value.configPath];
+    const reservation = await reserve(args, env);
+    const counterPath = value.configPath.replace(/(\.json)?$/, '.gate-rounds.json');
+    const lockPath = `${counterPath}.lock`;
+    const preload = path.join(value.root, 'fail-owned-release-lock-removal.cjs');
+    await writeFile(
+      preload,
+      [
+        "const fs = require('node:fs');",
+        "const { syncBuiltinESMExports } = require('node:module');",
+        'const rmSync = fs.rmSync;',
+        'fs.rmSync = (target, options) => {',
+        "  if (target === process.env.RP544_LOCK_PATH) throw Object.assign(new Error('injected owned lock removal failure'), { code: 'EPERM' });",
+        '  return rmSync(target, options);',
+        '};',
+        'syncBuiltinESMExports();',
+        '',
+      ].join('\n'),
+    );
+
+    const result = await run([...args, '--release', '--reservation', reservation], {
+      ...env,
+      NODE_OPTIONS: `--require=${preload}`,
+      RP544_LOCK_PATH: lockPath,
+    });
+
+    expect(result.code).toBe(1);
+    expect(result.stderr).toMatch(/persist|uncertain|may.*count/i);
+    expect(result.stderr).toMatch(
+      /inspect.*(?:counter|reservation)|(?:counter|reservation).*inspect/i,
+    );
+    expect(result.stderr).not.toMatch(/retrying costs nothing|before any round is counted/i);
+    expect(await counterAt(value.configPath, value.branch)).toBe(0);
+    const stored = JSON.parse(await readFile(counterPath, 'utf8')) as Record<string, unknown>;
+    expect(
+      Object.entries(stored).some(
+        ([key, count]) =>
+          key.startsWith('\u0000rig:gate-round-reservation-released:') && count === 1,
+      ),
+    ).toBe(true);
+    expect(
+      Object.keys(stored).some((key) => key.startsWith('\u0000rig:gate-round-evidence:')),
+    ).toBe(false);
+    expect(existsSync(lockPath)).toBe(true);
+  });
+
+  it('reports persisted tokenless fan-out reconciliation when owned lock cleanup fails', async () => {
+    const value = await newFixture();
+    const runDir = await mkdtemp(path.join(tmpdir(), 'rp544-cli-owned-lock-reconcile-'));
+    roots.push(runDir);
+    const env = { ...process.env, RIG_RUN_DIR: runDir };
+    const args = ['gate-round', '--branch', value.branch, '--config', value.configPath];
+    await fanOut({ runDir, headSha: value.head, reviewers: ['code-reviewer'] });
+    const counterPath = value.configPath.replace(/(\.json)?$/, '.gate-rounds.json');
+    const lockPath = `${counterPath}.lock`;
+    const preload = path.join(value.root, 'fail-owned-reconcile-lock-removal.cjs');
+    await writeFile(
+      preload,
+      [
+        "const fs = require('node:fs');",
+        "const { syncBuiltinESMExports } = require('node:module');",
+        'const rmSync = fs.rmSync;',
+        'fs.rmSync = (target, options) => {',
+        "  if (target === process.env.RP544_LOCK_PATH) throw Object.assign(new Error('injected owned lock removal failure'), { code: 'EPERM' });",
+        '  return rmSync(target, options);',
+        '};',
+        'syncBuiltinESMExports();',
+        '',
+      ].join('\n'),
+    );
+
+    const result = await run([...args, '--reconcile'], {
+      ...env,
+      NODE_OPTIONS: `--require=${preload}`,
+      RP544_LOCK_PATH: lockPath,
+    });
+
+    expect(result.code).toBe(1);
+    expect(result.stderr).toMatch(/persist|uncertain|may.*count/i);
+    expect(result.stderr).toMatch(/inspect.*(?:counter|receipt)|(?:counter|receipt).*inspect/i);
+    expect(result.stderr).not.toMatch(/retrying costs nothing|before any round is counted/i);
+    expect(await counterAt(value.configPath, value.branch)).toBe(1);
+    const stored = JSON.parse(await readFile(counterPath, 'utf8')) as Record<string, unknown>;
+    expect(
+      Object.entries(stored).some(
+        ([key, count]) =>
+          key.startsWith('\u0000rig:gate-round-evidence:') &&
+          key.includes(value.branch) &&
+          count === 1,
+      ),
+    ).toBe(true);
+    expect(existsSync(lockPath)).toBe(true);
+  });
+
   it('shares the default counter path across linked worktrees but not independent clones', async () => {
     const value = await newFixture();
     const projectRoot = path.join(value.root, 'repo');
