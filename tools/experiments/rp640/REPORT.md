@@ -29,6 +29,27 @@ does not define dependency directions or duplicate-domain-logic policy
 (`eslint.config.mjs:7-30`). Existing tests and review therefore can prove the
 behaviour they cover without proving a feature's ownership model.
 
+The repository's Node/TypeScript-specific guidance is concrete about strict
+typing, schemas at external-input boundaries, dependency admission, tests, and
+typed cross-layer errors (`.claude/rules/node-ts.md:1-39`). It is useful stack
+guidance, but it does not declare a feature/module dependency direction or an
+owner for a feature's types, constants, or configuration. It therefore cannot
+by itself make the proposed Angular-style boundary objective.
+
+The formal RP-640 R1 code review of the supplied task and
+`3ab6d7b6e119a313be2ba7fb08755ec459cd9980` found two precise item-coverage
+omissions: this section had not assessed stack-specific guidance and actual
+review evidence, and the pilot had not evaluated discovery,
+SOLID/KISS/DRY/YAGNI, reuse, and cohesion
+(`.claude/runs/20261211-rp640-architecture-controls/code-review-r1.md:1-35`).
+The concurrent prose review found no blockers or advisories
+(`.claude/runs/20261211-rp640-architecture-controls/prose-review-r1.md:1-3`).
+Those reports establish that the review process caught omissions against the
+research item's stated scope; they do not establish an architecture-boundary
+violation, a missing review control as the SMB cause, or SMB remediation cost.
+These review references are local, ignored run artifacts. A copy of this report
+without the run directory or its recovery archive does not carry those reports.
+
 ## Alternatives
 
 1. Extend the existing `code-reviewer` checklist with a short, evidence-based
@@ -36,7 +57,7 @@ behaviour they cover without proving a feature's ownership model.
    existing model-review floor and report format. It is the recommended first
    step.
 2. Route a separate architecture reviewer for designated, architecture-heavy
-   changes. This may improve focus, but adds token and round cost and risks
+   changes. This may improve focus, but risks
    duplicate/conflicting findings unless it has a narrow, project-specific input
    contract. It is not justified before option 1 produces evidence of a gap.
 3. Add static import-boundary or duplication tooling. This can make a small,
@@ -60,13 +81,33 @@ architecture contract that names:
 - one objective, reviewable failure mode; and
 - one explicitly non-objective preference left advisory.
 
+Use the contract to do a short discovery pass before the review: identify the
+feature's callers, direct imports, entry point, domain rule, and named owners.
+That inventory is observable, but it is not itself a universal architecture
+test; its purpose is to make the selected boundary reviewable.
+
+The requested quality dimensions should be recorded separately rather than
+turned into principle-name blockers:
+
+| Dimension | What is observable in the pilot | Existing control and gap | Minimal measurement and exit |
+| --- | --- | --- |
+| SOLID | A declared dependency direction, entry point, or ownership rule is crossed. | Declared-boundary violations can block; no universal SOLID rule exists. | Record whether the reviewer found a cited contract violation; otherwise leave broader design quality advisory. |
+| KISS | An unnecessary indirection may be identified in the changed feature. | Missed simplifications are advisory. | Record it only as advisory; exit after it is classified, with no new blocker. |
+| DRY | Two locations own the named domain rule, rather than merely sharing similar text. | Duplication is advisory; no duplicate-domain-logic rule is configured. | Record ownership duplication separately from textual duplication; only the declared two-owner case may be objective. |
+| YAGNI | A changed abstraction has no stated feature need. | No explicit YAGNI control was found in the examined reviewer or stack guidance. | Compare it with the supplied feature contract and record any concern as advisory; exit without inferring a general prohibition. |
+| Reuse | An existing project utility or dependency is applicable to the named feature need. | Dependency reuse is RP-639's subject, not a second ownership for this report. | Refer a reuse decision to RP-639; this pilot records only whether the feature's ownership rule was duplicated. |
+| Cohesion | The contract can name a feature responsibility and its direct collaborators. | Static graph rules do not establish cohesion, and no universal cohesion rule exists. | Record a concern as advisory unless it manifests as a declared boundary or ownership violation. |
+
 Run the existing reviewer with that contract as input. Block only an objectively
 stated violation: an import crossing a declared direction, a second owner for a
 named domain rule, or a bypass of the feature entry point. Keep file names,
 folder depth, naming taste, and a refactor that is not needed for the changed
 feature advisory. Bound the pass to the changed feature and its direct imports;
 one reviewer round is the starting budget. Record only observed reviewer rounds
-and checks, not estimated token or money cost.
+and checks, not estimated token or money cost. The pilot exits after that round
+has recorded the discovery inventory, each dimension's objective/advisory
+classification, and either a source-bound finding or an explicit "none found";
+it does not promote an advisory principle into a mandatory mechanism.
 
 ## Illustrative fixtures, not executed proof
 
