@@ -665,6 +665,24 @@ describe('RP-597 — NUL-bearing content remains inside the secret-scan contract
     expectNoCredentialValueIn(result.out, CLOUD_ACCESS_KEY);
   }, 20_000);
 
+  it('rejects a NUL-split credential shape after an ASCII word prefix without widening an intact boundary', async () => {
+    const dir = await temporaryRepo();
+    const splitKey = `${CLOUD_ACCESS_KEY.slice(0, 10)}\u0000${CLOUD_ACCESS_KEY.slice(10)}`;
+    await put(dir, 'fixtures/nul-word-prefix.dat', `x${splitKey}\n`);
+    // The same ASCII prefix is not a credential when no NUL has been inserted
+    // into the shape. This keeps the NUL repair from becoming a blanket
+    // relaxation of the vocabulary's ordinary word boundary.
+    await put(dir, 'fixtures/plain-word-prefix.dat', `x${CLOUD_ACCESS_KEY}\n`);
+    await git(dir, ['add', '--', 'fixtures/nul-word-prefix.dat', 'fixtures/plain-word-prefix.dat']);
+
+    const result = await run(dir);
+
+    expect(result.code, result.out).toBe(1);
+    expect(result.out).toMatch(/^fixtures\/nul-word-prefix\.dat:1 — cloud-access-key$/m);
+    expect(result.out).not.toMatch(/^fixtures\/plain-word-prefix\.dat:1 — cloud-access-key$/m);
+    expectNoCredentialValueIn(result.out, CLOUD_ACCESS_KEY);
+  }, 20_000);
+
   it('reports the true line of a UTF-16 credential shape below other lines, once per finding', async () => {
     const dir = await temporaryRepo();
     await put(dir, 'fixtures/wide-lines.dat', utf16(`first\nsecond\n${CLOUD_ACCESS_KEY}\n`, 'le'));

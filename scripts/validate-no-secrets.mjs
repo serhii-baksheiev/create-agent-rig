@@ -284,6 +284,52 @@ function* viewsOf(bytes, utf8) {
   }
 }
 
+/**
+ * Findings whose leading word boundary was obscured only by a NUL split.
+ *
+ * The ordinary view keeps the vocabulary's boundaries intact. This recovery
+ * pass is narrower: it relaxes a leading boundary only for a vocabulary match
+ * that contains a NUL which was removed from this UTF-8 reading, then confirms
+ * that the unmodified vocabulary accepts the recovered candidate by itself.
+ */
+const nulSplitFindings = (utf8) => {
+  if (!utf8.includes('\0')) return [];
+
+  const nulPositions = [];
+  let normalizedIndex = 0;
+  for (const character of utf8) {
+    if (character === '\0') nulPositions.push(normalizedIndex);
+    else normalizedIndex += character.length;
+  }
+  const normalized = utf8.replaceAll('\0', '');
+  const findings = [];
+
+  for (const entry of SECRET_VALUE_PATTERNS) {
+    // Only the leading `\\b` can be obscured by an ASCII word prefix. Keep
+    // every other vocabulary rule, including any trailing boundary, intact.
+    if (!entry.pattern.source.startsWith('\\b')) continue;
+    const flags = `${entry.pattern.flags.replaceAll('g', '').replaceAll('y', '')}g`;
+    const relaxed = new RegExp(entry.pattern.source.slice(2), flags);
+    for (let match = relaxed.exec(normalized); match !== null; match = relaxed.exec(normalized)) {
+      const [candidate] = match;
+      const crossesNul = nulPositions.some(
+        (position) => match.index < position && position < match.index + candidate.length,
+      );
+      if (
+        crossesNul &&
+        findSecretValues(candidate, { limit: NO_SCAN_LIMIT }).some(
+          (finding) => finding.id === entry.id,
+        )
+      )
+        findings.push({
+          id: entry.id,
+          line: normalized.slice(0, match.index).split('\n').length,
+        });
+    }
+  }
+  return findings;
+};
+
 const findingsIn = (relativePath, text) => {
   const findings = [];
   if (isCredentialPath(relativePath))
@@ -293,13 +339,17 @@ const findingsIn = (relativePath, text) => {
   const bytes = typeof text === 'string' ? Buffer.from(text, 'utf8') : text;
   const utf8 = typeof text === 'string' ? text : bytes.toString('utf8');
   const seen = new Set();
+  const add = (finding) => {
+    const key = `${finding.id}:${finding.line}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    findings.push({ path: relativePath, id: finding.id, line: finding.line });
+  };
   for (const view of viewsOf(bytes, utf8))
     for (const finding of findSecretValues(view, { limit: NO_SCAN_LIMIT })) {
-      const key = `${finding.id}:${finding.line}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      findings.push({ path: relativePath, id: finding.id, line: finding.line });
+      add(finding);
     }
+  for (const finding of nulSplitFindings(utf8)) add(finding);
   return findings;
 };
 
