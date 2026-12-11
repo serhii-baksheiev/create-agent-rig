@@ -142,6 +142,8 @@ experiment. The required runtime proof remains outside RP-561's passive scope.
 - The current packaged Probity 1.10.1 static read found no OpenCode reference
   in metadata or files; it is not runtime proof. The open upstream PR is not
   adequate substitute evidence.
-- The admission-run Jira capture referenced by the handoff is not present in
-  this worktree; this report relies on the received RP-561 scope/activation and
-  does not restate unverified ticket details.
+- The historical admission-run Jira capture referenced by the handoff is not
+  present in this worktree. The current item and owner comments 25455, 25477,
+  and 25546 were read again during the 2026-12-11 recovery; those reads support
+  the product-goal and sequencing statements above. They establish neither
+  external demand nor runtime compatibility.
