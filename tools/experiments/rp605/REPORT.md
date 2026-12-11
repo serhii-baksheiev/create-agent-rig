@@ -1,10 +1,12 @@
 # RP-605 — native feature audit
 
 Date: 2026-12-11  
-Scope: primary-document research plus one controller-run, delegated current-harness API
-lifecycle fixture. No vendor CLI or Claude probe, hook/plugin installation,
-trust decision, configuration read, provider-selection test, rulebook/governance
-change, or dependency change was made.
+Scope: primary-document research, two read-only vendor CLI version-identity
+commands, and one controller-run, delegated current-harness API lifecycle
+fixture. No vendor CLI feature-execution fixture or Claude model/provider
+session, hook/plugin installation, trust decision, configuration read,
+provider-selection test, rulebook/governance change, or dependency change was
+made.
 
 ## Status and classification rule
 
@@ -24,11 +26,13 @@ change to a protective gate.
   _requested contract_. It does not say that an upstream feature is absent. A
   negative `--help` result is not non-existence evidence.
 
-The installed-version observation is deliberately narrow: `claude --version`
-reported **2.1.341** and `codex --version` **0.175.0**. No effective settings,
-account, entitlement, trust, or provider state was inspected. Where a document
-states a minimum version, that comparison is not a runtime proof that the
-feature is configured, available to this account, or behaves as documented.
+The installed-version observation is deliberately narrow: durable 2026-12-11
+check results record `rp605-claude-version-observation` exit 0 as `2.1.341
+(Claude Code)` and `rp605-codex-version-observation` exit 0 as `codex-cli
+0.175.0`. No effective settings, account, entitlement, trust, or provider state
+was inspected. Where a document states a minimum version, that comparison is
+not a runtime proof that the feature is configured, available to this account,
+or behaves as documented.
 The fixture used two current-harness agent turns (initial worker turn and
 follow-up after interrupt). Its backend API version was not exposed; local
 Codex CLI `0.175.0` cannot stand in for that API version.
@@ -144,9 +148,11 @@ release, or assignment was changed.
 - Admission branch/head: `docs/RP-605-native-feature-audit` /
   `944b3ac0b3d0b4f8e4b2ed8f9002f7cdc615ed35`.
 - Previous report commit preserved: `c84a2a42cabda1160892f8a0337c935bd145a2e3`.
-- Two current-harness API agent turns were used for F1; no external vendor CLI
-  or Claude probe, provider-selection test, hook/plugin trust action, or source
-  edit occurred. Claude’s quota constraint remains respected.
+- Two current-harness API agent turns were used for F1, alongside the two
+  version-identity commands recorded above. No vendor CLI feature-execution
+  fixture or Claude model/provider session, provider-selection test, hook/plugin
+  trust action, or source edit occurred. Claude’s quota constraint remains
+  respected.
 - The report is complete at its authorized evidence boundary, with follow-up
   bindings recorded above. Any future research remains separately authorized;
   F1 does not turn documentation rows into live CLI or provider claims.
