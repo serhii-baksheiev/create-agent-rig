@@ -372,9 +372,17 @@ describe("unattended-flag.mjs list — read-only inventory of this project's che
   });
 
   it('a flag with no recorded `root` field is noted as having none, and is not called orphaned', async () => {
-    const noRootMarker = '/rp641-fixture/no-root-a';
-    const orphanRoot = '/rp641-fixture/orphan-a';
+    const candidatePaths: [string, string] = [
+      path.join(home, 'rp641-fixture', 'no-root'),
+      path.join(home, 'rp641-fixture', 'orphan'),
+    ];
+    const [noRootMarker, orphanRoot] = candidatePaths.sort((left, right) =>
+      scopedFlagName(left).localeCompare(scopedFlagName(right)),
+    );
     const orphanBasename = scopedFlagName(orphanRoot);
+    expect(noRootMarker).not.toBe(orphanRoot);
+    expect(existsSync(noRootMarker)).toBe(false);
+    expect(existsSync(orphanRoot)).toBe(false);
     expect(scopedFlagName(noRootMarker) < orphanBasename).toBe(true);
     await writeScopedFlag(undefined, 'RP-NOROOT', {
       basenameOverride: scopedFlagName(noRootMarker),
