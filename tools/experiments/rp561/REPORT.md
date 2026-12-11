@@ -1,10 +1,11 @@
 # RP-561 — passive OpenCode compatibility assessment
 
-**Decision status:** research only; this is not an adoption, implementation, or
-runtime-compatibility decision. Evidence was collected on 2026-12-11 using
-local static reads and public upstream documentation/source pages only. No
-OpenCode binary, provider, model, session, dependency installation, or active
-harness probe was used.
+**Decision status:** research only. This is neither an adoption, implementation,
+nor runtime-compatibility decision. The report was corrected on 2026-12-11 from
+local static reads at `fafb093606cfdfa5c78ca0d63240cfa044a790aa` and current
+upstream primary documentation accessed that day. No OpenCode executable,
+provider, model, account, session, dependency installation, or active harness
+probe was used.
 
 ## User need
 
@@ -37,7 +38,7 @@ root, and documents it as persistent project guidance. It also falls back to
 
 | Item                        | Observed, pinned evidence                                                                                                                                                                                                                                                                                                                                                                                                    | Assessment consequence                                                                                                             |
 | --------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| Rig projection              | Local static read at `b3e619d6`: `templates/agent-os/universal/.claude/` has six agent definitions and nine skills; `.codex/` has six agents and hooks; `.agents/skills/` has nine skills. `find` found **zero** OpenCode paths within `templates/agent-os/universal/`; repository RP-615 experiments are outside that shipped payload scope.                                                                                | No shipped OpenCode projection exists.                                                                                             |
+| Rig projection              | Local static read at `fafb093606cfdfa5c78ca0d63240cfa044a790aa`: `templates/agent-os/universal/.claude/` has six agent definitions and nine skills; `.codex/` has six agents and hooks; `.agents/skills/` has nine skills. `find` found **zero** OpenCode paths within `templates/agent-os/universal/`; repository RP-615 experiments are outside that shipped payload scope.                                                | No shipped OpenCode projection exists.                                                                                             |
 | Rig integration declaration | `.rig/integrations.json` declares selected `@nizos/probity` **1.10.1** for `claude-code` and `codex` only. The earlier observation found no installed `node_modules/@nizos/probity/package.json`; the current static read finds packaged metadata at that path with version **1.10.1** and no OpenCode reference in the packaged metadata or files. No runtime proof was collected.                                          | A project declaration is not installed-metadata proof and does not include OpenCode.                                               |
 | OpenCode                    | Current public docs read 2026-12-11 describe **V2** and say V1 plugins do not run in V2; the docs do not provide an exact CLI release in the evidence used here.                                                                                                                                                                                                                                                             | Pin an exact `@opencode/cli` release before any later design or probe; version-specific behavior is otherwise unknown.             |
 | Probity                     | npm's public package page listed stable **1.10.1** (and canary releases) when read. The current local static read of packaged **1.10.1** metadata and files found no OpenCode reference. Upstream Probity PR [#65](https://github.com/nizos/probity/pull/65) is still **open**, proposes an OpenCode vendor, and its own text says it was pinned to a fork/branch until merged and released. No runtime proof was collected. | Do not treat the open PR or a canary as upstream released support; the packaged static read does not establish runtime capability. |
@@ -63,6 +64,30 @@ forbids an execution probe.
 | Permissions                   | OpenCode V2 documents ordered rules for `read`, `edit`, `shell`, `subagent`, skills, web, MCP and plugin tools; its defaults and matching model are OpenCode-specific.                                                                                                                                         | **Capability exists, semantic parity unknown.** A least-privilege mapping must be designed and exercised per exact release; it is not a substitute for Rig guards by assertion.                                                                                                                                                 |
 | Plugins / integration surface | OpenCode plugins can add hooks, tools, agents, commands and integrations, and exact versions can be pinned. [Plugins](https://opencode.ai/docs/plugins)                                                                                                                                                        | **Candidate mechanism only.** Its automatic package loading/updating behavior increases the maintenance and supply-chain surface unless explicitly pinned and governed.                                                                                                                                                         |
 | Platforms                     | OpenCode documents terminal, desktop and web forms and a native-binary npm installation path; Rig's existing hook adapters contain platform-specific shell/PowerShell behavior. [OpenCode intro](https://opencode.ai/docs/)                                                                                    | **Unknown.** No macOS/Linux/Windows OpenCode adapter compatibility was exercised. Cross-platform support cannot be declared from documentation.                                                                                                                                                                                 |
+
+## Full-harness acceptance matrix
+
+`DOCUMENTED` means only that the cited primary documentation describes an
+interface. `RUNTIME UNVERIFIED` means it was not exercised in this passive
+assessment; it is not a negative runtime result or a compatibility claim.
+
+| Required concern            | DOCUMENTED / measured evidence                                                                                                                                                                                               | RUNTIME UNVERIFIED or UNKNOWN                                                                                                                                                                    | Consequence for full support                                                                               |
+| --------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------- |
+| Rulebook/session start      | [Instructions](https://opencode.ai/docs/instructions) documents root `AGENTS.md` discovery and `CLAUDE.md` fallback only where `AGENTS.md` is absent (accessed 2026-12-11).                                                  | Exact `inject-rules` equivalence across worktrees, compaction, updates, and disabled project config.                                                                                             | Native discovery is helpful but does not establish equivalent session-start control.                       |
+| Before-tool event           | The V2 [plugin migration guide](https://opencode.ai/docs/build/plugins/migrate-v1) documents `ctx.tool.hook("execute.before", ...)` (accessed 2026-12-11).                                                                   | Coverage for every tool, headless `run`, Windows, subagents, and batches.                                                                                                                        | First later feasibility probe must observe each protected action and its actual non-execution.             |
+| Before-tool payload         | That guide's example reads `event.tool` and `event.input`; these are the only payload fields this review can document.                                                                                                       | Complete payload schema, shell dialect/process metadata, and origin metadata.                                                                                                                    | Do not design a guard adapter from undocumented fields.                                                    |
+| Refusal and reason to model | The guide's example throws an `Error` from `execute.before`.                                                                                                                                                                 | Whether throwing blocks every tool; the channel and exact reason delivered to the model; retry behavior.                                                                                         | **UNKNOWN:** a model-visible refusal is not established until an exact-version runtime test records it.    |
+| Protective guards           | The pinned Rig payload has shared guard scripts and existing Claude/Codex projections.                                                                                                                                       | Hook ordering, shell-write coverage, timeout/failure semantics, and bypass resistance in OpenCode.                                                                                               | A future adapter must call the same scripts, never implement a second guard engine.                        |
+| Permissions                 | [Permissions](https://opencode.ai/docs/permissions/) documents ordered `allow`/`ask`/`deny`, including `shell`, `edit`, and `subagent`; configured denies remain enforced for non-interactive clients (accessed 2026-12-11). | Exact pattern semantics against each Rig protected action.                                                                                                                                       | Defense in depth only; permissions are not a substitute for shared guards.                                 |
+| Stop gate                   | Rig currently wires `gate-stop-dod` at Stop in both supported projections.                                                                                                                                                   | **UNKNOWN:** a documented OpenCode session-end veto/stop hook that enforces an equivalent DoD gate for a controller not run by the runner.                                                       | Blocking full-harness feasibility gap. The runner-observed executor stage is not an equivalent.            |
+| Roles and models            | [Agents](https://opencode.ai/docs/agents/) documents project agents, `mode: subagent`, and a per-agent `model`; an unconfigured subagent inherits its parent model (accessed 2026-12-11).                                    | RP-603 mapping and provider/model availability.                                                                                                                                                  | The existing six roles need a generated mapping from the Claude-shaped source.                             |
+| Independent review          | The same source says subagents run in fresh child-session context and can have a configured model.                                                                                                                           | **UNKNOWN:** a Rig-compatible dispatch that requires fresh-context reviewer isolation, pinned model, dispatch/usage records, and no author self-review.                                          | Documented primitives are insufficient to claim the review gate.                                           |
+| Skills                      | Current OpenCode skills documentation describes discovery from `.claude/skills` and `.agents/skills`.                                                                                                                        | IDs, precedence, permission enforcement, and full workflow parity.                                                                                                                               | Reuse native discovery where it suffices; do not copy shared canonical skills to manufacture a third copy. |
+| Unattended/rulebook         | Rig has checkout-scoped `unattended-flag` and `guard-rulebook`; both are wired in existing harnesses.                                                                                                                        | **UNKNOWN:** a native OpenCode unattended signal and pre-edit binding with the same checkout allow-list semantics. Docs only say non-interactive clients decide `ask`, which is not equivalence. | Required full-harness control and blocking test surface.                                                   |
+| Doctor, usage, claims       | Rig doctor, ownership, usage, and dispatch mechanisms are locally measurable.                                                                                                                                                | **UNKNOWN:** an OpenCode lifecycle sufficient for their evidence contracts.                                                                                                                      | Existing doctor cannot certify an OpenCode adapter without a new contract.                                 |
+| Headless CLI                | [CLI docs](https://opencode.ai/docs/cli/) document `opencode run` for scripts and CI (accessed 2026-12-11).                                                                                                                  | `--format json`, `serve`, exact exit/stream contract, and headless guard behavior; the current CLI page does not document them.                                                                  | Pin a release and capture its official reference or `--help` before using those claims.                    |
+| Probity                     | Local integration declaration selects Probity 1.10.1 only for Claude Code and Codex.                                                                                                                                         | Released OpenCode vendor capability.                                                                                                                                                             | Do not bridge/impersonate Claude accounts; accept absence only under later owner direction.                |
+| Platforms                   | Existing Rig adapters contain Unix/Windows wiring.                                                                                                                                                                           | macOS, Linux, and Windows OpenCode behavior. No absence of a documented bypass is proof of absence.                                                                                              | Three-OS runtime evidence is required later.                                                               |
 
 ## Probity availability
 
@@ -93,6 +118,40 @@ boundary on what this assessment may assert.
 
 ## Planning envelope, maintenance surface and bounded recommendation
 
+The acceptance matrix is the governing full-support map; this planning section
+does not replace its explicit UNKNOWNs with an estimate.
+
+### Measured current inventory
+
+At the pinned local revision, `find` measured **6** Claude agent definitions,
+**9** Claude skills, **11** direct hook-entry modules (**15** hook `.mjs` files
+including libraries), **6** Codex agent projections, **9** `.agents` skill
+projections, and **15** existing hook/unattended/dispatch-oriented test files
+(out of **196** `*.test.ts` files). There is no `.opencode/` payload path.
+These are present-file counts, not a claim about runtime parity.
+
+### Conditional future file and test inventory
+
+No layout is approved. The bands below are planning assumptions, not false
+precision: they assume a pinned V2 release, shared existing guard scripts,
+native reuse of discoverable skills where sufficient, and no new orchestrator
+or PromptEngine.
+
+| Conditional increment                   | Files | Test files | Logical cases before OS expansion                                                                                                                                      |
+| --------------------------------------- | ----: | ---------: | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1.10 executor under runner              |  6–12 |       5–10 | session/instruction setup; two executor roles; edit and shell refusal; runner-observed outcome; CLI contract; projection/pack checks                                   |
+| Later full harness beyond executor      | 14–26 |      12–22 | six roles; controller/dispatch; reviewer isolation/model pin; stop gate; unattended/rulebook; usage/doctor; every protected guard category; lifecycle/refusal contract |
+| Combined possible third-harness surface | 20–38 |      17–32 | Union of the preceding rows, with shared cases counted once                                                                                                            |
+
+The estimates distinguish test _files_ from logical cases. A selected logical
+case requires **three OS executions** (macOS, Linux, Windows), therefore `N`
+cases require `3N` executions; neither number is inferred from another. The
+full-harness test budget must cover event/payload/refusal delivery; each
+protected action; shell and edit coverage; subagent/batch behavior; stop
+allow/block; session-start rules; reviewer fresh context/model pin; unattended
+rulebook control; usage/doctor evidence; and Windows. Several cannot be
+specified honestly until the exact-version feasibility gaps close.
+
 The maintenance obligations would include upstream V2 API changes; plugin
 lifecycle and version pinning; guard/refusal semantics; a third projection;
 role and permission mappings; doctor and usage contracts; platform behavior;
@@ -114,10 +173,10 @@ runtime-probe remediation.
 An executor-under-runner slice is **10–20 engineer-days**: repository guidance,
 the two executor roles, and the required protective paths observed from outside
 the runner. Full third-harness parity is an **additional 25–50 engineer-days**,
-for a combined **35–70 engineer-day** planning envelope. These are engineering
-assumptions grounded in the current six-role, hook, projection and three-OS
-surfaces; they are not runtime-proven estimates, a delivery commitment, or an
-adoption forecast.
+for a combined **35–70 engineer-day** planning envelope. These are
+**LOW-confidence engineering assumptions** grounded in the measured six-role,
+hook, projection and three-OS surfaces; they are not runtime-proven estimates,
+a delivery commitment, a lower-cost claim, or an adoption forecast.
 
 Under stable upstream APIs, ordinary supported-release drift is estimated at
 **1–3 engineer-days per release** for contract review, projection drift and
@@ -126,12 +185,15 @@ scope-changing upstream behavior is a separate work package, not covered by
 that range. Annual maintenance, provider/model cost, and per-user cost remain
 **UNKNOWN** because no evidence measures them.
 
-**Recommendation:** retain no native OpenCode support now. Publish, if desired,
-only the accurate `AGENTS.md` guidance-only position. Reconsider VS-6 only
-under a separate owner-authorized slice that first pins an exact OpenCode V2
-release and a released Probity version (or explicitly accepts no Probity), then
-defines static adapter/doctor/projection contracts before any bounded runtime
-experiment. The required runtime proof remains outside RP-561's passive scope.
+**Recommendation:** retain no native OpenCode support now. The 1.10 executor
+remains the owner-directed, runner-observed future stage, contingent on RP-610;
+it must not be promoted to full support. The later full third harness remains
+unassigned. Reconsider implementation only under a separate owner-authorized
+slice that pins an exact OpenCode V2 release and a released Probity version (or
+explicitly accepts no Probity), then resolves the acceptance-matrix UNKNOWNs
+before any bounded runtime experiment. Do not bridge Claude accounts into
+OpenCode, impersonate Probity, introduce a second guard implementation, or
+invent a new orchestrator/PromptEngine.
 
 ## Evidence gaps left deliberately open
 
