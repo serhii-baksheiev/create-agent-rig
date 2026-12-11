@@ -15,6 +15,13 @@ and this paragraph deliberately does not restate them — a numbering rule with
 two copies of its exceptions is the shape 0.8.0 exists to remove. 1.2.1 is the
 third, recorded the same way.
 
+## Runner Preview & Stabilization (planned 1.8.0)
+
+Owner-directed planning scope only: 1.8.0 is unreleased, is not a frozen
+release candidate, and makes no publication commitment. Package manifests
+remain at 1.7.2 pending separate release preparation; 1.8.1 remains reserved
+for a future patch.
+
 ## 1.7.2 (release candidate)
 
 **1.7.2 is the stabilization release the owner directed for the 1.7 line.** It

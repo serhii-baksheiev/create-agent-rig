@@ -1,22 +1,40 @@
 # PLAN — `create-agent-rig` (harness package manager and composition layer)
 
-> **Current release:** 1.7.1. Live work, status, dependencies and acceptance
+> **Current release:** 1.7.2. Live work, status, dependencies and acceptance
 > are on the Jira `RP` board. This file records the product boundary and the
 > order that makes those tickets coherent; it is not a second queue.
 
-> **Registry reconciliation (30 Nov 2026):** npm contains published `1.7.1`
-> (`gitHead` `3e927da1389f205acc1406f2b431379cedd931fe`); `latest` is `1.7.1`.
-> npm metadata SHA1/SHA512 are recorded in the predecessor-integrity file.
+> **Registry reconciliation (11 Dec 2026):** npm contains published `1.7.2`
+> (`gitHead` `e6ecdb1af0418d02abd0d1c43b0b33233ab7dc02`); `latest` is `1.7.2`.
+> Its npm dist SHA1 is `ddd130347c3e6e1afef00f0b344fc30cb3b65681`.
+> The preceding reconciliation (30 Nov 2026) recorded published `1.7.1`
+> (`gitHead` `3e927da1389f205acc1406f2b431379cedd931fe`).
 > The preceding reconciliation (16 Oct 2026) recorded published `1.7.0`
 > (`gitHead` `abf675e698dafad3cee26806ec0afffc230af6cc`).
 > Earlier releases are recorded in the ledger.
-> `1.7.2` is being prepared; acceptance and freeze remain pending.
+> `1.8.0` is planned; acceptance and freeze remain pending.
 >
 > **The default branch is not that release.** Work merges to `master`
 > continuously, so what is on it at any moment is ahead of `latest`,
 > unreleased, and has not been through a release gate. Installing from the
 > default branch installs a development snapshot; that is why every
 > `npx create-agent-rig` line in the README is pinned `@latest`.
+
+## Runner Preview & Stabilization (planned 1.8.0)
+
+`1.8.0` is planned, unreleased, and neither a frozen release candidate nor a
+publication commitment. Its mandatory cohort is RP-544, RP-601 and RP-638;
+RP-638 is activated. RP-546 is evidence-based triage only, and non-actionable
+evidence is not a release blocker. RP-555 is deferred pending a real SMB
+GitLab/glab prerequisite and is not a 1.8.0 blocker.
+
+The Jira acceptance criteria for RP-535 remain authoritative. Runner work in
+RP-619 and RP-537 awaits actual Claude-provider acceptance, which cannot be
+available before about 01:00 on 13 December in Tbilisi. Recovery, handback and
+RP-612 retain their existing acceptance criteria.
+
+The standalone 1.8.1 release is cancelled; its number remains reserved for a
+future patch. Planning for 1.9, 1.10 and 2.0 is unchanged.
 
 ## 1. Product boundary
 
