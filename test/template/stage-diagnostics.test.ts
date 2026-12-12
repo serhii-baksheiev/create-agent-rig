@@ -1,6 +1,10 @@
+import { execFile } from 'node:child_process';
+import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { removeFixture } from '../helpers/remove-fixture.js';
 
 const load = () =>
   import(
@@ -22,7 +26,187 @@ const deferred = <T>(): Deferred<T> => {
   return { promise, resolve };
 };
 
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+const helperUrl = pathToFileURL(
+  path.join(repoRoot, 'test', 'template', 'lib', 'stage-diagnostics.mjs'),
+).href;
+const vitestUrl = import.meta.resolve('vitest');
+const vitestCli = path.join(repoRoot, 'node_modules', 'vitest', 'vitest.mjs');
+const secret = 'do-not-log';
+
+const runChildVitest = (fixture: string, cwd: string) =>
+  new Promise<{ code: number; output: string }>((resolve) => {
+    execFile(
+      process.execPath,
+      [vitestCli, 'run', path.basename(fixture)],
+      { cwd },
+      (error, stdout, stderr) => {
+        resolve({
+          code: error ? ((error as { code?: number }).code ?? 1) : 0,
+          output: stdout + stderr,
+        });
+      },
+    );
+  });
+
 describe('stage diagnostics', () => {
+  it('captures pending and settled stages after Vitest cleanup without exposing test identity', async () => {
+    const { createStageDiagnostics } = await load();
+    const lines: string[] = [];
+    const diagnostics = createStageDiagnostics({
+      failureOnly: true,
+      emit: (line: string) => lines.push(line),
+    });
+
+    expect(typeof diagnostics.testCapture).toBe('function');
+    const direct = diagnostics.testCapture();
+    expect(() => direct.runSync('unknown-category', () => 'should not run')).toThrow(
+      /capture category/i,
+    );
+    expect(lines).toEqual([]);
+
+    const root = await mkdtemp(path.join(tmpdir(), 'rp650-stage-diagnostics-'));
+    const fixture = path.join(root, 'stage-capture.test.mjs');
+    try {
+      await writeFile(
+        fixture,
+        `import { execFile } from 'node:child_process';
+import { afterEach, onTestFailed, test } from ${JSON.stringify(vitestUrl)};
+import { createStageDiagnostics } from ${JSON.stringify(helperUrl)};
+
+let clock = 0;
+const secret = ${JSON.stringify(secret)};
+const diagnostics = createStageDiagnostics({
+  now: () => clock,
+  emit: (line) => process.stderr.write(\`${'${line}'}\\n\`),
+  failureOnly: true,
+});
+afterEach(() => process.stderr.write('AFTER_EACH\\n'));
+
+const failedChild = () =>
+  new Promise((resolve) => {
+    execFile(process.execPath, ['-e', ${JSON.stringify(
+      `process.stdout.write(${JSON.stringify(secret.repeat(3))}); process.stderr.write(${JSON.stringify(secret.repeat(5))}); process.exit(7);`,
+    )}], (error, stdout, stderr) => {
+      clock = 20;
+      resolve({ code: error?.code ?? 0, signal: error?.signal ?? null, stdout, stderr });
+    });
+  });
+
+test('controlled stage failure', async () => {
+  let settleOld;
+  const old = diagnostics.testCapture();
+  void old.run('node-subprocess', () => new Promise((resolve) => { settleOld = resolve; }));
+  const newer = diagnostics.testCapture();
+  try {
+    await newer.run('fixture-stage', async () => {
+      clock = 10;
+      const child = Object.assign(new Error(secret), {
+        status: 7,
+        signal: 'SIGTERM',
+        stdout: Buffer.from(secret.repeat(256)),
+        stderr: Buffer.from(secret.repeat(512)),
+      });
+      Object.defineProperty(child, 'unsafeGetter', { get: () => { throw new Error(secret); } });
+      throw child;
+    });
+  } catch {}
+  settleOld();
+  await Promise.resolve();
+  const resolved = diagnostics.testCapture();
+  await resolved.run('node-subprocess', failedChild);
+  const pending = diagnostics.testCapture();
+  void pending.run('fixture-stage', () => new Promise(() => {}));
+  const bounded = diagnostics.testCapture();
+  for (let index = 0; index < 32; index += 1) bounded.runSync('fixture-stage', () => {});
+  void bounded.run('fixture-stage', () => new Promise(() => {}));
+  clock = 100;
+  onTestFailed(() => {
+    old.captureFailure();
+    newer.captureFailure();
+    resolved.captureFailure();
+    pending.captureFailure();
+    bounded.captureFailure();
+  });
+  throw new Error('intentional controlled failure');
+});
+
+test('successful capture stays silent', async () => {
+  const successful = diagnostics.testCapture();
+  await successful.run('fixture-stage', async () => {});
+});
+`,
+      );
+
+      const child = await runChildVitest(fixture, root);
+      expect(child.code, child.output).not.toBe(0);
+      const output = child.output.split('\n');
+      const old = output.find((line) =>
+        /stage=node-subprocess ordinal=1 .*state=settled elapsedMs=10 /.test(line),
+      );
+      const settled = output.find((line) =>
+        /stage=fixture-stage ordinal=1 .*state=settled elapsedMs=10 /.test(line),
+      );
+      const resolved = output.find((line) =>
+        /stage=node-subprocess ordinal=1 .*state=settled elapsedMs=10 status=7 /.test(line),
+      );
+      const pending = output.find((line) =>
+        /stage=fixture-stage ordinal=1 .*state=pending elapsedMs=80 /.test(line),
+      );
+      const requireRecord = (record: string | undefined, description: string) => {
+        if (record === undefined)
+          throw new Error(`missing ${description}; child output:\n${child.output}`);
+        return record;
+      };
+      expect(requireRecord(old, 'settled older subprocess record')).toMatch(
+        /^stage=node-subprocess ordinal=1 event=FAILED state=settled elapsedMs=10 status=none signal=none stdoutBytes=0 stderrBytes=0$/,
+      );
+      expect(requireRecord(settled, 'settled fixture record')).toMatch(
+        /^stage=fixture-stage ordinal=1 event=FAILED state=settled elapsedMs=10 status=7 signal=SIGTERM stdoutBytes=2560 stderrBytes=5120$/,
+      );
+      expect(requireRecord(resolved, 'resolved nonzero child record')).toMatch(
+        /^stage=node-subprocess ordinal=1 event=FAILED state=settled elapsedMs=10 status=7 signal=none stdoutBytes=30 stderrBytes=50$/,
+      );
+      expect(requireRecord(pending, 'pending subprocess record')).toMatch(
+        /^stage=fixture-stage ordinal=1 event=FAILED state=pending elapsedMs=80 status=none signal=none stdoutBytes=0 stderrBytes=0$/,
+      );
+      const cleanup = output.indexOf('AFTER_EACH');
+      const stageLines = output.filter((line) => line.startsWith('stage='));
+      expect(cleanup).toBeGreaterThanOrEqual(0);
+      expect(output.slice(0, cleanup + 1).some((line) => line.startsWith('stage='))).toBe(false);
+      expect(cleanup).toBeLessThan(
+        output.indexOf(requireRecord(old, 'settled older subprocess record')),
+      );
+      const bounded = stageLines.slice(4);
+      expect(bounded).toHaveLength(32);
+      expect(bounded.map((line) => Number(/ordinal=(\d+)/.exec(line)?.[1]))).toEqual(
+        Array.from({ length: 32 }, (_value, index) => index + 2),
+      );
+      expect(bounded.at(-1)).toMatch(
+        /stage=fixture-stage ordinal=33 event=FAILED state=pending elapsedMs=80 /,
+      );
+      expect(stageLines.every((line) => / event=FAILED /.test(line) && line.length <= 256)).toBe(
+        true,
+      );
+      expect(child.output).not.toContain(secret);
+
+      const [revalidate, evidence] = await Promise.all([
+        readFile(path.join(repoRoot, 'test', 'template', 'revalidate.test.ts'), 'utf8'),
+        readFile(path.join(repoRoot, 'test', 'template', 'revalidation-evidence.test.ts'), 'utf8'),
+      ]);
+      for (const source of [revalidate, evidence]) {
+        expect(source).toContain('stage-diagnostics.mjs');
+        expect(source).toMatch(/failureOnly:\s*true/);
+        expect(source).toMatch(/testCapture\(\)/);
+        expect(source).toMatch(/onTestFailed\(/);
+        expect(source).toMatch(/testCapture\?\.run\('fixture-stage'/);
+        expect(source).toContain('signal: error?.signal ?? null');
+      }
+    } finally {
+      await removeFixture(root);
+    }
+  });
+
   it('refuses an unsafe or unbounded stage label before emitting it', async () => {
     const { createStageDiagnostics } = await load();
     const lines: string[] = [];
@@ -227,5 +411,52 @@ describe('stage diagnostics', () => {
       'stage=gate-round-cli event=FAILED elapsedMs=70 status=9 signal=none stdoutBytes=7296 stderrBytes=12160',
     ]);
     expect(lines.join('\n')).not.toContain(secret);
+  });
+
+  it('redacts terminal signals and does not invoke resolved metadata accessors in failure-only capture', async () => {
+    const { createStageDiagnostics } = await load();
+    const lines: string[] = [];
+    const diagnostics = createStageDiagnostics({
+      now: () => 100,
+      emit: (line: string) => lines.push(line),
+      failureOnly: true,
+    });
+
+    for (const ending of [
+      String.fromCharCode(10),
+      String.fromCharCode(13),
+      String.fromCharCode(13, 10),
+    ]) {
+      const capture = diagnostics.testCapture();
+      await capture.run('node-subprocess', async () => ({
+        code: 7,
+        signal: `SIGTERM${ending}`,
+        stdout: 'safe',
+        stderr: 'data',
+      }));
+      capture.captureFailure();
+    }
+
+    const accessors = {};
+    for (const key of ['code', 'status', 'signal', 'stdout', 'stderr']) {
+      Object.defineProperty(accessors, key, {
+        get: () => {
+          throw new Error(`getter ${key} must stay unread`);
+        },
+      });
+    }
+    const getterCapture = diagnostics.testCapture();
+    await getterCapture.run('node-subprocess', async () => accessors);
+    getterCapture.captureFailure();
+
+    expect(lines).toEqual([
+      'stage=node-subprocess ordinal=1 event=FAILED state=settled elapsedMs=0 status=7 signal=none stdoutBytes=4 stderrBytes=4',
+      'stage=node-subprocess ordinal=1 event=FAILED state=settled elapsedMs=0 status=7 signal=none stdoutBytes=4 stderrBytes=4',
+      'stage=node-subprocess ordinal=1 event=FAILED state=settled elapsedMs=0 status=7 signal=none stdoutBytes=4 stderrBytes=4',
+      'stage=node-subprocess ordinal=1 event=FAILED state=settled elapsedMs=0 status=none signal=none stdoutBytes=0 stderrBytes=0',
+    ]);
+    expect(
+      lines.every((line) => !line.includes('\n') && !line.includes('\r') && line.length <= 256),
+    ).toBe(true);
   });
 });

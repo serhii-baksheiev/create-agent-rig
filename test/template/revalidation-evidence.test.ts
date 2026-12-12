@@ -4,7 +4,7 @@ import { cp, mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, onTestFailed } from 'vitest';
 
 // AR-136 [RX4] Revalidation evidence log. Three points now revalidate (SELECT,
 // BEFORE_PR, BEFORE_CLOSE) and each one journals a `revalidation` event — but
@@ -25,6 +25,17 @@ const revalidateScript = path.join(scriptsDir, 'revalidate.mjs');
 const reportScript = path.join(scriptsDir, 'revalidation-report.mjs');
 const loopSkill = path.join(universal, '.claude', 'skills', 'loop', 'SKILL.md');
 const read = (...parts: string[]) => readFile(path.join(...parts), 'utf8');
+const { createStageDiagnostics } = await import(
+  pathToFileURL(path.join(repoRoot, 'test', 'template', 'lib', 'stage-diagnostics.mjs')).href
+);
+const failureDiagnostics = createStageDiagnostics({ failureOnly: true });
+let testCapture: ReturnType<typeof failureDiagnostics.testCapture> | null = null;
+
+beforeEach(() => {
+  const capture = failureDiagnostics.testCapture();
+  testCapture = capture;
+  onTestFailed(() => capture.captureFailure());
+});
 
 const { withoutGitLocation } = (await import(
   pathToFileURL(path.join(scriptsDir, 'preflight.mjs')).href
@@ -81,22 +92,48 @@ interface CommonShape {
   task: { from: string | null; to: string | null };
 }
 
-const run = (
+type CommandResult = {
+  code: number;
+  signal: string | null;
+  stdout: string;
+  stderr: string;
+  out: string;
+};
+
+const runOperation = (
   file: string,
   args: string[],
   cwd: string,
   env: NodeJS.ProcessEnv,
-): Promise<{ code: number; stdout: string; stderr: string; out: string }> =>
+): Promise<CommandResult> =>
   new Promise((resolve) => {
     execFile(file, args, { cwd, env }, (error, stdout, stderr) => {
       resolve({
         code: error ? ((error as { code?: number }).code ?? 1) : 0,
+        signal: error?.signal ?? null,
         stdout,
         stderr,
         out: stdout + stderr,
       });
     });
   });
+
+const run = (
+  file: string,
+  args: string[],
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+): Promise<CommandResult> => {
+  const capture = testCapture;
+  return capture
+    ? capture.run(file === 'git' ? 'git-subprocess' : 'node-subprocess', () =>
+        runOperation(file, args, cwd, env),
+      )
+    : runOperation(file, args, cwd, env);
+};
+
+const fixtureStage = <T>(operation: () => Promise<T>): Promise<T> =>
+  testCapture?.run('fixture-stage', operation) ?? operation();
 
 const node = (script: string, args: string[], cwd: string, env: NodeJS.ProcessEnv) =>
   run(process.execPath, [script, ...args], cwd, env);
@@ -119,24 +156,26 @@ const IN_PROGRESS = { name: 'In Progress', statusCategory: { key: 'indeterminate
 
 /** A plain directory holding a jira queue config run OFFLINE, plus a run dir. */
 const project = async (issue: Record<string, unknown>) => {
-  const dir = await mkdtemp(path.join(tmpdir(), 'evidence-'));
-  await mkdir(path.join(dir, '.claude'), { recursive: true });
-  await mkdir(path.join(dir, '.rig'), { recursive: true });
-  await writeFile(
-    path.join(dir, '.rig', 'revalidation.json'),
-    `${JSON.stringify(REVALIDATION_CONTRACT)}\n`,
-  );
-  await git(['init', '-q', '-b', 'master'], dir);
-  await git(['add', '.rig/revalidation.json'], dir);
-  await git(['commit', '-q', '-m', 'seed contract'], dir);
-  await git(['checkout', '-q', '-b', 'feat/revalidation-evidence'], dir);
-  const configPath = path.join(dir, '.claude', 'queue.json');
-  await writeFile(
-    configPath,
-    JSON.stringify({ adapter: 'jira', options: { project: 'AR', issues: [jiraIssue(issue)] } }),
-  );
-  const runDir = await mkdtemp(path.join(tmpdir(), 'run-'));
-  return { dir, configPath, runDir, env: { ...withoutGitLocation(), RIG_RUN_DIR: runDir } };
+  return fixtureStage(async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'evidence-'));
+    await mkdir(path.join(dir, '.claude'), { recursive: true });
+    await mkdir(path.join(dir, '.rig'), { recursive: true });
+    await writeFile(
+      path.join(dir, '.rig', 'revalidation.json'),
+      `${JSON.stringify(REVALIDATION_CONTRACT)}\n`,
+    );
+    await git(['init', '-q', '-b', 'master'], dir);
+    await git(['add', '.rig/revalidation.json'], dir);
+    await git(['commit', '-q', '-m', 'seed contract'], dir);
+    await git(['checkout', '-q', '-b', 'feat/revalidation-evidence'], dir);
+    const configPath = path.join(dir, '.claude', 'queue.json');
+    await writeFile(
+      configPath,
+      JSON.stringify({ adapter: 'jira', options: { project: 'AR', issues: [jiraIssue(issue)] } }),
+    );
+    const runDir = await mkdtemp(path.join(tmpdir(), 'run-'));
+    return { dir, configPath, runDir, env: { ...withoutGitLocation(), RIG_RUN_DIR: runDir } };
+  });
 };
 
 const trackClaim = async (root: string) => {

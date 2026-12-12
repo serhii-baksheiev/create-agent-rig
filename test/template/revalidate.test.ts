@@ -4,7 +4,7 @@ import { cp, mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, onTestFailed } from 'vitest';
 
 // AR-134 [RX2] Revalidate BEFORE_PR. The SELECT check (AR-133) asks whether the
 // ticket moved between take-up and the next selection. This one runs at the
@@ -24,6 +24,17 @@ const loadScript = (file: string) => import(pathToFileURL(path.join(scriptsDir, 
 const loadQueue = (file: string) =>
   import(pathToFileURL(path.join(scriptsDir, 'queue', file)).href);
 const read = (...parts: string[]) => readFile(path.join(...parts), 'utf8');
+const { createStageDiagnostics } = await import(
+  pathToFileURL(path.join(repoRoot, 'test', 'template', 'lib', 'stage-diagnostics.mjs')).href
+);
+const failureDiagnostics = createStageDiagnostics({ failureOnly: true });
+let testCapture: ReturnType<typeof failureDiagnostics.testCapture> | null = null;
+
+beforeEach(() => {
+  const capture = failureDiagnostics.testCapture();
+  testCapture = capture;
+  onTestFailed(() => capture.captureFailure());
+});
 
 const { withoutGitLocation } = (await import(
   pathToFileURL(path.join(scriptsDir, 'preflight.mjs')).href
@@ -77,22 +88,48 @@ interface Result {
   main: { base: string; mergeBase: string; cited: string[]; changed: string[] };
 }
 
-const run = (
+type CommandResult = {
+  code: number;
+  signal: string | null;
+  stdout: string;
+  stderr: string;
+  out: string;
+};
+
+const runOperation = (
   file: string,
   args: string[],
   cwd: string,
   env: NodeJS.ProcessEnv,
-): Promise<{ code: number; stdout: string; stderr: string; out: string }> =>
+): Promise<CommandResult> =>
   new Promise((resolve) => {
     execFile(file, args, { cwd, env }, (error, stdout, stderr) => {
       resolve({
         code: error ? ((error as { code?: number }).code ?? 1) : 0,
+        signal: error?.signal ?? null,
         stdout,
         stderr,
         out: stdout + stderr,
       });
     });
   });
+
+const run = (
+  file: string,
+  args: string[],
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+): Promise<CommandResult> => {
+  const capture = testCapture;
+  return capture
+    ? capture.run(file === 'git' ? 'git-subprocess' : 'node-subprocess', () =>
+        runOperation(file, args, cwd, env),
+      )
+    : runOperation(file, args, cwd, env);
+};
+
+const fixtureStage = <T>(operation: () => Promise<T>): Promise<T> =>
+  testCapture?.run('fixture-stage', operation) ?? operation();
 
 const git = async (args: string[], cwd: string): Promise<string> => {
   const result = await run(
@@ -262,40 +299,42 @@ const project = async ({
   updated = T1,
   snapshot = T1,
 }: { updated?: string | null; snapshot?: string | null } = {}): Promise<Project> => {
-  const { clone, moveMain } = await gitFixture();
-  await mkdir(path.join(clone, '.claude'), { recursive: true });
-  const configPath = path.join(clone, '.claude', 'queue.json');
-  const issueFor = (value: string | null) => jiraIssue(value === null ? {} : { updated: value });
-  const setUpdated = (value: string | null) =>
-    writeFile(
+  return fixtureStage(async () => {
+    const { clone, moveMain } = await gitFixture();
+    await mkdir(path.join(clone, '.claude'), { recursive: true });
+    const configPath = path.join(clone, '.claude', 'queue.json');
+    const issueFor = (value: string | null) => jiraIssue(value === null ? {} : { updated: value });
+    const setUpdated = (value: string | null) =>
+      writeFile(
+        configPath,
+        JSON.stringify({
+          adapter: 'jira',
+          options: {
+            project: 'AR',
+            // `null` is the sentinel for an absent field: a parameter default
+            // swallows `undefined`, so it could never mean "no marker" here.
+            issues: [issueFor(value)],
+          },
+        }),
+      );
+    await setUpdated(updated);
+    await trackClaimBaseline(clone, issueFor(updated), 'origin/master');
+    const runDir = await mkdtemp(path.join(tmpdir(), 'run-'));
+    if (snapshot !== null) {
+      await writeFile(
+        path.join(runDir, 'state.json'),
+        JSON.stringify({ takeUps: { 'AR-1': snapshot } }),
+      );
+    }
+    return {
+      clone,
       configPath,
-      JSON.stringify({
-        adapter: 'jira',
-        options: {
-          project: 'AR',
-          // `null` is the sentinel for an absent field: a parameter default
-          // swallows `undefined`, so it could never mean "no marker" here.
-          issues: [issueFor(value)],
-        },
-      }),
-    );
-  await setUpdated(updated);
-  await trackClaimBaseline(clone, issueFor(updated), 'origin/master');
-  const runDir = await mkdtemp(path.join(tmpdir(), 'run-'));
-  if (snapshot !== null) {
-    await writeFile(
-      path.join(runDir, 'state.json'),
-      JSON.stringify({ takeUps: { 'AR-1': snapshot } }),
-    );
-  }
-  return {
-    clone,
-    configPath,
-    runDir,
-    env: { ...withoutGitLocation(), RIG_RUN_DIR: runDir },
-    moveMain,
-    setUpdated,
-  };
+      runDir,
+      env: { ...withoutGitLocation(), RIG_RUN_DIR: runDir },
+      moveMain,
+      setUpdated,
+    };
+  });
 };
 
 const revalidate = (p: Pick<Project, 'clone' | 'configPath' | 'env'>, extra: string[] = []) =>
