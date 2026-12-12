@@ -194,13 +194,15 @@ const createCliInvocationRecorder = (options: {
     stdoutBytes: 0,
     stderrBytes: 0,
   };
+  const currentSnapshot = () => ({
+    ...snapshot,
+    elapsedMs: snapshot.state === 'pending' ? options.now() - started : snapshot.elapsedMs,
+  });
   try {
     options.onTestFailed(() => {
       if (!begun) return;
       try {
-        console.error(
-          `duplicate-work outer-cli ${JSON.stringify({ ...snapshot, elapsedMs: options.now() - started })}`,
-        );
+        console.error(`duplicate-work outer-cli ${JSON.stringify(currentSnapshot())}`);
       } catch {
         // Failure diagnostics never change the test's own outcome.
       }
@@ -226,14 +228,14 @@ const createCliInvocationRecorder = (options: {
         snapshot = {
           state: 'settled',
           elapsedMs: options.now() - started,
-          status: Number.isSafeInteger(status) ? status : null,
+          status: error === null ? 0 : Number.isSafeInteger(status) ? status : null,
           signal: typeof signal === 'string' && /^SIG[A-Z0-9]{1,16}$/.test(signal) ? signal : null,
           stdoutBytes: Buffer.byteLength(stdout),
           stderrBytes: Buffer.byteLength(stderr),
         };
       };
     },
-    snapshot: () => ({ ...snapshot, elapsedMs: options.now() - started }),
+    snapshot: currentSnapshot,
   };
 };
 
@@ -259,7 +261,7 @@ describe('duplicate-work CLI outer invocation diagnostics (RP-601)', () => {
     time = 107;
     expect(recorder.snapshot()).toEqual({
       state: 'settled',
-      elapsedMs: 7,
+      elapsedMs: 3,
       status: 17,
       signal: 'SIGTERM',
       stdoutBytes: 0,
@@ -301,7 +303,7 @@ describe('duplicate-work CLI outer invocation diagnostics (RP-601)', () => {
     expect(recorder.snapshot()).toEqual({
       state: 'settled',
       elapsedMs: 0,
-      status: null,
+      status: 0,
       signal: null,
       stdoutBytes: 0,
       stderrBytes: 0,
@@ -362,6 +364,36 @@ describe('duplicate-work CLI outer invocation diagnostics (RP-601)', () => {
       expect(callbacks).toHaveLength(1);
       callbacks[0]!();
       expect(errorSpy).not.toHaveBeenCalled();
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  it('freezes settled duration and success status for the failure callback and getter', () => {
+    const callbacks: Array<() => void> = [];
+    const capture = ((callback: () => void) =>
+      callbacks.push(callback)) as unknown as typeof onTestFailed;
+    let time = 100;
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      const recorder = createCliInvocationRecorder({ now: () => time, onTestFailed: capture });
+      const settle = recorder.begin();
+      time = 103;
+      settle(null, '', '');
+      time = 107;
+      expect(callbacks).toHaveLength(1);
+      callbacks[0]!();
+      const message = String(errorSpy.mock.calls[0]?.[0]);
+      expect(message).toContain('"elapsedMs":3');
+      expect(message).toContain('"status":0');
+      expect(recorder.snapshot()).toEqual({
+        state: 'settled',
+        elapsedMs: 3,
+        status: 0,
+        signal: null,
+        stdoutBytes: 0,
+        stderrBytes: 0,
+      });
     } finally {
       errorSpy.mockRestore();
     }
