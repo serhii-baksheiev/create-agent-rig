@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "ticket": "RP-614",
+  "fingerprints": {
+    "scope": {
+      "algorithm": "sha256",
+      "value": "e2ae138fec4d41ee0bb0265c406ad9effa04375ac4bcd9e661ef67560584c901",
+      "targetSha": "e71403eae195e26d12083ba7479967f78e3e8711"
+    },
+    "commentary": {
+      "algorithm": "sha256",
+      "value": "f49d9c5e1dc56ad6f23d4c98315edf9f345fd6300e3888ded34e45ec41874557",
+      "count": 1
+    }
+  }
+}
