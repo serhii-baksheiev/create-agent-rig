@@ -1,10 +1,11 @@
 import { execFile } from 'node:child_process';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { existsSync } from 'node:fs';
 import { cp, mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { beforeEach, describe, expect, it, onTestFailed } from 'vitest';
+import { aroundEach, describe, expect, it } from 'vitest';
 
 // AR-134 [RX2] Revalidate BEFORE_PR. The SELECT check (AR-133) asks whether the
 // ticket moved between take-up and the next selection. This one runs at the
@@ -28,12 +29,13 @@ const { createStageDiagnostics } = await import(
   pathToFileURL(path.join(repoRoot, 'test', 'template', 'lib', 'stage-diagnostics.mjs')).href
 );
 const failureDiagnostics = createStageDiagnostics({ failureOnly: true });
-let testCapture: ReturnType<typeof failureDiagnostics.testCapture> | null = null;
+const testCapture = () => failureDiagnostics.testCapture();
+const testCaptureStore = new AsyncLocalStorage<ReturnType<typeof testCapture>>();
 
-beforeEach(() => {
-  const capture = failureDiagnostics.testCapture();
-  testCapture = capture;
-  onTestFailed(() => capture.captureFailure());
+aroundEach(async (runTest, context) => {
+  const capture = testCapture();
+  context.onTestFailed(() => capture.captureFailure());
+  await testCaptureStore.run(capture, runTest);
 });
 
 const { withoutGitLocation } = (await import(
@@ -120,7 +122,7 @@ const run = (
   cwd: string,
   env: NodeJS.ProcessEnv,
 ): Promise<CommandResult> => {
-  const capture = testCapture;
+  const capture = testCaptureStore.getStore();
   return capture
     ? capture.run(file === 'git' ? 'git-subprocess' : 'node-subprocess', () =>
         runOperation(file, args, cwd, env),
@@ -128,8 +130,10 @@ const run = (
     : runOperation(file, args, cwd, env);
 };
 
-const fixtureStage = <T>(operation: () => Promise<T>): Promise<T> =>
-  testCapture?.run('fixture-stage', operation) ?? operation();
+const fixtureStage = <T>(operation: () => Promise<T>): Promise<T> => {
+  const testCapture = testCaptureStore.getStore();
+  return testCapture?.run('fixture-stage', operation) ?? operation();
+};
 
 const git = async (args: string[], cwd: string): Promise<string> => {
   const result = await run(
@@ -207,33 +211,34 @@ const buildGitTemplate = async (): Promise<string> => {
 const gitFixture = async (): Promise<{
   clone: string;
   moveMain: (files: string[], options?: { fetch?: boolean }) => Promise<void>;
-}> => {
-  if (!gitTemplateRoot) gitTemplateRoot = buildGitTemplate();
-  const template = await gitTemplateRoot;
-  const root = await mkdtemp(path.join(tmpdir(), 'revalidate-git-'));
-  await cp(template, root, { recursive: true });
-  const origin = path.join(root, 'origin.git');
-  const clone = path.join(root, 'clone');
-  const other = path.join(root, 'other');
-  // The copy's `origin.git` sits at a NEW absolute path; the clone's remote
-  // still names the template's own `origin.git` until this repoints it.
-  await git(['remote', 'set-url', 'origin', origin], clone);
+}> =>
+  fixtureStage(async () => {
+    if (!gitTemplateRoot) gitTemplateRoot = buildGitTemplate();
+    const template = await gitTemplateRoot;
+    const root = await mkdtemp(path.join(tmpdir(), 'revalidate-git-'));
+    await cp(template, root, { recursive: true });
+    const origin = path.join(root, 'origin.git');
+    const clone = path.join(root, 'clone');
+    const other = path.join(root, 'other');
+    // The copy's `origin.git` sits at a NEW absolute path; the clone's remote
+    // still names the template's own `origin.git` until this repoints it.
+    await git(['remote', 'set-url', 'origin', origin], clone);
 
-  const moveMain = async (files: string[], { fetch = true } = {}): Promise<void> => {
-    if (!existsSync(other)) await git(['clone', '-q', origin, other], root);
-    await git(['pull', '-q', 'origin', 'master'], other);
-    for (const name of files) {
-      await writeFile(path.join(other, name), `${name} moved on main ${Date.now()}\n`);
-    }
-    await git(['add', '-A'], other);
-    await git(['commit', '-q', '-m', `main touches ${files.join(',')}`], other);
-    await git(['push', '-q', 'origin', 'HEAD:master'], other);
-    // `fetch: false` leaves the clone's origin/master where it was — the stale
-    // ref the script's header names as its limit.
-    if (fetch) await git(['fetch', '-q', 'origin'], clone);
-  };
-  return { clone, moveMain };
-};
+    const moveMain = async (files: string[], { fetch = true } = {}): Promise<void> => {
+      if (!existsSync(other)) await git(['clone', '-q', origin, other], root);
+      await git(['pull', '-q', 'origin', 'master'], other);
+      for (const name of files) {
+        await writeFile(path.join(other, name), `${name} moved on main ${Date.now()}\n`);
+      }
+      await git(['add', '-A'], other);
+      await git(['commit', '-q', '-m', `main touches ${files.join(',')}`], other);
+      await git(['push', '-q', 'origin', 'HEAD:master'], other);
+      // `fetch: false` leaves the clone's origin/master where it was — the stale
+      // ref the script's header names as its limit.
+      if (fetch) await git(['fetch', '-q', 'origin'], clone);
+    };
+    return { clone, moveMain };
+  });
 
 /** An issue in the shape the Jira REST search returns — IN PROGRESS by default,
  *  because that is the state a ticket is in at BEFORE_PR. */
@@ -896,38 +901,40 @@ const closeProject = async ({
   /** Other issues the offline seam carries — the dependants `find` re-reads. */
   others?: unknown[];
 } = {}): Promise<CloseProject> => {
-  const dir = await mkdtemp(path.join(tmpdir(), 'revalidate-close-'));
-  await mkdir(path.join(dir, '.claude'), { recursive: true });
-  await mkdir(path.join(dir, '.rig'), { recursive: true });
-  await writeFile(
-    path.join(dir, '.rig', 'revalidation.json'),
-    `${JSON.stringify(REVALIDATION_CONTRACT)}\n`,
-  );
-  await git(['init', '-q', '-b', 'master'], dir);
-  await git(['add', '.rig/revalidation.json'], dir);
-  await git(['commit', '-q', '-m', 'seed contract'], dir);
-  await git(['checkout', '-q', '-b', 'feat/revalidation-close'], dir);
-  const configPath = path.join(dir, '.claude', 'queue.json');
-  const issue = jiraIssue({ status, issuelinks, ...(updated === null ? {} : { updated }) });
-  await writeFile(
-    configPath,
-    JSON.stringify({
-      adapter: 'jira',
-      options: {
-        project: 'AR',
-        issues: [issue, ...others],
-      },
-    }),
-  );
-  await trackClaimBaseline(dir, issue, 'master');
-  const runDir = await mkdtemp(path.join(tmpdir(), 'run-close-'));
-  if (snapshot !== null) {
+  return fixtureStage(async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'revalidate-close-'));
+    await mkdir(path.join(dir, '.claude'), { recursive: true });
+    await mkdir(path.join(dir, '.rig'), { recursive: true });
     await writeFile(
-      path.join(runDir, 'state.json'),
-      JSON.stringify({ takeUps: { 'AR-1': snapshot } }),
+      path.join(dir, '.rig', 'revalidation.json'),
+      `${JSON.stringify(REVALIDATION_CONTRACT)}\n`,
     );
-  }
-  return { dir, configPath, runDir, env: { ...withoutGitLocation(), RIG_RUN_DIR: runDir } };
+    await git(['init', '-q', '-b', 'master'], dir);
+    await git(['add', '.rig/revalidation.json'], dir);
+    await git(['commit', '-q', '-m', 'seed contract'], dir);
+    await git(['checkout', '-q', '-b', 'feat/revalidation-close'], dir);
+    const configPath = path.join(dir, '.claude', 'queue.json');
+    const issue = jiraIssue({ status, issuelinks, ...(updated === null ? {} : { updated }) });
+    await writeFile(
+      configPath,
+      JSON.stringify({
+        adapter: 'jira',
+        options: {
+          project: 'AR',
+          issues: [issue, ...others],
+        },
+      }),
+    );
+    await trackClaimBaseline(dir, issue, 'master');
+    const runDir = await mkdtemp(path.join(tmpdir(), 'run-close-'));
+    if (snapshot !== null) {
+      await writeFile(
+        path.join(runDir, 'state.json'),
+        JSON.stringify({ takeUps: { 'AR-1': snapshot } }),
+      );
+    }
+    return { dir, configPath, runDir, env: { ...withoutGitLocation(), RIG_RUN_DIR: runDir } };
+  });
 };
 
 /**
@@ -1682,3 +1689,7 @@ describe('the loop skill closes through the BEFORE_CLOSE check', () => {
     expect(section).toMatch(/close[\s\S]{0,400}`transitioned`|`transitioned`[\s\S]{0,400}close/);
   });
 });
+
+// Test-support seam for RP-650's child-Vitest ownership regression. These are
+// existing suite entry points; exporting them does not alter the suite's setup.
+export { fixtureStage, run };

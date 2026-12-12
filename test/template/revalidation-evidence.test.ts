@@ -1,10 +1,11 @@
 import { execFile } from 'node:child_process';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { existsSync } from 'node:fs';
 import { cp, mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { beforeEach, describe, expect, it, onTestFailed } from 'vitest';
+import { aroundEach, describe, expect, it } from 'vitest';
 
 // AR-136 [RX4] Revalidation evidence log. Three points now revalidate (SELECT,
 // BEFORE_PR, BEFORE_CLOSE) and each one journals a `revalidation` event — but
@@ -29,12 +30,13 @@ const { createStageDiagnostics } = await import(
   pathToFileURL(path.join(repoRoot, 'test', 'template', 'lib', 'stage-diagnostics.mjs')).href
 );
 const failureDiagnostics = createStageDiagnostics({ failureOnly: true });
-let testCapture: ReturnType<typeof failureDiagnostics.testCapture> | null = null;
+const testCapture = () => failureDiagnostics.testCapture();
+const testCaptureStore = new AsyncLocalStorage<ReturnType<typeof testCapture>>();
 
-beforeEach(() => {
-  const capture = failureDiagnostics.testCapture();
-  testCapture = capture;
-  onTestFailed(() => capture.captureFailure());
+aroundEach(async (runTest, context) => {
+  const capture = testCapture();
+  context.onTestFailed(() => capture.captureFailure());
+  await testCaptureStore.run(capture, runTest);
 });
 
 const { withoutGitLocation } = (await import(
@@ -124,7 +126,7 @@ const run = (
   cwd: string,
   env: NodeJS.ProcessEnv,
 ): Promise<CommandResult> => {
-  const capture = testCapture;
+  const capture = testCaptureStore.getStore();
   return capture
     ? capture.run(file === 'git' ? 'git-subprocess' : 'node-subprocess', () =>
         runOperation(file, args, cwd, env),
@@ -132,8 +134,10 @@ const run = (
     : runOperation(file, args, cwd, env);
 };
 
-const fixtureStage = <T>(operation: () => Promise<T>): Promise<T> =>
-  testCapture?.run('fixture-stage', operation) ?? operation();
+const fixtureStage = <T>(operation: () => Promise<T>): Promise<T> => {
+  const testCapture = testCaptureStore.getStore();
+  return testCapture?.run('fixture-stage', operation) ?? operation();
+};
 
 const node = (script: string, args: string[], cwd: string, env: NodeJS.ProcessEnv) =>
   run(process.execPath, [script, ...args], cwd, env);
@@ -236,27 +240,28 @@ const git = async (args: string[], cwd: string): Promise<string> => {
 };
 
 /** The smallest clone BEFORE_PR can compare: an origin, one seed commit, a branch. */
-const gitClone = async (): Promise<string> => {
-  const root = await mkdtemp(path.join(tmpdir(), 'evidence-git-'));
-  const origin = path.join(root, 'origin.git');
-  const clone = path.join(root, 'clone');
-  await mkdir(origin);
-  await git(['init', '--bare', '-b', 'master'], origin);
-  await git(['clone', '-q', origin, clone], root);
-  await mkdir(path.join(clone, '.rig'), { recursive: true });
-  await writeFile(
-    path.join(clone, '.rig', 'revalidation.json'),
-    `${JSON.stringify(REVALIDATION_CONTRACT)}\n`,
-  );
-  await writeFile(path.join(clone, 'a.txt'), 'a.txt v1\n');
-  await git(['add', '-A'], clone);
-  await git(['commit', '-q', '-m', 'seed'], clone);
-  await git(['push', '-q', '-u', 'origin', 'master'], clone);
-  await git(['checkout', '-q', '-b', 'feat/ar-1'], clone);
-  await writeFile(path.join(clone, 'a.txt'), 'a.txt on the branch\n');
-  await git(['commit', '-q', '-a', '-m', 'branch touches a.txt'], clone);
-  return clone;
-};
+const gitClone = async (): Promise<string> =>
+  fixtureStage(async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'evidence-git-'));
+    const origin = path.join(root, 'origin.git');
+    const clone = path.join(root, 'clone');
+    await mkdir(origin);
+    await git(['init', '--bare', '-b', 'master'], origin);
+    await git(['clone', '-q', origin, clone], root);
+    await mkdir(path.join(clone, '.rig'), { recursive: true });
+    await writeFile(
+      path.join(clone, '.rig', 'revalidation.json'),
+      `${JSON.stringify(REVALIDATION_CONTRACT)}\n`,
+    );
+    await writeFile(path.join(clone, 'a.txt'), 'a.txt v1\n');
+    await git(['add', '-A'], clone);
+    await git(['commit', '-q', '-m', 'seed'], clone);
+    await git(['push', '-q', '-u', 'origin', 'master'], clone);
+    await git(['checkout', '-q', '-b', 'feat/ar-1'], clone);
+    await writeFile(path.join(clone, 'a.txt'), 'a.txt on the branch\n');
+    await git(['commit', '-q', '-a', '-m', 'branch touches a.txt'], clone);
+    return clone;
+  });
 
 const expectCommonShape = (data: unknown, point: Point) => {
   const record = data as CommonShape;
@@ -1604,12 +1609,10 @@ describe('E. pr-ship step 1 — a repeated identical revalidation hold still get
 describe('the report finds the runs where the loop declared them', () => {
   const SINCE = '2026-08-20T00:00:00.000Z';
   const AFTER = '2026-08-21T12:00:00.000Z';
-  const git = (args: string[], cwd: string) =>
-    new Promise<void>((resolve, reject) => {
-      execFile('git', args, { cwd, env: withoutGitLocation() }, (error, _out, stderr) =>
-        error ? reject(new Error(`git ${args.join(' ')} failed: ${stderr}`)) : resolve(),
-      );
-    });
+  const git = async (args: string[], cwd: string): Promise<void> => {
+    const result = await run('git', args, cwd, withoutGitLocation());
+    if (result.code !== 0) throw new Error(`git ${args.join(' ')} failed: ${result.stderr}`);
+  };
 
   it("reads the main checkout's runs by default, even from a linked worktree", async () => {
     // A rig with the scripts installed, one run recorded in ITS .claude/runs, and
@@ -1654,3 +1657,7 @@ describe('the report finds the runs where the loop declared them', () => {
     expect(data.totals.opportunities).toBe(1);
   });
 });
+
+// Test-support seam for RP-650's child-Vitest ownership regression. These are
+// existing suite entry points; exporting them does not alter the suite's setup.
+export { fixtureStage, gitClone, run };
