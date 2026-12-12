@@ -69,6 +69,105 @@ const roundsFile = async (contents?: unknown): Promise<string> => {
   return file;
 };
 
+type ReadFault = string | { code: string; next: 'missing' | 'malformed' };
+type ReadFaultResult = {
+  code: number;
+  stdout: string;
+  stderr: string;
+  attempts: number;
+  bytes: string | null;
+  files: string[];
+};
+
+// The real Windows failure happens before parsing, at the fs boundary. Keep the
+// fault there too: a child loads the canonical module after a Node built-in
+// preload replaces only reads of this one fixture counter. There is no
+// production seam or timing race hidden in the test.
+const runReadFaultedCounter = async (faults: readonly ReadFault[]): Promise<ReadFaultResult> => {
+  const root = await mkdtemp(path.join(tmpdir(), 'gate-round-read-fault-'));
+  const roundsPath = path.join(root, 'gate-rounds.json');
+  const preload = path.join(root, 'fault-read.mjs');
+  const runner = path.join(root, 'run-counter.mjs');
+  const attemptsPath = path.join(root, 'attempts');
+  await writeFile(roundsPath, JSON.stringify({ 'fix/a': 1 }));
+  await writeFile(
+    preload,
+    `import fs from 'node:fs';
+import path from 'node:path';
+import { syncBuiltinESMExports } from 'node:module';
+const original = fs.readFileSync;
+const faults = JSON.parse(process.env.RP649_READ_FAULTS);
+let attempts = 0;
+fs.readFileSync = function(file, ...args) {
+  if (path.resolve(String(file)) === path.resolve(process.env.RP649_ROUNDS) && faults.length) {
+    const fault = faults.shift();
+    attempts += 1;
+    if (fault.next === 'missing') fs.unlinkSync(process.env.RP649_ROUNDS);
+    if (fault.next === 'malformed') fs.writeFileSync(process.env.RP649_ROUNDS, '{');
+    const error = new Error('injected counter read refusal');
+    error.code = fault.code;
+    throw error;
+  }
+  return original.call(this, file, ...args);
+};
+process.on('exit', () => fs.writeFileSync(process.env.RP649_ATTEMPTS, String(attempts)));
+syncBuiltinESMExports();
+`,
+  );
+  await writeFile(
+    runner,
+    `import { recordGateRound } from ${JSON.stringify(pathToFileURL(path.join(queueDir, 'gate-rounds.mjs')).href)};
+try {
+  console.log(JSON.stringify({ result: recordGateRound({ roundsPath: process.env.RP649_ROUNDS, branch: 'fix/a' }) }));
+} catch (error) {
+  console.log(JSON.stringify({ error: { message: String(error?.message ?? error), cause: error?.cause?.code ?? null } }));
+  process.exitCode = 1;
+}
+`,
+  );
+  try {
+    const result = await new Promise<{ code: number; stdout: string; stderr: string }>(
+      (resolve, reject) => {
+        execFile(
+          process.execPath,
+          ['--import', pathToFileURL(preload).href, runner],
+          {
+            timeout: 5_000,
+            env: {
+              ...withoutGitLocation(),
+              RP649_ROUNDS: roundsPath,
+              RP649_READ_FAULTS: JSON.stringify(
+                faults.map((fault) => (typeof fault === 'string' ? { code: fault } : fault)),
+              ),
+              RP649_ATTEMPTS: attemptsPath,
+            },
+          },
+          (error, stdout, stderr) =>
+            resolve({
+              code: error && typeof error.code === 'number' ? error.code : 0,
+              stdout: String(stdout),
+              stderr: String(stderr),
+            }),
+        ).once('error', reject);
+      },
+    );
+    let bytes: string | null = null;
+    try {
+      bytes = await readFile(roundsPath, 'utf8');
+    } catch (error) {
+      if (!['ENOENT', 'EISDIR'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
+    }
+    return {
+      ...result,
+      attempts: Number(await readFile(attemptsPath, 'utf8')),
+      bytes,
+      files: await readdir(root),
+    };
+  } finally {
+    await removeFixture(root);
+  }
+};
+
 describe('the count is on disk, so a fresh session cannot restart it', () => {
   it('reads no rounds before any gate has run', async () => {
     const { gateRoundsFor } = await load('gate-rounds.mjs');
@@ -154,6 +253,102 @@ describe('the count is on disk, so a fresh session cannot restart it', () => {
     recordGateRound({ roundsPath, branch: 'fix/a' });
     expect(await readdir(path.dirname(roundsPath))).toEqual(['gate-rounds.json']);
   });
+});
+
+describe('a transient counter read is bounded and never becomes a fresh count', () => {
+  it.each(['EPERM', 'EBUSY'])(
+    'retries a finite %s refusal and preserves the existing count',
+    async (code) => {
+      const result = await runReadFaultedCounter([code, code]);
+
+      expect(result.code, result.stderr).toBe(0);
+      expect(JSON.parse(result.stdout)).toEqual({ result: { rounds: 2 } });
+      expect(result.attempts).toBe(2);
+      expect(result.bytes).toBe('{\n  "fix/a": 2\n}\n');
+      expect(result.files).toEqual([
+        'attempts',
+        'fault-read.mjs',
+        'gate-rounds.json',
+        'run-counter.mjs',
+      ]);
+    },
+  );
+
+  it.each(['EPERM', 'EBUSY'])(
+    'fails closed after a finite sequence of persistent %s refusals',
+    async (code) => {
+      const original = JSON.stringify({ 'fix/a': 1 });
+      const result = await runReadFaultedCounter(Array.from({ length: 50 }, () => code));
+      const reported = JSON.parse(result.stdout) as {
+        error: { message: string; cause: string | null };
+      };
+
+      expect(result.code).toBe(1);
+      expect(reported.error.cause).toBe(code);
+      expect(reported.error.message).toMatch(/gate rounds.*unknown|could not be read/i);
+      expect(reported.error.message).toContain('gate-rounds.json');
+      expect(reported.error.message).toContain(code);
+      expect(result.attempts).toBeGreaterThan(1);
+      expect(result.attempts).toBeLessThan(50);
+      expect(result.bytes).toBe(original);
+      expect(result.files).toEqual([
+        'attempts',
+        'fault-read.mjs',
+        'gate-rounds.json',
+        'run-counter.mjs',
+      ]);
+    },
+  );
+
+  it('does not retry another read error or change the counter', async () => {
+    const original = JSON.stringify({ 'fix/a': 1 });
+    const result = await runReadFaultedCounter(['EACCES']);
+    const reported = JSON.parse(result.stdout) as {
+      error: { message: string; cause: string | null };
+    };
+
+    expect(result.code).toBe(1);
+    expect(reported.error.cause).toBe('EACCES');
+    expect(reported.error.message).toContain('gate-rounds.json');
+    expect(reported.error.message).toContain('EACCES');
+    expect(result.attempts).toBe(1);
+    expect(result.bytes).toBe(original);
+    expect(result.files).toEqual([
+      'attempts',
+      'fault-read.mjs',
+      'gate-rounds.json',
+      'run-counter.mjs',
+    ]);
+  });
+
+  it.each([
+    ['missing', [{ code: 'EPERM', next: 'missing' }], null, 'ENOENT'],
+    ['not-directory', ['EBUSY', 'ENOTDIR'], JSON.stringify({ 'fix/a': 1 }), 'ENOTDIR'],
+    ['malformed', [{ code: 'EBUSY', next: 'malformed' }], '{', null],
+  ] as const)(
+    'does not map a later %s counter state to zero after an observed transient refusal',
+    async (_state, faults, bytes, finalCode) => {
+      const result = await runReadFaultedCounter(faults);
+      const reported = JSON.parse(result.stdout) as { error: { message: string } };
+
+      expect(result.code).toBe(1);
+      expect(reported.error.message).toMatch(
+        /gate rounds.*unknown|could not be read|not valid JSON/i,
+      );
+      expect(reported.error.message).toContain('gate-rounds.json');
+      if (finalCode) {
+        expect(reported.error.message).not.toMatch(/\bexists\b/i);
+        expect(reported.error.message).toContain(finalCode);
+      }
+      expect(result.attempts).toBe(faults.length);
+      expect(result.bytes).toBe(bytes);
+      expect(result.files).toEqual(
+        bytes === null
+          ? ['attempts', 'fault-read.mjs', 'run-counter.mjs']
+          : ['attempts', 'fault-read.mjs', 'gate-rounds.json', 'run-counter.mjs'],
+      );
+    },
+  );
 });
 
 describe('the verdict on a round count is pure, so the rule is one implementation', () => {

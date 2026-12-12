@@ -96,8 +96,13 @@ it a hook via the `new-invariant` skill.
   every gate in this file.
 - **Enforcement is mechanical.** `guard-secret-file` refuses an edit that writes
   a credential — by the file's name or by a value in its text, from the one
-  vocabulary in `.claude/scripts/lib/secrets.mjs`; `block-no-verify` refuses
-  pre-commit bypasses;
+  vocabulary in `.claude/scripts/lib/secrets.mjs`; `block-no-verify` is a
+  limited text/drift guard for pre-commit bypasses, not proof of arbitrary
+  shell execution or that a local hook ran. A dependable PR boundary also needs
+  whole-tree CI coverage for every local pre-commit check and statuses the
+  owner configured as required; `.claude/rules/workflow.md`, "Tests are
+  load-bearing", carries the claim-backed limits. Generated rigs ship no CI
+  workflow by default — their owners add that CI and required statuses;
   `guard-bash` refuses the "Never" tier — force-pushing a shared branch, a
   production deploy, a filesystem wipe — and carries the kill switch. It
   protects specific Rig/git/credential invariants; it is not general command
