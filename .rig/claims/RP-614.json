@@ -12,5 +12,8 @@
       "value": "f49d9c5e1dc56ad6f23d4c98315edf9f345fd6300e3888ded34e45ec41874557",
       "count": 1
     }
+  },
+  "workflowClaim": {
+    "claimedState": "in-progress"
   }
 }
