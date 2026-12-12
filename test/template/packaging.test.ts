@@ -86,16 +86,11 @@ describe('the root manifest is publish-complete', () => {
     expect(compareSemver(root.version, highestReleased)).toBeGreaterThan(0);
   });
 
-  it('puts the 1.7.2 release candidate first and preserves the published 1.7.1, 1.7.0, 1.6.1, 1.6.0, 1.5.2, 1.5.1 and 1.5.0 history', async () => {
+  it('puts the published 1.7.2 first and preserves the published 1.7.1, 1.7.0, 1.6.1, 1.6.0, 1.5.2, 1.5.1 and 1.5.0 history', async () => {
     const changelog = await readFile(path.join(repoRoot, 'CHANGELOG.md'), 'utf8');
-    // RP-374: the previous form of this regex required the heading's digits
-    // to be followed immediately by a newline, so a "(release candidate)"
-    // suffix fell outside the match and the heading was skipped rather than
-    // read — the candidate suffix must be matched explicitly, not relied on
-    // to be absent.
-    const first = changelog.match(
-      /^## (\d+\.\d+\.\d+)(?: \(release candidate\))?\n([\s\S]*?)(?=^## \d+\.\d+\.\d+)/m,
-    );
+    // 1.7.2 is published: its current heading is the plain release form.
+    // Candidate syntax remains valid for release preflight, but not here.
+    const first = changelog.match(/^## (\d+\.\d+\.\d+)\n([\s\S]*?)(?=^## \d+\.\d+\.\d+)/m);
     expect(first?.[1]).toBe('1.7.2');
     // The named subjects of THIS release, so an entry copied forward fails.
     for (const ticket of ['RP-520', 'RP-521', 'RP-523', 'RP-524', 'RP-541', 'RP-542', 'RP-545']) {
