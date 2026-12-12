@@ -344,6 +344,61 @@ describe('validate-no-secrets --staged — the half a pre-commit hook runs', () 
     const result = await run(dir, ['--staged']);
     expect(result.code, result.out).toBe(0);
   }, 20_000);
+
+  it('reads a literal index path beginning with a stage-like prefix without falling through to its clean alias when Git accepts it', async () => {
+    const control = await temporaryRepo();
+    await put(control, 'import-source.txt', `key=${CLOUD_ACCESS_KEY}\n`);
+    const controlBlob = (
+      await git(control, ['hash-object', '-w', 'import-source.txt'])
+    ).stdout.trim();
+    await git(control, [
+      'update-index',
+      '--add',
+      '--cacheinfo',
+      `100644,${controlBlob},ordinary.txt`,
+    ]);
+
+    const controlResult = await run(control, ['--staged']);
+    expect(controlResult.code, controlResult.out).toBe(1);
+    expect(controlResult.out).toMatch(/^ordinary\.txt:1 — cloud-access-key$/m);
+    expectNoCredentialValueIn(controlResult.out, CLOUD_ACCESS_KEY);
+
+    const dir = await temporaryRepo();
+    await put(dir, 'plain.txt', 'the ordinary alias is clean\n');
+    await git(dir, ['add', '--', 'plain.txt']);
+    await put(dir, 'import-source.txt', `key=${CLOUD_ACCESS_KEY}\n`);
+    const blob = (await git(dir, ['hash-object', '-w', 'import-source.txt'])).stdout.trim();
+    const addLiteralPath = ['update-index', '--add', '--cacheinfo', `100644,${blob},0:plain.txt`];
+
+    // Git for Windows can reject this literal path before the scanner runs. That
+    // refusal is a fixture precondition, not a scanner-positive result: retain
+    // the all-platform ordinary-path control above, then prove this particular
+    // index entry was rejected and did not appear as a staged path.
+    try {
+      await git(dir, addLiteralPath);
+    } catch (error) {
+      if (process.platform !== 'win32') throw error;
+      expect(error).toMatchObject({
+        code: 128,
+        stderr: expect.stringMatching(
+          /^error: Invalid path '0:plain\.txt'\r?\nfatal: git update-index: --cacheinfo cannot add 0:plain\.txt\r?\n$/,
+        ),
+      });
+
+      const staged = await git(dir, ['diff', '--cached', '--name-only', '--diff-filter=d', '-z']);
+      expect(staged.stdout.split('\0')).toEqual(['plain.txt', '']);
+      return;
+    }
+
+    const staged = await git(dir, ['diff', '--cached', '--name-only', '--diff-filter=d', '-z']);
+    expect(staged.stdout.split('\0')).toEqual(expect.arrayContaining(['plain.txt', '0:plain.txt']));
+
+    const result = await run(dir, ['--staged']);
+    expect(result.code, result.out).toBe(1);
+    expect(result.out).toMatch(/^0:plain\.txt:1 — cloud-access-key$/m);
+    expect(result.out).not.toMatch(/^plain\.txt:1 — cloud-access-key$/m);
+    expectNoCredentialValueIn(result.out, CLOUD_ACCESS_KEY);
+  }, 20_000);
 });
 
 describe('RP-597 — NUL-bearing content remains inside the secret-scan contract', () => {
@@ -664,6 +719,83 @@ describe('RP-597 — NUL-bearing content remains inside the secret-scan contract
     expect(result.out).toMatch(/^fixtures\/split-utf8\.dat:2 — cloud-access-key$/m);
     expectNoCredentialValueIn(result.out, CLOUD_ACCESS_KEY);
   }, 20_000);
+
+  it('rejects a NUL-split credential shape after an ASCII word prefix without widening an intact boundary', async () => {
+    const dir = await temporaryRepo();
+    const splitKey = `${CLOUD_ACCESS_KEY.slice(0, 10)}\u0000${CLOUD_ACCESS_KEY.slice(10)}`;
+    await put(dir, 'fixtures/nul-word-prefix.dat', `x${splitKey}\n`);
+    // The same ASCII prefix is not a credential when no NUL has been inserted
+    // into the shape. This keeps the NUL repair from becoming a blanket
+    // relaxation of the vocabulary's ordinary word boundary.
+    await put(dir, 'fixtures/plain-word-prefix.dat', `x${CLOUD_ACCESS_KEY}\n`);
+    await git(dir, ['add', '--', 'fixtures/nul-word-prefix.dat', 'fixtures/plain-word-prefix.dat']);
+
+    const result = await run(dir);
+
+    expect(result.code, result.out).toBe(1);
+    expect(result.out).toMatch(/^fixtures\/nul-word-prefix\.dat:1 — cloud-access-key$/m);
+    expect(result.out).not.toMatch(/^fixtures\/plain-word-prefix\.dat:1 — cloud-access-key$/m);
+    expectNoCredentialValueIn(result.out, CLOUD_ACCESS_KEY);
+  }, 20_000);
+
+  it('finishes independently for word-prefixed NUL input that is clean and input that recovers a finding', async () => {
+    // One NUL per candidate makes a normal-size fixture hide this growth.  The
+    // files are intentionally several megabytes: a CI credential gate must not
+    // become removable because a tracked input can stall it.  Keep each shape
+    // assembled — this source is itself scanned by the validator.
+    const benignRepeats = 160_000;
+    const recoveredRepeats = 200_000;
+    const benign = `x${CLOUD_ACCESS_KEY}.\0`.repeat(benignRepeats);
+    const recovered = `x${CLOUD_ACCESS_KEY.slice(0, 10)}\0${CLOUD_ACCESS_KEY.slice(10)}.`.repeat(
+      recoveredRepeats,
+    );
+    expect(Buffer.byteLength(benign)).toBeGreaterThan(3_500_000);
+    expect(Buffer.byteLength(recovered)).toBeGreaterThan(3_500_000);
+
+    const benignDir = await temporaryRepo();
+    const recoveredDir = await temporaryRepo();
+    await put(benignDir, 'fixtures/nul-word-prefix-benign.dat', benign);
+    await put(recoveredDir, 'fixtures/nul-word-prefix-recovered.dat', recovered);
+    await Promise.all([
+      git(benignDir, ['add', '--', 'fixtures/nul-word-prefix-benign.dat']),
+      git(recoveredDir, ['add', '--', 'fixtures/nul-word-prefix-recovered.dat']),
+    ]);
+
+    // Run each path separately.  If the clean input times out first, the
+    // recovery input still has to answer; one quadratic path cannot mask the
+    // other.  The fixture is one logical line so the recovery phase proves the
+    // finding and its true line without serialising every repeated match.
+    const timed = (cwd: string) =>
+      runNodeTimed(validator, {
+        cwd,
+        env: withoutGitLocation(),
+        timeout: 20_000,
+        maxBuffer: 16 * 1024 * 1024,
+      });
+    const benignRun = await timed(benignDir);
+    const recoveredRun = await timed(recoveredDir);
+    const benignResult = { code: benignRun.code, out: benignRun.stdout + benignRun.stderr };
+    const recoveredResult = {
+      code: recoveredRun.code,
+      out: recoveredRun.stdout + recoveredRun.stderr,
+    };
+
+    expect(
+      { benign: benignResult.code, recovered: recoveredResult.code },
+      `${benignResult.out}\n${recoveredResult.out}`,
+    ).toEqual({ benign: 0, recovered: 1 });
+    expect(benignResult.out).toMatch(/clean — 1 tracked file\(s\) scanned, no credential found/i);
+    expect(recoveredResult.out).toMatch(
+      /^fixtures\/nul-word-prefix-recovered\.dat:1 — cloud-access-key$/m,
+    );
+    expect(
+      recoveredResult.out.match(
+        /^fixtures\/nul-word-prefix-recovered\.dat:\d+ — cloud-access-key$/gm,
+      ),
+    ).toHaveLength(1);
+    expect(recoveredResult.out).toMatch(/\b1 finding\(s\)/);
+    expectNoCredentialValueIn(recoveredResult.out, CLOUD_ACCESS_KEY);
+  }, 60_000);
 
   it('reports the true line of a UTF-16 credential shape below other lines, once per finding', async () => {
     const dir = await temporaryRepo();

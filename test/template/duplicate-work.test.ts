@@ -4,7 +4,7 @@ import { chmod, copyFile, mkdir, mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it, onTestFailed, vi } from 'vitest';
 import { stubCommand, type StubHandle } from '../helpers/stub-command.js';
 
 // RP-222 — "Detect duplicate ticket branches and PRs before parallel work".
@@ -137,13 +137,16 @@ const runCli = (
   cwd: string,
   args: string[],
   env: NodeJS.ProcessEnv,
+  recorder?: CliInvocationRecorder,
 ): Promise<{ code: number; out: string; stdout: string; stderr: string }> =>
   new Promise((resolve) => {
+    const settle = recorder?.begin();
     execFile(
       process.execPath,
       [scriptPath('duplicate-work.mjs'), ...args],
       { cwd, env },
       (error, stdout, stderr) => {
+        settle?.(error as CliTerminalError | null, stdout, stderr);
         resolve({
           code: error ? ((error as { code?: number }).code ?? 1) : 0,
           out: stdout + stderr,
@@ -158,11 +161,244 @@ const runCliJson = async (
   cwd: string,
   ticket: string,
   env: NodeJS.ProcessEnv,
+  recorder?: CliInvocationRecorder,
 ): Promise<DuplicateWorkResult> => {
-  const result = await runCli(cwd, ['--ticket', ticket, '--json'], env);
+  const result = await runCli(cwd, ['--ticket', ticket, '--json'], env, recorder);
   return JSON.parse(result.stdout.trim()) as DuplicateWorkResult;
 };
 
+type CliInvocationSnapshot = {
+  state: 'pending' | 'settled';
+  elapsedMs: number;
+  status: number | null;
+  signal: string | null;
+  stdoutBytes: number;
+  stderrBytes: number;
+};
+type CliTerminalError = Error & { code?: unknown; signal?: unknown };
+type CliInvocationRecorder = {
+  begin: () => (error: CliTerminalError | null, stdout: string, stderr: string) => void;
+  snapshot: () => CliInvocationSnapshot;
+};
+const createCliInvocationRecorder = (options: {
+  now: () => number;
+  onTestFailed: typeof onTestFailed;
+}): CliInvocationRecorder => {
+  let started = 0;
+  let begun = false;
+  let snapshot: CliInvocationSnapshot = {
+    state: 'pending',
+    elapsedMs: 0,
+    status: null,
+    signal: null,
+    stdoutBytes: 0,
+    stderrBytes: 0,
+  };
+  const currentSnapshot = () => ({
+    ...snapshot,
+    elapsedMs: snapshot.state === 'pending' ? options.now() - started : snapshot.elapsedMs,
+  });
+  try {
+    options.onTestFailed(() => {
+      if (!begun) return;
+      try {
+        console.error(`duplicate-work outer-cli ${JSON.stringify(currentSnapshot())}`);
+      } catch {
+        // Failure diagnostics never change the test's own outcome.
+      }
+    });
+  } catch {
+    // Failure diagnostics never change the test's own outcome.
+  }
+  return {
+    begin() {
+      begun = true;
+      started = options.now();
+      snapshot = {
+        state: 'pending',
+        elapsedMs: 0,
+        status: null,
+        signal: null,
+        stdoutBytes: 0,
+        stderrBytes: 0,
+      };
+      return (error, stdout, stderr) => {
+        const status = error && Object.getOwnPropertyDescriptor(error, 'code')?.value;
+        const signal = error && Object.getOwnPropertyDescriptor(error, 'signal')?.value;
+        snapshot = {
+          state: 'settled',
+          elapsedMs: options.now() - started,
+          status: error === null ? 0 : Number.isSafeInteger(status) ? status : null,
+          signal: typeof signal === 'string' && /^SIG[A-Z0-9]{1,16}$/.test(signal) ? signal : null,
+          stdoutBytes: Buffer.byteLength(stdout),
+          stderrBytes: Buffer.byteLength(stderr),
+        };
+      };
+    },
+    snapshot: currentSnapshot,
+  };
+};
+
+describe('duplicate-work CLI outer invocation diagnostics (RP-601)', () => {
+  it('registers a failure-hook snapshot synchronously and retains a pending invocation through its first await', async () => {
+    let time = 100;
+    const recorder = createCliInvocationRecorder({ now: () => time, onTestFailed });
+    const settle = recorder.begin();
+    time = 103;
+    expect(recorder.snapshot()).toEqual({
+      state: 'pending',
+      elapsedMs: 3,
+      status: null,
+      signal: null,
+      stdoutBytes: 0,
+      stderrBytes: 0,
+    });
+
+    // Registration precedes this first await, retaining the pending closure
+    // if setup or a child invocation times out.
+    await Promise.resolve();
+    settle(Object.assign(new Error('terminal'), { code: 17, signal: 'SIGTERM' }), '', 'four');
+    time = 107;
+    expect(recorder.snapshot()).toEqual({
+      state: 'settled',
+      elapsedMs: 3,
+      status: 17,
+      signal: 'SIGTERM',
+      stdoutBytes: 0,
+      stderrBytes: 4,
+    });
+  });
+
+  it('keeps malformed terminal metadata unknown and exposes byte counts without raw child content', () => {
+    const rawStdout = 'stdout-private-value';
+    const rawStderr = 'stderr-private-value';
+    const recorder = createCliInvocationRecorder({ now: () => 44, onTestFailed });
+    recorder.begin()(
+      Object.assign(new Error('terminal'), { code: 17.5, signal: 'SIGTERM;private' }),
+      rawStdout,
+      rawStderr,
+    );
+    const snapshot = recorder.snapshot();
+    expect(snapshot).toEqual({
+      state: 'settled',
+      elapsedMs: 0,
+      status: null,
+      signal: null,
+      stdoutBytes: Buffer.byteLength(rawStdout),
+      stderrBytes: Buffer.byteLength(rawStderr),
+    });
+    const rendered = JSON.stringify(snapshot);
+    expect(rendered).not.toContain(rawStdout);
+    expect(rendered).not.toContain(rawStderr);
+    expect(rendered).not.toContain('private');
+    expect(rendered).not.toContain('cause');
+  });
+
+  it('treats failure-hook registration as best effort and still records a terminal child', () => {
+    const unavailable = (() => {
+      throw new Error('diagnostic sink unavailable');
+    }) as typeof onTestFailed;
+    const recorder = createCliInvocationRecorder({ now: () => 0, onTestFailed: unavailable });
+    expect(() => recorder.begin()(null, '', '')).not.toThrow();
+    expect(recorder.snapshot()).toEqual({
+      state: 'settled',
+      elapsedMs: 0,
+      status: 0,
+      signal: null,
+      stdoutBytes: 0,
+      stderrBytes: 0,
+    });
+  });
+
+  it('reports a live pending snapshot through the registered failure callback without raw metadata', () => {
+    const callbacks: Array<() => void> = [];
+    const capture = ((callback: () => void) =>
+      callbacks.push(callback)) as unknown as typeof onTestFailed;
+    let time = 10;
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      const recorder = createCliInvocationRecorder({ now: () => time, onTestFailed: capture });
+      recorder.begin();
+      time = 13;
+      expect(callbacks).toHaveLength(1);
+      callbacks[0]!();
+      const message = String(errorSpy.mock.calls[0]?.[0]);
+      expect(message).toContain('"state":"pending"');
+      expect(message).toContain('"elapsedMs":3');
+      expect(message).toContain('"status":null');
+      expect(message).toContain('"signal":null');
+      expect(message).toContain('"stdoutBytes":0');
+      expect(message).toContain('"stderrBytes":0');
+      expect(message).not.toMatch(/error|path|env/i);
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  it('contains a throwing failure sink without changing the original failure outcome', () => {
+    const callbacks: Array<() => void> = [];
+    const capture = ((callback: () => void) =>
+      callbacks.push(callback)) as unknown as typeof onTestFailed;
+    const originalOutcome = { errors: [{ message: 'original test failure' }] };
+    const before = JSON.stringify(originalOutcome);
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {
+      throw new Error('diagnostic sink unavailable');
+    });
+    try {
+      createCliInvocationRecorder({ now: () => 0, onTestFailed: capture }).begin();
+      expect(callbacks).toHaveLength(1);
+      expect(() => callbacks[0]!()).not.toThrow();
+      expect(JSON.stringify(originalOutcome)).toBe(before);
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  it('does not report a CLI invocation when failure occurs before begin', () => {
+    const callbacks: Array<() => void> = [];
+    const capture = ((callback: () => void) =>
+      callbacks.push(callback)) as unknown as typeof onTestFailed;
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      createCliInvocationRecorder({ now: () => 17, onTestFailed: capture });
+      expect(callbacks).toHaveLength(1);
+      callbacks[0]!();
+      expect(errorSpy).not.toHaveBeenCalled();
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  it('freezes settled duration and success status for the failure callback and getter', () => {
+    const callbacks: Array<() => void> = [];
+    const capture = ((callback: () => void) =>
+      callbacks.push(callback)) as unknown as typeof onTestFailed;
+    let time = 100;
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      const recorder = createCliInvocationRecorder({ now: () => time, onTestFailed: capture });
+      const settle = recorder.begin();
+      time = 103;
+      settle(null, '', '');
+      time = 107;
+      expect(callbacks).toHaveLength(1);
+      callbacks[0]!();
+      const message = String(errorSpy.mock.calls[0]?.[0]);
+      expect(message).toContain('"elapsedMs":3');
+      expect(message).toContain('"status":0');
+      expect(recorder.snapshot()).toEqual({
+        state: 'settled',
+        elapsedMs: 3,
+        status: 0,
+        signal: null,
+        stdoutBytes: 0,
+        stderrBytes: 0,
+      });
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+});
 const REST_PAGE_SIZE = 100;
 
 /**
@@ -464,9 +700,10 @@ describe('duplicate-work CLI — real git evidence, a stubbed gh', () => {
   }, 30_000);
 
   it('exit 0, verdict clean — no other branch or PR carries the id, both sources read', async () => {
+    const recorder = createCliInvocationRecorder({ now: () => performance.now(), onTestFailed });
     const gh = await ghListing([]);
     try {
-      const result = await runCli(checkout, ['--ticket', 'RP-9001'], hermeticEnv());
+      const result = await runCli(checkout, ['--ticket', 'RP-9001'], hermeticEnv(), recorder);
       expect(result.code, result.out).toBe(0);
       expect(result.out).toMatch(/clean/i);
     } finally {
@@ -475,6 +712,7 @@ describe('duplicate-work CLI — real git evidence, a stubbed gh', () => {
   });
 
   it('reports the shape { ticket, verdict, matches, sources } — a non-GitHub-looking origin still consults gh (round 3: no URL heuristic)', async () => {
+    const recorder = createCliInvocationRecorder({ now: () => performance.now(), onTestFailed });
     // This checkout's `origin` is a local bare-repo PATH, not a URL naming
     // `github.com` at all. An earlier design read that URL text alone as
     // proof the PR source could never apply; this suite now retires that
@@ -485,7 +723,7 @@ describe('duplicate-work CLI — real git evidence, a stubbed gh', () => {
     // PR list, so the source is `read`, not `not-applicable`.
     const gh = await ghListing([]);
     try {
-      const parsed = await runCliJson(checkout, 'RP-9012', hermeticEnv());
+      const parsed = await runCliJson(checkout, 'RP-9012', hermeticEnv(), recorder);
       expect(parsed.ticket).toBe('RP-9012');
       expect(parsed.verdict).toBe('clean');
       expect(parsed.matches).toEqual([]);
@@ -501,10 +739,18 @@ describe('duplicate-work CLI — real git evidence, a stubbed gh', () => {
   });
 
   it('exit 2, verdict duplicate-work — another branch on origin carries the id', async () => {
+    const parsedRecorder = createCliInvocationRecorder({
+      now: () => performance.now(),
+      onTestFailed,
+    });
+    const textRecorder = createCliInvocationRecorder({
+      now: () => performance.now(),
+      onTestFailed,
+    });
     await pushOtherBranch(root, origin, 'feat/rp-9003-another-session');
     const gh = await ghListing([]);
     try {
-      const parsed = await runCliJson(checkout, 'RP-9003', hermeticEnv());
+      const parsed = await runCliJson(checkout, 'RP-9003', hermeticEnv(), parsedRecorder);
       expect(parsed.verdict).toBe('duplicate-work');
       const match = parsed.matches.find((m) => m.source === 'branch');
       expect(match, JSON.stringify(parsed)).toBeDefined();
@@ -512,7 +758,7 @@ describe('duplicate-work CLI — real git evidence, a stubbed gh', () => {
       expect(typeof match!.field).toBe('string');
       expect(match!.field.length).toBeGreaterThan(0);
 
-      const text = await runCli(checkout, ['--ticket', 'RP-9003'], hermeticEnv());
+      const text = await runCli(checkout, ['--ticket', 'RP-9003'], hermeticEnv(), textRecorder);
       expect(text.code).toBe(2);
       expect(text.out).toMatch(/re-read/i);
       expect(text.out).toMatch(/take over/i);
@@ -528,6 +774,14 @@ describe('duplicate-work CLI — real git evidence, a stubbed gh', () => {
   });
 
   it('exit 0, verdict clean — no origin remote at all makes BOTH sources not-applicable', async () => {
+    const parsedRecorder = createCliInvocationRecorder({
+      now: () => performance.now(),
+      onTestFailed,
+    });
+    const textRecorder = createCliInvocationRecorder({
+      now: () => performance.now(),
+      onTestFailed,
+    });
     // Deliberate contract change: round 1 shipped "no origin -> exit 3", which
     // code-reviewer's r1 HOLD (checklist item 4) showed makes the default
     // PLAN.md rig — the common case, no `origin` remote at all — unable to
@@ -548,7 +802,7 @@ describe('duplicate-work CLI — real git evidence, a stubbed gh', () => {
     // is no origin to be a GitHub remote of.
     const gh = await ghFailing();
     try {
-      const parsed = await runCliJson(noRemote, 'RP-9010', hermeticEnv());
+      const parsed = await runCliJson(noRemote, 'RP-9010', hermeticEnv(), parsedRecorder);
       expect(parsed.verdict, JSON.stringify(parsed)).toBe('clean');
       expect(parsed.sources).toEqual(
         expect.arrayContaining([
@@ -556,7 +810,7 @@ describe('duplicate-work CLI — real git evidence, a stubbed gh', () => {
           expect.objectContaining({ name: 'pr', status: 'not-applicable' }),
         ]),
       );
-      const text = await runCli(noRemote, ['--ticket', 'RP-9010'], hermeticEnv());
+      const text = await runCli(noRemote, ['--ticket', 'RP-9010'], hermeticEnv(), textRecorder);
       expect(text.code, text.out).toBe(0);
     } finally {
       gh.restore();
@@ -564,6 +818,14 @@ describe('duplicate-work CLI — real git evidence, a stubbed gh', () => {
   });
 
   it('exit 3, verdict unverifiable — a non-repo cwd fails with git\'s fatal exit 128, never folded into "no origin"', async () => {
+    const parsedRecorder = createCliInvocationRecorder({
+      now: () => performance.now(),
+      onTestFailed,
+    });
+    const textRecorder = createCliInvocationRecorder({
+      now: () => performance.now(),
+      onTestFailed,
+    });
     // Measured directly (gh 2.45, git, this test's own environment):
     // `git remote get-url origin` outside any repository — or against a
     // corrupt config — answers "fatal: not a git repository ..." at exit
@@ -575,13 +837,13 @@ describe('duplicate-work CLI — real git evidence, a stubbed gh', () => {
     const nonRepo = await mkdtemp(path.join(tmpdir(), 'duplicate-work-non-repo-'));
     const gh = await ghFailing();
     try {
-      const parsed = await runCliJson(nonRepo, 'RP-9035', hermeticEnv());
+      const parsed = await runCliJson(nonRepo, 'RP-9035', hermeticEnv(), parsedRecorder);
       const branchSource = parsed.sources.find((s) => s.name === 'branch');
       expect(branchSource, JSON.stringify(parsed)).toBeDefined();
       expect(branchSource!.status).toBe('unavailable');
       expect(parsed.verdict, JSON.stringify(parsed)).toBe('unverifiable');
 
-      const text = await runCli(nonRepo, ['--ticket', 'RP-9035'], hermeticEnv());
+      const text = await runCli(nonRepo, ['--ticket', 'RP-9035'], hermeticEnv(), textRecorder);
       expect(text.code, text.out).toBe(3);
     } finally {
       gh.restore();
@@ -589,6 +851,14 @@ describe('duplicate-work CLI — real git evidence, a stubbed gh', () => {
   });
 
   it('exit 0, verdict clean — gh answers "not a known GitHub host", so the PR source is not-applicable (decided by gh, not URL text)', async () => {
+    const parsedRecorder = createCliInvocationRecorder({
+      now: () => performance.now(),
+      onTestFailed,
+    });
+    const textRecorder = createCliInvocationRecorder({
+      now: () => performance.now(),
+      onTestFailed,
+    });
     // The rule this pins: a `gh` failure whose stderr contains "none of the
     // git remotes configured for this repository point to a known GitHub
     // host" (or "no git remotes found") means the PR source is
@@ -599,13 +869,13 @@ describe('duplicate-work CLI — real git evidence, a stubbed gh', () => {
       'none of the git remotes configured for this repository point to a known GitHub host',
     );
     try {
-      const parsed = await runCliJson(checkout, 'RP-9031', hermeticEnv());
+      const parsed = await runCliJson(checkout, 'RP-9031', hermeticEnv(), parsedRecorder);
       const prSource = parsed.sources.find((s) => s.name === 'pr');
       expect(prSource, JSON.stringify(parsed)).toBeDefined();
       expect(prSource!.status).toBe('not-applicable');
       expect(parsed.verdict, JSON.stringify(parsed)).toBe('clean');
 
-      const text = await runCli(checkout, ['--ticket', 'RP-9031'], hermeticEnv());
+      const text = await runCli(checkout, ['--ticket', 'RP-9031'], hermeticEnv(), textRecorder);
       expect(text.code, text.out).toBe(0);
     } finally {
       gh.restore();
@@ -613,18 +883,26 @@ describe('duplicate-work CLI — real git evidence, a stubbed gh', () => {
   });
 
   it('exit 3, verdict unverifiable — any OTHER gh failure means the PR source is unavailable, never not-applicable', async () => {
+    const parsedRecorder = createCliInvocationRecorder({
+      now: () => performance.now(),
+      onTestFailed,
+    });
+    const textRecorder = createCliInvocationRecorder({
+      now: () => performance.now(),
+      onTestFailed,
+    });
     // A `gh` failure whose message is NOT one of the two known-host/
     // no-remotes shapes above must fall to `unavailable`, never be misread
     // as "not a GitHub remote".
     const gh = await ghSayingFailure('error connecting to api.github.com: authentication required');
     try {
-      const parsed = await runCliJson(checkout, 'RP-9032', hermeticEnv());
+      const parsed = await runCliJson(checkout, 'RP-9032', hermeticEnv(), parsedRecorder);
       const prSource = parsed.sources.find((s) => s.name === 'pr');
       expect(prSource, JSON.stringify(parsed)).toBeDefined();
       expect(prSource!.status).toBe('unavailable');
       expect(parsed.verdict, JSON.stringify(parsed)).toBe('unverifiable');
 
-      const text = await runCli(checkout, ['--ticket', 'RP-9032'], hermeticEnv());
+      const text = await runCli(checkout, ['--ticket', 'RP-9032'], hermeticEnv(), textRecorder);
       expect(text.code, text.out).toBe(3);
     } finally {
       gh.restore();
@@ -632,6 +910,14 @@ describe('duplicate-work CLI — real git evidence, a stubbed gh', () => {
   });
 
   it('exit 3, verdict unverifiable — gh missing from PATH entirely (a spawn error, not a message) still reports pr unavailable', async () => {
+    const parsedRecorder = createCliInvocationRecorder({
+      now: () => performance.now(),
+      onTestFailed,
+    });
+    const textRecorder = createCliInvocationRecorder({
+      now: () => performance.now(),
+      onTestFailed,
+    });
     // `gh` missing (spawn ENOENT) must fail closed as `unavailable` too —
     // there is no stderr message to read at all here, which is exactly the
     // case a naive "default to not-applicable unless the known-host message
@@ -645,17 +931,25 @@ describe('duplicate-work CLI — real git evidence, a stubbed gh', () => {
     const bin = await gitOnlyPath(noGhRoot);
     const env = hermeticEnv({ PATH: bin });
 
-    const parsed = await runCliJson(noGhRoot, 'RP-9033', env);
+    const parsed = await runCliJson(noGhRoot, 'RP-9033', env, parsedRecorder);
     const prSource = parsed.sources.find((s) => s.name === 'pr');
     expect(prSource, JSON.stringify(parsed)).toBeDefined();
     expect(prSource!.status).toBe('unavailable');
     expect(parsed.verdict, JSON.stringify(parsed)).toBe('unverifiable');
 
-    const text = await runCli(noGhRoot, ['--ticket', 'RP-9033'], env);
+    const text = await runCli(noGhRoot, ['--ticket', 'RP-9033'], env, textRecorder);
     expect(text.code, text.out).toBe(3);
   });
 
   it("exit 2, verdict duplicate-work — origin does not name github.com but gh answers with a matching PR (gh's call, not the URL's spelling)", async () => {
+    const parsedRecorder = createCliInvocationRecorder({
+      now: () => performance.now(),
+      onTestFailed,
+    });
+    const textRecorder = createCliInvocationRecorder({
+      now: () => performance.now(),
+      onTestFailed,
+    });
     // The alias/GHE case security-scanner's r2 HOLD named: this checkout's
     // origin is a local path with no `github.com` in it anywhere, yet a real
     // matching PR from `gh` must still be reported — applicability is gh's
@@ -670,14 +964,14 @@ describe('duplicate-work CLI — real git evidence, a stubbed gh', () => {
       },
     ]);
     try {
-      const parsed = await runCliJson(checkout, 'RP-9034', hermeticEnv());
+      const parsed = await runCliJson(checkout, 'RP-9034', hermeticEnv(), parsedRecorder);
       expect(parsed.verdict, JSON.stringify(parsed)).toBe('duplicate-work');
       const prSource = parsed.sources.find((s) => s.name === 'pr');
       expect(prSource?.status, JSON.stringify(parsed)).toBe('read');
       const match = parsed.matches.find((m) => m.source === 'pr');
       expect(match, JSON.stringify(parsed)).toBeDefined();
 
-      const text = await runCli(checkout, ['--ticket', 'RP-9034'], hermeticEnv());
+      const text = await runCli(checkout, ['--ticket', 'RP-9034'], hermeticEnv(), textRecorder);
       expect(text.code, text.out).toBe(2);
     } finally {
       gh.restore();
@@ -685,6 +979,14 @@ describe('duplicate-work CLI — real git evidence, a stubbed gh', () => {
   });
 
   it('exit 3, verdict unverifiable — branch source hits the ref cap and fails closed, never a silent slice', async () => {
+    const parsedRecorder = createCliInvocationRecorder({
+      now: () => performance.now(),
+      onTestFailed,
+    });
+    const textRecorder = createCliInvocationRecorder({
+      now: () => performance.now(),
+      onTestFailed,
+    });
     // A separate bare origin, over MAX_REFS (5000) real refs, written
     // directly into `packed-refs` — offline and fast (generating 5,001 refs
     // directly into a bare repo's packed-refs file is acceptable, so long as
@@ -713,13 +1015,13 @@ describe('duplicate-work CLI — real git evidence, a stubbed gh', () => {
 
     const gh = await ghListing([]);
     try {
-      const parsed = await runCliJson(capClient, 'RP-9011', hermeticEnv());
+      const parsed = await runCliJson(capClient, 'RP-9011', hermeticEnv(), parsedRecorder);
       const branchSource = parsed.sources.find((s) => s.name === 'branch');
       expect(branchSource, JSON.stringify(parsed)).toBeDefined();
       expect(branchSource!.status).toBe('unavailable');
       expect(parsed.verdict).toBe('unverifiable');
 
-      const text = await runCli(capClient, ['--ticket', 'RP-9011'], hermeticEnv());
+      const text = await runCli(capClient, ['--ticket', 'RP-9011'], hermeticEnv(), textRecorder);
       expect(text.code, text.out).toBe(3);
     } finally {
       gh.restore();
@@ -727,6 +1029,7 @@ describe('duplicate-work CLI — real git evidence, a stubbed gh', () => {
   }, 30_000);
 
   it("detached HEAD — own-work exclusion misses, so the checkout's own branch is (mis)reported as a duplicate (pinned current behaviour)", async () => {
+    const recorder = createCliInvocationRecorder({ now: () => performance.now(), onTestFailed });
     // `git rev-parse --abbrev-ref HEAD` answers the literal string "HEAD" in
     // a detached checkout, which equals no real branch name, so the exact-
     // string exclusion the script documents as a design limit does not
@@ -738,7 +1041,7 @@ describe('duplicate-work CLI — real git evidence, a stubbed gh', () => {
     await git(['checkout', '-q', `origin/${OWN_BRANCH}`], detachedDir);
     const gh = await ghListing([]);
     try {
-      const parsed = await runCliJson(detachedDir, 'RP-9002', hermeticEnv());
+      const parsed = await runCliJson(detachedDir, 'RP-9002', hermeticEnv(), recorder);
       expect(parsed.verdict, JSON.stringify(parsed)).toBe('duplicate-work');
       const match = parsed.matches.find((m) => m.source === 'branch');
       expect(match, JSON.stringify(parsed)).toBeDefined();
@@ -754,9 +1057,10 @@ describe('duplicate-work CLI — real git evidence, a stubbed gh', () => {
   // assertions below rule that out: the output must mention the offending
   // flag/usage, and must NOT be a node stack trace.
   it('exit 1 — no --ticket given', async () => {
+    const recorder = createCliInvocationRecorder({ now: () => performance.now(), onTestFailed });
     const gh = await ghListing([]);
     try {
-      const result = await runCli(checkout, [], hermeticEnv());
+      const result = await runCli(checkout, [], hermeticEnv(), recorder);
       expect(result.code, result.out).toBe(1);
       expect(result.out).not.toMatch(/MODULE_NOT_FOUND|Cannot find module|node:internal/);
       expect(result.out).toMatch(/--ticket|usage/i);
@@ -766,9 +1070,10 @@ describe('duplicate-work CLI — real git evidence, a stubbed gh', () => {
   });
 
   it('exit 1 — an invalid --ticket value that is not a ticket-id or bare issue number shape', async () => {
+    const recorder = createCliInvocationRecorder({ now: () => performance.now(), onTestFailed });
     const gh = await ghListing([]);
     try {
-      const result = await runCli(checkout, ['--ticket', 'not an id!!'], hermeticEnv());
+      const result = await runCli(checkout, ['--ticket', 'not an id!!'], hermeticEnv(), recorder);
       expect(result.code, result.out).toBe(1);
       expect(result.out).not.toMatch(/MODULE_NOT_FOUND|Cannot find module|node:internal/);
       expect(result.out).toMatch(/--ticket|usage/i);
@@ -778,6 +1083,7 @@ describe('duplicate-work CLI — real git evidence, a stubbed gh', () => {
   });
 
   it('writes one duplicate-work event to events.jsonl when RIG_RUN_DIR is declared (clean path)', async () => {
+    const recorder = createCliInvocationRecorder({ now: () => performance.now(), onTestFailed });
     const runDir = await mkdtemp(path.join(tmpdir(), 'duplicate-work-run-'));
     const gh = await ghListing([]);
     try {
@@ -785,6 +1091,7 @@ describe('duplicate-work CLI — real git evidence, a stubbed gh', () => {
         checkout,
         ['--ticket', 'RP-9013'],
         hermeticEnv({ RIG_RUN_DIR: runDir }),
+        recorder,
       );
       expect(result.code, result.out).toBe(0);
       const journal = (await load('run-journal.mjs')) as {
@@ -800,9 +1107,10 @@ describe('duplicate-work CLI — real git evidence, a stubbed gh', () => {
   });
 
   it('writes nothing when RIG_RUN_DIR is undeclared', async () => {
+    const recorder = createCliInvocationRecorder({ now: () => performance.now(), onTestFailed });
     const gh = await ghListing([]);
     try {
-      const result = await runCli(checkout, ['--ticket', 'RP-9014'], hermeticEnv());
+      const result = await runCli(checkout, ['--ticket', 'RP-9014'], hermeticEnv(), recorder);
       expect(result.code, result.out).toBe(0);
       // No default run-directory convention may be invented under the cwd —
       // silent, like every other optional trace in this rig.
@@ -813,6 +1121,7 @@ describe('duplicate-work CLI — real git evidence, a stubbed gh', () => {
   });
 
   it('writes the duplicate-work event on the DUPLICATE path too, not only when clean', async () => {
+    const recorder = createCliInvocationRecorder({ now: () => performance.now(), onTestFailed });
     // Round 1's only journal test ran the clean path; this suite also needs
     // the duplicate path exercised explicitly, so a journal write that only
     // fires before the verdict is known cannot silently drop the
@@ -824,6 +1133,7 @@ describe('duplicate-work CLI — real git evidence, a stubbed gh', () => {
         checkout,
         ['--ticket', 'RP-9003'],
         hermeticEnv({ RIG_RUN_DIR: runDir }),
+        recorder,
       );
       expect(result.code, result.out).toBe(2);
       const journal = (await load('run-journal.mjs')) as {
@@ -841,6 +1151,7 @@ describe('duplicate-work CLI — real git evidence, a stubbed gh', () => {
   });
 
   it("a journal write failure still prints the verdict, and the exit code is the verdict's — never the usage-refusal 1", async () => {
+    const recorder = createCliInvocationRecorder({ now: () => performance.now(), onTestFailed });
     // The rule this pins: exit 1 never hides a verdict. Print the verdict
     // (text or JSON) BEFORE journalling; a journal write failure is a stderr
     // warning and the exit code stays the verdict's. Round 1's script wrote
@@ -869,6 +1180,7 @@ describe('duplicate-work CLI — real git evidence, a stubbed gh', () => {
         checkout,
         ['--ticket', 'RP-9003'],
         hermeticEnv({ RIG_RUN_DIR: runDir }),
+        recorder,
       );
       expect(result.code, result.out).toBe(2);
       expect(result.out).toMatch(/duplicate-work/i);
@@ -880,6 +1192,14 @@ describe('duplicate-work CLI — real git evidence, a stubbed gh', () => {
   // RP-607: the cap must bound the WORK this check does per ticket, not the
   // old 100-row page size.
   it('exit 0, verdict clean — 101 open PRs, none naming the ticket, is clean (RP-607: a repository just over the old 100 cap is not unverifiable)', async () => {
+    const parsedRecorder = createCliInvocationRecorder({
+      now: () => performance.now(),
+      onTestFailed,
+    });
+    const textRecorder = createCliInvocationRecorder({
+      now: () => performance.now(),
+      onTestFailed,
+    });
     // The item's own stub probe: a repository with over 100 open PRs, none
     // of them touching this ticket, must stay clean. 1.7.2 (RP-524's second
     // page) instead reported `pr` `unavailable` the moment more than 100
@@ -896,7 +1216,7 @@ describe('duplicate-work CLI — real git evidence, a stubbed gh', () => {
     await writeFile(callsPath, '');
     const gh = await ghListingWithPages(prs, callsPath);
     try {
-      const parsed = await runCliJson(checkout, 'RP-9050', hermeticEnv());
+      const parsed = await runCliJson(checkout, 'RP-9050', hermeticEnv(), parsedRecorder);
       const prSource = parsed.sources.find((s) => s.name === 'pr');
       expect(prSource, JSON.stringify(parsed)).toBeDefined();
       expect(prSource!.status).toBe('read');
@@ -905,7 +1225,7 @@ describe('duplicate-work CLI — real git evidence, a stubbed gh', () => {
       // ever offered 100 and page 2 went unconsulted.
       expect(await requestedPages(callsPath)).toContain('2');
 
-      const text = await runCli(checkout, ['--ticket', 'RP-9050'], hermeticEnv());
+      const text = await runCli(checkout, ['--ticket', 'RP-9050'], hermeticEnv(), textRecorder);
       expect(text.code, text.out).toBe(0);
     } finally {
       gh.restore();
@@ -913,6 +1233,14 @@ describe('duplicate-work CLI — real git evidence, a stubbed gh', () => {
   });
 
   it('exit 3, verdict unverifiable — a malformed row on the second page fails closed', async () => {
+    const parsedRecorder = createCliInvocationRecorder({
+      now: () => performance.now(),
+      onTestFailed,
+    });
+    const textRecorder = createCliInvocationRecorder({
+      now: () => performance.now(),
+      onTestFailed,
+    });
     // Fail-closed must remain for an answer that cannot be validated: a
     // valid first page followed by a second page whose rows are a real JSON
     // array, but with one row carrying a non-string `title`, must still
@@ -929,7 +1257,7 @@ describe('duplicate-work CLI — real git evidence, a stubbed gh', () => {
     await writeFile(callsPath, '');
     const gh = await ghListingThenMalformedRow(prs, callsPath);
     try {
-      const parsed = await runCliJson(checkout, 'RP-9051', hermeticEnv());
+      const parsed = await runCliJson(checkout, 'RP-9051', hermeticEnv(), parsedRecorder);
       const prSource = parsed.sources.find((s) => s.name === 'pr');
       expect(prSource, JSON.stringify(parsed)).toBeDefined();
       expect(prSource!.status).toBe('unavailable');
@@ -938,7 +1266,7 @@ describe('duplicate-work CLI — real git evidence, a stubbed gh', () => {
       // because the script stopped at page 1.
       expect(await requestedPages(callsPath)).toContain('2');
 
-      const text = await runCli(checkout, ['--ticket', 'RP-9051'], hermeticEnv());
+      const text = await runCli(checkout, ['--ticket', 'RP-9051'], hermeticEnv(), textRecorder);
       expect(text.code, text.out).toBe(3);
     } finally {
       gh.restore();
@@ -946,6 +1274,14 @@ describe('duplicate-work CLI — real git evidence, a stubbed gh', () => {
   });
 
   it('exit 3, verdict unverifiable — a later page failing as not-a-GitHub-remote after page 1 was read is unverifiable, never not-applicable', async () => {
+    const parsedRecorder = createCliInvocationRecorder({
+      now: () => performance.now(),
+      onTestFailed,
+    });
+    const textRecorder = createCliInvocationRecorder({
+      now: () => performance.now(),
+      onTestFailed,
+    });
     // security-scanner's blocker on RP-607: a page >= 2 failing with gh's own
     // "not a known GitHub host" stderr must not be read the same way a
     // page-1 failure is (`not-applicable` — see the counterpart test above,
@@ -976,7 +1312,7 @@ describe('duplicate-work CLI — real git evidence, a stubbed gh', () => {
     await writeFile(callsPath, '');
     const gh = await ghListingThenNotAGitHubRemote(prs, callsPath, 3);
     try {
-      const parsed = await runCliJson(checkout, 'RP-9060', hermeticEnv());
+      const parsed = await runCliJson(checkout, 'RP-9060', hermeticEnv(), parsedRecorder);
       const prSource = parsed.sources.find((s) => s.name === 'pr');
       expect(prSource, JSON.stringify(parsed)).toBeDefined();
       expect(prSource!.status).not.toBe('not-applicable');
@@ -986,7 +1322,7 @@ describe('duplicate-work CLI — real git evidence, a stubbed gh', () => {
       // the test passed because reading stopped at page 1 or 2.
       expect(await requestedPages(callsPath)).toContain('3');
 
-      const text = await runCli(checkout, ['--ticket', 'RP-9060'], hermeticEnv());
+      const text = await runCli(checkout, ['--ticket', 'RP-9060'], hermeticEnv(), textRecorder);
       // Control: a page-1 failure of the same message is exit 0 (see the
       // "gh answers 'not a known GitHub host'" test above) — this must NOT
       // be that, and must not silently drop the page-1 match either.
@@ -1010,6 +1346,14 @@ describe('duplicate-work CLI — real git evidence, a stubbed gh', () => {
     }));
 
   it(`exit 2, verdict duplicate-work — a matching PR is found past the old 100-row/2-page cap, in a repository of exactly ${PR_BOUND} open PRs (the match is the LAST row)`, async () => {
+    const parsedRecorder = createCliInvocationRecorder({
+      now: () => performance.now(),
+      onTestFailed,
+    });
+    const textRecorder = createCliInvocationRecorder({
+      now: () => performance.now(),
+      onTestFailed,
+    });
     // The fix must not just stop reading at the old 2-page boundary, and
     // must not silently slice a wide repository down to its first pages
     // either: a real match sitting in the LAST row of a repository at
@@ -1029,7 +1373,7 @@ describe('duplicate-work CLI — real git evidence, a stubbed gh', () => {
     await writeFile(callsPath, '');
     const gh = await ghListingWithPages(prs, callsPath);
     try {
-      const parsed = await runCliJson(checkout, 'RP-9052', hermeticEnv());
+      const parsed = await runCliJson(checkout, 'RP-9052', hermeticEnv(), parsedRecorder);
       const prSource = parsed.sources.find((s) => s.name === 'pr');
       expect(prSource, JSON.stringify(parsed)).toBeDefined();
       expect(prSource!.status).toBe('read');
@@ -1038,7 +1382,7 @@ describe('duplicate-work CLI — real git evidence, a stubbed gh', () => {
       expect(match, JSON.stringify(parsed)).toBeDefined();
       expect(match!.ref).toBe('fix/rp-9052-elsewhere');
 
-      const text = await runCli(checkout, ['--ticket', 'RP-9052'], hermeticEnv());
+      const text = await runCli(checkout, ['--ticket', 'RP-9052'], hermeticEnv(), textRecorder);
       expect(text.code, text.out).toBe(2);
     } finally {
       gh.restore();
@@ -1046,6 +1390,14 @@ describe('duplicate-work CLI — real git evidence, a stubbed gh', () => {
   }, 30_000);
 
   it(`exit 3, verdict unverifiable — more open PRs than the ${PR_BOUND} bound fails closed, never a silent read of the first ${PR_BOUND}`, async () => {
+    const parsedRecorder = createCliInvocationRecorder({
+      now: () => performance.now(),
+      onTestFailed,
+    });
+    const textRecorder = createCliInvocationRecorder({
+      now: () => performance.now(),
+      onTestFailed,
+    });
     // Carries forward the property the old 101-cap test pinned (never a
     // silent read of a truncated list), at the NEW bound: whatever this
     // check's total-PR bound is, one more than it must still report `pr`
@@ -1059,7 +1411,7 @@ describe('duplicate-work CLI — real git evidence, a stubbed gh', () => {
     await writeFile(callsPath, '');
     const gh = await ghListingWithPages(prs, callsPath);
     try {
-      const parsed = await runCliJson(checkout, 'RP-9053', hermeticEnv());
+      const parsed = await runCliJson(checkout, 'RP-9053', hermeticEnv(), parsedRecorder);
       const prSource = parsed.sources.find((s) => s.name === 'pr');
       expect(prSource, JSON.stringify(parsed)).toBeDefined();
       expect(prSource!.status).toBe('unavailable');
@@ -1070,7 +1422,7 @@ describe('duplicate-work CLI — real git evidence, a stubbed gh', () => {
         String(Math.ceil((PR_BOUND + 1) / REST_PAGE_SIZE)),
       );
 
-      const text = await runCli(checkout, ['--ticket', 'RP-9053'], hermeticEnv());
+      const text = await runCli(checkout, ['--ticket', 'RP-9053'], hermeticEnv(), textRecorder);
       expect(text.code, text.out).toBe(3);
     } finally {
       gh.restore();
@@ -1078,6 +1430,14 @@ describe('duplicate-work CLI — real git evidence, a stubbed gh', () => {
   }, 30_000);
 
   it('exit 3, verdict unverifiable — the page bound is reached without a short page, so the end of the list is unconfirmed', async () => {
+    const parsedRecorder = createCliInvocationRecorder({
+      now: () => performance.now(),
+      onTestFailed,
+    });
+    const textRecorder = createCliInvocationRecorder({
+      now: () => performance.now(),
+      onTestFailed,
+    });
     // Controller design decision: a short page only confirms the end of the
     // list from page 2 on (page 1's own length never does — see
     // `ghListingEmptyFirstPage`'s header). So an empty page 1 followed by
@@ -1094,7 +1454,7 @@ describe('duplicate-work CLI — real git evidence, a stubbed gh', () => {
     await writeFile(callsPath, '');
     const gh = await ghListingEmptyFirstPage(prs, callsPath);
     try {
-      const parsed = await runCliJson(checkout, 'RP-9054', hermeticEnv());
+      const parsed = await runCliJson(checkout, 'RP-9054', hermeticEnv(), parsedRecorder);
       const prSource = parsed.sources.find((s) => s.name === 'pr');
       expect(prSource, JSON.stringify(parsed)).toBeDefined();
       expect(prSource!.status).toBe('unavailable');
@@ -1105,7 +1465,7 @@ describe('duplicate-work CLI — real git evidence, a stubbed gh', () => {
         String(Math.ceil(PR_BOUND / REST_PAGE_SIZE) + 1),
       );
 
-      const text = await runCli(checkout, ['--ticket', 'RP-9054'], hermeticEnv());
+      const text = await runCli(checkout, ['--ticket', 'RP-9054'], hermeticEnv(), textRecorder);
       expect(text.code, text.out).toBe(3);
     } finally {
       gh.restore();
@@ -1113,6 +1473,14 @@ describe('duplicate-work CLI — real git evidence, a stubbed gh', () => {
   }, 30_000);
 
   it('exit 0, verdict clean — a PR closing between page calls can shift the matching row past the read boundary (declared offset-paging limit)', async () => {
+    const parsedRecorder = createCliInvocationRecorder({
+      now: () => performance.now(),
+      onTestFailed,
+    });
+    const textRecorder = createCliInvocationRecorder({
+      now: () => performance.now(),
+      onTestFailed,
+    });
     // Pins the declared limit (controller decision): offset paging is not
     // fixed in this PR, so this documents current behaviour at this head.
     const originalPrs = unrelatedPrs(150);
@@ -1148,7 +1516,7 @@ describe('duplicate-work CLI — real git evidence, a stubbed gh', () => {
       ].join('\n'),
     );
     try {
-      const parsed = await runCliJson(checkout, 'RP-9070', hermeticEnv());
+      const parsed = await runCliJson(checkout, 'RP-9070', hermeticEnv(), parsedRecorder);
       const prSource = parsed.sources.find((s) => s.name === 'pr');
       expect(prSource, JSON.stringify(parsed)).toBeDefined();
       expect(prSource!.status).toBe('read');
@@ -1158,7 +1526,7 @@ describe('duplicate-work CLI — real git evidence, a stubbed gh', () => {
         JSON.stringify(parsed),
       ).toBeUndefined();
 
-      const text = await runCli(checkout, ['--ticket', 'RP-9070'], hermeticEnv());
+      const text = await runCli(checkout, ['--ticket', 'RP-9070'], hermeticEnv(), textRecorder);
       expect(text.code, text.out).toBe(0);
     } finally {
       gh.restore();
@@ -1195,6 +1563,7 @@ describe('duplicate-work CLI — a GitHub-looking origin', () => {
   }, 20_000);
 
   it("exit 0 — the checkout's own open PR (same repository) is excluded", async () => {
+    const recorder = createCliInvocationRecorder({ now: () => performance.now(), onTestFailed });
     const gh = await ghListing([
       {
         number: 1,
@@ -1209,7 +1578,7 @@ describe('duplicate-work CLI — a GitHub-looking origin', () => {
       // fixture's `branch` source is deliberately unreachable (see the
       // describe-block header), so the overall verdict/exit code is not a
       // property of the own-PR-exclusion logic this test exists to pin.
-      const parsed = await runCliJson(ghCheckout, 'RP-9020', hermeticEnv());
+      const parsed = await runCliJson(ghCheckout, 'RP-9020', hermeticEnv(), recorder);
       const prSource = parsed.sources.find((s) => s.name === 'pr');
       expect(prSource?.status, JSON.stringify(parsed)).toBe('read');
       const match = parsed.matches.find((m) => m.source === 'pr');
@@ -1220,6 +1589,7 @@ describe('duplicate-work CLI — a GitHub-looking origin', () => {
   });
 
   it('exit 2 — a FORK PR with the same head branch name is NOT excluded (cross-repository)', async () => {
+    const recorder = createCliInvocationRecorder({ now: () => performance.now(), onTestFailed });
     // Own-PR exclusion also requires the PR not be cross-repository, so a
     // fork PR with the same branch name is not hidden. `headRefName` alone
     // is not enough to prove "this is my PR" —
@@ -1237,7 +1607,7 @@ describe('duplicate-work CLI — a GitHub-looking origin', () => {
       // Same reasoning as the previous test: assert on the `pr` source's own
       // match, not the overall verdict (this fixture's `branch` source is
       // deliberately unreachable — see the describe-block header).
-      const parsed = await runCliJson(ghCheckout, 'RP-9020', hermeticEnv());
+      const parsed = await runCliJson(ghCheckout, 'RP-9020', hermeticEnv(), recorder);
       const prSource = parsed.sources.find((s) => s.name === 'pr');
       expect(prSource?.status, JSON.stringify(parsed)).toBe('read');
       const match = parsed.matches.find((m) => m.source === 'pr');
@@ -1249,6 +1619,7 @@ describe('duplicate-work CLI — a GitHub-looking origin', () => {
   });
 
   it('exit 2, source pr — an open PR from another branch carries the id in its title', async () => {
+    const recorder = createCliInvocationRecorder({ now: () => performance.now(), onTestFailed });
     const gh = await ghListing([
       {
         number: 7,
@@ -1259,7 +1630,7 @@ describe('duplicate-work CLI — a GitHub-looking origin', () => {
       },
     ]);
     try {
-      const parsed = await runCliJson(ghCheckout, 'RP-9021', hermeticEnv());
+      const parsed = await runCliJson(ghCheckout, 'RP-9021', hermeticEnv(), recorder);
       expect(parsed.verdict).toBe('duplicate-work');
       const match = parsed.matches.find((m) => m.source === 'pr');
       expect(match, JSON.stringify(parsed)).toBeDefined();
@@ -1271,6 +1642,7 @@ describe('duplicate-work CLI — a GitHub-looking origin', () => {
   });
 
   it("exit 0 — gh's fuzzy search returns a PR whose title/head do not carry the exact token, filtered out client-side", async () => {
+    const recorder = createCliInvocationRecorder({ now: () => performance.now(), onTestFailed });
     const gh = await ghListing([
       {
         number: 8,
@@ -1283,7 +1655,7 @@ describe('duplicate-work CLI — a GitHub-looking origin', () => {
     try {
       // Assert on the `pr` source and its matches only — see the
       // describe-block header on why the overall verdict is not asserted here.
-      const parsed = await runCliJson(ghCheckout, 'RP-9022', hermeticEnv());
+      const parsed = await runCliJson(ghCheckout, 'RP-9022', hermeticEnv(), recorder);
       const prSource = parsed.sources.find((s) => s.name === 'pr');
       expect(prSource?.status, JSON.stringify(parsed)).toBe('read');
       const match = parsed.matches.find((m) => m.source === 'pr');
@@ -1294,16 +1666,24 @@ describe('duplicate-work CLI — a GitHub-looking origin', () => {
   });
 
   it('exit 3, verdict unverifiable — gh is missing/failing on a GitHub origin, never reported as clean', async () => {
+    const parsedRecorder = createCliInvocationRecorder({
+      now: () => performance.now(),
+      onTestFailed,
+    });
+    const textRecorder = createCliInvocationRecorder({
+      now: () => performance.now(),
+      onTestFailed,
+    });
     const gh = await ghFailing();
     try {
-      const parsed = await runCliJson(ghCheckout, 'RP-9023', hermeticEnv());
+      const parsed = await runCliJson(ghCheckout, 'RP-9023', hermeticEnv(), parsedRecorder);
       expect(parsed.verdict).toBe('unverifiable');
       expect(parsed.verdict).not.toBe('clean');
       const prSource = parsed.sources.find((s) => s.name === 'pr');
       expect(prSource, JSON.stringify(parsed)).toBeDefined();
       expect(prSource!.status).toBe('unavailable');
 
-      const text = await runCli(ghCheckout, ['--ticket', 'RP-9023'], hermeticEnv());
+      const text = await runCli(ghCheckout, ['--ticket', 'RP-9023'], hermeticEnv(), textRecorder);
       expect(text.code).toBe(3);
     } finally {
       gh.restore();
@@ -1311,6 +1691,7 @@ describe('duplicate-work CLI — a GitHub-looking origin', () => {
   });
 
   it('exit 2 — exactly 100 open PRs is under the cap: pr source stays read, and a real match is still found', async () => {
+    const recorder = createCliInvocationRecorder({ now: () => performance.now(), onTestFailed });
     const prs = [
       ...Array.from({ length: 99 }, (_, i) => ({
         number: i,
@@ -1334,7 +1715,7 @@ describe('duplicate-work CLI — a GitHub-looking origin', () => {
     try {
       // Assert on the `pr` source and its matches only — see the
       // describe-block header on why the overall verdict is not asserted here.
-      const parsed = await runCliJson(ghCheckout, 'RP-9025', hermeticEnv());
+      const parsed = await runCliJson(ghCheckout, 'RP-9025', hermeticEnv(), recorder);
       const prSource = parsed.sources.find((s) => s.name === 'pr');
       expect(prSource?.status, JSON.stringify(parsed)).toBe('read');
       const match = parsed.matches.find((m) => m.source === 'pr');
@@ -1387,6 +1768,14 @@ describe("own-work exclusion, via the procedural fix: checking out the continuat
   }, 30_000);
 
   it('exit 0, verdict clean — a resumed checkout on the SAME branch name (no -b, no rename) is excluded on both the branch AND the pr source', async () => {
+    const parsedRecorder = createCliInvocationRecorder({
+      now: () => performance.now(),
+      onTestFailed,
+    });
+    const textRecorder = createCliInvocationRecorder({
+      now: () => performance.now(),
+      onTestFailed,
+    });
     // Session 1's own prior work, pushed under its original name — and its
     // own open PR from that same branch, exactly what a resuming session
     // would find still open.
@@ -1410,7 +1799,7 @@ describe("own-work exclusion, via the procedural fix: checking out the continuat
       },
     ]);
     try {
-      const parsed = await runCliJson(resumeDir, 'RP-9040', hermeticEnv());
+      const parsed = await runCliJson(resumeDir, 'RP-9040', hermeticEnv(), parsedRecorder);
       expect(parsed.verdict, JSON.stringify(parsed)).toBe('clean');
       expect(parsed.matches, JSON.stringify(parsed)).toEqual([]);
       expect(parsed.sources, JSON.stringify(parsed)).toEqual(
@@ -1420,7 +1809,7 @@ describe("own-work exclusion, via the procedural fix: checking out the continuat
         ]),
       );
 
-      const text = await runCli(resumeDir, ['--ticket', 'RP-9040'], hermeticEnv());
+      const text = await runCli(resumeDir, ['--ticket', 'RP-9040'], hermeticEnv(), textRecorder);
       expect(text.code, text.out).toBe(0);
     } finally {
       gh.restore();
@@ -1428,6 +1817,14 @@ describe("own-work exclusion, via the procedural fix: checking out the continuat
   });
 
   it('exit 2, verdict duplicate-work — a checkout on a DIFFERENTLY NAMED branch that only TRACKS the original is still reported (the documented limit, unchanged)', async () => {
+    const parsedRecorder = createCliInvocationRecorder({
+      now: () => performance.now(),
+      onTestFailed,
+    });
+    const textRecorder = createCliInvocationRecorder({
+      now: () => performance.now(),
+      onTestFailed,
+    });
     await pushOtherBranch(root, origin, 'feat/rp-9041-original');
 
     // The procedure the previous test pins is NOT followed here — the
@@ -1446,13 +1843,13 @@ describe("own-work exclusion, via the procedural fix: checking out the continuat
 
     const gh = await ghListing([]);
     try {
-      const parsed = await runCliJson(resumeDir, 'RP-9041', hermeticEnv());
+      const parsed = await runCliJson(resumeDir, 'RP-9041', hermeticEnv(), parsedRecorder);
       expect(parsed.verdict, JSON.stringify(parsed)).toBe('duplicate-work');
       const match = parsed.matches.find((m) => m.source === 'branch');
       expect(match, JSON.stringify(parsed)).toBeDefined();
       expect(match!.ref).toBe('feat/rp-9041-original');
 
-      const text = await runCli(resumeDir, ['--ticket', 'RP-9041'], hermeticEnv());
+      const text = await runCli(resumeDir, ['--ticket', 'RP-9041'], hermeticEnv(), textRecorder);
       expect(text.code, text.out).toBe(2);
     } finally {
       gh.restore();
