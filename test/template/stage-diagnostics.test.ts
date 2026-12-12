@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { stripVTControlCharacters } from 'node:util';
 import { describe, expect, it } from 'vitest';
 import { removeFixture } from '../helpers/remove-fixture.js';
 
@@ -83,7 +84,7 @@ afterEach(() => {
     expect(child.code, child.output).not.toBe(0);
     expect(child.output).toContain('HARNESS_CONTROLLED_AFTER_EACH');
     expect(child.output).toContain('Error: RP650_CONTROLLED_AFTER_EACH');
-    expect(child.output).toMatch(/Tests\s+1 failed \| \d+ skipped/);
+    expect(stripVTControlCharacters(child.output)).toMatch(/Tests\s+1 failed \| \d+ skipped/);
     expect(child.output).not.toContain('No test files found');
     expect(child.output).not.toMatch(/Error: (?!RP650_CONTROLLED_AFTER_EACH)/);
     expect(child.output).not.toContain('AssertionError:');
@@ -94,6 +95,64 @@ afterEach(() => {
 };
 
 describe('stage diagnostics', () => {
+  it('keeps exact controlled child summaries after ANSI normalization', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'rp650-child-summary-'));
+    const fixture = path.join(root, 'controlled-child-summary.test.mjs');
+    try {
+      await mkdir(path.join(root, 'tmp'));
+      await writeFile(
+        fixture,
+        `import { test } from ${JSON.stringify(vitestUrl)};
+
+const ansi = String.fromCharCode(27);
+
+test('RP650 controlled child failure', () => {
+  process.stdout.write('RP650_PLAIN_SUMMARY Tests 1 failed | 1 skipped\\n');
+  process.stdout.write(\`RP650_ANSI_SUMMARY Tests \${ansi}[31m1 failed\${ansi}[0m \${ansi}[36m|\${ansi}[0m 1 skipped\\n\`);
+  throw new Error('RP650_CHILD_SUMMARY_INTENTIONAL');
+});
+
+test.skip('RP650 controlled child skip', () => {});
+`,
+      );
+
+      const child = await runChildVitest(fixture, root);
+      expect(child.code, child.output).not.toBe(0);
+      expect(child.output).toContain('Error: RP650_CHILD_SUMMARY_INTENTIONAL');
+      expect(child.output).toContain('RP650_PLAIN_SUMMARY Tests 1 failed | 1 skipped');
+      expect(child.output).toContain(
+        'RP650_ANSI_SUMMARY Tests ' +
+          String.fromCharCode(27) +
+          '[31m1 failed' +
+          String.fromCharCode(27) +
+          '[0m ' +
+          String.fromCharCode(27) +
+          '[36m|' +
+          String.fromCharCode(27) +
+          '[0m 1 skipped',
+      );
+      expect(child.output).not.toContain('No test files found');
+      expect(child.output).not.toMatch(/Error: (?!RP650_CHILD_SUMMARY_INTENTIONAL)/);
+      expect(child.output).not.toContain('AssertionError:');
+      const actualSummary = child.output
+        .split('\n')
+        .find((line) => line.includes('Tests') && !line.includes('RP650_'));
+      expect(stripVTControlCharacters(actualSummary ?? '')).toMatch(
+        /Tests\s+1 failed \| 1 skipped/,
+      );
+
+      for (const marker of ['RP650_PLAIN_SUMMARY', 'RP650_ANSI_SUMMARY']) {
+        const summary = child.output.split('\n').find((line) => line.startsWith(marker));
+        expect(stripVTControlCharacters(summary ?? '')).toMatch(
+          /Tests\s+1 failed \| 1 skipped\r?$/,
+        );
+      }
+      expect(child.output).toContain(String.fromCharCode(27));
+    } finally {
+      await removeFixture(root);
+    }
+  });
+
   it('captures pending and settled stages after Vitest cleanup without exposing test identity', async () => {
     const { createStageDiagnostics } = await load();
     const lines: string[] = [];
@@ -303,7 +362,7 @@ test('RP650 actual successor releases owner fixture', async () => {
         expect(child.output).toContain('RP650_SUCCESSOR_INTENTIONAL');
         expect(child.output).not.toContain('No test files found');
         expect(child.output).toContain('stage=fixture-stage');
-        expect(child.output).toMatch(/Tests\s+2 failed \| \d+ skipped/);
+        expect(stripVTControlCharacters(child.output)).toMatch(/Tests\s+2 failed \| \d+ skipped/);
         expect(child.output).not.toMatch(
           /Error: (?!RP650_OWNER_INTENTIONAL|RP650_SUCCESSOR_INTENTIONAL)/,
         );
@@ -368,7 +427,7 @@ test('RP650 actual direct gitClone', async () => {
       expect(child.code, child.output).not.toBe(0);
       expect(child.output).toContain('HARNESS_GIT_CLONE_BODY_PASSED');
       expect(child.output).toContain('Error: RP650_GIT_CLONE_INTENTIONAL');
-      expect(child.output).toMatch(/Tests\s+1 failed \| \d+ skipped/);
+      expect(stripVTControlCharacters(child.output)).toMatch(/Tests\s+1 failed \| \d+ skipped/);
       expect(child.output).not.toContain('No test files found');
       expect(child.output).not.toMatch(/Error: (?!RP650_GIT_CLONE_INTENTIONAL)/);
       expect(child.output).not.toContain('AssertionError:');
