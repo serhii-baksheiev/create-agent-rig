@@ -1,6 +1,167 @@
 import { execFile } from 'node:child_process';
+import { Buffer } from 'node:buffer';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
+
+type ChildExecutor = (
+  command: string,
+  args: readonly string[],
+  options: { cwd: string; env: NodeJS.ProcessEnv; timeout?: number },
+  callback: (error: NodeJS.ErrnoException | null, stdout: string, stderr: string) => void,
+) => {
+  stdin: {
+    end(input: string): unknown;
+    on(event: 'error', listener: () => void): unknown;
+  } | null;
+};
+
+type ErrorCodeKind = 'none' | 'numeric' | 'non-numeric' | 'missing';
+type ChildOutcomeStatus = 'success' | 'exit' | 'error' | 'killed';
+const SIGNALS = [
+  'SIGABRT',
+  'SIGALRM',
+  'SIGBREAK',
+  'SIGBUS',
+  'SIGCHLD',
+  'SIGCONT',
+  'SIGFPE',
+  'SIGHUP',
+  'SIGILL',
+  'SIGINT',
+  'SIGIO',
+  'SIGIOT',
+  'SIGKILL',
+  'SIGPIPE',
+  'SIGPOLL',
+  'SIGPROF',
+  'SIGPWR',
+  'SIGQUIT',
+  'SIGSEGV',
+  'SIGSTOP',
+  'SIGSYS',
+  'SIGTERM',
+  'SIGTRAP',
+  'SIGTSTP',
+  'SIGTTIN',
+  'SIGTTOU',
+  'SIGURG',
+  'SIGUSR1',
+  'SIGUSR2',
+  'SIGVTALRM',
+  'SIGWINCH',
+  'SIGXCPU',
+  'SIGXFSZ',
+] as const;
+type KnownSignal = (typeof SIGNALS)[number];
+const KNOWN_SIGNALS = new Set<KnownSignal>(SIGNALS);
+
+const MAX_DIAGNOSTIC_VALUE = 2 ** 31 - 1;
+
+export interface WindowsWrapperDependencies {
+  execFile?: ChildExecutor;
+  now?: () => number;
+}
+
+export interface WindowsWrapperChildOutcome {
+  status: ChildOutcomeStatus;
+  exitCode: number | null;
+  errorCodeKind: ErrorCodeKind;
+  killed: boolean;
+  signal: KnownSignal | null;
+  elapsedMs: number;
+  stdoutBytes: number;
+  stderrBytes: number;
+}
+
+export interface WindowsWrapperResult {
+  code: number;
+  stderr: string;
+  stdout: string;
+  childOutcome: WindowsWrapperChildOutcome;
+}
+
+function boundedDiagnosticValue(value: number): number {
+  if (!Number.isFinite(value)) return MAX_DIAGNOSTIC_VALUE;
+  return Math.min(Math.max(0, Math.floor(value)), MAX_DIAGNOSTIC_VALUE);
+}
+
+function knownSignal(value: unknown): KnownSignal | null {
+  return typeof value === 'string' && KNOWN_SIGNALS.has(value as KnownSignal)
+    ? (value as KnownSignal)
+    : null;
+}
+
+function childOutcome(
+  error: NodeJS.ErrnoException | null,
+  stdout: string,
+  stderr: string,
+  startedAt: number,
+  now: () => number,
+): WindowsWrapperChildOutcome {
+  const childError = error as unknown as {
+    code?: unknown;
+    killed?: unknown;
+    signal?: unknown;
+  } | null;
+  const rawCode = childError?.code;
+  const exitCode = typeof rawCode === 'number' && Number.isSafeInteger(rawCode) ? rawCode : null;
+  const errorCodeKind: ErrorCodeKind =
+    error === null
+      ? 'none'
+      : exitCode !== null
+        ? 'numeric'
+        : rawCode === undefined || rawCode === null
+          ? 'missing'
+          : 'non-numeric';
+  const killed = childError?.killed === true;
+  const status: ChildOutcomeStatus =
+    error === null ? 'success' : killed ? 'killed' : exitCode !== null ? 'exit' : 'error';
+
+  return {
+    status,
+    exitCode: error === null ? 0 : exitCode,
+    errorCodeKind,
+    killed,
+    signal: knownSignal(childError?.signal),
+    elapsedMs: boundedDiagnosticValue(now() - startedAt),
+    stdoutBytes: boundedDiagnosticValue(Buffer.byteLength(stdout)),
+    stderrBytes: boundedDiagnosticValue(Buffer.byteLength(stderr)),
+  };
+}
+
+function runWindowsChild(
+  command: string,
+  args: string[],
+  input: Record<string, unknown>,
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+  timeout: number | undefined,
+  dependencies: WindowsWrapperDependencies,
+): Promise<WindowsWrapperResult> {
+  return new Promise((resolve, reject) => {
+    const now = dependencies.now ?? Date.now;
+    const startedAt = now();
+    // Node's native callback uses ExecException (whose code can be numeric),
+    // while the controlled test executor intentionally implements the
+    // narrower ErrnoException callback. The cast only bridges that declaration
+    // mismatch; the native executor itself is passed through unchanged.
+    const child = (dependencies.execFile ?? (execFile as unknown as ChildExecutor))(
+      command,
+      args,
+      { cwd, env, timeout },
+      (error, stdout, stderr) =>
+        resolve({
+          code: error ? ((error as { code?: number }).code ?? 1) : 0,
+          stdout,
+          stderr,
+          childOutcome: childOutcome(error, stdout, stderr, startedAt, now),
+        }),
+    );
+    if (!child.stdin) return reject(new Error('no stdin'));
+    child.stdin.on('error', () => {});
+    child.stdin.end(JSON.stringify(input));
+  });
+}
 
 /**
  * Drive the inner generated Windows wrapper (`powershell.exe -EncodedCommand`)
@@ -15,29 +176,23 @@ export function runWindowsWrapper(
   cwd: string,
   env: Record<string, string>,
   timeout?: number,
-): Promise<{ code: number; stderr: string; stdout: string }> {
-  return new Promise((resolve, reject) => {
-    // Never let an ambient value from the test host's own environment stand
-    // in for the wrapper's own fix — RP-266 round 3's security case relies
-    // on this var being genuinely absent unless the generated script itself
-    // sets it.
-    const merged: NodeJS.ProcessEnv = { ...process.env, ...env };
-    delete merged.NoDefaultCurrentDirectoryInExePath;
-    const child = execFile(
-      'powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-EncodedCommand', encodedCommand],
-      { cwd, env: merged, timeout },
-      (error, stdout, stderr) =>
-        resolve({ code: error ? ((error as { code?: number }).code ?? 1) : 0, stdout, stderr }),
-    );
-    if (!child.stdin) return reject(new Error('no stdin'));
-    // The large-stdin case has the wrapper exit before it reads all of its
-    // own input, so this write can fail with EOF/EPIPE. That is the scenario
-    // under test, not a harness failure: the verdict is the exit code the
-    // callback resolves with.
-    child.stdin.on('error', () => {});
-    child.stdin.end(JSON.stringify(input));
-  });
+  dependencies: WindowsWrapperDependencies = {},
+): Promise<WindowsWrapperResult> {
+  // Never let an ambient value from the test host's own environment stand
+  // in for the wrapper's own fix — RP-266 round 3's security case relies
+  // on this var being genuinely absent unless the generated script itself
+  // sets it.
+  const merged: NodeJS.ProcessEnv = { ...process.env, ...env };
+  delete merged.NoDefaultCurrentDirectoryInExePath;
+  return runWindowsChild(
+    'powershell.exe',
+    ['-NoProfile', '-NonInteractive', '-EncodedCommand', encodedCommand],
+    input,
+    cwd,
+    merged,
+    timeout,
+    dependencies,
+  );
 }
 
 /**
@@ -52,23 +207,17 @@ export function runWindowsCodexHost(
   cwd: string,
   env: Record<string, string>,
   timeout?: number,
-): Promise<{ code: number; stderr: string; stdout: string }> {
-  return new Promise((resolve, reject) => {
-    const child = execFile(
-      'powershell.exe',
-      ['-NoProfile', '-Command', commandWindows],
-      { cwd, env: { ...process.env, ...env }, timeout },
-      (error, stdout, stderr) =>
-        resolve({
-          code: error ? ((error as { code?: number }).code ?? 1) : 0,
-          stdout,
-          stderr,
-        }),
-    );
-    if (!child.stdin) return reject(new Error('no stdin'));
-    child.stdin.on('error', () => {});
-    child.stdin.end(JSON.stringify(input));
-  });
+  dependencies: WindowsWrapperDependencies = {},
+): Promise<WindowsWrapperResult> {
+  return runWindowsChild(
+    'powershell.exe',
+    ['-NoProfile', '-Command', commandWindows],
+    input,
+    cwd,
+    { ...process.env, ...env },
+    timeout,
+    dependencies,
+  );
 }
 
 /** The last JSON record on stdout, if it is a Codex PreToolUse deny envelope. */
