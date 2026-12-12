@@ -181,7 +181,7 @@ const readRoundState = (file) => {
         };
       }
       throw new Error(
-        `${file} exists but could not be read (${code ?? 'unknown error'}), so the ` +
+        `${file} could not be read (${code ?? 'unknown error'}), so the ` +
           'gate rounds for this branch are unknown. Refusing rather than starting the ' +
           'count again, which would hand this branch a full cap.',
         { cause: error },

@@ -322,12 +322,12 @@ describe('a transient counter read is bounded and never becomes a fresh count', 
   });
 
   it.each([
-    ['missing', [{ code: 'EPERM', next: 'missing' }], null],
-    ['not-directory', ['EBUSY', 'ENOTDIR'], JSON.stringify({ 'fix/a': 1 })],
-    ['malformed', [{ code: 'EBUSY', next: 'malformed' }], '{'],
+    ['missing', [{ code: 'EPERM', next: 'missing' }], null, 'ENOENT'],
+    ['not-directory', ['EBUSY', 'ENOTDIR'], JSON.stringify({ 'fix/a': 1 }), 'ENOTDIR'],
+    ['malformed', [{ code: 'EBUSY', next: 'malformed' }], '{', null],
   ] as const)(
     'does not map a later %s counter state to zero after an observed transient refusal',
-    async (_state, faults, bytes) => {
+    async (_state, faults, bytes, finalCode) => {
       const result = await runReadFaultedCounter(faults);
       const reported = JSON.parse(result.stdout) as { error: { message: string } };
 
@@ -336,6 +336,10 @@ describe('a transient counter read is bounded and never becomes a fresh count', 
         /gate rounds.*unknown|could not be read|not valid JSON/i,
       );
       expect(reported.error.message).toContain('gate-rounds.json');
+      if (finalCode) {
+        expect(reported.error.message).not.toMatch(/\bexists\b/i);
+        expect(reported.error.message).toContain(finalCode);
+      }
       expect(result.attempts).toBe(faults.length);
       expect(result.bytes).toBe(bytes);
       expect(result.files).toEqual(
