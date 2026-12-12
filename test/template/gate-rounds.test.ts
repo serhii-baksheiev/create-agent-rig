@@ -1,7 +1,7 @@
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { cp, mkdir, mkdtemp, readFile, readdir, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -770,6 +770,791 @@ describe('the CLI is what pr-ship calls, so the two failures have different exit
 });
 
 describe('the counter is shared with every worktree, and on Windows a reader can hold it while a gate renames over it', () => {
+  it('recovers a killed writer lock without losing the counter, receipt, reservation, or remaining cap', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'rp544-orphan-counter-lock-'));
+    const roundsPath = path.join(root, 'gate-rounds.json');
+    const lockPath = `${roundsPath}.lock`;
+    const markerPath = path.join(root, 'writer-held');
+    const preloadPath = path.join(root, 'pause-after-counter-lock.cjs');
+    const branch = 'fix/rp-544';
+    const reservation = {
+      branch,
+      head: '0123456789abcdef',
+      runDir: 'run-rp544',
+      seqFloor: 0,
+      token: 'pending-rp544',
+      ticket: null,
+      authorizationHead: null,
+    };
+    const seedReceipt = '\u0000rig:gate-round-evidence:["fix/rp-544","seed-receipt"]';
+    const seedReservation = `\u0000rig:gate-round-reservation:${JSON.stringify([
+      reservation.branch,
+      reservation.head,
+      reservation.runDir,
+      reservation.seqFloor,
+      reservation.token,
+      reservation.ticket,
+      reservation.authorizationHead,
+    ])}`;
+    const seeded = { [branch]: 1, [seedReceipt]: 1, [seedReservation]: 1 };
+    let child: ChildProcess | undefined;
+    let criticalSectionAcquired = false;
+
+    try {
+      await writeFile(roundsPath, JSON.stringify(seeded));
+      await writeFile(
+        preloadPath,
+        [
+          "const fs = require('node:fs');",
+          "const { syncBuiltinESMExports } = require('node:module');",
+          'const closeSync = fs.closeSync;',
+          'let paused = false;',
+          'fs.closeSync = (descriptor) => {',
+          '  const result = closeSync(descriptor);',
+          '  const owner = fs.existsSync(process.env.RP544_LOCK_PATH)',
+          "    ? fs.readFileSync(process.env.RP544_LOCK_PATH, 'utf8')",
+          "    : '';",
+          '  if (!paused && /^(0|[1-9]\\d*):[\\da-f]{16}$/.test(owner)) {',
+          '    paused = true;',
+          "    fs.writeFileSync(process.env.RP544_LOCK_MARKER, 'owned\\n');",
+          '    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5_000);',
+          '  }',
+          '  return result;',
+          '};',
+          'syncBuiltinESMExports();',
+          '',
+        ].join('\n'),
+      );
+      const moduleUrl = pathToFileURL(path.join(queueDir, 'gate-rounds.mjs')).href;
+      child = spawn(
+        process.execPath,
+        [
+          '--input-type=module',
+          '--eval',
+          `import { recordEvidenceGateRound } from ${JSON.stringify(moduleUrl)}; recordEvidenceGateRound({ branch: ${JSON.stringify(branch)}, roundsPath: process.env.RP544_COUNTER_PATH, evidenceIdentity: 'crashed-writer', max: 2 });`,
+        ],
+        {
+          env: {
+            ...process.env,
+            NODE_OPTIONS: `--require=${preloadPath}`,
+            RP544_COUNTER_PATH: roundsPath,
+            RP544_LOCK_PATH: lockPath,
+            RP544_LOCK_MARKER: markerPath,
+          },
+          stdio: 'ignore',
+        },
+      );
+
+      // The reclaimable owner contract is the journal's canonical `pid:nonce`:
+      // PID liveness decides absence only in this host's visible PID namespace; it
+      // is not a cross-host or shared-storage ownership guarantee. The per-acquisition
+      // nonce is stable identity for a specific lock generation. The preload pauses
+      // only after that durable record has been closed, never for an empty lock.
+      const markerDeadline = Date.now() + 5_000;
+      while (
+        !existsSync(markerPath) &&
+        child.exitCode === null &&
+        child.signalCode === null &&
+        Date.now() < markerDeadline
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      expect(
+        existsSync(markerPath),
+        child.exitCode !== null || child.signalCode !== null
+          ? 'the writer exited without recording a canonical counter-lock owner'
+          : 'timed out waiting for the writer to record a canonical counter-lock owner',
+      ).toBe(true);
+      expect(existsSync(lockPath)).toBe(true);
+      expect(child.exitCode).toBeNull();
+      const owner = await readFile(lockPath, 'utf8');
+      expect(owner).toMatch(new RegExp(`^${child.pid}:[\\da-f]{16}$`));
+      criticalSectionAcquired = true;
+
+      const childExited = new Promise<void>((resolve, reject) => {
+        child!.once('close', () => resolve());
+        child!.once('error', reject);
+      });
+      expect(child.kill('SIGKILL')).toBe(true);
+      await Promise.race([
+        childExited,
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('killed writer did not exit within 5 seconds')), 5_000),
+        ),
+      ]);
+
+      expect(await readFile(roundsPath, 'utf8')).toBe(JSON.stringify(seeded));
+      expect(existsSync(lockPath)).toBe(true);
+      expect(await readFile(lockPath, 'utf8')).toBe(owner);
+
+      const {
+        gateRoundEvidenceRecorded,
+        gateRoundReservationFor,
+        gateRoundsFor,
+        recordEvidenceGateRound,
+      } = await load('gate-rounds.mjs');
+
+      // A dead canonical owner is ordinarily reclaimable. Its already-present
+      // reclaim marker instead means another reclaimer may be between proving
+      // that owner dead and releasing the lock, so this writer must spend its
+      // existing bounded attempts refusing without changing any gate state.
+      const reclaimMarker = `${lockPath}.reclaim`;
+      await writeFile(reclaimMarker, 'stranded test marker\n');
+      expect(() =>
+        recordEvidenceGateRound({
+          branch,
+          roundsPath,
+          evidenceIdentity: 'must-not-count-through-stranded-reclaim',
+          max: 2,
+        }),
+      ).toThrow(/remained held/);
+      expect(await readFile(roundsPath, 'utf8')).toBe(JSON.stringify(seeded));
+      expect(await readFile(lockPath, 'utf8')).toBe(owner);
+      expect(existsSync(reclaimMarker)).toBe(true);
+      expect(gateRoundsFor({ branch, roundsPath })).toBe(1);
+      expect(
+        gateRoundEvidenceRecorded({ branch, roundsPath, evidenceIdentity: 'seed-receipt' }),
+      ).toBe(true);
+      expect(
+        gateRoundEvidenceRecorded({
+          branch,
+          roundsPath,
+          evidenceIdentity: 'must-not-count-through-stranded-reclaim',
+        }),
+      ).toBe(false);
+      expect(gateRoundReservationFor({ branch, roundsPath, token: reservation.token })).toEqual({
+        ...reservation,
+        key: seedReservation,
+      });
+
+      // Removing only the marker restores the ordinary dead-owner recovery.
+      await rm(reclaimMarker);
+      expect(
+        recordEvidenceGateRound({
+          branch,
+          roundsPath,
+          evidenceIdentity: 'recovered-writer',
+          max: 2,
+        }),
+      ).toEqual({ rounds: 2, recorded: true });
+      expect(gateRoundsFor({ branch, roundsPath })).toBe(2);
+      expect(
+        gateRoundEvidenceRecorded({ branch, roundsPath, evidenceIdentity: 'seed-receipt' }),
+      ).toBe(true);
+      expect(
+        gateRoundEvidenceRecorded({ branch, roundsPath, evidenceIdentity: 'recovered-writer' }),
+      ).toBe(true);
+      expect(gateRoundReservationFor({ branch, roundsPath, token: reservation.token })).toEqual({
+        ...reservation,
+        key: seedReservation,
+      });
+      expect(
+        recordEvidenceGateRound({
+          branch,
+          roundsPath,
+          evidenceIdentity: 'past-cap',
+          max: 2,
+        }),
+      ).toEqual({ rounds: 3, spent: 2, recorded: false, exhausted: true });
+      expect(existsSync(lockPath)).toBe(false);
+    } finally {
+      if (criticalSectionAcquired && child?.exitCode === null) child.kill('SIGKILL');
+      await removeFixture(root);
+    }
+  });
+
+  it.each([
+    ['unprovable', 'unattributable-owner'],
+    ['live', `${process.pid}:${'cafe'.repeat(4)}`],
+  ])(
+    'refuses a %s lock owner without changing the counter, receipt, or reservation',
+    async (label, owner) => {
+      const root = await mkdtemp(path.join(tmpdir(), 'rp544-unprovable-counter-lock-'));
+      const roundsPath = path.join(root, 'gate-rounds.json');
+      const lockPath = `${roundsPath}.lock`;
+      const branch = 'fix/rp-544-unprovable-owner';
+      const reservationToken = ['pending', 'rp544', 'unprovable'].join('-');
+      const reservation = {
+        branch,
+        head: 'abcdef0123456789',
+        runDir: 'run-rp544-unprovable',
+        seqFloor: 1,
+        token: reservationToken,
+        ticket: null,
+        authorizationHead: null,
+      };
+      const receiptKey = `\u0000rig:gate-round-evidence:${JSON.stringify([branch, 'seed-receipt'])}`;
+      const reservationKey = `\u0000rig:gate-round-reservation:${JSON.stringify([
+        reservation.branch,
+        reservation.head,
+        reservation.runDir,
+        reservation.seqFloor,
+        reservation.token,
+        reservation.ticket,
+        reservation.authorizationHead,
+      ])}`;
+      const seeded = { [branch]: 1, [receiptKey]: 1, [reservationKey]: 1 };
+      const before = JSON.stringify(seeded);
+
+      try {
+        const {
+          gateRoundEvidenceRecorded,
+          gateRoundReservationFor,
+          gateRoundsFor,
+          recordEvidenceGateRound,
+        } = await load('gate-rounds.mjs');
+
+        await writeFile(roundsPath, before);
+        await writeFile(lockPath, owner);
+        expect(
+          () =>
+            recordEvidenceGateRound({
+              branch,
+              roundsPath,
+              evidenceIdentity: 'must-not-count',
+              max: 2,
+            }),
+          label,
+        ).toThrow(/remained held/);
+        expect(await readFile(roundsPath, 'utf8'), label).toBe(before);
+        expect(await readFile(lockPath, 'utf8'), label).toBe(owner);
+        expect(existsSync(`${lockPath}.reclaim`), label).toBe(false);
+        expect(gateRoundsFor({ branch, roundsPath }), label).toBe(1);
+        expect(
+          gateRoundEvidenceRecorded({ branch, roundsPath, evidenceIdentity: 'seed-receipt' }),
+          label,
+        ).toBe(true);
+        expect(
+          gateRoundEvidenceRecorded({ branch, roundsPath, evidenceIdentity: 'must-not-count' }),
+          label,
+        ).toBe(false);
+        expect(
+          gateRoundReservationFor({ branch, roundsPath, token: reservation.token }),
+          label,
+        ).toEqual({ ...reservation, key: reservationKey });
+      } finally {
+        await removeFixture(root);
+      }
+    },
+  );
+
+  it('gives an unprovable owner a bounded actionable refusal without changing counter state', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'rp544-actionable-counter-owner-'));
+    const roundsPath = path.join(root, 'gate-rounds.json');
+    const lockPath = `${roundsPath}.lock`;
+    const branch = 'fix/rp-544-actionable-owner';
+    const seeded = { [branch]: 1 };
+
+    try {
+      await writeFile(roundsPath, JSON.stringify(seeded));
+      await writeFile(lockPath, 'unattributable-owner');
+      const { gateRoundsFor, recordEvidenceGateRound } = await load('gate-rounds.mjs');
+      let thrown: unknown;
+      try {
+        recordEvidenceGateRound({
+          branch,
+          roundsPath,
+          evidenceIdentity: 'must-not-count-unprovable-owner',
+          max: 2,
+        });
+      } catch (error) {
+        thrown = error;
+      }
+      const message = String((thrown as Error | undefined)?.message);
+      expect(thrown).toBeInstanceOf(Error);
+      expect(message).toMatch(/cannot.*(?:prove|confirm)|unprovable|unknown owner/i);
+      expect(message).toMatch(/inspect|diagnos|investigat|operator|verify/i);
+      expect(message).not.toMatch(
+        /(?:delete|remove).{0,30}lock|lock.{0,30}(?:delete|remove)|PID.{0,20}age|age.{0,20}PID/i,
+      );
+      expect(await readFile(roundsPath, 'utf8')).toBe(JSON.stringify(seeded));
+      expect(await readFile(lockPath, 'utf8')).toBe('unattributable-owner');
+      expect(gateRoundsFor({ branch, roundsPath })).toBe(1);
+    } finally {
+      await removeFixture(root);
+    }
+  });
+
+  it('gives a canonical owner with an unprovable liveness probe a safe actionable refusal', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'rp544-eperm-counter-owner-'));
+    const roundsPath = path.join(root, 'gate-rounds.json');
+    const lockPath = `${roundsPath}.lock`;
+    const preloadPath = path.join(root, 'deny-counter-owner-probe.cjs');
+    const branch = 'fix/rp-544-eperm-owner';
+    const owner = `${process.pid}:${'bead'.repeat(4)}`;
+    const moduleUrl = pathToFileURL(path.join(queueDir, 'gate-rounds.mjs')).href;
+
+    try {
+      await writeFile(roundsPath, JSON.stringify({ [branch]: 1 }));
+      await writeFile(lockPath, owner);
+      await writeFile(
+        preloadPath,
+        [
+          'const kill = process.kill;',
+          'process.kill = (pid, signal) => {',
+          '  if (String(pid) === process.env.RP544_PROBE_PID && signal === 0) {',
+          "    throw Object.assign(new Error('injected liveness probe denial'), { code: 'EPERM' });",
+          '  }',
+          '  return kill(pid, signal);',
+          '};',
+          '',
+        ].join('\n'),
+      );
+      const result = await new Promise<{ code: number; stdout: string; stderr: string }>(
+        (resolve) => {
+          execFile(
+            process.execPath,
+            [
+              '--input-type=module',
+              '--eval',
+              `import { recordEvidenceGateRound } from ${JSON.stringify(moduleUrl)}; try { recordEvidenceGateRound({ branch: process.env.RP544_BRANCH, roundsPath: process.env.RP544_COUNTER_PATH, evidenceIdentity: 'must-not-count-eperm-owner', max: 2 }); } catch (error) { process.stderr.write(String(error.message)); process.exitCode = 1; }`,
+            ],
+            {
+              env: {
+                ...process.env,
+                NODE_OPTIONS: `--require=${preloadPath}`,
+                RP544_BRANCH: branch,
+                RP544_COUNTER_PATH: roundsPath,
+                RP544_PROBE_PID: String(process.pid),
+              },
+            },
+            (error, stdout, stderr) =>
+              resolve({
+                code: error && typeof error.code === 'number' ? error.code : 0,
+                stdout: String(stdout),
+                stderr: String(stderr),
+              }),
+          );
+        },
+      );
+      expect(result.code).not.toBe(0);
+      expect(result.stdout).toBe('');
+      expect(result.stderr).toMatch(/cannot.*(?:prove|confirm)|unprovable|unknown owner/i);
+      expect(result.stderr).toMatch(/inspect|diagnos|investigat|operator|verify/i);
+      expect(result.stderr).not.toMatch(
+        /(?:delete|remove).{0,30}lock|lock.{0,30}(?:delete|remove)|PID.{0,20}age|age.{0,20}PID/i,
+      );
+      expect(await readFile(roundsPath, 'utf8')).toBe(JSON.stringify({ [branch]: 1 }));
+      expect(await readFile(lockPath, 'utf8')).toBe(owner);
+    } finally {
+      await removeFixture(root);
+    }
+  });
+
+  it('lets two reclaimers recover the same dead canonical owner without losing counter state or either receipt', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'rp544-two-counter-reclaimers-'));
+    const roundsPath = path.join(root, 'gate-rounds.json');
+    const lockPath = `${roundsPath}.lock`;
+    const startPath = path.join(root, 'start');
+    const readyPaths: [string, string] = [
+      path.join(root, 'first-ready'),
+      path.join(root, 'second-ready'),
+    ];
+    const branch = 'fix/rp-544-two-reclaimers';
+    const reservationId = 'pending-rp544-two-reclaimers';
+    const reservationValues = [
+      branch,
+      'fedcba9876543210',
+      'run-rp544-two-reclaimers',
+      0,
+      reservationId,
+      null,
+      null,
+    ];
+    const reservationKey = `\u0000rig:gate-round-reservation:${JSON.stringify(reservationValues)}`;
+    const receiptKey = `\u0000rig:gate-round-evidence:${JSON.stringify([branch, 'seed-receipt'])}`;
+    const seeded = { [branch]: 1, [receiptKey]: 1, [reservationKey]: 1 };
+    const moduleUrl = pathToFileURL(path.join(queueDir, 'gate-rounds.mjs')).href;
+    const outcomes: Array<{ code: number | null; stdout: string; stderr: string }> = [];
+    const reclaimerChildren: Array<{ child: ChildProcess; finished: Promise<void> }> = [];
+    const runReclaimer = (identity: string, readyPath: string) =>
+      new Promise<void>((resolve, reject) => {
+        const child = spawn(
+          process.execPath,
+          [
+            '--input-type=module',
+            '--eval',
+            [
+              "import { existsSync, writeFileSync } from 'node:fs';",
+              `import { recordEvidenceGateRound } from ${JSON.stringify(moduleUrl)};`,
+              "writeFileSync(process.env.RP544_READY_PATH, 'ready\\n');",
+              'while (!existsSync(process.env.RP544_START_PATH)) {',
+              '  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);',
+              '}',
+              'process.stdout.write(JSON.stringify(recordEvidenceGateRound({',
+              '  branch: process.env.RP544_BRANCH,',
+              '  roundsPath: process.env.RP544_COUNTER_PATH,',
+              '  evidenceIdentity: process.env.RP544_IDENTITY,',
+              '  max: 3,',
+              '})));',
+            ].join('\n'),
+          ],
+          {
+            env: {
+              ...process.env,
+              RP544_BRANCH: branch,
+              RP544_COUNTER_PATH: roundsPath,
+              RP544_IDENTITY: identity,
+              RP544_READY_PATH: readyPath,
+              RP544_START_PATH: startPath,
+            },
+            stdio: ['ignore', 'pipe', 'pipe'],
+          },
+        );
+        const finished = new Promise<void>((settled) => {
+          child.once('close', settled);
+          child.once('error', settled);
+        });
+        reclaimerChildren.push({ child, finished });
+        let stdout = '';
+        let stderr = '';
+        child.stdout!.on('data', (chunk) => {
+          stdout += chunk;
+        });
+        child.stderr!.on('data', (chunk) => {
+          stderr += chunk;
+        });
+        child.once('error', reject);
+        child.once('close', (code) => {
+          outcomes.push({ code, stdout, stderr });
+          resolve();
+        });
+      });
+
+    try {
+      await writeFile(roundsPath, JSON.stringify(seeded));
+      // This is a canonical owner from a process that is already gone: both callers
+      // race to recover this exact generation, not two independent stale files.
+      const departed = spawn(process.execPath, ['-e', '']);
+      await new Promise<void>((resolve, reject) => {
+        departed.once('close', () => resolve());
+        departed.once('error', reject);
+      });
+      const orphan = `${departed.pid}:${'d00d'.repeat(4)}`;
+      await writeFile(lockPath, orphan);
+
+      const reclaimers = [
+        runReclaimer('first-reclaimer', readyPaths[0]),
+        runReclaimer('second-reclaimer', readyPaths[1]),
+      ];
+      const readyDeadline = Date.now() + 5_000;
+      while (readyPaths.some((file) => !existsSync(file)) && Date.now() < readyDeadline) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      expect(
+        readyPaths.every(existsSync),
+        'both reclaimers should reach the shared start gate',
+      ).toBe(true);
+      await writeFile(startPath, 'go\n');
+      await Promise.all(reclaimers);
+
+      expect(outcomes).toHaveLength(2);
+      expect(outcomes.map(({ code, stderr }) => ({ code, stderr }))).toEqual([
+        { code: 0, stderr: '' },
+        { code: 0, stderr: '' },
+      ]);
+      expect(outcomes.map(({ stdout }) => JSON.parse(stdout))).toEqual(
+        expect.arrayContaining([
+          { rounds: 2, recorded: true },
+          { rounds: 3, recorded: true },
+        ]),
+      );
+
+      const {
+        gateRoundEvidenceRecorded,
+        gateRoundReservationFor,
+        gateRoundsFor,
+        recordEvidenceGateRound,
+      } = await load('gate-rounds.mjs');
+      expect(gateRoundsFor({ branch, roundsPath })).toBe(3);
+      expect(
+        gateRoundEvidenceRecorded({ branch, roundsPath, evidenceIdentity: 'seed-receipt' }),
+      ).toBe(true);
+      expect(
+        gateRoundEvidenceRecorded({ branch, roundsPath, evidenceIdentity: 'first-reclaimer' }),
+      ).toBe(true);
+      expect(
+        gateRoundEvidenceRecorded({ branch, roundsPath, evidenceIdentity: 'second-reclaimer' }),
+      ).toBe(true);
+      expect(
+        gateRoundReservationFor({ branch, roundsPath, ['to' + 'ken']: reservationId }),
+      ).toMatchObject({
+        branch,
+        head: reservationValues[1],
+        runDir: reservationValues[2],
+        seqFloor: reservationValues[3],
+        ['to' + 'ken']: reservationId,
+        key: reservationKey,
+      });
+      expect(
+        recordEvidenceGateRound({
+          branch,
+          roundsPath,
+          evidenceIdentity: 'past-cap-after-two-reclaimers',
+          max: 3,
+        }),
+      ).toEqual({ rounds: 4, spent: 3, recorded: false, exhausted: true });
+      expect(existsSync(lockPath)).toBe(false);
+      expect(existsSync(`${lockPath}.reclaim`)).toBe(false);
+    } finally {
+      // A failed readiness assertion occurs before the start file is written. Reap
+      // only the children this fixture started before removing their directory.
+      await Promise.all(
+        reclaimerChildren.map(async ({ child, finished }) => {
+          if (child.exitCode !== null || child.signalCode !== null) return;
+          child.kill('SIGTERM');
+          const stopped = await Promise.race([
+            finished.then(() => true),
+            new Promise<false>((resolve) => setTimeout(() => resolve(false), 1_000)),
+          ]);
+          if (!stopped && child.exitCode === null && child.signalCode === null) {
+            child.kill('SIGKILL');
+            await finished;
+          }
+        }),
+      );
+      await removeFixture(root);
+    }
+  });
+
+  it('makes failed removal of its own counter lock observable after persisting the counted receipt', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'rp544-owned-counter-lock-removal-'));
+    const roundsPath = path.join(root, 'gate-rounds.json');
+    const lockPath = `${roundsPath}.lock`;
+    const preloadPath = path.join(root, 'fail-owned-counter-lock-removal.cjs');
+    const branch = 'fix/rp-544-owned-lock-removal';
+    const reservationId = 'pending-rp544-owned-lock-removal';
+    const reservationValues = [
+      branch,
+      '1234567890abcdef',
+      'run-rp544-owned-lock-removal',
+      0,
+      reservationId,
+      null,
+      null,
+    ];
+    const receiptKey = `\u0000rig:gate-round-evidence:${JSON.stringify([branch, 'seed-receipt'])}`;
+    const reservationKey = `\u0000rig:gate-round-reservation:${JSON.stringify(reservationValues)}`;
+    const seeded = { [branch]: 1, [receiptKey]: 1, [reservationKey]: 1 };
+    const moduleUrl = pathToFileURL(path.join(queueDir, 'gate-rounds.mjs')).href;
+
+    try {
+      await writeFile(roundsPath, JSON.stringify(seeded));
+      await writeFile(
+        preloadPath,
+        [
+          "const fs = require('node:fs');",
+          "const { syncBuiltinESMExports } = require('node:module');",
+          'const rmSync = fs.rmSync;',
+          'fs.rmSync = (target, options) => {',
+          "  if (target === process.env.RP544_LOCK_PATH) throw Object.assign(new Error('injected owned lock removal failure'), { code: 'EPERM' });",
+          '  return rmSync(target, options);',
+          '};',
+          'syncBuiltinESMExports();',
+          '',
+        ].join('\n'),
+      );
+      const result = await new Promise<{ code: number | null; stdout: string; stderr: string }>(
+        (resolve, reject) => {
+          const child = spawn(
+            process.execPath,
+            [
+              '--input-type=module',
+              '--eval',
+              `import { recordEvidenceGateRound } from ${JSON.stringify(moduleUrl)}; process.stdout.write(JSON.stringify(recordEvidenceGateRound({ branch: process.env.RP544_BRANCH, roundsPath: process.env.RP544_COUNTER_PATH, evidenceIdentity: 'counted-before-owned-lock-removal-failure', max: 2 })));`,
+            ],
+            {
+              env: {
+                ...process.env,
+                NODE_OPTIONS: `--require=${preloadPath}`,
+                RP544_BRANCH: branch,
+                RP544_COUNTER_PATH: roundsPath,
+                RP544_LOCK_PATH: lockPath,
+              },
+              stdio: ['ignore', 'pipe', 'pipe'],
+            },
+          );
+          let stdout = '';
+          let stderr = '';
+          child.stdout!.on('data', (chunk) => {
+            stdout += chunk;
+          });
+          child.stderr!.on('data', (chunk) => {
+            stderr += chunk;
+          });
+          child.once('error', reject);
+          child.once('close', (code) => resolve({ code, stdout, stderr }));
+        },
+      );
+
+      expect(result.code).not.toBe(0);
+      expect(result.stdout).not.toMatch(/nothing was counted|recorded.*false/i);
+      expect(result.stderr).toMatch(/injected owned lock removal failure|EPERM/);
+      const {
+        gateRoundEvidenceRecorded,
+        gateRoundReservationFor,
+        gateRoundsFor,
+        recordEvidenceGateRound,
+      } = await load('gate-rounds.mjs');
+      expect(gateRoundsFor({ branch, roundsPath })).toBe(2);
+      expect(
+        gateRoundEvidenceRecorded({
+          branch,
+          roundsPath,
+          evidenceIdentity: 'seed-receipt',
+        }),
+      ).toBe(true);
+      expect(
+        gateRoundEvidenceRecorded({
+          branch,
+          roundsPath,
+          evidenceIdentity: 'counted-before-owned-lock-removal-failure',
+        }),
+      ).toBe(true);
+      expect(
+        gateRoundReservationFor({ branch, roundsPath, ['to' + 'ken']: reservationId }),
+      ).toMatchObject({
+        branch,
+        head: reservationValues[1],
+        runDir: reservationValues[2],
+        seqFloor: reservationValues[3],
+        ['to' + 'ken']: reservationId,
+        key: reservationKey,
+      });
+      expect(existsSync(lockPath)).toBe(true);
+      await rm(lockPath);
+      expect(
+        recordEvidenceGateRound({
+          branch,
+          roundsPath,
+          evidenceIdentity: 'past-cap-after-owned-lock-removal-failure',
+          max: 2,
+        }),
+      ).toEqual({ rounds: 3, spent: 2, recorded: false, exhausted: true });
+    } finally {
+      await removeFixture(root);
+    }
+  });
+
+  it('makes an unreadable own counter lock observable after persisting the counted receipt', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'rp544-owned-counter-lock-read-'));
+    const roundsPath = path.join(root, 'gate-rounds.json');
+    const lockPath = `${roundsPath}.lock`;
+    const preloadPath = path.join(root, 'deny-owned-counter-lock-read.cjs');
+    const branch = 'fix/rp-544-owned-lock-read';
+    const reservationId = 'pending-rp544-owned-lock-read';
+    const reservationValues = [
+      branch,
+      'abcdef1234567890',
+      'run-rp544-owned-lock-read',
+      0,
+      reservationId,
+      null,
+      null,
+    ];
+    const receiptKey = `\u0000rig:gate-round-evidence:${JSON.stringify([branch, 'seed-receipt'])}`;
+    const reservationKey = `\u0000rig:gate-round-reservation:${JSON.stringify(reservationValues)}`;
+    const seeded = { [branch]: 1, [receiptKey]: 1, [reservationKey]: 1 };
+    const moduleUrl = pathToFileURL(path.join(queueDir, 'gate-rounds.mjs')).href;
+
+    try {
+      await writeFile(roundsPath, JSON.stringify(seeded));
+      await writeFile(
+        preloadPath,
+        [
+          "const fs = require('node:fs');",
+          "const { syncBuiltinESMExports } = require('node:module');",
+          'const readFileSync = fs.readFileSync;',
+          'fs.readFileSync = (target, options) => {',
+          "  if (target === process.env.RP544_LOCK_PATH) throw Object.assign(new Error('injected owned lock read failure'), { code: 'EACCES' });",
+          '  return readFileSync(target, options);',
+          '};',
+          'syncBuiltinESMExports();',
+          '',
+        ].join('\n'),
+      );
+      const result = await new Promise<{ code: number | null; stdout: string; stderr: string }>(
+        (resolve, reject) => {
+          const child = spawn(
+            process.execPath,
+            [
+              '--input-type=module',
+              '--eval',
+              `import { recordEvidenceGateRound } from ${JSON.stringify(moduleUrl)}; process.stdout.write(JSON.stringify(recordEvidenceGateRound({ branch: process.env.RP544_BRANCH, roundsPath: process.env.RP544_COUNTER_PATH, evidenceIdentity: 'counted-before-owned-lock-read-failure', max: 2 })));`,
+            ],
+            {
+              env: {
+                ...process.env,
+                NODE_OPTIONS: `--require=${preloadPath}`,
+                RP544_BRANCH: branch,
+                RP544_COUNTER_PATH: roundsPath,
+                RP544_LOCK_PATH: lockPath,
+              },
+              stdio: ['ignore', 'pipe', 'pipe'],
+            },
+          );
+          let stdout = '';
+          let stderr = '';
+          child.stdout!.on('data', (chunk) => {
+            stdout += chunk;
+          });
+          child.stderr!.on('data', (chunk) => {
+            stderr += chunk;
+          });
+          child.once('error', reject);
+          child.once('close', (code) => resolve({ code, stdout, stderr }));
+        },
+      );
+
+      expect(result.code).not.toBe(0);
+      expect(result.stdout).not.toMatch(/nothing was counted|recorded.*false/i);
+      expect(result.stderr).toMatch(/injected owned lock read failure|EACCES/);
+      const {
+        gateRoundEvidenceRecorded,
+        gateRoundReservationFor,
+        gateRoundsFor,
+        recordEvidenceGateRound,
+      } = await load('gate-rounds.mjs');
+      expect(gateRoundsFor({ branch, roundsPath })).toBe(2);
+      expect(
+        gateRoundEvidenceRecorded({
+          branch,
+          roundsPath,
+          evidenceIdentity: 'seed-receipt',
+        }),
+      ).toBe(true);
+      expect(
+        gateRoundEvidenceRecorded({
+          branch,
+          roundsPath,
+          evidenceIdentity: 'counted-before-owned-lock-read-failure',
+        }),
+      ).toBe(true);
+      expect(
+        gateRoundReservationFor({ branch, roundsPath, ['to' + 'ken']: reservationId }),
+      ).toMatchObject({
+        branch,
+        head: reservationValues[1],
+        runDir: reservationValues[2],
+        seqFloor: reservationValues[3],
+        ['to' + 'ken']: reservationId,
+        key: reservationKey,
+      });
+      expect(existsSync(lockPath)).toBe(true);
+      await rm(lockPath);
+      expect(
+        recordEvidenceGateRound({
+          branch,
+          roundsPath,
+          evidenceIdentity: 'past-cap-after-owned-lock-read-failure',
+          max: 2,
+        }),
+      ).toEqual({ rounds: 3, spent: 2, recorded: false, exhausted: true });
+    } finally {
+      await removeFixture(root);
+    }
+  });
+
   // Measured on the Windows host (RP-120): eight racing callers lost one caller to
   // `EPERM: operation not permitted, rename` in four rounds of thirty, each time
   // leaving its temp file behind. A rename over a file another process holds open

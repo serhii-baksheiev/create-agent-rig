@@ -42,6 +42,7 @@
  * and › "gives up past its budget, removes its temp file, keeps the old count, and names the code and the file".
  */
 
+import { randomBytes } from 'node:crypto';
 import { closeSync, openSync, renameSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -321,25 +322,105 @@ const writeRoundState = (file, rounds) => {
 const COUNTER_LOCK_ATTEMPTS = 200;
 const COUNTER_LOCK_BACKOFF_MS = 10;
 
+const counterLockOwner = () => `${process.pid}:${randomBytes(8).toString('hex')}`;
+
+const ownerIsConfirmedDead = (owner) => {
+  const match = /^(0|[1-9]\d*):[\da-f]{16}$/.exec(owner);
+  if (!match) return false;
+
+  const pid = Number(match[1]);
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    return error?.code === 'ESRCH';
+  }
+};
+
+const tryReclaimCounterLock = (lock) => {
+  const marker = `${lock}.reclaim`;
+  let markerFd;
+  try {
+    markerFd = openSync(marker, 'wx');
+  } catch {
+    return;
+  }
+  try {
+    closeSync(markerFd);
+    let owner;
+    try {
+      owner = readFileSync(lock, 'utf8');
+    } catch {
+      return;
+    }
+    if (!ownerIsConfirmedDead(owner)) return;
+
+    try {
+      if (readFileSync(lock, 'utf8') === owner && ownerIsConfirmedDead(owner)) {
+        rmSync(lock, { force: true });
+      }
+    } catch {
+      // Gone or unreadable: this caller has nothing safe to reclaim.
+    }
+  } finally {
+    try {
+      rmSync(marker, { force: true });
+    } catch {
+      // A stranded marker is deliberately fail-closed rather than another lock
+      // ownership judgement with its own reclaim race; `gate-rounds.test.ts`
+      // (absent in a generated rig) › "recovers a killed writer lock without
+      // losing the counter, receipt, reservation, or remaining cap" exercises
+      // that refusal.
+    }
+  }
+};
+
+const releaseCounterLock = ({ lock, owner }) => {
+  let lockOwner;
+  try {
+    lockOwner = readFileSync(lock, 'utf8');
+  } catch (error) {
+    // Gone or replaced: this caller no longer owns anything to release.
+    if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return;
+    throw error;
+  }
+  if (lockOwner === owner) rmSync(lock, { force: true });
+};
+
 const withCounterLock = (file, work) => {
   const lock = `${file}.lock`;
+  const owner = counterLockOwner();
   let held = false;
+  let reclaimAttempted = false;
   for (let attempt = 1; attempt <= COUNTER_LOCK_ATTEMPTS; attempt += 1) {
     try {
       const fd = openSync(lock, 'wx');
+      writeFileSync(fd, owner);
       closeSync(fd);
       held = true;
       break;
     } catch (error) {
       if (error?.code !== 'EEXIST') throw error;
+      if (!reclaimAttempted) {
+        reclaimAttempted = true;
+        tryReclaimCounterLock(lock);
+        continue;
+      }
       if (attempt < COUNTER_LOCK_ATTEMPTS) pause(COUNTER_LOCK_BACKOFF_MS);
     }
   }
-  if (!held) throw new Error(`${lock} remained held while recording a gate round; nothing was counted.`);
+  if (!held) {
+    throw new Error(
+      `${lock} remained held while recording a gate round; cannot prove its owner is absent. ` +
+        'Inspect the owner and diagnose the lock state with an operator before continuing; nothing was counted.',
+    );
+  }
   try {
     return work();
   } finally {
-    rmSync(lock, { force: true });
+    releaseCounterLock({ lock, owner });
   }
 };
 
