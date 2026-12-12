@@ -5,12 +5,13 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { promisify } from 'node:util';
+import { getSystemErrorMap, promisify } from 'node:util';
 
 import { removeFixture } from '../helpers/remove-fixture.js';
 
 const exec = promisify(execFile);
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+const systemErrnos = new Set([...getSystemErrorMap().values()].map(([name]) => name));
 
 /**
  * Runs `fn` with `npm_config_offline` set, then restores it.
@@ -237,8 +238,9 @@ type ExecFailure = {
 };
 
 type SubprocessLifecycle = {
-  onSpawn?: (child: unknown) => void;
+  onSpawn?: (pid: number | null) => void;
   onDeadline?: () => void;
+  onExit?: (code: unknown, signal: unknown) => void;
 };
 
 type RunOptions = NonNullable<Parameters<typeof exec>[2]> & { lifecycle?: SubprocessLifecycle };
@@ -257,6 +259,9 @@ export const MAX_DEBUG_LOGS = 4;
 const asText = (value: string | Buffer | undefined): string =>
   typeof value === 'string' ? value : Buffer.isBuffer(value) ? value.toString('utf8') : '';
 
+const capturedByteCount = (value: string | Buffer | undefined): number =>
+  Buffer.isBuffer(value) ? value.length : typeof value === 'string' ? Buffer.byteLength(value) : 0;
+
 /** Exit metadata is an own numeric child status, never a spawn errno. */
 const ownChildExitCode = (value: unknown): number | null => {
   if (typeof value !== 'object' || value === null) return null;
@@ -268,11 +273,12 @@ const ownChildExitCode = (value: unknown): number | null => {
   }
 };
 
-/** ENOENT describes a spawn failure, but is never child exit metadata. */
-const ownSpawnErrno = (value: unknown): 'ENOENT' | null => {
+/** A system spawn errno is diagnostic text, never child exit metadata. */
+const ownSpawnErrno = (value: unknown): string | null => {
   if (typeof value !== 'object' || value === null) return null;
   try {
-    return Object.getOwnPropertyDescriptor(value, 'code')?.value === 'ENOENT' ? 'ENOENT' : null;
+    const code = Object.getOwnPropertyDescriptor(value, 'code')?.value;
+    return typeof code === 'string' && code.length <= 32 && systemErrnos.has(code) ? code : null;
   } catch {
     return null;
   }
@@ -738,7 +744,17 @@ export const run = async (
     const child = execution.child;
     child.once('spawn', () => {
       try {
-        lifecycle?.onSpawn?.(child);
+        const pid = Object.getOwnPropertyDescriptor(child, 'pid')?.value;
+        lifecycle?.onSpawn?.(
+          typeof pid === 'number' && Number.isSafeInteger(pid) && pid > 0 ? pid : null,
+        );
+      } catch {
+        // Diagnostics cannot affect the command lifecycle.
+      }
+    });
+    child.once('exit', (code, signal) => {
+      try {
+        lifecycle?.onExit?.(code, signal);
       } catch {
         // Diagnostics cannot affect the command lifecycle.
       }
@@ -798,8 +814,8 @@ export const run = async (
     Object.assign(report, {
       code,
       signal,
-      stdoutBytes: Buffer.byteLength(asText(failure.stdout)),
-      stderrBytes: Buffer.byteLength(asText(failure.stderr)),
+      stdoutBytes: capturedByteCount(failure.stdout),
+      stderrBytes: capturedByteCount(failure.stderr),
     });
     throw report;
   } finally {

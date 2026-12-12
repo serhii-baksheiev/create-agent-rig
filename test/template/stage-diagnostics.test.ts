@@ -137,7 +137,7 @@ afterEach(() => {
     const records = child.output.split('\n').filter((line) => line.startsWith('stage='));
     expect(records).toEqual([
       expect.stringMatching(
-        /^stage=node-subprocess ordinal=1 event=FAILED state=settled elapsedMs=\d+ childPid=[1-9]\d* deadlineObserved=false status=none signal=none stdoutBytes=[1-9]\d* stderrBytes=0$/,
+        /^stage=node-subprocess ordinal=1 event=FAILED state=settled elapsedMs=\d+ childPid=[1-9]\d* deadlineObserved=false childExitStatus=0 childExitSignal=none status=none signal=none stdoutBytes=[1-9]\d* stderrBytes=0$/,
       ),
     ]);
     expect(records.join('\n')).not.toContain('RP659_CONTROLLED_AFTER_EACH');
@@ -1053,6 +1053,152 @@ test('RP650 actual direct gitClone', async () => {
       if (fakeTimers) await vi.runAllTimersAsync();
       await deadlineRun?.catch(() => undefined);
       if (fakeTimers) vi.useRealTimers();
+      await removeFixture(root);
+    }
+  });
+
+  it('passes only scalar lifecycle metadata to observers', async () => {
+    const canary = ['RP659', 'private', 'argv'].join('-');
+    let spawnArgs: unknown[] = [];
+    let exitArgs: unknown[] = [];
+
+    const result = await run(
+      process.execPath,
+      ['-e', `process.stdout.write(${JSON.stringify(canary)})`],
+      {
+        // Private lifecycle observers receive scalar metadata only, never the
+        // ChildProcess object or its raw command arguments.
+        lifecycle: {
+          onSpawn: (...args: unknown[]) => {
+            spawnArgs = args;
+          },
+          onExit: (...args: unknown[]) => {
+            exitArgs = args;
+          },
+        },
+      },
+    );
+
+    expect(result).toEqual({ stdout: canary, stderr: '' });
+    expect(spawnArgs).toHaveLength(1);
+    const pid = spawnArgs[0];
+    expect(typeof pid).toBe('number');
+    expect(Number.isSafeInteger(pid) && typeof pid === 'number' && pid > 0).toBe(true);
+    expect(spawnArgs).not.toContain(canary);
+    expect(exitArgs).toEqual([0, null]);
+    expect(exitArgs).not.toContain(canary);
+  });
+
+  it('records an exited direct child while its inherited output keeps capture pending', async () => {
+    type SubprocessLifecycle = {
+      onSpawn?: (child: unknown) => void;
+      onDeadline?: () => void;
+      onExit?: (code: unknown, signal: unknown) => void;
+    };
+
+    const { createStageDiagnostics } = await load();
+    const lines: string[] = [];
+    const diagnostics = createStageDiagnostics({
+      failureOnly: true,
+      emit: (line: string) => lines.push(line),
+    });
+    const capture = diagnostics.testCapture();
+    const root = await mkdtemp(path.join(tmpdir(), 'rp659-exit-observation-'));
+    const exitFile = path.join(root, 'direct-exited');
+    const grandchildPidFile = path.join(root, 'grandchild.pid');
+    const releaseFile = path.join(root, 'release');
+    let running: Promise<unknown> | undefined;
+    let grandchildPid: number | undefined;
+
+    try {
+      const grandchildScript = [
+        "const fs = require('node:fs');",
+        'const wait = setInterval(() => {',
+        `  if (fs.existsSync(${JSON.stringify(releaseFile)})) {`,
+        '    clearInterval(wait);',
+        '    process.exit(0);',
+        '  }',
+        '}, 10);',
+      ].join('\n');
+      const directChildScript = [
+        "const { spawn } = require('node:child_process');",
+        "const fs = require('node:fs');",
+        `const grandchild = spawn(process.execPath, ['-e', ${JSON.stringify(grandchildScript)}], { stdio: 'inherit' });`,
+        "grandchild.once('spawn', () => {",
+        `  fs.writeFileSync(${JSON.stringify(grandchildPidFile)}, String(grandchild.pid));`,
+        '  process.exit(0);',
+        '});',
+        `process.on('exit', () => fs.writeFileSync(${JSON.stringify(exitFile)}, 'exited'));`,
+      ].join('\n');
+      let settled = false;
+      let exitObserverRan = false;
+      const started = capture.run(
+        'node-subprocess',
+        (captureLifecycle: SubprocessLifecycle | undefined) => {
+          const lifecycle = {
+            ...captureLifecycle,
+            onExit: (code: unknown, signal: unknown) => {
+              captureLifecycle?.onExit?.(code, signal);
+              exitObserverRan = true;
+              capture.captureFailure();
+            },
+          };
+          return run(process.execPath, ['-e', directChildScript], { cwd: root, lifecycle });
+        },
+      );
+      running = started;
+      void started.then(
+        () => {
+          settled = true;
+        },
+        () => {
+          settled = true;
+        },
+      );
+
+      let directExited = false;
+      for (
+        let attempts = 0;
+        attempts < 200 && (!directExited || grandchildPid === undefined);
+        attempts += 1
+      ) {
+        try {
+          const candidate = Number((await readFile(grandchildPidFile, 'utf8')).trim());
+          if (Number.isSafeInteger(candidate) && candidate > 0) grandchildPid = candidate;
+        } catch {
+          // The owned descendant has not written its pid yet.
+        }
+        try {
+          directExited = (await readFile(exitFile, 'utf8')) === 'exited';
+        } catch {
+          // The direct child has not reached its actual exit handler yet.
+        }
+        if (!directExited || grandchildPid === undefined) await sleep(10);
+      }
+      expect(grandchildPid, 'owned descendant did not report its pid').toBeDefined();
+      expect(directExited, 'direct child did not reach its exit handler').toBe(true);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(settled).toBe(false);
+
+      if (!exitObserverRan) capture.captureFailure();
+      expect(lines).toEqual([
+        expect.stringMatching(
+          new RegExp(
+            `^stage=node-subprocess ordinal=1 event=FAILED state=pending elapsedMs=\\d+ childPid=\\d+ deadlineObserved=false childExitStatus=0 childExitSignal=none status=none signal=none stdoutBytes=0 stderrBytes=0$`,
+          ),
+        ),
+      ]);
+      expect(exitObserverRan).toBe(true);
+    } finally {
+      if (grandchildPid !== undefined) {
+        try {
+          process.kill(grandchildPid, 'SIGKILL');
+        } catch {
+          // The owned descendant already exited after its release or direct kill.
+        }
+      }
+      await writeFile(releaseFile, 'release');
+      await running?.catch(() => undefined);
       await removeFixture(root);
     }
   });

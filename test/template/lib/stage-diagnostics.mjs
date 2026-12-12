@@ -24,8 +24,9 @@ const metadataText = (
   { status, signal, stdoutBytes, stderrBytes },
   childPid = null,
   deadlineObserved = null,
+  childExit = null,
 ) =>
-  `${childPid === null ? '' : ` childPid=${childPid}`}${deadlineObserved === null ? '' : ` deadlineObserved=${deadlineObserved}`} status=${status} signal=${signal} stdoutBytes=${stdoutBytes} stderrBytes=${stderrBytes}`;
+  `${childPid === null ? '' : ` childPid=${childPid}`}${deadlineObserved === null ? '' : ` deadlineObserved=${deadlineObserved}`}${childExit === null ? '' : ` childExitStatus=${childExit.status} childExitSignal=${childExit.signal}`} status=${status} signal=${signal} stdoutBytes=${stdoutBytes} stderrBytes=${stderrBytes}`;
 
 const CAPTURE_CATEGORIES = new Set(['git-subprocess', 'node-subprocess', 'fixture-stage']);
 const MAX_CAPTURE_RECORDS = 32;
@@ -97,6 +98,7 @@ export const createStageDiagnostics = ({
                 metadata: null,
                 childPid: null,
                 deadlineObserved: null,
+                childExit: null,
               };
               records.push(record);
               return record;
@@ -120,9 +122,8 @@ export const createStageDiagnostics = ({
             const run = async (label, operation) => {
               const record = beginCapture(label);
               const lifecycle = {
-                onSpawn(child) {
+                onSpawn(pid) {
                   try {
-                    const pid = ownValue(child, 'pid');
                     if (Number.isSafeInteger(pid) && pid > 0) {
                       record.childPid = pid;
                       record.deadlineObserved = false;
@@ -133,6 +134,9 @@ export const createStageDiagnostics = ({
                 },
                 onDeadline() {
                   record.deadlineObserved = true;
+                },
+                onExit(code, signal) {
+                  record.childExit = metadataOf({ code, signal });
                 },
               };
               try {
@@ -156,7 +160,7 @@ export const createStageDiagnostics = ({
                       ? elapsed(now, record.started)
                       : Math.max(0, Math.round(finished - record.started));
                   emit(
-                    `stage=${record.label} ordinal=${record.ordinal} event=FAILED state=${state} elapsedMs=${duration}${metadataText(record.metadata ?? metadataOf(undefined), record.childPid, record.deadlineObserved)}`,
+                    `stage=${record.label} ordinal=${record.ordinal} event=FAILED state=${state} elapsedMs=${duration}${metadataText(record.metadata ?? metadataOf(undefined), record.childPid, record.deadlineObserved, record.childExit)}`,
                   );
                 }
               },

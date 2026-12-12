@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { mkdtemp, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { inspect } from 'node:util';
+import { getSystemErrorMap, inspect } from 'node:util';
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 
 import {
@@ -499,6 +499,32 @@ describe('run', () => {
     }
   });
 
+  it('counts captured buffer bytes without counting replacement text', async () => {
+    const stdout = Buffer.from([0xff, 0xfe, 0x41]);
+    const stderr = Buffer.from([0xc3, 0x28, 0x42]);
+    const script = [
+      "const fs = require('node:fs');",
+      `fs.writeSync(1, Buffer.from(${JSON.stringify([...stdout])}));`,
+      `fs.writeSync(2, Buffer.from(${JSON.stringify([...stderr])}));`,
+      'process.exit(17);',
+    ].join('');
+
+    const rejection = await run(process.execPath, ['-e', script], { encoding: 'buffer' }).catch(
+      (error: unknown) => error,
+    );
+    expect(rejection).toBeInstanceOf(Error);
+
+    const failure = rejection as Error & Record<string, unknown>;
+    expect(failure.message).toMatch(/exit code 17/i);
+    expect(failure.code).toBe(17);
+    expect(failure.signal).toBeNull();
+    expect(failure.stdoutBytes).toBe(stdout.length);
+    expect(failure.stderrBytes).toBe(stderr.length);
+    for (const unsafe of ['stdout', 'stderr', 'cmd', 'cwd', 'env']) {
+      expect(Object.getOwnPropertyDescriptor(failure, unsafe)).toBeUndefined();
+    }
+  });
+
   it('does not expose a spawn errno as child exit metadata', async () => {
     const missingCommand = path.join(tmpdir(), 'rp659-command-that-does-not-exist');
     const rejection = await run(missingCommand, [], {}).catch((error: unknown) => error);
@@ -507,6 +533,72 @@ describe('run', () => {
     const failure = rejection as Error & { code?: unknown; cause?: { code?: unknown } };
     expect(failure.code).toBeNull();
     expect(failure.cause?.code).toBeNull();
+  });
+
+  it('keeps canonical own spawn errnos diagnosable without exposing them as exit metadata', async () => {
+    const canonicalErrnos = new Set([...getSystemErrorMap().values()].map(([name]) => name));
+    const rejectedLaunch = async (
+      code: unknown,
+      kind: 'accessor' | 'inherited' | 'own' = 'own',
+      onCodeRead?: () => void,
+    ): Promise<unknown> => {
+      const launchFailure = new Error('launch failed');
+      if (kind === 'inherited') {
+        Object.setPrototypeOf(
+          launchFailure,
+          Object.create(Error.prototype, { code: { value: code } }),
+        );
+      } else if (kind === 'accessor') {
+        Object.defineProperty(launchFailure, 'code', {
+          get: () => {
+            onCodeRead?.();
+            return code;
+          },
+        });
+      } else {
+        Object.defineProperty(launchFailure, 'code', { enumerable: true, value: code });
+      }
+      const options = {
+        get cwd(): never {
+          throw launchFailure;
+        },
+      };
+      return run(process.execPath, ['--version'], options).catch((error: unknown) => error);
+    };
+
+    for (const code of ['EACCES', 'EPERM']) {
+      expect(canonicalErrnos.has(code), `${code} must remain a Node system errno`).toBe(true);
+      const rejection = (await rejectedLaunch(code)) as Error & {
+        code?: unknown;
+        cause?: { code?: unknown };
+      };
+      expect(rejection.code).toBeNull();
+      expect(rejection.cause?.code).toBeNull();
+      expect(rejection.message).toContain(`did not start: ${code}`);
+    }
+
+    const credentialLike = ['EACCES', 'p4ss', 'w0rd', 'RP659'].join('-');
+    const unbounded = 'E'.repeat(4_096);
+    for (const code of ['NOT_A_SYSTEM_ERRNO', credentialLike, unbounded]) {
+      const rejection = (await rejectedLaunch(code)) as Error & {
+        code?: unknown;
+        cause?: { code?: unknown };
+      };
+      expect(rejection.code).toBeNull();
+      expect(rejection.cause?.code).toBeNull();
+      expect(rejection.message).toMatch(/no exit code reported/i);
+      expect(rejection.message).not.toContain(code);
+    }
+
+    const inherited = (await rejectedLaunch('EACCES', 'inherited')) as Error;
+    expect(inherited.message).toMatch(/no exit code reported/i);
+
+    let accessorRead = false;
+    const accessor = (await rejectedLaunch('EACCES', 'accessor', () => {
+      accessorRead = true;
+    })) as Error;
+    expect(accessorRead).toBe(false);
+    expect(accessor.message).toMatch(/no exit code reported/i);
   });
 
   it('does not inherit an unbounded exit code after timing out', async () => {
