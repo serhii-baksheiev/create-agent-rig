@@ -1,5 +1,14 @@
 import { execFile } from 'node:child_process';
-import { chmod, cp, mkdir, mkdtemp, readFile, readdir, writeFile } from 'node:fs/promises';
+import {
+  chmod,
+  cp,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  realpath,
+  writeFile,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -595,7 +604,6 @@ describe('RP-619 — runner CLI respects the configured queue adapter', () => {
     expect(
       calls.filter((args) => args[0] === 'issue' && ['edit', 'close'].includes(args[1] ?? '')),
     ).toEqual([]);
-    expect(await attemptEntries(root)).toEqual([]);
 
     const refs = (
       await run(
@@ -615,6 +623,62 @@ describe('RP-619 — runner CLI respects the configured queue adapter', () => {
         })
       ).stdout,
     ).toBe(plan);
+
+    const baseSha = (
+      await run('git', ['-C', root, 'rev-parse', 'HEAD'], { env: gitEnv() })
+    ).stdout.trim();
+    expect(await attemptEntries(root)).toEqual(['7.json']);
+    const completedAttempt = JSON.parse(
+      await readFile(path.join(root, '.git', 'rig-runner', 'attempts', '7.json'), 'utf8'),
+    ) as Record<string, unknown>;
+    expect(typeof completedAttempt.token).toBe('string');
+    const token = completedAttempt.token as string;
+    expect(completedAttempt.item).toBe('7');
+    expect(completedAttempt.baseSha).toBe(baseSha);
+    expect(completedAttempt.branch).toBe(runnerBranch);
+    expect(typeof completedAttempt.worktree).toBe('string');
+    const expectedWorktree = path.join(
+      root,
+      '.claude',
+      'worktrees',
+      `runner-7-${token.slice(0, 8)}`,
+    );
+    expect(await realpath(completedAttempt.worktree as string)).toBe(
+      await realpath(expectedWorktree),
+    );
+
+    expect(completedAttempt.effectStarted).toBeTypeOf('object');
+    expect(completedAttempt.effectStarted).not.toBeNull();
+    const effectStarted = completedAttempt.effectStarted as Record<string, unknown>;
+    expect(effectStarted.token).toBe(token);
+    expect(effectStarted.harness).toBe('claude');
+    expect(effectStarted.permissionMode).toBe('auto');
+    expect(effectStarted.argvDigest).toBeTypeOf('string');
+    expect(effectStarted.maxTurns).toBe(1);
+
+    expect(completedAttempt.registration).toBeTypeOf('object');
+    expect(completedAttempt.registration).not.toBeNull();
+    const registration = completedAttempt.registration as Record<string, unknown>;
+    expect(registration.checkRunPid).toBeTypeOf('number');
+    expect(registration.checkRunPid as number).toBeGreaterThan(0);
+    expect(registration.startTime).toBeTypeOf('string');
+
+    expect(completedAttempt.flagIntent).toBeTypeOf('object');
+    expect(completedAttempt.flagIntent).not.toBeNull();
+    const flagIntent = completedAttempt.flagIntent as Record<string, unknown>;
+    expect(flagIntent.item).toBe('7');
+    expect(typeof flagIntent.runDir).toBe('string');
+    expect(await realpath(flagIntent.runDir as string)).toBe(
+      await realpath(path.join(runDir, 'attempts', token)),
+    );
+
+    expect(completedAttempt.terminal).toBeTypeOf('object');
+    expect(completedAttempt.terminal).not.toBeNull();
+    const terminal = completedAttempt.terminal as Record<string, unknown>;
+    expect(terminal.outcome).toBeTypeOf('object');
+    expect(terminal.outcome).not.toBeNull();
+    expect((terminal.outcome as Record<string, unknown>).outcome).toBe('completed');
+    expect(completedAttempt.terminalJournaled).toBe(true);
 
     const events = (await readFile(path.join(runDir, 'events.jsonl'), 'utf8'))
       .trim()

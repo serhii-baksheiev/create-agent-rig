@@ -33,6 +33,66 @@ afterEach(async () => {
   }
 });
 
+const routingFailureDetails = async ({
+  stderr,
+  dispatchMarker,
+  runDir,
+}: {
+  stderr: string;
+  dispatchMarker: string;
+  runDir: string;
+}) => {
+  const stderrTail = stderr.trim().slice(-2_000) || '<empty>';
+  try {
+    await readFile(dispatchMarker, 'utf8');
+    return `native runner stderr (last 2000 chars): ${stderrTail}`;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      return `native runner stderr (last 2000 chars): ${stderrTail}; dispatch marker unreadable`;
+    }
+  }
+
+  try {
+    const events = (await readFile(path.join(runDir, 'events.jsonl'), 'utf8'))
+      .trim()
+      .split('\n')
+      .filter(Boolean)
+      .slice(-12)
+      .map((line) => {
+        try {
+          const event = JSON.parse(line);
+          const data = event.data ?? {};
+          return {
+            kind: typeof event.kind === 'string' ? event.kind : null,
+            reason: typeof data.reason === 'string' ? data.reason.slice(0, 160) : null,
+            outcome: typeof data.outcome === 'string' ? data.outcome.slice(0, 160) : null,
+            stop: typeof event.stop === 'string' ? event.stop.slice(0, 160) : null,
+          };
+        } catch {
+          return { kind: 'unparseable-event', reason: null, outcome: null, stop: null };
+        }
+      });
+    return `native runner stderr (last 2000 chars): ${stderrTail}; no dispatch marker; last selected journal fields: ${JSON.stringify(events)}`;
+  } catch {
+    return `native runner stderr (last 2000 chars): ${stderrTail}; no dispatch marker; journal unavailable`;
+  }
+};
+
+const readDispatchMarker = async ({
+  dispatchMarker,
+  runDir,
+  stderr,
+}: {
+  dispatchMarker: string;
+  runDir: string;
+  stderr: string;
+}) => {
+  const details = await routingFailureDetails({ stderr, dispatchMarker, runDir });
+  const marker = readFile(dispatchMarker, 'utf8');
+  await expect(marker, details).resolves.toBeTypeOf('string');
+  return marker;
+};
+
 describe('RP-619 round 2 — native startup recovery ownership', () => {
   it('retains the owned flag and dead attempt when its valid empty attempt journal has no survivor receipt', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'runner-round2-recovery-missing-receipt-'));
@@ -377,7 +437,10 @@ describe('RP-619 round 2 — native startup recovery ownership', () => {
       return;
     }
 
-    expect(result!.code).toBe(0);
+    expect(
+      result!.code,
+      await routingFailureDetails({ stderr: result!.stderr, dispatchMarker, runDir }),
+    ).toBe(0);
     expect(attempts.listRecords({ commonDir })).toEqual([
       expect.objectContaining({
         item,
@@ -388,8 +451,137 @@ describe('RP-619 round 2 — native startup recovery ownership', () => {
         }),
       }),
     ]);
-    const dispatchedPrompt = await readFile(dispatchMarker, 'utf8');
+    const dispatchedPrompt = await readDispatchMarker({
+      dispatchMarker,
+      runDir,
+      stderr: result!.stderr,
+    });
     expect(dispatchedPrompt).toContain('second eligible item');
     expect(dispatchedPrompt).not.toContain('held first item');
+  });
+
+  it('keeps a journaled completed item awaiting owner hand-back while dispatching the next eligible item once', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'runner-round2-completed-routing-'));
+    roots.push(root);
+    const runDir = path.join(root, 'fresh-run');
+    const bin = path.join(root, 'bin');
+    const dispatchMarker = path.join(root, 'claude-prompts');
+    const item = '1';
+    const attemptId = ['completed', 'awaiting', 'handback'].join('-');
+    const origin = path.join(root, 'origin.git');
+
+    await run('git', ['init', '-q', root], { env: gitEnv() });
+    await cp(path.join(universal, '.claude'), path.join(root, '.claude'), { recursive: true });
+    await writeFile(
+      path.join(root, 'PLAN.md'),
+      '## Agent queue\n- awaiting owner hand-back [runner-owned]\n- second eligible item [runner-owned]\n\n## Operator queue\n',
+      'utf8',
+    );
+    await writeFile(
+      path.join(root, '.claude', 'runner.json'),
+      JSON.stringify({ permissionMode: 'auto', maxTurns: 1, maxAttemptsPerRun: 1 }),
+      'utf8',
+    );
+    await writeFile(path.join(root, 'baseline.txt'), 'baseline\n', 'utf8');
+    await run('git', ['-C', root, 'config', 'user.name', 'Runner routing fixture'], {
+      env: gitEnv(),
+    });
+    await run('git', ['-C', root, 'config', 'user.email', 'runner-routing@example.invalid'], {
+      env: gitEnv(),
+    });
+    await run('git', ['-C', root, 'add', '.'], { env: gitEnv() });
+    await run('git', ['-C', root, 'commit', '-qm', 'baseline'], { env: gitEnv() });
+    await run('git', ['init', '--bare', '-q', origin], { env: gitEnv() });
+    await run('git', ['-C', root, 'remote', 'add', 'origin', origin], { env: gitEnv() });
+    await run('git', ['-C', root, 'push', '-u', 'origin', 'HEAD'], { env: gitEnv() });
+    await mkdir(bin);
+    await writeFile(
+      path.join(bin, 'claude'),
+      `#!${process.execPath}\nimport { appendFileSync, readFileSync } from 'node:fs';\nappendFileSync(${JSON.stringify(dispatchMarker)}, readFileSync(0, 'utf8'));\nprocess.stdout.write('${JSON.stringify({ type: 'system', subtype: 'init', mcp_servers: [], tools: [] })}\\n${JSON.stringify({ type: 'result', subtype: 'success', usage: { input_tokens: 1, output_tokens: 1 }, num_turns: 1 })}\\n');\n`,
+      'utf8',
+    );
+    await chmod(path.join(bin, 'claude'), 0o755);
+
+    const attempts = await loadAttempts();
+    const commonDir = attempts.commonDirOf(root);
+    attempts.acquire({
+      commonDir,
+      item,
+      token: attemptId,
+      baseSha: 'base',
+      branch: `runner/${item}-completed`,
+      worktree: root,
+      now: '2026-12-12T00:00:00.000Z',
+    });
+    attempts.recordTerminal({
+      commonDir,
+      item,
+      token: attemptId,
+      outcome: { outcome: 'completed', reason: 'pushed-ahead-checks-green' },
+      now: '2026-12-12T00:01:00.000Z',
+    });
+    const recordPath = path.join(commonDir, 'rig-runner', 'attempts', `${item}.json`);
+    const completedRecord = JSON.parse(await readFile(recordPath, 'utf8'));
+    await writeFile(
+      recordPath,
+      JSON.stringify({ ...completedRecord, terminalJournaled: true }),
+      'utf8',
+    );
+
+    const gh = await stubCommand(
+      'gh',
+      "if (args[0] === 'api') return { stdout: '[]\\n' }; process.stderr.write('unexpected gh invocation\\n'); return { exitCode: 1 };",
+    );
+    let result: { code: number; stderr: string };
+    try {
+      result = await new Promise<{ code: number; stderr: string }>((resolve) => {
+        execFile(
+          process.execPath,
+          ['.claude/scripts/runner/runner.mjs'],
+          {
+            cwd: root,
+            env: {
+              ...gitEnv(),
+              ...gh.env,
+              HOME: path.join(root, 'home'),
+              USERPROFILE: path.join(root, 'home'),
+              PATH: `${bin}${path.delimiter}${gh.bin}${path.delimiter}${process.env.PATH ?? ''}`,
+              RIG_RUN_DIR: runDir,
+            },
+          },
+          (error, _stdout, stderr) =>
+            resolve({ code: error ? ((error as { code?: number }).code ?? 1) : 0, stderr }),
+        );
+      });
+    } finally {
+      gh.restore();
+    }
+
+    if (process.platform === 'win32') {
+      expect(result!.code).not.toBe(0);
+      return;
+    }
+
+    expect(
+      result!.code,
+      await routingFailureDetails({ stderr: result!.stderr, dispatchMarker, runDir }),
+    ).toBe(0);
+    expect(attempts.listRecords({ commonDir })).toEqual([
+      expect.objectContaining({
+        item,
+        token: attemptId,
+        terminal: expect.objectContaining({
+          outcome: expect.objectContaining({ outcome: 'completed' }),
+        }),
+        terminalJournaled: true,
+      }),
+    ]);
+    const dispatchedPrompt = await readDispatchMarker({
+      dispatchMarker,
+      runDir,
+      stderr: result!.stderr,
+    });
+    expect(dispatchedPrompt).toContain('second eligible item');
+    expect(dispatchedPrompt).not.toContain('awaiting owner hand-back');
   });
 });

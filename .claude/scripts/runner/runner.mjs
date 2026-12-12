@@ -501,7 +501,7 @@ export const reconcileRunner = async (
   { commonDir },
   { attempts, journal, isAlive, reconcileUnattended, projectTerminal, now = () => new Date().toISOString() },
 ) => {
-  let retainedFoundReapedHold = false;
+  let retainedTerminal = false;
   const clearRecordedUnattended = async (record) => {
     if (typeof reconcileUnattended !== 'function') return { verdict: 'hold' };
     try {
@@ -516,7 +516,11 @@ export const reconcileRunner = async (
     if (record.terminal) {
       if (record.terminal.outcome?.reason === 'detached-liveness-unknown') return { stop: true };
       if (record.terminal.outcome?.stopClass === 'found-reaped') {
-        retainedFoundReapedHold = true;
+        retainedTerminal = true;
+        continue;
+      }
+      if (record.terminal.outcome?.outcome === 'completed' && record.terminalJournaled === true) {
+        retainedTerminal = true;
         continue;
       }
       if ((await clearRecordedUnattended(record)).verdict === 'hold') return { stop: true };
@@ -557,7 +561,7 @@ export const reconcileRunner = async (
     });
     await attempts.reconcileTerminal({ commonDir, item: record.item, journal, afterStep: () => {} });
   }
-  return { stop: !retainedFoundReapedHold };
+  return { stop: !retainedTerminal };
 };
 
 const gitResult = (args, cwd) => {
@@ -688,12 +692,6 @@ const planBindingMatches = ({ root, record, ticket, planPath }) => {
 const nativeHandBackProof = async (record, commonDir, { root, ticket, adapterName, planPath }) => {
   if (
     !record ||
-    (record.terminal &&
-      !(
-        record.terminal?.outcome?.outcome === 'hold' &&
-        record.terminal?.outcome?.reason === 'found-reaped' &&
-        record.terminal?.outcome?.stopClass === 'found-reaped'
-      )) ||
     typeof record.token !== 'string' ||
     typeof record.branch !== 'string' ||
     typeof record.worktree !== 'string' ||
@@ -726,6 +724,15 @@ const nativeHandBackProof = async (record, commonDir, { root, ticket, adapterNam
   if (branch !== record.branch || !/^[0-9a-f]{40}$/i.test(headSha)) return null;
   const remoteHead = gitResult(['ls-remote', '--refs', 'origin', `refs/heads/${branch}`], worktree);
   if (remoteHead.status !== 0 || remoteHead.stdout.trim() !== `${headSha}\trefs/heads/${branch}`) return null;
+  if (
+    record.terminal &&
+    !(
+      (record.terminal?.outcome?.outcome === 'hold' &&
+        record.terminal?.outcome?.reason === 'found-reaped' &&
+        record.terminal?.outcome?.stopClass === 'found-reaped') ||
+      (record.terminal?.outcome?.outcome === 'completed' && record.terminalJournaled === true)
+    )
+  ) return null;
 
   const flagEnv = { ...withoutGitLocation(), CLAUDE_PROJECT_DIR: worktree };
   const armed = readUnattended(flagEnv);
@@ -1065,7 +1072,11 @@ const runCli = async () => {
   const heldItems = new Set(
     attempts
       .listRecords({ commonDir })
-      .filter((record) => record.terminal?.outcome?.stopClass === 'found-reaped')
+      .filter(
+        (record) =>
+          record.terminal?.outcome?.stopClass === 'found-reaped' ||
+          (record.terminal?.outcome?.outcome === 'completed' && record.terminalJournaled === true),
+      )
       .map((record) => record.item),
   );
   const items = await queueAdapter.listEligible(queueOptions);

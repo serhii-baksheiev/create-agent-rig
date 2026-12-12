@@ -253,6 +253,7 @@ export const reconcileTerminal = async ({ commonDir, item, journal, afterStep })
     afterStep('journal');
     writeRecordSync(commonDir, item, { ...record, terminalJournaled: true });
   }
+  if (record.terminal.outcome?.outcome === 'completed') return;
   release({ commonDir, item });
   afterStep('release');
 };

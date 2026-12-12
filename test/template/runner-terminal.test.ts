@@ -299,6 +299,87 @@ describe('RP-619 G9 — recordTerminal', () => {
     expect(appendCalls).toBe(1);
     expect(api.listRecords({ commonDir })).toEqual([]);
   });
+
+  it('retains a completed terminal in full after its terminal journal is acknowledged, without a duplicate append on recovery', async () => {
+    const api = await load();
+    const commonDir = await newStore();
+    const item = 'RP-619-completed-awaiting-hand-back';
+    const token = 'completed-token';
+    acquire(api, commonDir, item, token);
+    const outcome = { outcome: 'completed', reason: 'pushed-ahead-checks-green' };
+    api.recordTerminal({
+      commonDir,
+      item,
+      token,
+      outcome,
+      now: '2026-12-12T00:01:00.000Z',
+    });
+    const appended: string[] = [];
+    const journal = {
+      hasTerminal: (candidate: string) => appended.includes(candidate),
+      appendTerminal: (entry: { token: string }) => appended.push(entry.token),
+    };
+
+    await api.reconcileTerminal({ commonDir, item, journal, afterStep: () => {} });
+    await api.reconcileTerminal({ commonDir, item, journal, afterStep: () => {} });
+
+    expect(appended).toEqual([token]);
+    expect(api.listRecords({ commonDir })).toEqual([
+      expect.objectContaining({
+        item,
+        token,
+        baseSha: 'base-sha',
+        branch: `runner/${item}`,
+        worktree: `/tmp/${item}`,
+        terminal: expect.objectContaining({ outcome }),
+        terminalJournaled: true,
+      }),
+    ]);
+  });
+
+  it('keeps a completed record unacknowledged after journal failure and retains it after the later acknowledgement', async () => {
+    const api = await load();
+    const commonDir = await newStore();
+    const item = 'RP-619-completed-journal-retry';
+    const runId = 'cj1';
+    acquire(api, commonDir, item, runId);
+    api.recordTerminal({
+      commonDir,
+      item,
+      token: runId,
+      outcome: { outcome: 'completed', reason: 'pushed-ahead-checks-green' },
+      now: '2026-12-12T00:01:00.000Z',
+    });
+
+    await expect(
+      api.reconcileTerminal({
+        commonDir,
+        item,
+        journal: {
+          hasTerminal: () => false,
+          appendTerminal: () => {
+            throw new Error('journal unavailable');
+          },
+        },
+        afterStep: () => {},
+      }),
+    ).rejects.toThrow('journal unavailable');
+
+    const afterJournalFailure = api.listRecords({ commonDir });
+    expect(afterJournalFailure).toEqual([expect.objectContaining({ item, token: runId })]);
+    expect(afterJournalFailure[0]).not.toHaveProperty('terminalJournaled');
+
+    await api.reconcileTerminal({
+      commonDir,
+      item,
+      journal: { hasTerminal: () => false, appendTerminal: () => {} },
+      afterStep: () => {},
+    });
+
+    expect(api.listRecords({ commonDir })).toEqual([
+      expect.objectContaining({ item, token: runId, terminalJournaled: true }),
+    ]);
+  });
 });
 
 describe('RP-619 G9 — TERMINAL_STEPS recovery', () => {

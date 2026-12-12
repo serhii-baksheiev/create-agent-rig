@@ -43,7 +43,7 @@ const runnerModuleUrl = pathToFileURL(
 const loadRunner = () => import(runnerModuleUrl);
 
 describe('RP-619 G14a — runAttempt', () => {
-  it('records a completed attempt in durable order from duplicate-work through terminal release', async () => {
+  it('records a completed attempt in durable order from duplicate-work through terminal reconciliation', async () => {
     const { runAttempt } = await loadRunner();
     const calls: string[] = [];
     const ctx = {
@@ -118,7 +118,7 @@ describe('RP-619 G14a — runAttempt', () => {
         reconcileTerminal: ({ journal }: { journal: { appendTerminal: () => void } }) => {
           expect(terminalProjectionAcknowledged).toBe(true);
           journal.appendTerminal();
-          calls.push('release');
+          calls.push('terminal-reconcile');
         },
       },
       unattended: {
@@ -181,7 +181,7 @@ describe('RP-619 G14a — runAttempt', () => {
       'comment-terminal',
       'terminal-projection-ack-in-store',
       'journal',
-      'release',
+      'terminal-reconcile',
     ]);
   });
 

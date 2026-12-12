@@ -185,6 +185,19 @@ const expectRemoteProofRefusal = async (fixture: OwnedFixture) => {
   });
 };
 
+const markCompletedAwaitingHandBack = async (
+  fixture: OwnedFixture,
+  terminalJournaled: boolean | undefined,
+) => {
+  const record = JSON.parse(await readFile(fixture.attemptPath, 'utf8'));
+  record.terminal = {
+    outcome: { outcome: 'completed', reason: 'pushed-ahead-checks-green' },
+    at: '2026-12-12T00:01:00.000Z',
+  };
+  if (terminalJournaled !== undefined) record.terminalJournaled = terminalJournaled;
+  await writeFile(fixture.attemptPath, JSON.stringify(record), 'utf8');
+};
+
 describe('RP-619 PR3b — native hand-back command contract', () => {
   it('requires every queue adapter to expose removeLabel before the native hand-back CLI can use it', async () => {
     const { ADAPTER_CONTRACT } = await import(coreUrl);
@@ -458,6 +471,83 @@ describe('RP-619 PR3b — native hand-back command contract', () => {
     await expect(
       readFile(path.join(fixture.root, '.git', 'rig-runner', 'handed-back', '1.json'), 'utf8'),
     ).resolves.toBe(`${JSON.stringify({ branch: 'runner/1-owned', headSha: fixture.headSha })}\n`);
+  });
+
+  it('hands back a journaled completed attempt only after its owned branch and head still prove exact', async () => {
+    const fixture = await ownedFixture();
+    const record = JSON.parse(await readFile(fixture.attemptPath, 'utf8'));
+    record.terminal = {
+      outcome: { outcome: 'completed', reason: 'pushed-ahead-checks-green' },
+      at: '2026-12-12T00:01:00.000Z',
+    };
+    record.terminalJournaled = true;
+    await writeFile(fixture.attemptPath, JSON.stringify(record), 'utf8');
+
+    const result = await invoke(fixture.root, ['hand-back', '1'], fixture.env);
+
+    expect(result.code, `${result.stdout}\n${result.stderr}`).toBe(0);
+    await expect(readFile(path.join(fixture.root, 'PLAN.md'), 'utf8')).resolves.not.toMatch(
+      /\[runner-owned\]/i,
+    );
+    await expect(readFile(fixture.attemptPath, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(
+      readFile(path.join(fixture.root, '.git', 'rig-runner', 'handed-back', '1.json'), 'utf8'),
+    ).resolves.toBe(`${JSON.stringify({ branch: 'runner/1-owned', headSha: fixture.headSha })}\n`);
+  });
+
+  it('refuses a completed attempt without its journal acknowledgement or exact existing liveness and origin proof', async () => {
+    const scenarios: Array<{
+      name: string;
+      terminalJournaled: boolean | undefined;
+      mutate: (fixture: OwnedFixture) => Promise<void>;
+    }> = [
+      {
+        name: 'no terminal journal acknowledgement',
+        terminalJournaled: undefined,
+        mutate: async () => {},
+      },
+      {
+        name: 'an explicit false terminal journal acknowledgement',
+        terminalJournaled: false,
+        mutate: async () => {},
+      },
+      {
+        name: 'a live registered check-run PID',
+        terminalJournaled: true,
+        mutate: async (fixture) => {
+          const record = JSON.parse(await readFile(fixture.attemptPath, 'utf8'));
+          record.registration.checkRunPid = process.pid;
+          await writeFile(fixture.attemptPath, JSON.stringify(record), 'utf8');
+        },
+      },
+      {
+        name: 'an origin head moved beyond the owned local branch',
+        terminalJournaled: true,
+        mutate: async (fixture) => {
+          await run(
+            'git',
+            ['-C', fixture.ownedWorktree, 'commit', '--allow-empty', '-qm', 'origin moved'],
+            { env: gitEnv() },
+          );
+          await run('git', ['-C', fixture.ownedWorktree, 'push', '-q'], { env: gitEnv() });
+          await run(
+            'git',
+            ['-C', fixture.ownedWorktree, 'reset', '--hard', '-q', fixture.headSha],
+            {
+              env: gitEnv(),
+            },
+          );
+        },
+      },
+    ];
+
+    for (const scenario of scenarios) {
+      const fixture = await ownedFixture();
+      await markCompletedAwaitingHandBack(fixture, scenario.terminalJournaled);
+      await scenario.mutate(fixture);
+
+      await expectRemoteProofRefusal(fixture);
+    }
   });
 
   it('refuses unsafe native ownership evidence and preserves the owned label, attempt record, and any foreign flag', async () => {
