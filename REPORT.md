@@ -3,9 +3,10 @@
 ## Decision
 
 **No topology change is recommended.** Preserve the current governed HOLDs and
-the five required Node 22 checks (`ci`, `windows-smoke`, `e2e`,
+the repository's five required Node 22 checks (`ci`, `windows-smoke`, `e2e`,
 `windows-e2e`, `macos-e2e`); Node 24/26 remain optional, visible matrix
-coverage rather than a waiver. There is no evidence for changing sharding,
+coverage rather than a waiver. Live provider ruleset binding was not
+independently verified. No measured result supports changing sharding,
 workers, or timeouts. Comparative configurations used: **0 of 2**.
 
 This is a source-bound, offline report only; it is neither a completion nor a
@@ -82,6 +83,54 @@ sets global `maxWorkers: 2`, unit/template `testTimeout: 15000`, and E2E
 `845a60d` values only; the historical `9a027470` success above is not used to
 assert an identical configuration.
 
+## Offline topology comparison
+
+This comparison evaluates alternatives without executing them. The source
+baseline is the configuration linked above, not an uncapped worker pool:
+`maxWorkers: 2` already applies globally, Windows 22 also passes the same cap,
+and E2E already uses `groupOrder: 1`. The existing
+[package scripts](https://github.com/serhii-baksheiev/create-agent-rig/blob/845a60d8a8bff180ddd6247774618d9a0182195f/package.json#L36-L44)
+select named unit/template/E2E projects. The
+[workflow](https://github.com/serhii-baksheiev/create-agent-rig/blob/845a60d8a8bff180ddd6247774618d9a0182195f/.github/workflows/e2e.yml)
+already expresses separate OS/Node jobs and event conditions, so job separation
+does not require another orchestration framework. The
+[check-name contract](https://github.com/serhii-baksheiev/create-agent-rig/blob/845a60d8a8bff180ddd6247774618d9a0182195f/test/template/ci-node-lines.test.ts#L114-L121)
+is an additional constraint on any later job split, not evidence of live
+provider binding.
+
+Native capability evidence: installed Vitest **5.1.1**, consistent with the
+[locked version](https://github.com/serhii-baksheiev/create-agent-rig/blob/845a60d8a8bff180ddd6247774618d9a0182195f/pnpm-lock.yaml#L55-L57),
+read via `pnpm exec vitest --version` and `pnpm exec vitest --help` on
+2026-12-12. Its help advertises `--maxWorkers <workers>`,
+`--shard <shards>` with index/count syntax, repeatable `--project <name>`,
+blob reporting, and `--mergeReports`. These are existing selectors/reporting
+capabilities, not proof of coverage equivalence or a tested CI configuration.
+No shard or alternate project invocation was executed for this comparison.
+
+| Alternative for a fixed OS/Node source                                       | Potential elapsed and aggregate-time effect                                                                                                                                                                                                                                  | Isolation, contention, and coverage tradeoff                                                                                                                                                                                                                                                                                                   |
+| ---------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Current jobs: cap 2, E2E group 1                                             | Observed historical durations above belong to this family of configurations; they do not isolate topology effects. Current queue latency, per-stage duration, aggregate billed minutes, and resource use are UNKNOWN.                                                        | Existing project ordering and named checks are the baseline. The failing concurrent counter fixture is not repaired by this ordering; test-internal participants remain separate from file-worker count.                                                                                                                                       |
+| Per-OS bounded file workers: compare 1 against the existing 2                | One worker could lengthen the file-processing critical path; if contention is material it could instead reduce stalls. Net elapsed, aggregate minutes, and failure-rate changes are UNKNOWN for every OS. Reapplying cap 2 is no change.                                     | Fewer files active together would change inter-file overlap, not authorize fewer participants inside a race test. OS-specific evidence would be needed; Windows timeout evidence does not justify a Linux/macOS change. No resource pressure was measured.                                                                                     |
+| Native sharding across separate jobs                                         | If work balances and runners start promptly, a shorter longest shard could reduce completion time. Each job repeats setup/install and possibly build/pack work, so summed job time can rise even when elapsed falls. Shard balance, startup delay, and any gain are UNKNOWN. | Separate runners separate their filesystems but do not cure within-shard process races. A future union-of-shards manifest must show every intended file/project/source/OS/Node exactly accounted for; merged reports alone are not that proof. Current group ordering inside one invocation is not a cross-job barrier.                        |
+| Separate unit/template from installation E2E using existing projects         | Current group order already separates E2E scheduling inside an invocation. Independent jobs could overlap phases or add a dependency barrier; either choice repeats some setup and changes the critical path. Benefit and aggregate cost are UNKNOWN.                        | Preserve installation, packed-package and git-install coverage. The existing [E2E setup](https://github.com/serhii-baksheiev/create-agent-rig/blob/845a60d8a8bff180ddd6247774618d9a0182195f/test/e2e/pack-once.ts#L32-L57) packs and provides a tarball per project setup; extra job invocations must account for that work and provenance.    |
+| Separate filesystem/process/concurrency files from other unit/template files | Targeted scheduling could reduce overlap with unrelated process-heavy files or merely move the bottleneck. More invocations add setup; elapsed, summed minutes, and contention effects remain UNKNOWN.                                                                       | These categories are not existing distinct projects: process/fixture tests already live under template. A file classification/coverage manifest would be required before splitting; files with multiple behaviors make omission/duplication a risk. Keep every assertion, deadline, race participant, project setup, and platform combination. |
+
+For an explicitly hypothetical design, let `S_j` be setup duration and `T_j`
+test duration for job `j`. Summed execution time is
+`A = sum_j(S_j + T_j)`; completion time is the critical path through those
+jobs, with queue/start delays added. With independent simultaneous jobs and
+zero start delay that simplifies to `max_j(S_j + T_j)`. This is accounting,
+not a performance prediction: the candidate values, dependencies, resource
+effects, billing rules, and equivalence are unmeasured. Additional jobs may
+trade a shorter critical path for more aggregate setup; no monetary saving or
+equal coverage is claimed.
+
+The offline comparison favors retaining the current topology until narrow
+diagnostics identify a mechanism and a candidate coverage map. It does not
+select a comparative configuration or alter the **0/2** experiment allocation.
+Existing Vitest selectors and workflow jobs are the first tools to evaluate;
+no dependency or custom scheduler is justified by the retained evidence.
+
 ## Diagnostic limits and local permission comparison
 
 The Windows 26 alias fixture contains Git, PowerShell, and Node child stages
@@ -115,9 +164,13 @@ default-scope exit 1 and approved-scope exit 0, neither timed out.
 
 This comparison establishes a native execution-permission boundary for that
 one fixture. It does **not** explain all 55 failures, establish a report
-behavior defect, or clear the DoD HOLD. The remaining local failures are
-INCONCLUSIVE pending the controller's properly scoped verification; no full
-suite or manual Stop-hook retry was performed in this diagnostic stage.
+behavior defect, or explain the earlier DoD failure. A later controller-context
+full check passed (258 files, 7,604 passed, 106 skipped, 466.51 s), followed by
+ordinary pre-commit passing (246 files, 7,481 passed, 105 skipped). These are
+private local receipts, not hosted-CI or new exact-head acceptance evidence.
+They establish those later check outcomes, not the causes of all 55 earlier
+failures. The original failure identities beyond the retained excerpt remain
+UNKNOWN; no unchanged full-suite retry is inferred or authorized here.
 
 ## Recommendation and bounded next evidence
 
@@ -148,16 +201,21 @@ rollback is restoration of the current configuration and required-check
 contract. This report does not authorize a provider change, timeout increase,
 worker/shard adjustment, retry, or test weakening.
 
-## Sources
+## Sources and portability
 
-- Retained passive baseline: `.claude/runs/20261211-controller-primary/rp646-passive-baseline.md`.
-- Retained diagnoses/observations: `rp544-9a-verification-complete-comment.txt`,
-  `rp601-consolidated-windows-diagnosis.md`,
-  `rp640-windows-diagnosis-verbatim.md`, and
-  `rp641-optional-windows26-diagnosis.md` in the same run directory.
-- Scheduled-run summary: controller event `seq 290`; local supporting evidence
-  is nonportable and remains outside this report.
-- RP-544 Windows 22 diagnosis: retained controller capture for run `48825539222`,
-  job `150125648817`; private and nonportable. Windows 24 exact errors remain UNKNOWN.
-- Local permission comparison: `check-result` events 15 and 16 in this task's
-  active run; private, nonportable receipts, not hosted-CI or acceptance proof.
+The immutable configuration, package, test-contract, and setup links above
+identify the source baseline. The evidence table links the actual GitHub
+runs/jobs for scheduled `48852925563`, RP-544 `48825539222` and historical
+`48772476808`, RP-640 `48734525878`, RP-601 `48733227602`, and RP-641
+`48848006378`. Each row binds its observations to an explicit commit; the
+PR links identify the corresponding review threads, not merge authority.
+
+Detailed diagnoses, the passive-baseline capture, the later reachability
+observation, and local check receipts were retained privately by the controller.
+They are **not delivered with this report and are not independently portable
+evidence**. Public run/job links are source locators; access and retained-log
+availability depend on the hosting service. This report does not substitute
+private capture filenames for delivered artifacts or claim that local receipt
+events can be inspected in another checkout. Scheduled unextracted quantities,
+missing Windows24 errors, live provider binding, and unproved causal mechanisms
+remain explicitly unknown.
