@@ -3,8 +3,9 @@ import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { stripVTControlCharacters } from 'node:util';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { removeFixture } from '../helpers/remove-fixture.js';
 import { run } from '../e2e/run.js';
 
@@ -136,7 +137,7 @@ afterEach(() => {
     const records = child.output.split('\n').filter((line) => line.startsWith('stage='));
     expect(records).toEqual([
       expect.stringMatching(
-        /^stage=node-subprocess ordinal=1 event=FAILED state=settled elapsedMs=\d+ status=none signal=none stdoutBytes=[1-9]\d* stderrBytes=0$/,
+        /^stage=node-subprocess ordinal=1 event=FAILED state=settled elapsedMs=\d+ childPid=[1-9]\d* deadlineObserved=false status=none signal=none stdoutBytes=[1-9]\d* stderrBytes=0$/,
       ),
     ]);
     expect(records.join('\n')).not.toContain('RP659_CONTROLLED_AFTER_EACH');
@@ -818,5 +819,241 @@ test('RP650 actual direct gitClone', async () => {
       `stage=node-subprocess ordinal=1 event=FAILED state=settled elapsedMs=0 status=17 signal=none stdoutBytes=${marker.length} stderrBytes=${marker.length}`,
     ]);
     expect(lines.join('\n')).not.toContain(marker);
+  });
+
+  it('records an actual spawned child before a captured subprocess settles', async () => {
+    // Private one-way handoff: `run` calls onSpawn only from the ChildProcess
+    // `spawn` event. The capture retains a validated pid, never the child.
+    type SubprocessLifecycle = {
+      onSpawn?: (child: unknown) => void;
+      onDeadline?: () => void;
+    };
+
+    const { createStageDiagnostics } = await load();
+    const lines: string[] = [];
+    const diagnostics = createStageDiagnostics({
+      failureOnly: true,
+      emit: (line: string) => lines.push(line),
+    });
+    const capture = diagnostics.testCapture();
+    const root = await mkdtemp(path.join(tmpdir(), 'rp659-spawn-observation-'));
+    const readyFile = path.join(root, 'ready.pid');
+    const releaseFile = path.join(root, 'release');
+    let running: Promise<unknown> | undefined;
+
+    try {
+      const script = [
+        "const fs = require('node:fs');",
+        `fs.writeFileSync(${JSON.stringify(readyFile)}, String(process.pid));`,
+        'const wait = setInterval(() => {',
+        `  if (fs.existsSync(${JSON.stringify(releaseFile)})) {`,
+        '    clearInterval(wait);',
+        '    process.exit(0);',
+        '  }',
+        '}, 10);',
+      ].join('\n');
+      let settled = false;
+      const started = capture.run('node-subprocess', (lifecycle: SubprocessLifecycle | undefined) =>
+        run(process.execPath, ['-e', script], { cwd: root, lifecycle }),
+      );
+      running = started;
+      void started.then(
+        () => {
+          settled = true;
+        },
+        () => {
+          settled = true;
+        },
+      );
+
+      const deadline = Date.now() + 2_000;
+      let pid: number | undefined;
+      while (Date.now() < deadline && pid === undefined) {
+        try {
+          const candidate = Number((await readFile(readyFile, 'utf8')).trim());
+          if (Number.isSafeInteger(candidate) && candidate > 0) pid = candidate;
+        } catch {
+          // The controlled child has not written its handshake yet.
+        }
+        if (pid === undefined) await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      expect(pid, 'controlled child did not report its actual pid').toBeDefined();
+      expect(settled).toBe(false);
+
+      capture.captureFailure();
+      expect(lines).toEqual([
+        expect.stringMatching(
+          new RegExp(
+            `^stage=node-subprocess ordinal=1 event=FAILED state=pending elapsedMs=\\d+ childPid=${pid} deadlineObserved=false status=none signal=none stdoutBytes=0 stderrBytes=0$`,
+          ),
+        ),
+      ]);
+    } finally {
+      await writeFile(releaseFile, 'release');
+      await running?.catch(() => undefined);
+      await removeFixture(root);
+    }
+  });
+
+  it('records the existing deadline callback while its spawned child is still pending', async () => {
+    type SubprocessLifecycle = {
+      onSpawn?: (child: unknown) => void;
+      onDeadline?: () => void;
+    };
+
+    const { createStageDiagnostics } = await load();
+    const lines: string[] = [];
+    const diagnostics = createStageDiagnostics({
+      failureOnly: true,
+      emit: (line: string) => lines.push(line),
+    });
+    const capture = diagnostics.testCapture();
+    const root = await mkdtemp(path.join(tmpdir(), 'rp659-deadline-observation-'));
+    const readyFile = path.join(root, 'ready.pid');
+    let running: Promise<unknown> | undefined;
+    let fakeTimers = false;
+
+    try {
+      const script = [
+        "const fs = require('node:fs');",
+        `fs.writeFileSync(${JSON.stringify(readyFile)}, String(process.pid));`,
+        'setInterval(() => {}, 1_000);',
+      ].join('\n');
+      let settled = false;
+      let pendingAtDeadline = false;
+      vi.useFakeTimers();
+      fakeTimers = true;
+      const started = capture.run(
+        'node-subprocess',
+        (captureLifecycle: SubprocessLifecycle | undefined) =>
+          run(process.execPath, ['-e', script], {
+            cwd: root,
+            timeout: 500,
+            lifecycle: {
+              ...captureLifecycle,
+              onDeadline: () => {
+                // The capture sees the real timeout callback before killTree can
+                // settle the promise; this wrapper does not affect that callback.
+                captureLifecycle?.onDeadline?.();
+                pendingAtDeadline = !settled;
+                capture.captureFailure();
+              },
+            },
+          }),
+      );
+      running = started;
+      void started.then(
+        () => {
+          settled = true;
+        },
+        () => {
+          settled = true;
+        },
+      );
+
+      let pid: number | undefined;
+      for (let attempts = 0; attempts < 200 && pid === undefined; attempts += 1) {
+        try {
+          const candidate = Number((await readFile(readyFile, 'utf8')).trim());
+          if (Number.isSafeInteger(candidate) && candidate > 0) pid = candidate;
+        } catch {
+          // The controlled child has not written its handshake yet.
+        }
+        if (pid === undefined) await sleep(10);
+      }
+      expect(pid, 'controlled child did not report its actual pid').toBeDefined();
+
+      // The real production callback is armed already, but is advanced only
+      // after a genuine child spawn handshake, never inferred from elapsed time.
+      await vi.advanceTimersByTimeAsync(500);
+      await expect(running).rejects.toBeInstanceOf(Error);
+      expect(pendingAtDeadline).toBe(true);
+      expect(lines).toEqual([
+        expect.stringMatching(
+          new RegExp(
+            `^stage=node-subprocess ordinal=1 event=FAILED state=pending elapsedMs=\\d+ childPid=${pid} deadlineObserved=true status=none signal=none stdoutBytes=0 stderrBytes=0$`,
+          ),
+        ),
+      ]);
+    } finally {
+      if (fakeTimers) await vi.runAllTimersAsync();
+      await running?.catch(() => undefined);
+      if (fakeTimers) vi.useRealTimers();
+      await removeFixture(root);
+    }
+  });
+
+  it('keeps command outcomes intact when lifecycle observers throw', async () => {
+    type SubprocessLifecycle = {
+      onSpawn?: (child: unknown) => void;
+      onDeadline?: () => void;
+    };
+
+    const root = await mkdtemp(path.join(tmpdir(), 'rp659-observer-isolation-'));
+    const readyFile = path.join(root, 'ready.pid');
+    let deadlineRun: Promise<unknown> | undefined;
+    let fakeTimers = false;
+
+    try {
+      let spawnObserverRan = false;
+      const successful = await run(
+        process.execPath,
+        ['-e', 'process.stdout.write("observer-ok")'],
+        {
+          cwd: root,
+          lifecycle: {
+            onSpawn: () => {
+              spawnObserverRan = true;
+              throw new Error('spawn observer failure');
+            },
+          } satisfies SubprocessLifecycle,
+        },
+      );
+      expect(spawnObserverRan).toBe(true);
+      expect(successful).toEqual({ stdout: 'observer-ok', stderr: '' });
+
+      const script = [
+        "const fs = require('node:fs');",
+        `fs.writeFileSync(${JSON.stringify(readyFile)}, String(process.pid));`,
+        'setInterval(() => {}, 1_000);',
+      ].join('\n');
+      let deadlineObserverRan = false;
+      vi.useFakeTimers();
+      fakeTimers = true;
+      deadlineRun = run(process.execPath, ['-e', script], {
+        cwd: root,
+        timeout: 500,
+        lifecycle: {
+          onDeadline: () => {
+            deadlineObserverRan = true;
+            throw new Error('deadline observer failure');
+          },
+        } satisfies SubprocessLifecycle,
+      });
+
+      let pid: number | undefined;
+      for (let attempts = 0; attempts < 200 && pid === undefined; attempts += 1) {
+        try {
+          const candidate = Number((await readFile(readyFile, 'utf8')).trim());
+          if (Number.isSafeInteger(candidate) && candidate > 0) pid = candidate;
+        } catch {
+          // The controlled child has not written its handshake yet.
+        }
+        if (pid === undefined) await sleep(10);
+      }
+      expect(pid, 'controlled child did not report its actual pid').toBeDefined();
+
+      await vi.advanceTimersByTimeAsync(500);
+      const failure = await deadlineRun.catch((error: unknown) => error);
+      expect(deadlineObserverRan).toBe(true);
+      expect(failure).toBeInstanceOf(Error);
+      expect((failure as Error).message).toMatch(/timed out/i);
+      expect(() => process.kill(pid!, 0)).toThrow();
+    } finally {
+      if (fakeTimers) await vi.runAllTimersAsync();
+      await deadlineRun?.catch(() => undefined);
+      if (fakeTimers) vi.useRealTimers();
+      await removeFixture(root);
+    }
   });
 });

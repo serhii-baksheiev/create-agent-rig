@@ -499,6 +499,193 @@ describe('run', () => {
     }
   });
 
+  it('does not expose a spawn errno as child exit metadata', async () => {
+    const missingCommand = path.join(tmpdir(), 'rp659-command-that-does-not-exist');
+    const rejection = await run(missingCommand, [], {}).catch((error: unknown) => error);
+
+    expect(rejection).toBeInstanceOf(Error);
+    const failure = rejection as Error & { code?: unknown; cause?: { code?: unknown } };
+    expect(failure.code).toBeNull();
+    expect(failure.cause?.code).toBeNull();
+  });
+
+  it('does not inherit an unbounded exit code after timing out', async () => {
+    const prototype = Object.prototype as { code?: unknown };
+    const original = Object.getOwnPropertyDescriptor(prototype, 'code');
+    Object.defineProperty(prototype, 'code', {
+      configurable: true,
+      value: 1_000_000,
+      writable: true,
+    });
+
+    try {
+      const script = "process.on('SIGTERM', () => process.exit(0));setInterval(() => {}, 1_000)";
+      const rejection = await run(process.execPath, ['-e', script], { timeout: 200 }).catch(
+        (error: unknown) => error,
+      );
+
+      expect(rejection).toBeInstanceOf(Error);
+      const failure = rejection as Error & { code?: unknown; cause?: { code?: unknown } };
+      expect(failure.code).toBeNull();
+      expect(failure.cause?.code).toBeNull();
+    } finally {
+      if (original) Object.defineProperty(prototype, 'code', original);
+      else delete prototype.code;
+    }
+  });
+
+  it('does not expose an inherited unsafe signal from a rejected launch', async () => {
+    const unsafeSignal = ['SIGTERM', 'forged metadata'].join('\n');
+    const inherited = Object.create(Error.prototype, {
+      signal: { value: unsafeSignal },
+    });
+    const launchFailure = Object.assign(new Error('launch failed'), { code: 17 });
+    Object.setPrototypeOf(launchFailure, inherited);
+    const options = {
+      get cwd(): never {
+        throw launchFailure;
+      },
+    };
+
+    const rejection = await run(process.execPath, ['--version'], options).catch(
+      (error: unknown) => error,
+    );
+
+    expect(rejection).toBeInstanceOf(Error);
+    const failure = rejection as Error & {
+      code?: unknown;
+      signal?: unknown;
+      cause?: Record<string, unknown>;
+    };
+    expect(failure.code).toBe(17);
+    expect(failure.signal).toBeNull();
+    expect(failure.cause?.code).toBe(17);
+    expect(failure.cause?.signal).toBeNull();
+    expect(failure.message).toMatch(/exit code 17/i);
+    expect(failure.message).not.toContain('forged metadata');
+  });
+
+  it('keeps only a bounded own signal token from a rejected launch', async () => {
+    const rejectedLaunch = async (signal: unknown, onSignalRead?: () => void): Promise<unknown> => {
+      const launchFailure = Object.assign(new Error('launch failed'), { code: 17, signal });
+      if (onSignalRead) {
+        Object.defineProperty(launchFailure, 'signal', {
+          enumerable: true,
+          get: () => {
+            onSignalRead();
+            return signal;
+          },
+        });
+      }
+      const options = {
+        get cwd(): never {
+          throw launchFailure;
+        },
+      };
+      return run(process.execPath, ['--version'], options).catch((error: unknown) => error);
+    };
+
+    const valid = (await rejectedLaunch('SIGTERM')) as Error & {
+      signal?: unknown;
+      cause?: Record<string, unknown>;
+    };
+    expect(valid.signal).toBe('SIGTERM');
+    expect(valid.cause?.signal).toBe('SIGTERM');
+
+    const unsafe = (await rejectedLaunch(['SIGTERM', ''].join('\n'))) as Error & {
+      code?: unknown;
+      signal?: unknown;
+      cause?: Record<string, unknown>;
+    };
+    expect(unsafe.code).toBe(17);
+    expect(unsafe.signal).toBeNull();
+    expect(unsafe.cause?.signal).toBeNull();
+    expect(unsafe.message).toMatch(/exit code 17/i);
+    expect(unsafe.message).not.toMatch(/killed by signal/i);
+
+    const unsafeSignals = [
+      ['wrong prefix', 'TERM'],
+      ['overlong token', `SIG${'A'.repeat(13)}`],
+      ['invalid token character', 'SIGTERM!'],
+      ['non-string value', { name: 'SIGTERM' }],
+    ] as const;
+    for (const [description, signal] of unsafeSignals) {
+      const invalid = (await rejectedLaunch(signal)) as Error & {
+        code?: unknown;
+        signal?: unknown;
+        cause?: Record<string, unknown>;
+      };
+      expect(invalid.code, description).toBe(17);
+      expect(invalid.signal, description).toBeNull();
+      expect(invalid.cause?.signal, description).toBeNull();
+      expect(invalid.message, description).toMatch(/exit code 17/i);
+    }
+
+    let accessorRead = false;
+    const accessor = (await rejectedLaunch('SIGTERM', () => {
+      accessorRead = true;
+    })) as Error & { signal?: unknown; cause?: Record<string, unknown> };
+    expect(accessorRead).toBe(false);
+    expect(accessor.signal).toBeNull();
+    expect(accessor.cause?.signal).toBeNull();
+  });
+
+  it('keeps only a bounded own numeric exit status from a rejected launch', async () => {
+    const rejectedLaunch = async (code: unknown, onCodeRead?: () => void): Promise<unknown> => {
+      const launchFailure = Object.assign(new Error('launch failed'), { code });
+      if (onCodeRead) {
+        Object.defineProperty(launchFailure, 'code', {
+          enumerable: true,
+          get: () => {
+            onCodeRead();
+            return code;
+          },
+        });
+      }
+      const options = {
+        get cwd(): never {
+          throw launchFailure;
+        },
+      };
+      return run(process.execPath, ['--version'], options).catch((error: unknown) => error);
+    };
+
+    const valid = (await rejectedLaunch(17)) as Error & {
+      code?: unknown;
+      cause?: Record<string, unknown>;
+    };
+    expect(valid.code).toBe(17);
+    expect(valid.cause?.code).toBe(17);
+
+    const rawStatus = ['untrusted', 'status'].join('-');
+    const invalidStatuses: Array<[string, unknown]> = [
+      ['NaN', Number.NaN],
+      ['positive infinity', Number.POSITIVE_INFINITY],
+      ['negative infinity', Number.NEGATIVE_INFINITY],
+      ['fraction', 17.5],
+      ['unsafe magnitude', Number.MAX_SAFE_INTEGER + 1],
+      ['string', rawStatus],
+      ['object', { status: 17 }],
+    ];
+    for (const [description, code] of invalidStatuses) {
+      const invalid = (await rejectedLaunch(code)) as Error & {
+        code?: unknown;
+        cause?: Record<string, unknown>;
+      };
+      expect(invalid.code, description).toBeNull();
+      expect(invalid.cause?.code, description).toBeNull();
+      expect(invalid.message, description).toMatch(/no exit code reported/i);
+    }
+
+    let accessorRead = false;
+    const accessor = (await rejectedLaunch(17, () => {
+      accessorRead = true;
+    })) as Error & { code?: unknown; cause?: Record<string, unknown> };
+    expect(accessorRead).toBe(false);
+    expect(accessor.code).toBeNull();
+    expect(accessor.cause?.code).toBeNull();
+  });
+
   // Shared by every deadline-driven case below: a generous bound against the
   // documented spawn-to-pid-write worst case (the sibling `run timeout
   // handling` describe's own `STALLED_CHILD_BOUND_MS` comment further down:

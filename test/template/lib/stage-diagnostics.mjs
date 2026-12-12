@@ -20,8 +20,12 @@ const metadataOf = (value) => {
   };
 };
 
-const metadataText = ({ status, signal, stdoutBytes, stderrBytes }) =>
-  ` status=${status} signal=${signal} stdoutBytes=${stdoutBytes} stderrBytes=${stderrBytes}`;
+const metadataText = (
+  { status, signal, stdoutBytes, stderrBytes },
+  childPid = null,
+  deadlineObserved = null,
+) =>
+  `${childPid === null ? '' : ` childPid=${childPid}`}${deadlineObserved === null ? '' : ` deadlineObserved=${deadlineObserved}`} status=${status} signal=${signal} stdoutBytes=${stdoutBytes} stderrBytes=${stderrBytes}`;
 
 const CAPTURE_CATEGORIES = new Set(['git-subprocess', 'node-subprocess', 'fixture-stage']);
 const MAX_CAPTURE_RECORDS = 32;
@@ -91,6 +95,8 @@ export const createStageDiagnostics = ({
                 started: now(),
                 finished: null,
                 metadata: null,
+                childPid: null,
+                deadlineObserved: null,
               };
               records.push(record);
               return record;
@@ -113,8 +119,24 @@ export const createStageDiagnostics = ({
             };
             const run = async (label, operation) => {
               const record = beginCapture(label);
+              const lifecycle = {
+                onSpawn(child) {
+                  try {
+                    const pid = ownValue(child, 'pid');
+                    if (Number.isSafeInteger(pid) && pid > 0) {
+                      record.childPid = pid;
+                      record.deadlineObserved = false;
+                    }
+                  } catch {
+                    // Diagnostics cannot affect the command lifecycle.
+                  }
+                },
+                onDeadline() {
+                  record.deadlineObserved = true;
+                },
+              };
               try {
-                const value = await operation();
+                const value = await operation(lifecycle);
                 settle(record, value);
                 return value;
               } catch (error) {
@@ -134,7 +156,7 @@ export const createStageDiagnostics = ({
                       ? elapsed(now, record.started)
                       : Math.max(0, Math.round(finished - record.started));
                   emit(
-                    `stage=${record.label} ordinal=${record.ordinal} event=FAILED state=${state} elapsedMs=${duration}${metadataText(record.metadata ?? metadataOf(undefined))}`,
+                    `stage=${record.label} ordinal=${record.ordinal} event=FAILED state=${state} elapsedMs=${duration}${metadataText(record.metadata ?? metadataOf(undefined), record.childPid, record.deadlineObserved)}`,
                   );
                 }
               },

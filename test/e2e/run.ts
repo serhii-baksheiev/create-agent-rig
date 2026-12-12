@@ -236,6 +236,14 @@ type ExecFailure = {
   killed?: boolean;
 };
 
+type SubprocessLifecycle = {
+  onSpawn?: (child: unknown) => void;
+  onDeadline?: () => void;
+};
+
+type RunOptions = NonNullable<Parameters<typeof exec>[2]> & { lifecycle?: SubprocessLifecycle };
+type OptionalRunOptions = RunOptions | null | undefined;
+
 /**
  * How much of each stream, and of each debug log, the report keeps. A failing
  * install can emit far more than anyone reads, and the reason is at the END of
@@ -248,6 +256,50 @@ export const MAX_DEBUG_LOGS = 4;
 
 const asText = (value: string | Buffer | undefined): string =>
   typeof value === 'string' ? value : Buffer.isBuffer(value) ? value.toString('utf8') : '';
+
+/** Exit metadata is an own numeric child status, never a spawn errno. */
+const ownChildExitCode = (value: unknown): number | null => {
+  if (typeof value !== 'object' || value === null) return null;
+  try {
+    const code = Object.getOwnPropertyDescriptor(value, 'code')?.value;
+    return typeof code === 'number' && Number.isSafeInteger(code) ? code : null;
+  } catch {
+    return null;
+  }
+};
+
+/** ENOENT describes a spawn failure, but is never child exit metadata. */
+const ownSpawnErrno = (value: unknown): 'ENOENT' | null => {
+  if (typeof value !== 'object' || value === null) return null;
+  try {
+    return Object.getOwnPropertyDescriptor(value, 'code')?.value === 'ENOENT' ? 'ENOENT' : null;
+  } catch {
+    return null;
+  }
+};
+
+/** Signal metadata is retained only from the rejected error's own property. */
+const ownChildSignal = (value: unknown): string | null => {
+  if (typeof value !== 'object' || value === null) return null;
+  try {
+    const signal = Object.getOwnPropertyDescriptor(value, 'signal')?.value;
+    if (
+      typeof signal !== 'string' ||
+      !signal.startsWith('SIG') ||
+      signal.length < 4 ||
+      signal.length > 15
+    )
+      return null;
+    return [...signal.slice(3)].every(
+      (character) =>
+        (character >= 'A' && character <= 'Z') || (character >= '0' && character <= '9'),
+    )
+      ? signal
+      : null;
+  } catch {
+    return null;
+  }
+};
 
 /**
  * Credentials embedded in a URL, masked.
@@ -305,6 +357,9 @@ export const commandFailureReport = (
   timeoutMs?: number,
 ): string => {
   const failure: ExecFailure = typeof error === 'object' && error !== null ? error : {};
+  const code = ownChildExitCode(error);
+  const spawnErrno = ownSpawnErrno(error);
+  const signal = ownChildSignal(error);
   const stderr = asText(failure.stderr);
   const stdout = asText(failure.stdout);
 
@@ -313,13 +368,13 @@ export const commandFailureReport = (
   const how =
     failure.killed === true && timeoutMs != null
       ? `timed out after ${timeoutMs} ms and was killed` +
-        (failure.signal != null ? ` (signal ${String(failure.signal)})` : '')
-      : failure.signal != null
-        ? `killed by signal ${String(failure.signal)}`
-        : typeof failure.code === 'number'
-          ? `exit code ${failure.code}`
-          : typeof failure.code === 'string'
-            ? `did not start: ${failure.code}`
+        (signal != null ? ` (signal ${signal})` : '')
+      : signal != null
+        ? `killed by signal ${signal}`
+        : code !== null
+          ? `exit code ${code}`
+          : spawnErrno !== null
+            ? `did not start: ${spawnErrno}`
             : 'no exit code reported';
 
   // 🔴 Mask BEFORE truncating, never after. `tail` cuts at an offset, and a cut
@@ -654,17 +709,11 @@ const killTree = (child: ChildProcess, killSignal: NodeJS.Signals | number | und
 export const run = async (
   command: string,
   args: string[],
-  options: Parameters<typeof exec>[2],
+  options?: OptionalRunOptions,
   reportedCommand = command,
 ): Promise<{ stdout: string; stderr: string }> => {
-  const timeoutMs = options?.timeout;
-  const armed = typeof timeoutMs === 'number' && timeoutMs > 0;
-  // `execFile`'s own default is 0 ("no timeout"); turning it off here (only
-  // when WE are taking over the deadline) leaves every other option —
-  // `cwd`, `env`, `maxBuffer`, `killSignal`, encoding, the `windows*` flags
-  // — passed through exactly as the caller gave them.
-  const execOptions = armed ? { ...options, timeout: 0 } : options;
-
+  let timeoutMs: number | undefined;
+  let cache: string | undefined;
   let deadline: ReturnType<typeof setTimeout> | undefined;
   // RP-359 cold review, B2: set the moment the deadline fires, independent
   // of whatever `execFile` goes on to do next. Closing a descendant's
@@ -675,12 +724,34 @@ export const run = async (
   // is what still makes `run` report it as a timeout in that case.
   let timedOut = false;
   try {
+    const configuredOptions = options ?? ({} as RunOptions);
+    const { lifecycle, ...execFileOptions } = configuredOptions;
+    timeoutMs = execFileOptions.timeout;
+    const armed = typeof timeoutMs === 'number' && timeoutMs > 0;
+    // `execFile`'s own default is 0 ("no timeout"); turning it off here (only
+    // when WE are taking over the deadline) leaves every other option —
+    // `cwd`, `env`, `maxBuffer`, `killSignal`, encoding, the `windows*` flags
+    // — passed through exactly as the caller gave them.
+    const execOptions = armed ? { ...execFileOptions, timeout: 0 } : execFileOptions;
+    cache = execFileOptions.env?.npm_config_cache;
     const execution = exec(command, args, execOptions);
+    const child = execution.child;
+    child.once('spawn', () => {
+      try {
+        lifecycle?.onSpawn?.(child);
+      } catch {
+        // Diagnostics cannot affect the command lifecycle.
+      }
+    });
     if (armed) {
-      const child = execution.child;
       deadline = setTimeout(() => {
         timedOut = true;
-        killTree(child, options?.killSignal);
+        try {
+          lifecycle?.onDeadline?.();
+        } catch {
+          // Diagnostics cannot affect the command lifecycle.
+        }
+        killTree(child, execFileOptions.killSignal);
       }, timeoutMs);
       deadline.unref();
     }
@@ -694,8 +765,9 @@ export const run = async (
     }
     return { stdout: asText(result.stdout), stderr: asText(result.stderr) };
   } catch (error) {
-    const cache = options?.env?.npm_config_cache;
     const failure: ExecFailure = typeof error === 'object' && error !== null ? error : {};
+    const code = ownChildExitCode(error);
+    const signal = ownChildSignal(error);
     // The deadline decided this run even when `execFile` itself resolved or
     // rejected for some other reason once its tree was torn down — force the
     // same report `commandFailureReport` already renders when `killed` is
@@ -721,11 +793,11 @@ export const run = async (
       // reaches, not only in the message" pin both halves.
       // The rule wants the caught error preserved as the cause; withholding it is
       // the whole fix, and the reason it protects survives in the message above.
-      { cause: { code: failure.code, signal: failure.signal } },
+      { cause: { code, signal } },
     );
     Object.assign(report, {
-      code: failure.code,
-      signal: failure.signal ?? null,
+      code,
+      signal,
       stdoutBytes: Buffer.byteLength(asText(failure.stdout)),
       stderrBytes: Buffer.byteLength(asText(failure.stderr)),
     });
@@ -739,7 +811,7 @@ export const run = async (
 export const runPackageManager = (
   manager: PackageManager,
   args: string[],
-  options: Parameters<typeof exec>[2],
+  options: OptionalRunOptions,
 ): Promise<{ stdout: string; stderr: string }> => {
   const invocation = packageManagerInvocation(manager, options?.env ?? process.env);
   return run(invocation.file, [...invocation.prefix, ...args], options, manager);

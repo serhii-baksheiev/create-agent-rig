@@ -59,10 +59,14 @@ describe('package-manager transport', () => {
     { timeout: PACKAGE_MANAGER_START_CASE_TIMEOUT_MS },
     async (manager) => {
       const capture = testCaptureStore.getStore();
-      const runVersion = () =>
+      const runVersion = (lifecycle?: {
+        onSpawn?: (child: unknown) => void;
+        onDeadline?: () => void;
+      }) =>
         runPackageManager(manager, ['--version'], {
           cwd: work,
           timeout: PACKAGE_MANAGER_START_CHILD_TIMEOUT_MS,
+          lifecycle,
         });
       const { stdout } = await (capture
         ? capture.run('node-subprocess', runVersion)
