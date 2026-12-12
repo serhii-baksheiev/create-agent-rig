@@ -345,7 +345,7 @@ describe('validate-no-secrets --staged — the half a pre-commit hook runs', () 
     expect(result.code, result.out).toBe(0);
   }, 20_000);
 
-  it('reads a literal index path beginning with a stage-like prefix without falling through to its clean alias', async () => {
+  it('reads a literal index path beginning with a stage-like prefix without falling through to its clean alias when Git accepts it', async () => {
     const control = await temporaryRepo();
     await put(control, 'import-source.txt', `key=${CLOUD_ACCESS_KEY}\n`);
     const controlBlob = (
@@ -368,7 +368,27 @@ describe('validate-no-secrets --staged — the half a pre-commit hook runs', () 
     await git(dir, ['add', '--', 'plain.txt']);
     await put(dir, 'import-source.txt', `key=${CLOUD_ACCESS_KEY}\n`);
     const blob = (await git(dir, ['hash-object', '-w', 'import-source.txt'])).stdout.trim();
-    await git(dir, ['update-index', '--add', '--cacheinfo', `100644,${blob},0:plain.txt`]);
+    const addLiteralPath = ['update-index', '--add', '--cacheinfo', `100644,${blob},0:plain.txt`];
+
+    // Git for Windows can reject this literal path before the scanner runs. That
+    // refusal is a fixture precondition, not a scanner-positive result: retain
+    // the all-platform ordinary-path control above, then prove this particular
+    // index entry was rejected and did not appear as a staged path.
+    try {
+      await git(dir, addLiteralPath);
+    } catch (error) {
+      if (process.platform !== 'win32') throw error;
+      expect(error).toMatchObject({
+        code: 128,
+        stderr: expect.stringMatching(
+          /^error: Invalid path '0:plain\.txt'\r?\nfatal: git update-index: --cacheinfo cannot add 0:plain\.txt\r?\n$/,
+        ),
+      });
+
+      const staged = await git(dir, ['diff', '--cached', '--name-only', '--diff-filter=d', '-z']);
+      expect(staged.stdout.split('\0')).toEqual(['plain.txt', '']);
+      return;
+    }
 
     const staged = await git(dir, ['diff', '--cached', '--name-only', '--diff-filter=d', '-z']);
     expect(staged.stdout.split('\0')).toEqual(expect.arrayContaining(['plain.txt', '0:plain.txt']));
