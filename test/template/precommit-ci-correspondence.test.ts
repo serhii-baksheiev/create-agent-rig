@@ -111,6 +111,7 @@ const correspondenceOffenders = (hook: string, workflow: string): string[] => {
   const ci = ciJobIn(workflow);
   if (!ci) return [...offenders, 'workflow has no named ci job'];
   if (/^ {4}if:/m.test(ci)) offenders.push('named ci job is conditional');
+  if (/^ {4}needs:/m.test(ci)) offenders.push('named ci job has dependencies');
 
   const commands = runCommandsIn(ci);
   for (const check of local.checks) {
@@ -204,6 +205,28 @@ describe('pre-commit and the checked-in ci job stay in correspondence', () => {
     expect(conditional).not.toBe(workflow);
 
     expect(correspondenceOffenders(hook, conditional)).toEqual(['named ci job is conditional']);
+  });
+
+  it('refuses a named ci job that depends on another job', async () => {
+    const [hook, workflow] = await Promise.all([
+      readFile(preCommitPath, 'utf8'),
+      readFile(ciPath, 'utf8'),
+    ]);
+    const dependent = workflow.replace('  ci:\n', '  ci:\n    needs: ci-node-24\n');
+    expect(dependent).not.toBe(workflow);
+
+    expect(correspondenceOffenders(hook, dependent)).toEqual(['named ci job has dependencies']);
+  });
+
+  it('refuses a named ci job with a block-list of dependencies', async () => {
+    const [hook, workflow] = await Promise.all([
+      readFile(preCommitPath, 'utf8'),
+      readFile(ciPath, 'utf8'),
+    ]);
+    const dependent = workflow.replace('  ci:\n', '  ci:\n    needs:\n      - ci-node-24\n');
+    expect(dependent).not.toBe(workflow);
+
+    expect(correspondenceOffenders(hook, dependent)).toEqual(['named ci job has dependencies']);
   });
 
   it('refuses an index-only secret scan in ci', async () => {
