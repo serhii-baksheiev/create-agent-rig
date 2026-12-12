@@ -82,6 +82,9 @@ const MARKERS = {
   runnerOwned: /\[runner-owned\]/i,
 };
 
+const RUNNER_OWNED_LABEL = 'runner-owned';
+const RUNNER_OWNED_MARKERS = /\[runner-owned\]/gi;
+
 const LIFECYCLE_MARKERS = [
   ['keep-core', MARKERS.keepCore],
   ['re-scope', MARKERS.reScope],
@@ -237,6 +240,33 @@ export const claim = (ticket) => ({
 /** One item by position; a flat list has no closed state, so an absent line is `null`. */
 export const find = (id, options = {}) =>
   parsePlan(readPlan(options)).find((ticket) => ticket.id === String(id)) ?? null;
+
+export const removeLabel = async (ticket, label, { planPath: p } = {}) => {
+  if (label !== RUNNER_OWNED_LABEL) return { ok: false, reason: 'remove-label-refused' };
+
+  const file = p ?? 'PLAN.md';
+  const before = readFileSync(file, 'utf8');
+  const current = parsePlan(before).find((item) => item.id === ticket?.id);
+  if (
+    !current ||
+    current.line !== ticket?.line ||
+    current.raw !== ticket?.raw ||
+    !current.labels.includes(RUNNER_OWNED_LABEL) ||
+    (current.raw.match(RUNNER_OWNED_MARKERS) ?? []).length !== 1
+  ) {
+    return { ok: false, reason: 'remove-label-not-confirmed' };
+  }
+
+  const lines = before.split('\n');
+  const match = /^(\s*[-*]\s+)(.*\S)\s*$/.exec(lines[ticket.line] ?? '');
+  if (!match || match[2] !== ticket.raw) {
+    return { ok: false, reason: 'remove-label-not-confirmed' };
+  }
+
+  lines[ticket.line] = `${match[1]}${ticket.raw.replace(/\s*\[runner-owned\]/i, '')}`;
+  writeFileSync(file, lines.join('\n'));
+  return { ok: true };
+};
 
 export const close = async (ticket, { prUrl = null, planPath: p, env = process.env } = {}) => {
   const file = p ?? 'PLAN.md';

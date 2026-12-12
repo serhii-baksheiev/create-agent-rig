@@ -159,6 +159,7 @@ import { fileURLToPath } from 'node:url';
 // suite, absent in a generated rig.
 import { withoutGitLocation } from './git-env.mjs';
 import { GH_CHILD_TIMEOUT_MS } from './lib/gh.mjs';
+import { commonDirOf, readHandedBackReceipt } from './queue/checkout.mjs';
 
 const ID_SHAPE = /^[A-Za-z][A-Za-z0-9_]*-\d+$/;
 const BARE_NUMBER_SHAPE = /^\d+$/;
@@ -231,12 +232,18 @@ export const classify = ({
   ownBranch = null,
   branches = { status: 'unavailable', refs: [] },
   prs = { status: 'unavailable', items: [] },
+  handedBackReceipt = null,
 } = {}) => {
   const matches = [];
 
   if (branches.status === 'read') {
     for (const ref of branches.refs ?? []) {
-      if (ref === ownBranch) continue;
+      const receiptMatches =
+        handedBackReceipt !== null &&
+        ref === handedBackReceipt.branch &&
+        branches.heads?.[ref] === handedBackReceipt.headSha;
+      if (receiptMatches) continue;
+      if (ref === ownBranch && handedBackReceipt?.branch !== ref) continue;
       if (matchesTicket(ticket, ref)) matches.push({ source: 'branch', ref, field: 'ref' });
     }
   }
@@ -321,6 +328,15 @@ const parseHeads = (raw) =>
     .filter((ref) => typeof ref === 'string' && ref.startsWith('refs/heads/'))
     .map((ref) => ref.slice('refs/heads/'.length));
 
+const headMapOf = (raw) =>
+  Object.fromEntries(
+    raw
+      .split('\n')
+      .map((line) => line.split('\t'))
+      .filter(([sha, ref]) => /^[0-9a-f]{40,64}$/.test(sha) && typeof ref === 'string' && ref.startsWith('refs/heads/'))
+      .map(([sha, ref]) => [ref.slice('refs/heads/'.length), sha]),
+  );
+
 /**
  * `{ status, refs }` for the `branch` source: `not-applicable` with no
  * `origin` at all (`origin.noOrigin`); `unavailable` when `origin` itself
@@ -343,7 +359,7 @@ const remoteBranches = (cwd, origin) => {
     });
     const refs = parseHeads(raw);
     if (refs.length > MAX_REFS) return { status: 'unavailable', refs: [] };
-    return { status: 'read', refs };
+    return { status: 'read', refs, heads: headMapOf(raw) };
   } catch {
     return { status: 'unavailable', refs: [] };
   }
@@ -515,7 +531,8 @@ if (invokedDirectly()) {
   const origin = originStatus(cwd);
   const branches = remoteBranches(cwd, origin);
   const prs = openPrs(parsed.ticket, cwd, origin);
-  const result = classify({ ticket: parsed.ticket, ownBranch, branches, prs });
+  const handedBackReceipt = readHandedBackReceipt({ commonDir: commonDirOf(cwd), item: parsed.ticket });
+  const result = classify({ ticket: parsed.ticket, ownBranch, branches, prs, handedBackReceipt });
   const exitCode = EXIT_CODES[result.verdict];
 
   // Printed BEFORE the journal write below, deliberately: exit 1 must never

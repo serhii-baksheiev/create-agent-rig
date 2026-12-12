@@ -2489,6 +2489,32 @@ provider ownership`); the only delivery path this contract covers is a
 - **Basic Memory.** A wiring-only preview (`## setup integrations
 (RP-22)`); outside the guarantee until it graduates.
 
+### Experimental runner hand-back
+
+The runner layer's native command is
+`node .claude/scripts/runner/runner.mjs hand-back <item>`, invoked from the main
+checkout with a fresh declared `RIG_RUN_DIR`. It reads the configured queue
+adapter, preserves task status, and does not start a provider session. Invalid
+arguments or an absent/released attempt record refuse before ordinary runner
+selection; ownership or cleanup uncertainty also refuses hand-back.
+
+Successful hand-back proves the existing attempt's worktree/branch and owned
+check-run cleanup, comments its branch/head, durably writes the exact local
+receipt `{branch, headSha}` under the git common directory, removes only the
+`runner-owned` label or PLAN marker, and releases the attempt record. It keeps
+the worktree and its progress. This is a return to ordinary queue admission,
+not a new Runner attempt or a provider-session resume. The adapter contract's
+`removeLabel` operation supports this exact ownership marker and refuses other
+labels; it does not close or claim the task.
+
+The receipt permits only that branch at that remote SHA through duplicate-work;
+it does not relax SELECT, tracked-baseline, checkout or run binding. Tests:
+`runner-handback-native.test.ts`, `runner-adapter-remove-label.test.ts`,
+`runner-resume-admission.test.ts`, `runner-receipt-security.test.ts` and
+`runner-receipt-durability.test.ts` under `test/template/` (generator evidence,
+absent in a generated rig). These experimental script and receipt surfaces
+remain outside the 1.x stability guarantee.
+
 ## Deprecation policy and ledger
 
 **From 1.0.0, removing or narrowing any surface this contract covers

@@ -8,7 +8,8 @@
  * the opt-in label below. The CLI binds the configured adapter, attempt
  * store, check-run process, outside checks and native journal. Startup
  * reconciliation runs before selection; SIGINT stops the owned check-run.
- * The hand-back kernel is exported here; its tracker CLI is a later slice.
+ * The exported hand-back kernel and its native CLI both preserve the same
+ * receipt-before-label-removal ownership boundary.
  *
  * Runtime wiring: test/template/runner-cli.test.ts; startup reconciliation:
  * test/template/runner-cli-reconcile.test.ts; owned interruption:
@@ -17,13 +18,18 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { chmodSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { withoutGitLocation } from '../git-env.mjs';
 import { recordEvent, readRun, endRun } from '../run-journal.mjs';
 import { brakeIsOn } from '../stop-flag.mjs';
 import { readStateForSelection } from '../run-state.mjs';
-import { attemptRecordPathOf, commonDirOf, mainCheckoutRoot } from '../queue/checkout.mjs';
+import {
+  attemptRecordPathOf,
+  commonDirOf,
+  mainCheckoutRoot,
+  writeHandedBackReceipt,
+} from '../queue/checkout.mjs';
 import { selectNext, stopConditionOf } from '../queue/core.mjs';
 import { loadConfig, loadState, optionsWithPlanPath, resolveAdapter } from '../queue/index.mjs';
 import { parsePlan } from '../queue/plan-md.mjs';
@@ -96,9 +102,20 @@ export const handBack = async (ctx, ports) => {
   // controller decision D7; see `test/template/runner-handback.test.ts`
   // (absent in a generated rig) › "handBack awaits ports.postComment:
   // removeLabel has not run while postComment is still pending").
-  await ports.postComment(branch, liveEffect.branchHead);
+  const commentAck = await ports.postComment(branch, liveEffect.branchHead);
+  if (commentAck?.ok === false && !commentAck?.journalInstead) {
+    throw new Error('hand-back tracker comment was not acknowledged');
+  }
 
-  await ports.removeLabel();
+  if (typeof ports.writeReceipt !== 'function') {
+    throw new Error('hand-back receipt writer is required');
+  }
+  await ports.writeReceipt({ branch, headSha: liveEffect.branchHead });
+
+  const labelAck = await ports.removeLabel();
+  if (labelAck?.ok === false) {
+    throw new Error('hand-back label removal was not acknowledged');
+  }
   await ports.afterStep(HANDBACK_STEPS[2]);
 
   release({ commonDir, item });
@@ -652,6 +669,113 @@ const reconcileNativeUnattended = async (record) => {
   );
 };
 
+const planBindingMatches = ({ root, record, ticket, planPath }) => {
+  if (typeof record.baseSha !== 'string' || typeof planPath !== 'string') return false;
+  const absolutePlan = isAbsolute(planPath) ? resolve(planPath) : resolve(root, planPath);
+  const planRelative = relative(root, absolutePlan).replaceAll('\\', '/');
+  if (
+    planRelative === '' ||
+    planRelative === '..' ||
+    planRelative.startsWith('../') ||
+    planRelative.includes(':')
+  ) return false;
+  const basePlan = gitResult(['show', `${record.baseSha}:${planRelative}`], root);
+  if (basePlan.status !== 0) return false;
+  const original = parsePlan(basePlan.stdout).find((candidate) => candidate.id === record.item);
+  return original?.raw === ticket?.raw && original?.line === ticket?.line;
+};
+
+const nativeHandBackProof = async (record, commonDir, { root, ticket, adapterName, planPath }) => {
+  if (
+    !record ||
+    (record.terminal &&
+      !(
+        record.terminal?.outcome?.outcome === 'hold' &&
+        record.terminal?.outcome?.reason === 'found-reaped' &&
+        record.terminal?.outcome?.stopClass === 'found-reaped'
+      )) ||
+    typeof record.token !== 'string' ||
+    typeof record.branch !== 'string' ||
+    typeof record.worktree !== 'string' ||
+    record.effectStarted?.token !== record.token ||
+    !record.registration ||
+    isProcessAlive(record.registration.checkRunPid) ||
+    record.flagIntent?.item !== record.item ||
+    typeof record.flagIntent?.runDir !== 'string'
+  ) return null;
+
+  let checkResult;
+  let worktree;
+  try {
+    checkResult = readRun({ runDir: record.flagIntent.runDir }).events.find(
+      (event) => event.kind === 'check-result' && event.data?.name === `runner-${record.token}`,
+    )?.data;
+    worktree = realpathSync(record.worktree);
+  } catch {
+    return null;
+  }
+  if (
+    !hasCompleteCleanSurvivorReceipt(checkResult) ||
+    commonDirOf(worktree) !== commonDir ||
+    worktree === mainCheckoutRoot(worktree)
+  ) return null;
+  if (adapterName === 'plan-md' && !planBindingMatches({ root, record, ticket, planPath })) return null;
+
+  const branch = gitResult(['branch', '--show-current'], worktree).stdout.trim();
+  const headSha = gitResult(['rev-parse', 'HEAD'], worktree).stdout.trim();
+  if (branch !== record.branch || !/^[0-9a-f]{40}$/i.test(headSha)) return null;
+
+  const flagEnv = { ...withoutGitLocation(), CLAUDE_PROJECT_DIR: worktree };
+  const armed = readUnattended(flagEnv);
+  if (armed.on === false) return { branch, headSha };
+  if (armed.on !== true || armed.item !== record.item || armed.runDir !== record.flagIntent.runDir) return null;
+  const cleared = await clearUnattendedAttempt(
+    { item: record.item, runDir: record.flagIntent.runDir },
+    {
+      unattended: { read: () => readUnattended(flagEnv), clear: () => clearUnattended(flagEnv) },
+      realpath: realpathSync,
+    },
+  );
+  return cleared.verdict === 'cleared' ? { branch, headSha } : null;
+};
+
+const handBackNativeAttempt = async ({ root, commonDir, item, journal, queueAdapter, queueOptions }) => {
+  const record = attempts.listRecords({ commonDir }).find((candidate) => candidate.item === item);
+  if (!record) throw new Error(`hand-back refused: no attempt record for ${item}`);
+  const ticket = await queueAdapter.find(item, queueOptions);
+  const proof = await nativeHandBackProof(record, commonDir, {
+    root,
+    ticket,
+    adapterName: queueAdapter.name,
+    planPath: queueOptions.planPath,
+  });
+  if (!proof) throw new Error(`hand-back refused: ownership proof failed for ${item}`);
+  await handBack(
+    { commonDir, item, branch: proof.branch, token: record.token },
+    {
+      journal: journal.recordEvent,
+      proveNoLiveEffect: async () => ({ checkRunPidDead: true, flagCleared: true, branchHead: proof.headSha }),
+      postComment: async (branch, head) => {
+        const projected = await queueAdapter.comment(ticket, `hand-back: ${branch} ${head}`, queueOptions);
+        if (projected?.journalInstead) {
+          await journal.recordEvent({ kind: 'attempt-comment', data: { item, journalInstead: projected.journalInstead } });
+        }
+        if (projected?.ok !== true && !projected?.journalInstead) {
+          throw new Error('hand-back tracker comment failed');
+        }
+        return projected;
+      },
+      writeReceipt: (receipt) => writeHandedBackReceipt({ commonDir, item, receipt }),
+      removeLabel: async () => {
+        const removed = await queueAdapter.removeLabel(ticket, RUNNER_OWNED_LABEL, queueOptions);
+        if (removed?.ok !== true) throw new Error('hand-back label removal failed');
+        return removed;
+      },
+      afterStep: async () => {},
+    },
+  );
+};
+
 const runCliAttempt = async ({ root, configPath, config, runDir, ticket, journal, queueAdapter, queueOptions }) => {
   const commonDir = commonDirOf(root);
   attemptRecordPathOf(commonDir, ticket.id);
@@ -836,7 +960,14 @@ const runCliAttempt = async ({ root, configPath, config, runDir, ticket, journal
 };
 
 const runCli = async () => {
-  const platform = await main(process.argv.slice(2), {
+  const argv = process.argv.slice(2);
+  const handBackItem = argv[0] === 'hand-back' && argv.length === 2 ? argv[1] : null;
+  if (argv.length > 0 && handBackItem === null) {
+    process.stderr.write('usage: runner.mjs hand-back <item>\n');
+    process.exitCode = 1;
+    return;
+  }
+  const platform = await main(argv, {
     print: (message) => process.stderr.write(message),
   });
   if (!platform.ok) {
@@ -868,6 +999,18 @@ const runCli = async () => {
   const runDir = process.env.RIG_RUN_DIR ?? join(root, '.claude', 'runs', randomUUID());
   mkdirSync(runDir, { recursive: true });
   const journal = journalPort(runDir);
+  if (handBackItem !== null) {
+    await handBackNativeAttempt({
+      root,
+      commonDir: commonDirOf(root),
+      item: handBackItem,
+      journal,
+      queueAdapter,
+      queueOptions,
+    });
+    endRun({ runDir, stop: 'hand-back-complete', now: new Date().toISOString() });
+    return;
+  }
   const queueState = loadState(join(root, '.claude', 'queue.state.json'));
   const runState = readStateForSelection(runDir);
   const currentActor =

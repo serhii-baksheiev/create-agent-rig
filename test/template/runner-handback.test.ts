@@ -54,6 +54,8 @@ describe('RP-618 — the runner side of "only the topic label `runner` is neithe
 });
 
 describe('RP-618 acceptance 5 — hand-back killed after each step leaves no state in which both selectors accept the item', () => {
+  type Acknowledgement = { ok: boolean };
+
   const newCommonDir = async (): Promise<string> => {
     const dir = await mkdtemp(path.join(tmpdir(), 'rig-runner-handback-'));
     tempRoots.push(dir);
@@ -107,13 +109,22 @@ describe('RP-618 acceptance 5 — hand-back killed after each step leaves no sta
           flagCleared: true,
           branchHead: 'deadbeef',
         }),
-        removeLabel: () => {
+        removeLabel: (): Acknowledgement | Promise<Acknowledgement> => {
           const i = labels.indexOf('runner-owned');
           if (i >= 0) labels.splice(i, 1);
+          return { ok: true };
         },
-        postComment: (branch: string, headSha: string) => {
+        postComment: (
+          branch: string,
+          headSha: string,
+        ): Acknowledgement | Promise<Acknowledgement> => {
           posted = { branch, headSha };
+          return { ok: true };
         },
+        // RP-619 PR3b: receipt persistence is an ownership boundary. Existing
+        // kill-point cases model a durable successful receipt unless a test
+        // replaces this port explicitly.
+        writeReceipt: () => {},
         afterStep,
       },
       labels,
@@ -265,6 +276,74 @@ describe('RP-618 acceptance 5 — hand-back killed after each step leaves no sta
     // independently invented value.
     expect(getPosted()).toEqual({ branch: `runner/${item}`, headSha: 'deadbeef' });
     expect(existsSync(recordPathFor(commonDir, item))).toBe(false);
+  });
+
+  it('a rejected tracker comment acknowledgement keeps runner-owned and the attempt record', async () => {
+    const { handBack } = await loadRunner();
+    const commonDir = await newCommonDir();
+    const item = 'IT-comment-not-acknowledged';
+    await plantRecord(commonDir, item);
+    const { ports, labels } = stubs(null);
+    let receiptWritten = false;
+    ports.postComment = async () => ({ ok: false });
+    ports.writeReceipt = async () => {
+      receiptWritten = true;
+    };
+
+    const outcome = await handBack(
+      { commonDir, item, branch: `runner/${item}`, token: 'tok' },
+      ports,
+    ).then(
+      (result: { ok?: boolean }) => ({ ok: result.ok === true }),
+      () => ({ ok: false }),
+    );
+
+    expect(outcome.ok).toBe(false);
+    expect(receiptWritten).toBe(false);
+    expect(labels).toContain('runner-owned');
+    expect(existsSync(recordPathFor(commonDir, item))).toBe(true);
+  });
+
+  it('a rejected runner-owned label removal acknowledgement keeps the attempt record', async () => {
+    const { handBack } = await loadRunner();
+    const commonDir = await newCommonDir();
+    const item = 'IT-label-not-acknowledged';
+    await plantRecord(commonDir, item);
+    const { ports, labels } = stubs(null);
+    ports.removeLabel = async () => ({ ok: false });
+
+    const outcome = await handBack(
+      { commonDir, item, branch: `runner/${item}`, token: 'tok' },
+      ports,
+    ).then(
+      (result: { ok?: boolean }) => ({ ok: result.ok === true }),
+      () => ({ ok: false }),
+    );
+
+    expect(outcome.ok).toBe(false);
+    expect(labels).toContain('runner-owned');
+    expect(existsSync(recordPathFor(commonDir, item))).toBe(true);
+  });
+
+  it('refuses hand-back when no receipt writer is supplied: the runner label and attempt record remain', async () => {
+    const { handBack } = await loadRunner();
+    const commonDir = await newCommonDir();
+    const item = 'IT-receipt-required';
+    await plantRecord(commonDir, item);
+    const { ports, labels } = stubs(null);
+    Reflect.deleteProperty(ports, 'writeReceipt');
+
+    const outcome = await handBack(
+      { commonDir, item, branch: `runner/${item}`, token: 'tok' },
+      ports,
+    ).then(
+      (result: { ok?: boolean }) => ({ ok: result.ok === true }),
+      () => ({ ok: false }),
+    );
+
+    expect(outcome.ok).toBe(false);
+    expect(labels).toContain('runner-owned');
+    expect(existsSync(recordPathFor(commonDir, item))).toBe(true);
   });
 
   // Controller decision D7: `handBack` awaits `ports.postComment` before the

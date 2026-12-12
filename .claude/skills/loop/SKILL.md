@@ -92,6 +92,33 @@ memory, to a stale copy, or to "what I remember was next". A remembered queue is
 how a loop works items that no longer exist, and it is exactly the rot the
 state-vs-queue split exists to prevent.
 
+### Returning a runner-owned item to this loop
+
+A runner-owned item does not acquire a 1.x claim. From the main checkout, with
+a fresh declared run, use the runner's native control command:
+
+```bash
+RIG_RUN_DIR="$RIG_RUN_DIR" node .claude/scripts/runner/runner.mjs hand-back <item>
+```
+
+It requires an existing attempt record, the recorded branch in its own linked
+worktree, a dead registered check-run process and its owned clean survivor
+receipt. A foreign flag or unverifiable ownership stops hand-back. The command
+uses the configured queue adapter without changing task status: journal the
+stop, prove cleanup, comment the branch and observed head, durably write
+`<git-common-dir>/rig-runner/handed-back/<item>.json` as `{branch, headSha}`,
+remove only `runner-owned`, then release the attempt record. The existing
+worktree and progress stay in place. An absent or released record is a refusal,
+not permission to reconstruct an attempt from a branch name.
+
+After successful hand-back, ordinary SELECT and claim admission still require
+their original checkout, run and tracked-baseline binding. `duplicate-work`
+excludes only the receipted branch at that exact remote head; a moved branch or
+another branch for the same item remains a duplicate. Do not rename the branch,
+switch checkouts to evade admission, or create a replacement claim to make a
+refusal disappear. Pinned in the generator's `runner-handback-native.test.ts`
+and `runner-resume-admission.test.ts` (both absent in a generated rig).
+
 ## 1. Preflight — once, before the first task
 
 **The launch intent is two words, and both are the operator's.** `--unattended`

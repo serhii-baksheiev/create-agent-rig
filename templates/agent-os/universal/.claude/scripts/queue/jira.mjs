@@ -32,6 +32,14 @@ import { recordClaimTransition } from '../lib/claim-records.mjs';
 export const name = 'jira';
 export const claimedState = 'in-progress';
 
+const RUNNER_OWNED_LABEL = 'runner-owned';
+const JIRA_ISSUE_ID = /^[A-Z][A-Z0-9_]{1,9}-\d+$/;
+
+const runnerLabelRemovalOf = (ticket, label) => {
+  const id = String(ticket?.id ?? '');
+  return JIRA_ISSUE_ID.test(id) && label === RUNNER_OWNED_LABEL ? id : null;
+};
+
 /** Jira's own default priority ladder. An unrecognised name sorts last, never first. */
 const PRIORITY = { highest: 1, high: 2, medium: 3, low: 4, lowest: 5 };
 
@@ -1234,6 +1242,32 @@ export const comment = async (ticket, body, { env = process.env } = {}) => {
   });
   await rebaseline(ticket, env);
   return { ok: true };
+};
+
+export const removeLabel = async (ticket, label, { env = process.env } = {}) => {
+  const id = runnerLabelRemovalOf(ticket, label);
+  if (!id) return { ok: false, reason: 'remove-label-refused' };
+  const before = await request(`/rest/api/3/issue/${encodeURIComponent(id)}?fields=labels`, { env });
+  const beforeLabels = before?.fields?.labels;
+  if (!Array.isArray(beforeLabels)) return { ok: false, reason: 'remove-label-unverifiable' };
+  const beforeNames = beforeLabels.map((entry) => (typeof entry === 'string' ? entry : entry?.name));
+  if (beforeNames.some((entry) => typeof entry !== 'string')) {
+    return { ok: false, reason: 'remove-label-unverifiable' };
+  }
+  if (!beforeNames.includes(RUNNER_OWNED_LABEL)) {
+    return { ok: false, reason: 'remove-label-not-confirmed' };
+  }
+  await request(`/rest/api/3/issue/${encodeURIComponent(id)}`, {
+    method: 'PUT',
+    body: { update: { labels: [{ remove: RUNNER_OWNED_LABEL }] } },
+    env,
+  });
+  const after = await request(`/rest/api/3/issue/${encodeURIComponent(id)}?fields=labels`, { env });
+  const labels = after?.fields?.labels;
+  if (!Array.isArray(labels)) return { ok: false, reason: 'remove-label-unverifiable' };
+  const names = labels.map((entry) => (typeof entry === 'string' ? entry : entry?.name));
+  if (names.some((entry) => typeof entry !== 'string')) return { ok: false, reason: 'remove-label-unverifiable' };
+  return names.includes(RUNNER_OWNED_LABEL) ? { ok: false, reason: 'remove-label-not-confirmed' } : { ok: true };
 };
 
 /**

@@ -14,6 +14,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
+import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 
 // The sanitiser is IMPORTED, never re-derived. This repo had already ruled on
@@ -174,6 +175,83 @@ export const attemptRecordPathOf = (commonDir, item) => {
     throw new Error(`invalid runner attempt item id: ${JSON.stringify(item)}`);
   }
   return join(commonDir, 'rig-runner', 'attempts', `${item}.json`);
+};
+
+// This lives with the attempt path because duplicate-work is a workflow-layer
+// consumer: it must recognise a hand-back without importing runner code.
+export const handedBackReceiptPathOf = (commonDir, item) => {
+  attemptRecordPathOf(commonDir, item);
+  return join(commonDir, 'rig-runner', 'handed-back', `${item}.json`);
+};
+
+const receiptIo = { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, renameSync, writeFileSync };
+
+export const writeHandedBackReceipt = ({ commonDir, item, receipt }, io = receiptIo, platform = process.platform) => {
+  const file = handedBackReceiptPathOf(commonDir, item);
+  const dir = dirname(file);
+  const runnerDir = dirname(dir);
+  try {
+    if (io.lstatSync(runnerDir).isSymbolicLink()) {
+      throw new Error(`refusing symlinked hand-back receipt directory for ${item}`);
+    }
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw error;
+  }
+  io.mkdirSync(dir, { recursive: true });
+  try {
+    io.lstatSync(file);
+    throw new Error(`hand-back receipt already exists for ${item}`);
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw error;
+  }
+  const temp = `${file}.${process.pid}.${Date.now()}.tmp`;
+  const fd = io.openSync(temp, 'wx', 0o600);
+  try {
+    io.writeFileSync(fd, `${JSON.stringify(receipt)}\n`, { encoding: 'utf8' });
+    io.fsyncSync(fd);
+  } finally {
+    io.closeSync(fd);
+  }
+  io.renameSync(temp, file);
+  if (platform !== 'win32') {
+    const dirFd = io.openSync(dir, 'r');
+    try {
+      io.fsyncSync(dirFd);
+    } finally {
+      io.closeSync(dirFd);
+    }
+  }
+};
+
+export const readHandedBackReceipt = ({ commonDir, item }) => {
+  const file = handedBackReceiptPathOf(commonDir, item);
+  try {
+    const stat = lstatSync(file);
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) return null;
+    const receipt = JSON.parse(readFileSync(file, 'utf8'));
+    if (
+      receipt === null ||
+      typeof receipt !== 'object' ||
+      Array.isArray(receipt) ||
+      Object.keys(receipt).sort().join(',') !== 'branch,headSha' ||
+      typeof receipt.branch !== 'string' ||
+      !receipt.branch.includes(item) ||
+      typeof receipt.headSha !== 'string' ||
+      !/^[0-9a-f]{40}$/i.test(receipt.headSha)
+    ) return null;
+    try {
+      execFileSync('git', ['check-ref-format', '--branch', receipt.branch], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'ignore', 'ignore'],
+        env: withoutGitLocation(),
+      });
+    } catch {
+      return null;
+    }
+    return receipt;
+  } catch {
+    return null;
+  }
 };
 
 /**
