@@ -1,6 +1,11 @@
+import { execFile } from 'node:child_process';
+import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { stripVTControlCharacters } from 'node:util';
 import { describe, expect, it } from 'vitest';
+import { removeFixture } from '../helpers/remove-fixture.js';
 
 const load = () =>
   import(
@@ -22,7 +27,426 @@ const deferred = <T>(): Deferred<T> => {
   return { promise, resolve };
 };
 
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+const helperUrl = pathToFileURL(
+  path.join(repoRoot, 'test', 'template', 'lib', 'stage-diagnostics.mjs'),
+).href;
+const vitestUrl = import.meta.resolve('vitest');
+const vitestCli = path.join(repoRoot, 'node_modules', 'vitest', 'vitest.mjs');
+const secret = 'do-not-log';
+
+const runChildVitest = (fixture: string, cwd: string, testNamePattern?: string) =>
+  new Promise<{ code: number; output: string }>((resolve) => {
+    execFile(
+      process.execPath,
+      [
+        vitestCli,
+        'run',
+        path.basename(fixture),
+        ...(testNamePattern ? ['-t', testNamePattern] : []),
+      ],
+      { cwd, env: { ...process.env, TMPDIR: path.join(cwd, 'tmp') } },
+      (error, stdout, stderr) => {
+        resolve({
+          code: error ? ((error as { code?: number }).code ?? 1) : 0,
+          output: stdout + stderr,
+        });
+      },
+    );
+  });
+
+const captureExistingFailure = async ({
+  suiteUrl,
+  targetTest,
+  expectedStage,
+}: {
+  suiteUrl: string;
+  targetTest: string;
+  expectedStage: string;
+}) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'rp650-real-suite-fixture-'));
+  const fixture = path.join(root, 'real-suite-fixture.test.mjs');
+  try {
+    await mkdir(path.join(root, 'tmp'));
+    await writeFile(
+      fixture,
+      `import { afterEach } from ${JSON.stringify(vitestUrl)};
+import ${JSON.stringify(suiteUrl)};
+
+afterEach(() => {
+  process.stderr.write('HARNESS_CONTROLLED_AFTER_EACH\\n');
+  throw new Error('RP650_CONTROLLED_AFTER_EACH');
+});
+`,
+    );
+
+    const child = await runChildVitest(fixture, root, targetTest);
+    expect(child.code, child.output).not.toBe(0);
+    expect(child.output).toContain('HARNESS_CONTROLLED_AFTER_EACH');
+    expect(child.output).toContain('Error: RP650_CONTROLLED_AFTER_EACH');
+    expect(stripVTControlCharacters(child.output)).toMatch(/Tests\s+1 failed \| \d+ skipped/);
+    expect(child.output).not.toContain('No test files found');
+    expect(child.output).not.toMatch(/Error: (?!RP650_CONTROLLED_AFTER_EACH)/);
+    expect(child.output).not.toContain('AssertionError:');
+    expect(child.output).toContain(expectedStage);
+  } finally {
+    await removeFixture(root);
+  }
+};
+
 describe('stage diagnostics', () => {
+  it('keeps exact controlled child summaries after ANSI normalization', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'rp650-child-summary-'));
+    const fixture = path.join(root, 'controlled-child-summary.test.mjs');
+    try {
+      await mkdir(path.join(root, 'tmp'));
+      await writeFile(
+        fixture,
+        `import { test } from ${JSON.stringify(vitestUrl)};
+
+const ansi = String.fromCharCode(27);
+
+test('RP650 controlled child failure', () => {
+  process.stdout.write('RP650_PLAIN_SUMMARY Tests 1 failed | 1 skipped\\n');
+  process.stdout.write(\`RP650_ANSI_SUMMARY Tests \${ansi}[31m1 failed\${ansi}[0m \${ansi}[36m|\${ansi}[0m 1 skipped\\n\`);
+  throw new Error('RP650_CHILD_SUMMARY_INTENTIONAL');
+});
+
+test.skip('RP650 controlled child skip', () => {});
+`,
+      );
+
+      const child = await runChildVitest(fixture, root);
+      expect(child.code, child.output).not.toBe(0);
+      expect(child.output).toContain('Error: RP650_CHILD_SUMMARY_INTENTIONAL');
+      expect(child.output).toContain('RP650_PLAIN_SUMMARY Tests 1 failed | 1 skipped');
+      expect(child.output).toContain(
+        'RP650_ANSI_SUMMARY Tests ' +
+          String.fromCharCode(27) +
+          '[31m1 failed' +
+          String.fromCharCode(27) +
+          '[0m ' +
+          String.fromCharCode(27) +
+          '[36m|' +
+          String.fromCharCode(27) +
+          '[0m 1 skipped',
+      );
+      expect(child.output).not.toContain('No test files found');
+      expect(child.output).not.toMatch(/Error: (?!RP650_CHILD_SUMMARY_INTENTIONAL)/);
+      expect(child.output).not.toContain('AssertionError:');
+      const actualSummary = child.output
+        .split('\n')
+        .find((line) => line.includes('Tests') && !line.includes('RP650_'));
+      expect(stripVTControlCharacters(actualSummary ?? '')).toMatch(
+        /Tests\s+1 failed \| 1 skipped/,
+      );
+
+      for (const marker of ['RP650_PLAIN_SUMMARY', 'RP650_ANSI_SUMMARY']) {
+        const summary = child.output.split('\n').find((line) => line.startsWith(marker));
+        expect(stripVTControlCharacters(summary ?? '')).toMatch(
+          /Tests\s+1 failed \| 1 skipped\r?$/,
+        );
+      }
+      expect(child.output).toContain(String.fromCharCode(27));
+    } finally {
+      await removeFixture(root);
+    }
+  });
+
+  it('captures pending and settled stages after Vitest cleanup without exposing test identity', async () => {
+    const { createStageDiagnostics } = await load();
+    const lines: string[] = [];
+    const diagnostics = createStageDiagnostics({
+      failureOnly: true,
+      emit: (line: string) => lines.push(line),
+    });
+
+    expect(typeof diagnostics.testCapture).toBe('function');
+    const direct = diagnostics.testCapture();
+    expect(() => direct.runSync('unknown-category', () => 'should not run')).toThrow(
+      /capture category/i,
+    );
+    expect(lines).toEqual([]);
+
+    const root = await mkdtemp(path.join(tmpdir(), 'rp650-stage-diagnostics-'));
+    const fixture = path.join(root, 'stage-capture.test.mjs');
+    try {
+      await writeFile(
+        fixture,
+        `import { execFile } from 'node:child_process';
+import { afterEach, onTestFailed, test } from ${JSON.stringify(vitestUrl)};
+import { createStageDiagnostics } from ${JSON.stringify(helperUrl)};
+
+let clock = 0;
+const secret = ${JSON.stringify(secret)};
+const diagnostics = createStageDiagnostics({
+  now: () => clock,
+  emit: (line) => process.stderr.write(\`${'${line}'}\\n\`),
+  failureOnly: true,
+});
+afterEach(() => process.stderr.write('AFTER_EACH\\n'));
+
+const failedChild = () =>
+  new Promise((resolve) => {
+    execFile(process.execPath, ['-e', ${JSON.stringify(
+      `process.stdout.write(${JSON.stringify(secret.repeat(3))}); process.stderr.write(${JSON.stringify(secret.repeat(5))}); process.exit(7);`,
+    )}], (error, stdout, stderr) => {
+      clock = 20;
+      resolve({ code: error?.code ?? 0, signal: error?.signal ?? null, stdout, stderr });
+    });
+  });
+
+test('controlled stage failure', async () => {
+  let settleOld;
+  const old = diagnostics.testCapture();
+  void old.run('node-subprocess', () => new Promise((resolve) => { settleOld = resolve; }));
+  const newer = diagnostics.testCapture();
+  try {
+    await newer.run('fixture-stage', async () => {
+      clock = 10;
+      const child = Object.assign(new Error(secret), {
+        status: 7,
+        signal: 'SIGTERM',
+        stdout: Buffer.from(secret.repeat(256)),
+        stderr: Buffer.from(secret.repeat(512)),
+      });
+      Object.defineProperty(child, 'unsafeGetter', { get: () => { throw new Error(secret); } });
+      throw child;
+    });
+  } catch {}
+  settleOld();
+  await Promise.resolve();
+  const resolved = diagnostics.testCapture();
+  await resolved.run('node-subprocess', failedChild);
+  const pending = diagnostics.testCapture();
+  void pending.run('fixture-stage', () => new Promise(() => {}));
+  const bounded = diagnostics.testCapture();
+  for (let index = 0; index < 32; index += 1) bounded.runSync('fixture-stage', () => {});
+  void bounded.run('fixture-stage', () => new Promise(() => {}));
+  clock = 100;
+  onTestFailed(() => {
+    old.captureFailure();
+    newer.captureFailure();
+    resolved.captureFailure();
+    pending.captureFailure();
+    bounded.captureFailure();
+  });
+  throw new Error('intentional controlled failure');
+});
+
+test('successful capture stays silent', async () => {
+  const successful = diagnostics.testCapture();
+  await successful.run('fixture-stage', async () => {});
+});
+`,
+      );
+
+      const child = await runChildVitest(fixture, root);
+      expect(child.code, child.output).not.toBe(0);
+      const output = child.output.split('\n');
+      const old = output.find((line) =>
+        /stage=node-subprocess ordinal=1 .*state=settled elapsedMs=10 /.test(line),
+      );
+      const settled = output.find((line) =>
+        /stage=fixture-stage ordinal=1 .*state=settled elapsedMs=10 /.test(line),
+      );
+      const resolved = output.find((line) =>
+        /stage=node-subprocess ordinal=1 .*state=settled elapsedMs=10 status=7 /.test(line),
+      );
+      const pending = output.find((line) =>
+        /stage=fixture-stage ordinal=1 .*state=pending elapsedMs=80 /.test(line),
+      );
+      const requireRecord = (record: string | undefined, description: string) => {
+        if (record === undefined)
+          throw new Error(`missing ${description}; child output:\n${child.output}`);
+        return record;
+      };
+      expect(requireRecord(old, 'settled older subprocess record')).toMatch(
+        /^stage=node-subprocess ordinal=1 event=FAILED state=settled elapsedMs=10 status=none signal=none stdoutBytes=0 stderrBytes=0$/,
+      );
+      expect(requireRecord(settled, 'settled fixture record')).toMatch(
+        /^stage=fixture-stage ordinal=1 event=FAILED state=settled elapsedMs=10 status=7 signal=SIGTERM stdoutBytes=2560 stderrBytes=5120$/,
+      );
+      expect(requireRecord(resolved, 'resolved nonzero child record')).toMatch(
+        /^stage=node-subprocess ordinal=1 event=FAILED state=settled elapsedMs=10 status=7 signal=none stdoutBytes=30 stderrBytes=50$/,
+      );
+      expect(requireRecord(pending, 'pending subprocess record')).toMatch(
+        /^stage=fixture-stage ordinal=1 event=FAILED state=pending elapsedMs=80 status=none signal=none stdoutBytes=0 stderrBytes=0$/,
+      );
+      const cleanup = output.indexOf('AFTER_EACH');
+      const stageLines = output.filter((line) => line.startsWith('stage='));
+      expect(cleanup).toBeGreaterThanOrEqual(0);
+      expect(output.slice(0, cleanup + 1).some((line) => line.startsWith('stage='))).toBe(false);
+      expect(cleanup).toBeLessThan(
+        output.indexOf(requireRecord(old, 'settled older subprocess record')),
+      );
+      const bounded = stageLines.slice(4);
+      expect(bounded).toHaveLength(32);
+      expect(bounded.map((line) => Number(/ordinal=(\d+)/.exec(line)?.[1]))).toEqual(
+        Array.from({ length: 32 }, (_value, index) => index + 2),
+      );
+      expect(bounded.at(-1)).toMatch(
+        /stage=fixture-stage ordinal=33 event=FAILED state=pending elapsedMs=80 /,
+      );
+      expect(stageLines.every((line) => / event=FAILED /.test(line) && line.length <= 256)).toBe(
+        true,
+      );
+      expect(child.output).not.toContain(secret);
+
+      const [revalidate, evidence] = await Promise.all([
+        readFile(path.join(repoRoot, 'test', 'template', 'revalidate.test.ts'), 'utf8'),
+        readFile(path.join(repoRoot, 'test', 'template', 'revalidation-evidence.test.ts'), 'utf8'),
+      ]);
+      for (const source of [revalidate, evidence]) {
+        expect(source).toContain('stage-diagnostics.mjs');
+        expect(source).toMatch(/failureOnly:\s*true/);
+        expect(source).toMatch(/testCapture\(\)/);
+        expect(source).toMatch(/onTestFailed\(/);
+        expect(source).toMatch(/testCapture\?\.run\('fixture-stage'/);
+        expect(source).toContain('signal: error?.signal ?? null');
+      }
+    } finally {
+      await removeFixture(root);
+    }
+  });
+
+  it.each([
+    [
+      'revalidate suite',
+      pathToFileURL(path.join(repoRoot, 'test', 'template', 'revalidate.test.ts')).href,
+    ],
+    [
+      'revalidation evidence suite',
+      pathToFileURL(path.join(repoRoot, 'test', 'template', 'revalidation-evidence.test.ts')).href,
+    ],
+  ])(
+    'keeps a failed fixture owner in the %s when its real subprocess starts after the next test begins',
+    async (_suite, suiteUrl) => {
+      const root = await mkdtemp(path.join(tmpdir(), 'rp650-real-suite-owner-'));
+      const fixture = path.join(root, 'real-suite-owner.test.mjs');
+      try {
+        await mkdir(path.join(root, 'tmp'));
+        await writeFile(
+          fixture,
+          `import { test } from ${JSON.stringify(vitestUrl)};
+import { fixtureStage, run } from ${JSON.stringify(suiteUrl)};
+
+let releaseOwner;
+let lateFixture;
+
+test('RP650 actual owner starts fixture', () => {
+  lateFixture = fixtureStage(async () => {
+    await new Promise((resolve) => { releaseOwner = resolve; });
+    return run(process.execPath, ['-e', 'process.stdout.write("abc"); process.stderr.write("def"); process.exit(9)'], process.cwd(), process.env);
+  });
+  process.stderr.write('HARNESS_OWNER_FAILURE\\n');
+  throw new Error('RP650_OWNER_INTENTIONAL');
+});
+
+test('RP650 actual successor releases owner fixture', async () => {
+  process.stderr.write('HARNESS_SUCCESSOR_STARTED\\n');
+  releaseOwner();
+  await lateFixture;
+  process.stderr.write('HARNESS_SUCCESSOR_FAILURE\\n');
+  throw new Error('RP650_SUCCESSOR_INTENTIONAL');
+});
+`,
+        );
+
+        const child = await runChildVitest(fixture, root, '^RP650 actual ');
+        expect(child.code, child.output).not.toBe(0);
+        expect(child.output).toContain('HARNESS_OWNER_FAILURE');
+        expect(child.output).toContain('HARNESS_SUCCESSOR_STARTED');
+        expect(child.output).toContain('HARNESS_SUCCESSOR_FAILURE');
+        expect(child.output).toContain('RP650_OWNER_INTENTIONAL');
+        expect(child.output).toContain('RP650_SUCCESSOR_INTENTIONAL');
+        expect(child.output).not.toContain('No test files found');
+        expect(child.output).toContain('stage=fixture-stage');
+        expect(stripVTControlCharacters(child.output)).toMatch(/Tests\s+2 failed \| \d+ skipped/);
+        expect(child.output).not.toMatch(
+          /Error: (?!RP650_OWNER_INTENTIONAL|RP650_SUCCESSOR_INTENTIONAL)/,
+        );
+
+        const successor = child.output.indexOf('HARNESS_SUCCESSOR_STARTED');
+        if (successor < 0)
+          throw new Error(`missing successor marker; child output:\n${child.output}`);
+        const successorStageLines = child.output
+          .slice(successor)
+          .split('\n')
+          .filter((line) => line.startsWith('stage='));
+        expect(
+          successorStageLines.some((line) =>
+            /^stage=node-subprocess ordinal=1 event=FAILED state=settled elapsedMs=\d+ status=9 signal=none stdoutBytes=3 stderrBytes=3$/.test(
+              line,
+            ),
+          ),
+        ).toBe(false);
+      } finally {
+        await removeFixture(root);
+      }
+    },
+  );
+
+  it('records a failed actual gitFixture operation', async () => {
+    await captureExistingFailure({
+      suiteUrl: pathToFileURL(path.join(repoRoot, 'test', 'template', 'revalidate.test.ts')).href,
+      targetTest: 'resolves origin/master, and moves it when main moves',
+      expectedStage: 'stage=fixture-stage',
+    });
+  });
+
+  it('records a failed actual closeProject operation', async () => {
+    await captureExistingFailure({
+      suiteUrl: pathToFileURL(path.join(repoRoot, 'test', 'template', 'revalidate.test.ts')).href,
+      targetTest: 'needs no remote target ref at close and ignores --base there',
+      expectedStage: 'stage=fixture-stage',
+    });
+  });
+
+  it('records a failed actual gitClone operation', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'rp650-real-git-clone-'));
+    const fixture = path.join(root, 'real-git-clone.test.mjs');
+    const suiteUrl = pathToFileURL(
+      path.join(repoRoot, 'test', 'template', 'revalidation-evidence.test.ts'),
+    ).href;
+    try {
+      await mkdir(path.join(root, 'tmp'));
+      await writeFile(
+        fixture,
+        `import { test } from ${JSON.stringify(vitestUrl)};
+import { gitClone } from ${JSON.stringify(suiteUrl)};
+
+test('RP650 actual direct gitClone', async () => {
+  await gitClone();
+  process.stderr.write('HARNESS_GIT_CLONE_BODY_PASSED\\n');
+  throw new Error('RP650_GIT_CLONE_INTENTIONAL');
+});
+`,
+      );
+      const child = await runChildVitest(fixture, root, '^RP650 actual direct gitClone$');
+      expect(child.code, child.output).not.toBe(0);
+      expect(child.output).toContain('HARNESS_GIT_CLONE_BODY_PASSED');
+      expect(child.output).toContain('Error: RP650_GIT_CLONE_INTENTIONAL');
+      expect(stripVTControlCharacters(child.output)).toMatch(/Tests\s+1 failed \| \d+ skipped/);
+      expect(child.output).not.toContain('No test files found');
+      expect(child.output).not.toMatch(/Error: (?!RP650_GIT_CLONE_INTENTIONAL)/);
+      expect(child.output).not.toContain('AssertionError:');
+      expect(child.output).toContain('stage=fixture-stage');
+    } finally {
+      await removeFixture(root);
+    }
+  });
+
+  it('records a failed actual report local Git operation', async () => {
+    await captureExistingFailure({
+      suiteUrl: pathToFileURL(
+        path.join(repoRoot, 'test', 'template', 'revalidation-evidence.test.ts'),
+      ).href,
+      targetTest: "reads the main checkout's runs by default, even from a linked worktree",
+      expectedStage: 'stage=git-subprocess',
+    });
+  });
+
   it('refuses an unsafe or unbounded stage label before emitting it', async () => {
     const { createStageDiagnostics } = await load();
     const lines: string[] = [];
@@ -227,5 +651,52 @@ describe('stage diagnostics', () => {
       'stage=gate-round-cli event=FAILED elapsedMs=70 status=9 signal=none stdoutBytes=7296 stderrBytes=12160',
     ]);
     expect(lines.join('\n')).not.toContain(secret);
+  });
+
+  it('redacts terminal signals and does not invoke resolved metadata accessors in failure-only capture', async () => {
+    const { createStageDiagnostics } = await load();
+    const lines: string[] = [];
+    const diagnostics = createStageDiagnostics({
+      now: () => 100,
+      emit: (line: string) => lines.push(line),
+      failureOnly: true,
+    });
+
+    for (const ending of [
+      String.fromCharCode(10),
+      String.fromCharCode(13),
+      String.fromCharCode(13, 10),
+    ]) {
+      const capture = diagnostics.testCapture();
+      await capture.run('node-subprocess', async () => ({
+        code: 7,
+        signal: `SIGTERM${ending}`,
+        stdout: 'safe',
+        stderr: 'data',
+      }));
+      capture.captureFailure();
+    }
+
+    const accessors = {};
+    for (const key of ['code', 'status', 'signal', 'stdout', 'stderr']) {
+      Object.defineProperty(accessors, key, {
+        get: () => {
+          throw new Error(`getter ${key} must stay unread`);
+        },
+      });
+    }
+    const getterCapture = diagnostics.testCapture();
+    await getterCapture.run('node-subprocess', async () => accessors);
+    getterCapture.captureFailure();
+
+    expect(lines).toEqual([
+      'stage=node-subprocess ordinal=1 event=FAILED state=settled elapsedMs=0 status=7 signal=none stdoutBytes=4 stderrBytes=4',
+      'stage=node-subprocess ordinal=1 event=FAILED state=settled elapsedMs=0 status=7 signal=none stdoutBytes=4 stderrBytes=4',
+      'stage=node-subprocess ordinal=1 event=FAILED state=settled elapsedMs=0 status=7 signal=none stdoutBytes=4 stderrBytes=4',
+      'stage=node-subprocess ordinal=1 event=FAILED state=settled elapsedMs=0 status=none signal=none stdoutBytes=0 stderrBytes=0',
+    ]);
+    expect(
+      lines.every((line) => !line.includes('\n') && !line.includes('\r') && line.length <= 256),
+    ).toBe(true);
   });
 });
