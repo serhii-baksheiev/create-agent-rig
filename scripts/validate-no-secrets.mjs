@@ -223,7 +223,7 @@ const worktreeText = (relativePath) =>
 // staged — reading the worktree would refuse a commit over text nobody is
 // committing, or wave through text nobody has on disk.
 const indexText = (relativePath) =>
-  textOf(() => git(['show', `:${relativePath}`], { inheritLocation: true, encoding: 'buffer' }));
+  textOf(() => git(['show', `:0:${relativePath}`], { inheritLocation: true, encoding: 'buffer' }));
 
 /**
  * The whole file, not the first two megabytes.

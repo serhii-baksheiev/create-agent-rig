@@ -344,6 +344,41 @@ describe('validate-no-secrets --staged — the half a pre-commit hook runs', () 
     const result = await run(dir, ['--staged']);
     expect(result.code, result.out).toBe(0);
   }, 20_000);
+
+  it('reads a literal index path beginning with a stage-like prefix without falling through to its clean alias', async () => {
+    const control = await temporaryRepo();
+    await put(control, 'import-source.txt', `key=${CLOUD_ACCESS_KEY}\n`);
+    const controlBlob = (
+      await git(control, ['hash-object', '-w', 'import-source.txt'])
+    ).stdout.trim();
+    await git(control, [
+      'update-index',
+      '--add',
+      '--cacheinfo',
+      `100644,${controlBlob},ordinary.txt`,
+    ]);
+
+    const controlResult = await run(control, ['--staged']);
+    expect(controlResult.code, controlResult.out).toBe(1);
+    expect(controlResult.out).toMatch(/^ordinary\.txt:1 — cloud-access-key$/m);
+    expectNoCredentialValueIn(controlResult.out, CLOUD_ACCESS_KEY);
+
+    const dir = await temporaryRepo();
+    await put(dir, 'plain.txt', 'the ordinary alias is clean\n');
+    await git(dir, ['add', '--', 'plain.txt']);
+    await put(dir, 'import-source.txt', `key=${CLOUD_ACCESS_KEY}\n`);
+    const blob = (await git(dir, ['hash-object', '-w', 'import-source.txt'])).stdout.trim();
+    await git(dir, ['update-index', '--add', '--cacheinfo', `100644,${blob},0:plain.txt`]);
+
+    const staged = await git(dir, ['diff', '--cached', '--name-only', '--diff-filter=d', '-z']);
+    expect(staged.stdout.split('\0')).toEqual(expect.arrayContaining(['plain.txt', '0:plain.txt']));
+
+    const result = await run(dir, ['--staged']);
+    expect(result.code, result.out).toBe(1);
+    expect(result.out).toMatch(/^0:plain\.txt:1 — cloud-access-key$/m);
+    expect(result.out).not.toMatch(/^plain\.txt:1 — cloud-access-key$/m);
+    expectNoCredentialValueIn(result.out, CLOUD_ACCESS_KEY);
+  }, 20_000);
 });
 
 describe('RP-597 — NUL-bearing content remains inside the secret-scan contract', () => {
