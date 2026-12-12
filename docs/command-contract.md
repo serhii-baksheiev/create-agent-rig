@@ -2493,7 +2493,7 @@ provider ownership`); the only delivery path this contract covers is a
 
 The runner layer's native command is
 `node .claude/scripts/runner/runner.mjs hand-back <item>`, invoked from the main
-checkout with a fresh declared `RIG_RUN_DIR`. It reads the configured queue
+checkout. It reads the configured queue
 adapter, preserves task status, and does not start a provider session. Invalid
 arguments or an absent/released attempt record refuse before ordinary runner
 selection; ownership or cleanup uncertainty also refuses hand-back.

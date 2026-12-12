@@ -94,8 +94,8 @@ state-vs-queue split exists to prevent.
 
 ### Returning a runner-owned item to this loop
 
-A runner-owned item does not acquire a 1.x claim. From the main checkout, with
-a fresh declared run, use the runner's native control command:
+A runner-owned item does not acquire a 1.x claim. With the runner layer
+installed, use its native control command from the main checkout:
 
 ```bash
 RIG_RUN_DIR="$RIG_RUN_DIR" node .claude/scripts/runner/runner.mjs hand-back <item>
