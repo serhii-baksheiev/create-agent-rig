@@ -186,16 +186,23 @@ export const handedBackReceiptPathOf = (commonDir, item) => {
 
 const receiptIo = { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, renameSync, writeFileSync };
 
+const receiptDirectoriesAreSafe = (runnerDir, dir, lstat) => {
+  for (const directory of [runnerDir, dir]) {
+    try {
+      if (lstat(directory).isSymbolicLink()) return false;
+    } catch (error) {
+      if (error?.code !== 'ENOENT') throw error;
+    }
+  }
+  return true;
+};
+
 export const writeHandedBackReceipt = ({ commonDir, item, receipt }, io = receiptIo, platform = process.platform) => {
   const file = handedBackReceiptPathOf(commonDir, item);
   const dir = dirname(file);
   const runnerDir = dirname(dir);
-  try {
-    if (io.lstatSync(runnerDir).isSymbolicLink()) {
-      throw new Error(`refusing symlinked hand-back receipt directory for ${item}`);
-    }
-  } catch (error) {
-    if (error?.code !== 'ENOENT') throw error;
+  if (!receiptDirectoriesAreSafe(runnerDir, dir, io.lstatSync)) {
+    throw new Error(`refusing symlinked hand-back receipt directory for ${item}`);
   }
   io.mkdirSync(dir, { recursive: true });
   try {
@@ -226,6 +233,8 @@ export const writeHandedBackReceipt = ({ commonDir, item, receipt }, io = receip
 export const readHandedBackReceipt = ({ commonDir, item }) => {
   const file = handedBackReceiptPathOf(commonDir, item);
   try {
+    const dir = dirname(file);
+    if (!receiptDirectoriesAreSafe(dirname(dir), dir, lstatSync)) return null;
     const stat = lstatSync(file);
     if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) return null;
     const receipt = JSON.parse(readFileSync(file, 'utf8'));

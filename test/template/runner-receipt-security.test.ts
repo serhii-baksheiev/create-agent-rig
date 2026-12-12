@@ -120,4 +120,51 @@ describe('RP-619 receipt security', () => {
       await removeFixture(parent);
     }
   });
+
+  it('refuses a symlinked handed-back receipt directory and writes no receipt outside its common directory', async () => {
+    const parent = await mkdtemp(path.join(tmpdir(), 'runner-receipt-writer-handed-back-symlink-'));
+    const commonDir = path.join(parent, 'common');
+    const outside = path.join(parent, 'outside');
+    const item = 'RP-619';
+    const receipt = { branch: 'runner/RP-619-owned', headSha: 'a'.repeat(40) };
+    const { writeHandedBackReceipt } = await import(
+      `${checkoutUrl}?${Date.now()}-${Math.random()}`
+    );
+
+    try {
+      await mkdir(path.join(commonDir, 'rig-runner'), { recursive: true });
+      await mkdir(outside, { recursive: true });
+      await symlink(outside, path.join(commonDir, 'rig-runner', 'handed-back'));
+
+      await expect(() => writeHandedBackReceipt({ commonDir, item, receipt })).toThrow();
+      await expect(readFile(path.join(outside, `${item}.json`), 'utf8')).rejects.toMatchObject({
+        code: 'ENOENT',
+      });
+    } finally {
+      await removeFixture(parent);
+    }
+  });
+
+  it('does not trust a receipt reached through a symlinked handed-back directory', async () => {
+    const parent = await mkdtemp(path.join(tmpdir(), 'runner-receipt-reader-handed-back-symlink-'));
+    const commonDir = path.join(parent, 'common');
+    const outside = path.join(parent, 'outside');
+    const item = 'RP-619';
+    const { readHandedBackReceipt } = await import(`${checkoutUrl}?${Date.now()}-${Math.random()}`);
+
+    try {
+      await mkdir(path.join(commonDir, 'rig-runner'), { recursive: true });
+      await mkdir(outside, { recursive: true });
+      await writeFile(
+        path.join(outside, `${item}.json`),
+        JSON.stringify({ branch: 'runner/RP-619-owned', headSha: 'a'.repeat(40) }),
+        'utf8',
+      );
+      await symlink(outside, path.join(commonDir, 'rig-runner', 'handed-back'));
+
+      expect(readHandedBackReceipt({ commonDir, item })).toBeNull();
+    } finally {
+      await removeFixture(parent);
+    }
+  });
 });

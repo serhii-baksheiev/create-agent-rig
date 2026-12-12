@@ -724,6 +724,8 @@ const nativeHandBackProof = async (record, commonDir, { root, ticket, adapterNam
   const branch = gitResult(['branch', '--show-current'], worktree).stdout.trim();
   const headSha = gitResult(['rev-parse', 'HEAD'], worktree).stdout.trim();
   if (branch !== record.branch || !/^[0-9a-f]{40}$/i.test(headSha)) return null;
+  const remoteHead = gitResult(['ls-remote', '--refs', 'origin', `refs/heads/${branch}`], worktree);
+  if (remoteHead.status !== 0 || remoteHead.stdout.trim() !== `${headSha}\trefs/heads/${branch}`) return null;
 
   const flagEnv = { ...withoutGitLocation(), CLAUDE_PROJECT_DIR: worktree };
   const armed = readUnattended(flagEnv);

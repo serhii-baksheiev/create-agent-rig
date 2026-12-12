@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rename, symlink, writeFile } from 'node:fs/promises';
 import { execFile, execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -518,6 +518,44 @@ describe('RP-619 receipt-bound hand-back', () => {
           env: { ...process.env, RIG_RUN_DIR: runDir },
         }),
       ).toEqual({ ok: true });
+    } finally {
+      gh.restore();
+      await removeFixture(root);
+    }
+  });
+
+  it('does not exclude a remote branch based on a receipt through a symlinked handed-back directory', async () => {
+    const { root } = await selectedReceiptFixture();
+    const receiptDir = path.join(root, '.git', 'rig-runner', 'handed-back');
+    const outside = path.join(root, 'foreign-handed-back');
+    const gh = await stubCommand(
+      'gh',
+      "if (args[0] === 'api') return { stdout: '[]\\n' }; return { exitCode: 64 };",
+    );
+    try {
+      await rename(receiptDir, outside);
+      await symlink(outside, receiptDir);
+      const duplicate = path.join(
+        repoRoot,
+        'templates',
+        'agent-os',
+        'universal',
+        '.claude',
+        'scripts',
+        'duplicate-work.mjs',
+      );
+      const result = await new Promise<{ code: number; stdout: string }>((resolve) => {
+        execFile(
+          process.execPath,
+          [duplicate, '--ticket', 'RP-619', '--json'],
+          { cwd: root, env: process.env },
+          (error, stdout) =>
+            resolve({ code: typeof error?.code === 'number' ? error.code : error ? 1 : 0, stdout }),
+        );
+      });
+
+      expect(result.code).toBe(2);
+      expect(JSON.parse(result.stdout)).toMatchObject({ verdict: 'duplicate-work' });
     } finally {
       gh.restore();
       await removeFixture(root);

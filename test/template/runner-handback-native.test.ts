@@ -47,6 +47,7 @@ type OwnedFixture = {
   attemptRunDir: string;
   attemptPath: string;
   headSha: string;
+  origin: string;
   env: NodeJS.ProcessEnv;
 };
 
@@ -84,6 +85,10 @@ const ownedFixture = async (): Promise<OwnedFixture> => {
   });
   await run('git', ['-C', root, 'add', '.'], { env: gitEnv() });
   await run('git', ['-C', root, 'commit', '-qm', 'baseline'], { env: gitEnv() });
+  const origin = path.join(root, '.git', 'origin.git');
+  await run('git', ['init', '--bare', '-q', '-b', 'master', origin], { env: gitEnv() });
+  await run('git', ['-C', root, 'remote', 'add', 'origin', origin], { env: gitEnv() });
+  await run('git', ['-C', root, 'push', '-q', '-u', 'origin', 'master'], { env: gitEnv() });
   const headSha = (
     await run('git', ['-C', root, 'rev-parse', 'HEAD'], { env: gitEnv() })
   ).stdout.trim();
@@ -94,6 +99,9 @@ const ownedFixture = async (): Promise<OwnedFixture> => {
       env: gitEnv(),
     },
   );
+  await run('git', ['-C', ownedWorktree, 'push', '-q', '-u', 'origin', 'runner/1-owned'], {
+    env: gitEnv(),
+  });
   const attemptPath = path.join(root, '.git', 'rig-runner', 'attempts', '1.json');
   await mkdir(path.dirname(attemptPath), { recursive: true });
   await mkdir(attemptRunDir, { recursive: true });
@@ -149,6 +157,7 @@ const ownedFixture = async (): Promise<OwnedFixture> => {
     attemptRunDir,
     attemptPath,
     headSha,
+    origin,
     env: {
       ...process.env,
       RIG_RUN_DIR: runDir,
@@ -157,6 +166,23 @@ const ownedFixture = async (): Promise<OwnedFixture> => {
       PATH: `${bin}${path.delimiter}${process.env.PATH ?? ''}`,
     },
   };
+};
+
+const expectRemoteProofRefusal = async (fixture: OwnedFixture) => {
+  const recordBefore = await readFile(fixture.attemptPath, 'utf8');
+  const planBefore = await readFile(path.join(fixture.root, 'PLAN.md'), 'utf8');
+
+  const result = await invoke(fixture.root, ['hand-back', '1'], fixture.env);
+
+  expect(result.code, `${result.stdout}\n${result.stderr}`).not.toBe(0);
+  await expect(readFile(fixture.attemptPath, 'utf8')).resolves.toBe(recordBefore);
+  await expect(readFile(path.join(fixture.root, 'PLAN.md'), 'utf8')).resolves.toBe(planBefore);
+  await expect(
+    readFile(path.join(fixture.root, '.git', 'rig-runner', 'handed-back', '1.json'), 'utf8'),
+  ).rejects.toMatchObject({ code: 'ENOENT' });
+  await expect(readFile(path.join(fixture.runDir, 'events.jsonl'), 'utf8')).rejects.toMatchObject({
+    code: 'ENOENT',
+  });
 };
 
 describe('RP-619 PR3b — native hand-back command contract', () => {
@@ -259,6 +285,10 @@ describe('RP-619 PR3b — native hand-back command contract', () => {
     });
     await run('git', ['-C', root, 'add', '.'], { env: gitEnv() });
     await run('git', ['-C', root, 'commit', '-qm', 'baseline'], { env: gitEnv() });
+    const origin = path.join(root, '.git', 'origin.git');
+    await run('git', ['init', '--bare', '-q', '-b', 'master', origin], { env: gitEnv() });
+    await run('git', ['-C', root, 'remote', 'add', 'origin', origin], { env: gitEnv() });
+    await run('git', ['-C', root, 'push', '-q', '-u', 'origin', 'master'], { env: gitEnv() });
     const headSha = (
       await run('git', ['-C', root, 'rev-parse', 'HEAD'], { env: gitEnv() })
     ).stdout.trim();
@@ -269,6 +299,9 @@ describe('RP-619 PR3b — native hand-back command contract', () => {
         env: gitEnv(),
       },
     );
+    await run('git', ['-C', ownedWorktree, 'push', '-q', '-u', 'origin', 'runner/1-owned'], {
+      env: gitEnv(),
+    });
     const attemptPath = path.join(root, '.git', 'rig-runner', 'attempts', '1.json');
     await mkdir(path.dirname(attemptPath), { recursive: true });
     await mkdir(attemptRunDir, { recursive: true });
@@ -323,6 +356,68 @@ describe('RP-619 PR3b — native hand-back command contract', () => {
     await expect(
       readFile(path.join(root, '.git', 'rig-runner', 'handed-back', '1.json'), 'utf8'),
     ).resolves.toBe(`${JSON.stringify({ branch: 'runner/1-owned', headSha })}\n`);
+  });
+
+  it('refuses a native hand-back when its owned branch has no origin remote', async () => {
+    const fixture = await ownedFixture();
+    await run('git', ['-C', fixture.root, 'remote', 'remove', 'origin'], { env: gitEnv() });
+
+    await expectRemoteProofRefusal(fixture);
+  });
+
+  it('refuses a native hand-back when readable origin has no owned branch ref', async () => {
+    const fixture = await ownedFixture();
+    await run(
+      'git',
+      ['--git-dir', fixture.origin, 'update-ref', '-d', 'refs/heads/runner/1-owned'],
+      { env: gitEnv() },
+    );
+
+    await expectRemoteProofRefusal(fixture);
+  });
+
+  it('refuses a native hand-back when its owned local head was not pushed to origin', async () => {
+    const fixture = await ownedFixture();
+    await run(
+      'git',
+      ['-C', fixture.ownedWorktree, 'commit', '--allow-empty', '-qm', 'unpushed owned head'],
+      { env: gitEnv() },
+    );
+
+    await expectRemoteProofRefusal(fixture);
+  });
+
+  it('refuses a native hand-back when origin has a different head for the owned branch', async () => {
+    const fixture = await ownedFixture();
+    await run(
+      'git',
+      ['-C', fixture.ownedWorktree, 'commit', '--allow-empty', '-qm', 'origin moved'],
+      { env: gitEnv() },
+    );
+    await run('git', ['-C', fixture.ownedWorktree, 'push', '-q'], { env: gitEnv() });
+    await run('git', ['-C', fixture.ownedWorktree, 'reset', '--hard', '-q', fixture.headSha], {
+      env: gitEnv(),
+    });
+
+    await expectRemoteProofRefusal(fixture);
+  });
+
+  it('refuses a native hand-back when origin cannot be read', async () => {
+    const fixture = await ownedFixture();
+    await run(
+      'git',
+      [
+        '-C',
+        fixture.root,
+        'remote',
+        'set-url',
+        'origin',
+        path.join(fixture.root, 'missing-origin.git'),
+      ],
+      { env: gitEnv() },
+    );
+
+    await expectRemoteProofRefusal(fixture);
   });
 
   it('refuses an owned native hand-back when PLAN cannot acknowledge runner-owned removal, retaining its attempt record', async () => {
