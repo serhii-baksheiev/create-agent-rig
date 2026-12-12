@@ -602,12 +602,20 @@ describe('the main source — the default branch moved under a cited file', () =
     expect(result.main.mergeBase).toMatch(/^[0-9a-f]{40}$/);
   });
 
-  it('holds on target-SHA drift even when main changed only an uncited path', async () => {
+  // RP-558 c25511: the exemption needs a recorded cited set (controller decision, round 1)
+  it('does not hold on target-SHA drift when main changed only an uncited path', async () => {
     const p = await project();
+    journal.recordDecision({
+      runDir: p.runDir,
+      gate: 'check-premises',
+      verdict: 'UNVERIFIABLE',
+      blockers: [{ file: 'c.txt', rule: 'r', note: 'n' }],
+      now: NOW,
+    });
     await p.moveMain(['b.txt']);
     const { code, result, out } = await revalidateJson(p);
-    expect(code, out).toBe(2);
-    expect(result).toMatchObject({ changed: true, action: 'hold', source: ['claim:scope'] });
+    expect(code, out).toBe(0);
+    expect(result).toMatchObject({ changed: false, action: 'continue', source: [] });
     expect(result.main.changed).toEqual([]);
     expect(result.main.cited).not.toContain('b.txt');
   });
@@ -628,7 +636,8 @@ describe('the main source — the default branch moved under a cited file', () =
     expect(result.source).toEqual(['claim:scope', 'main:c.txt']);
   });
 
-  it('ignores non-premise blocker paths while target-SHA drift still holds', async () => {
+  // RP-558 c25511: the exemption needs a recorded cited set (controller decision, round 1)
+  it('ignores non-premise blocker paths; target-SHA drift alone does not hold', async () => {
     const p = await project();
     journal.recordDecision({
       runDir: p.runDir,
@@ -637,11 +646,18 @@ describe('the main source — the default branch moved under a cited file', () =
       blockers: [{ file: 'c.txt', rule: 'r', note: 'n' }],
       now: NOW,
     });
+    journal.recordDecision({
+      runDir: p.runDir,
+      gate: 'check-premises',
+      verdict: 'UNVERIFIABLE',
+      blockers: [{ file: 'a.txt', rule: 'r', note: 'n' }],
+      now: NOW,
+    });
     await p.moveMain(['c.txt']);
     const { code, result, out } = await revalidateJson(p);
-    expect(code, out).toBe(2);
+    expect(code, out).toBe(0);
     expect(result.main.cited).not.toContain('c.txt');
-    expect(result).toMatchObject({ action: 'hold', source: ['claim:scope'] });
+    expect(result).toMatchObject({ action: 'continue', source: [] });
   });
 });
 
