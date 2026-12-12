@@ -473,6 +473,32 @@ describe('run', () => {
     expect(keys.filter((key) => key !== 'code' && key !== 'signal')).toEqual([]);
   });
 
+  it('keeps only own safe scalar child metadata when a run rejects', async () => {
+    const secret = ['RP659', 'private', 'child', 'output'].join('-');
+    const stdout = `${secret}-stdout`;
+    const stderr = `${secret}-stderr`;
+    const script = [
+      `process.stdout.write(${JSON.stringify(stdout)});`,
+      `process.stderr.write(${JSON.stringify(stderr)});`,
+      'process.exit(17);',
+    ].join('');
+
+    const rejection = await run(process.execPath, ['-e', script], {}).catch(
+      (error: unknown) => error,
+    );
+    expect(rejection).toBeInstanceOf(Error);
+
+    const failure = rejection as Error & Record<string, unknown>;
+    expect(Object.keys(failure).sort()).toEqual(['code', 'signal', 'stderrBytes', 'stdoutBytes']);
+    expect(failure.code).toBe(17);
+    expect(failure.signal).toBeNull();
+    expect(failure.stdoutBytes).toBe(Buffer.byteLength(stdout));
+    expect(failure.stderrBytes).toBe(Buffer.byteLength(stderr));
+    for (const unsafe of ['stdout', 'stderr', 'cmd', 'cwd', 'env']) {
+      expect(Object.getOwnPropertyDescriptor(failure, unsafe)).toBeUndefined();
+    }
+  });
+
   // Shared by every deadline-driven case below: a generous bound against the
   // documented spawn-to-pid-write worst case (the sibling `run timeout
   // handling` describe's own `STALLED_CHILD_BOUND_MS` comment further down:

@@ -6,6 +6,8 @@ const ownValue = (error, key) =>
     : undefined;
 const bytes = (value) =>
   Buffer.isBuffer(value) ? value.length : typeof value === 'string' ? Buffer.byteLength(value) : 0;
+const byteCount = (value, fallback) =>
+  Number.isSafeInteger(value) && value >= 0 ? value : bytes(fallback);
 const metadataOf = (value) => {
   const code = ownValue(value, 'code');
   const status = ownValue(value, 'status');
@@ -13,8 +15,8 @@ const metadataOf = (value) => {
   return {
     status: Number.isSafeInteger(code) ? code : Number.isSafeInteger(status) ? status : 'none',
     signal: typeof signal === 'string' && /^SIG[A-Z0-9]{1,16}$/.test(signal) ? signal : 'none',
-    stdoutBytes: bytes(ownValue(value, 'stdout')),
-    stderrBytes: bytes(ownValue(value, 'stderr')),
+    stdoutBytes: byteCount(ownValue(value, 'stdoutBytes'), ownValue(value, 'stdout')),
+    stderrBytes: byteCount(ownValue(value, 'stderrBytes'), ownValue(value, 'stderr')),
   };
 };
 

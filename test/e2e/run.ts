@@ -701,7 +701,7 @@ export const run = async (
     // same report `commandFailureReport` already renders when `killed` is
     // true.
     if (timedOut) failure.killed = true;
-    throw new Error(
+    const report = new Error(
       commandFailureReport(
         `${reportedCommand} ${args.join(' ')}`,
         failure,
@@ -721,9 +721,15 @@ export const run = async (
       // reaches, not only in the message" pin both halves.
       // The rule wants the caught error preserved as the cause; withholding it is
       // the whole fix, and the reason it protects survives in the message above.
-      // eslint-disable-next-line preserve-caught-error -- see the paragraph above
       { cause: { code: failure.code, signal: failure.signal } },
     );
+    Object.assign(report, {
+      code: failure.code,
+      signal: failure.signal ?? null,
+      stdoutBytes: Buffer.byteLength(asText(failure.stdout)),
+      stderrBytes: Buffer.byteLength(asText(failure.stderr)),
+    });
+    throw report;
   } finally {
     if (deadline) clearTimeout(deadline);
   }

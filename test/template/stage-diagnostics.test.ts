@@ -6,6 +6,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { stripVTControlCharacters } from 'node:util';
 import { describe, expect, it } from 'vitest';
 import { removeFixture } from '../helpers/remove-fixture.js';
+import { run } from '../e2e/run.js';
 
 const load = () =>
   import(
@@ -94,7 +95,95 @@ afterEach(() => {
   }
 };
 
+/**
+ * RP-659: the authentic installed-manager case must be the owner of its own
+ * failure-only child-process record.  The child itself succeeds; the outer
+ * afterEach failure is deliberately controlled so this test never pretends to
+ * reproduce the retained pnpm timeout.
+ */
+const capturePackageManagerFailure = async ({
+  suiteUrl,
+  targetTest,
+}: {
+  suiteUrl: string;
+  targetTest: string;
+}) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'rp659-package-manager-fixture-'));
+  const fixture = path.join(root, 'package-manager-fixture.test.mjs');
+  try {
+    await mkdir(path.join(root, 'tmp'));
+    await writeFile(
+      fixture,
+      `import { afterEach } from ${JSON.stringify(vitestUrl)};
+import ${JSON.stringify(suiteUrl)};
+
+afterEach(() => {
+  process.stderr.write('RP659_CONTROLLED_AFTER_EACH\\n');
+  throw new Error('RP659_CONTROLLED_AFTER_EACH');
+});
+`,
+    );
+
+    const child = await runChildVitest(fixture, root, targetTest);
+    expect(child.code, child.output).not.toBe(0);
+    expect(child.output).toContain('RP659_CONTROLLED_AFTER_EACH');
+    expect(child.output).toContain('Error: RP659_CONTROLLED_AFTER_EACH');
+    expect(stripVTControlCharacters(child.output)).toMatch(/Tests\s+1 failed \| \d+ skipped/);
+    expect(child.output).not.toContain('No test files found');
+    expect(child.output).not.toMatch(/Error: (?!RP659_CONTROLLED_AFTER_EACH)/);
+    expect(child.output).not.toContain('AssertionError:');
+
+    const records = child.output.split('\n').filter((line) => line.startsWith('stage='));
+    expect(records).toEqual([
+      expect.stringMatching(
+        /^stage=node-subprocess ordinal=1 event=FAILED state=settled elapsedMs=\d+ status=none signal=none stdoutBytes=[1-9]\d* stderrBytes=0$/,
+      ),
+    ]);
+    expect(records.join('\n')).not.toContain('RP659_CONTROLLED_AFTER_EACH');
+  } finally {
+    await removeFixture(root);
+  }
+};
+
+const capturePackageManagerSuccess = async ({
+  suiteUrl,
+  targetTest,
+}: {
+  suiteUrl: string;
+  targetTest: string;
+}) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'rp659-package-manager-success-'));
+  const fixture = path.join(root, 'package-manager-success.test.mjs');
+  try {
+    await mkdir(path.join(root, 'tmp'));
+    await writeFile(fixture, `import ${JSON.stringify(suiteUrl)};\n`);
+    const child = await runChildVitest(fixture, root, targetTest);
+    expect(child.code, child.output).toBe(0);
+    expect(child.output).not.toContain('stage=');
+  } finally {
+    await removeFixture(root);
+  }
+};
+
 describe('stage diagnostics', () => {
+  it('captures the settled installed pnpm version run only after its real suite test fails', async () => {
+    await capturePackageManagerFailure({
+      suiteUrl: pathToFileURL(
+        path.join(repoRoot, 'test', 'template', 'package-manager-transport.test.ts'),
+      ).href,
+      targetTest: 'runs the installed pnpm CLI directly and returns its version',
+    });
+  });
+
+  it('keeps a successful installed pnpm version run silent', async () => {
+    await capturePackageManagerSuccess({
+      suiteUrl: pathToFileURL(
+        path.join(repoRoot, 'test', 'template', 'package-manager-transport.test.ts'),
+      ).href,
+      targetTest: 'runs the installed pnpm CLI directly and returns its version',
+    });
+  });
+
   it('keeps exact controlled child summaries after ANSI normalization', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'rp650-child-summary-'));
     const fixture = path.join(root, 'controlled-child-summary.test.mjs');
@@ -698,5 +787,36 @@ test('RP650 actual direct gitClone', async () => {
     expect(
       lines.every((line) => !line.includes('\n') && !line.includes('\r') && line.length <= 256),
     ).toBe(true);
+  });
+
+  it('keeps safe rejected-run byte counts without retaining its streams', async () => {
+    const { createStageDiagnostics } = await load();
+    const lines: string[] = [];
+    const diagnostics = createStageDiagnostics({
+      now: () => 100,
+      emit: (line: string) => lines.push(line),
+      failureOnly: true,
+    });
+    const capture = diagnostics.testCapture();
+    const marker = 'RP659_CAPTURE_BYTES_PRIVATE';
+
+    await expect(
+      capture.run('node-subprocess', () =>
+        run(
+          process.execPath,
+          [
+            '-e',
+            `process.stdout.write(${JSON.stringify(marker)}); process.stderr.write(${JSON.stringify(marker)}); process.exit(17);`,
+          ],
+          { cwd: process.cwd() },
+        ),
+      ),
+    ).rejects.toMatchObject({ code: 17, stdoutBytes: marker.length, stderrBytes: marker.length });
+
+    capture.captureFailure();
+    expect(lines).toEqual([
+      `stage=node-subprocess ordinal=1 event=FAILED state=settled elapsedMs=0 status=17 signal=none stdoutBytes=${marker.length} stderrBytes=${marker.length}`,
+    ]);
+    expect(lines.join('\n')).not.toContain(marker);
   });
 });
