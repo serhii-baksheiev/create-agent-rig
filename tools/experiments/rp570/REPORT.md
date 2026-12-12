@@ -11,52 +11,62 @@ effects.
 
 ## Bounded evidence
 
-| Source             | What was checked                                                     | Result and limit                                                                                                                                                                                                                                                                                                  |
-| ------------------ | -------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Native PATH CLI    | `command -v codex`, `codex --version`, `codex --help`                | The shell resolved a local CLI reporting `codex-cli 0.175.0`. Help establishes only the local CLI interface; it is not a model/provider observation.                                                                                                                                                              |
-| Declared SDK       | `tools/dogfood/package.json:5-8`; `pnpm-lock.yaml:400-407,1782-1793` | The repository declares and resolves `@openai/codex-sdk`/`@openai/codex` `0.161.0`. The installed workspace package manifest at `tools/dogfood/node_modules/@openai/codex-sdk/package.json` also reports `0.161.0`; no SDK invocation was run. This is **not** evidence of the selected binary or an actual host. |
-| Existing reader    | `.claude/scripts/token-report.mjs:3-45,56-115,531-538,2119-2184`     | A deterministic, read-only run-journal reader accepts `--since`, optional `--runs`, and `--json`; it groups declared model/effort and Codex usage without summing across harnesses. Absent numeric fields become `null`, not zero. It refuses an unconstrained window.                                            |
-| Closed aggregate A | `tools/experiments/rp615/evidence/codex-hooks-trusted-main.json`     | 1,792 bytes; native closed aggregate/schema metadata only. It records a Codex `exec --json` mode and aggregate usage keys for model, input, cache read, output, and turns. It does not identify the executable version/host, session identity, agent role, reasoning, or compaction.                              |
-| Closed aggregate B | `tools/experiments/rp615/evidence/codex-quota.json`                  | 987 bytes; closed aggregate of persisted rate-limit event fields. It exposes a quota-percent, window, and reset shape, but its own reading says the attempted runs cannot yield per-attempt quota cost at that precision. No raw rollout was read.                                                                |
+| Source             | What was checked                                                     | Result and limit                                                                                                                                                                                                                                                                                                                |
+| ------------------ | -------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Native PATH CLI    | `command -v codex`, `codex --version`, `codex --help`                | The shell resolved a local CLI reporting `codex-cli 0.175.0`. Help establishes only the local CLI interface; it is not a model/provider observation.                                                                                                                                                                            |
+| Declared SDK       | `tools/dogfood/package.json:5-8`; `pnpm-lock.yaml:400-407,1782-1793` | The repository declares and resolves `@openai/codex-sdk`/`@openai/codex` `0.161.0`. The installed workspace package manifest at `tools/dogfood/node_modules/@openai/codex-sdk/package.json` also reports `0.161.0`; no SDK invocation was run. This is **not** evidence of the selected binary or an actual host.               |
+| Existing reader    | `.claude/scripts/token-report.mjs:3-45,56-115,531-538,2119-2184`     | A deterministic, read-only run-journal reader accepts `--since`, optional `--runs`, and `--json`; it groups declared model/effort and Codex usage without summing across harnesses. Absent numeric fields become `null`, not zero. It refuses an unconstrained window.                                                          |
+| Closed aggregate A | `tools/experiments/rp615/evidence/codex-hooks-trusted-main.json`     | 1,792 bytes; closed native aggregate with usage values, configuration hashes, and a bounded stderr tail. It records platform `win32`, Codex `exec --json` mode, and usage keys for model, input, cache read, output, and turns. Executable version, specific host/session identity, role, reasoning, and compaction are absent. |
+| Closed aggregate B | `tools/experiments/rp615/evidence/codex-quota.json`                  | 987 bytes; closed aggregate of persisted rate-limit event fields. It exposes a quota-percent, window, and reset shape, but its own reading says the attempted runs cannot yield per-attempt quota cost at that precision. No raw rollout was read.                                                                              |
 
 Only those two closed artifacts were opened; each is below the 2 MiB limit.
 The named external RP-539 baseline-script directory was absent, so no external
 script was read. The supplied RP-567/RP-539 context is treated as historical
 direction, not current runtime evidence.
 
-## Identity and mode matrix
+## Identity evidence
 
-| Surface / mode                          | Identity status                                                                           | What can be concluded                                                                                                                | Cell               |
-| --------------------------------------- | ----------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ | ------------------ |
-| PATH CLI, native `--version` / `--help` | Executable observed on 2026-12-10: `codex-cli 0.175.0`                                    | The PATH-selected CLI and its documented local command surface were observed on that date. No model request was made.                | **PASS**           |
-| SDK dependency                          | Declared/resolved and installed workspace package `0.161.0`; no SDK execution             | A lockfile is not an SDK-selected executable, and neither is evidence of the binary an SDK would select at runtime.                  | **NOT OBSERVABLE** |
-| Actual execution host/version           | Aggregate A records platform `win32`, but no executable version or specific host identity | The platform and historical mode do not identify the current machine's executable.                                                   | **NOT OBSERVABLE** |
-| Closed `exec --json` aggregate          | Version omitted; mode recorded                                                            | The aggregate safely establishes field-shape availability only. It does not establish live provider behavior or delivery acceptance. | **PASS**           |
+The PATH CLI identity check on 2026-12-10 was **PASS** for `codex-cli 0.175.0`
+in `--version` / `--help` mode only. Signal compatibility for that executable
+was **NOT OBSERVABLE**: no model request was made. The declared/resolved and
+historically installed SDK package `0.161.0` was not executed, so an SDK-selected
+binary and its signal compatibility remain **NOT OBSERVABLE** too.
+
+Aggregate A's recorded `exec --json` mode and usage-field shape were **PASS**,
+but it omits executable version and specific host identity (**NOT OBSERVABLE**).
+Its `win32` platform field does not identify the current machine's executable.
+These identity observations do not enter the ten signal-cell counts below.
 
 Vendor material was consulted only to avoid conflating integration layers: the
 [Codex platform overview](https://developers.openai.com/blog/codex-as-a-platform)
 describes CLI, SDK, and app-server as distinct surfaces (read 2026-12-10).
 That documentation does not upgrade any row above into runtime proof.
 
-## Signal / reader compatibility matrix
+## Version / mode / signal / reader compatibility matrix
 
 `PASS` means a bounded existing source contains the named signal; `FAIL` means
 no such source was found in scope; `NOT OBSERVABLE` means the source can name
 or potentially carry it but this passive evidence did not. A reader interface
 does not itself establish safe input selection or output retention.
 
-| Signal              | Existing bounded source / interface              | Cell                | Boundary                                                                                                                                  |
-| ------------------- | ------------------------------------------------ | ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
-| Input/output tokens | Closed aggregate A; reader Codex counters        | **PASS — observed** | Token counters are usage, not subscription quota.                                                                                         |
-| Cached input        | Closed aggregate A; reader `cachedInputTokens`   | **PASS — observed** | A cached-input counter is only that token class, not a quota share.                                                                       |
-| Reasoning output    | Reader `reasoningOutputTokens`                   | **NOT OBSERVABLE**  | Eligible schema field, absent from the two bounded artifacts; reasoning may be an output subset.                                          |
-| Quota percent       | Closed aggregate B                               | **PASS — observed** | No per-attempt attribution, conversion, savings, or token-to-quota relation follows.                                                      |
-| Window              | Closed aggregate B                               | **PASS — observed** | A window field alone does not provide an exclusive measurement window.                                                                    |
-| Reset               | Closed aggregate B                               | **PASS — observed** | Reset metadata alone does not establish provider/account attribution.                                                                     |
-| Session identity    | Reader can group a controller/run journal record | **NOT OBSERVABLE**  | Neither bounded artifact supplied a joinable native session identifier.                                                                   |
-| Agent role          | Reader groups `agentType` from `dispatch-start`  | **NOT OBSERVABLE**  | No bounded aggregate linked native activity to a Rig role; main-thread activity is not autonomy.                                          |
-| Compaction          | No current reader/aggregate field found in scope | **FAIL**            | Do not infer it from turn completion or token counters.                                                                                   |
-| Safe storage/export | Reader accepts `--runs`, `--since`, and `--json` | **NOT OBSERVABLE**  | The interface does not confine caller-supplied input or establish a safe output-retention destination; its home guard covers wiring only. |
+Every reader reference below identifies the source at `b3e619d6`, unchanged at
+`e71403ea`, with the full source hash in the ledger. A reader-source inspection
+is not a native runtime observation. No signal row is attributed to PATH CLI
+`0.175.0` or SDK `0.161.0`; their signal compatibility remains unobserved as
+stated above. Unknown versions and modes remain explicit in each row.
+
+| Signal              | Evidence executable version / mode                          | Bounded source / existing reader                                       | Cell                | Boundary                                                                                                                                  |
+| ------------------- | ----------------------------------------------------------- | ---------------------------------------------------------------------- | ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| Input/output tokens | Version unknown; A: `exec --json`                           | Aggregate A; reader Codex counters at `b3e619d6`                       | **PASS — observed** | Historical counters are usage, not subscription quota.                                                                                    |
+| Cached input        | Version unknown; A: `exec --json`                           | Aggregate A; reader `cachedInputTokens` at `b3e619d6`                  | **PASS — observed** | A cached-input counter is only that token class, not a quota share.                                                                       |
+| Reasoning output    | Runtime version/mode unobserved; static reader source only  | Reader `reasoningOutputTokens` at `b3e619d6`                           | **NOT OBSERVABLE**  | Eligible schema field, absent from the two bounded artifacts; reasoning may be an output subset.                                          |
+| Quota percent       | Version unknown; B: persisted `rate_limits` event aggregate | Aggregate B; no quota field established in the inspected reader        | **PASS — observed** | No per-attempt attribution, conversion, savings, or token-to-quota relation follows.                                                      |
+| Window              | Version unknown; B: persisted `rate_limits` event aggregate | Aggregate B; no quota-window field established in the inspected reader | **PASS — observed** | A window field alone does not provide an exclusive measurement window.                                                                    |
+| Reset               | Version unknown; B: persisted `rate_limits` event aggregate | Aggregate B; no quota-reset field established in the inspected reader  | **PASS — observed** | Reset metadata alone does not establish provider/account attribution.                                                                     |
+| Session identity    | Runtime version/mode unobserved; static reader source only  | Reader controller/run grouping at `b3e619d6`                           | **NOT OBSERVABLE**  | Neither bounded artifact supplied a joinable native session identifier.                                                                   |
+| Agent role          | Runtime version/mode unobserved; static reader source only  | Reader `agentType` from `dispatch-start` at `b3e619d6`                 | **NOT OBSERVABLE**  | No bounded aggregate linked native activity to a Rig role; main-thread activity is not autonomy.                                          |
+| Compaction          | No version/mode established by the bounded sources          | No reader/aggregate field found in scope at `b3e619d6`                 | **FAIL**            | Do not infer it from turn completion or token counters.                                                                                   |
+| Safe storage/export | Runtime version/mode unobserved; reader CLI interface only  | Reader `--runs`, `--since`, `--json` at `b3e619d6`                     | **NOT OBSERVABLE**  | The interface does not confine caller-supplied input or establish a safe output-retention destination; its home guard covers wiring only. |
 
 Counts over the ten inventory cells: **eligible 9; observed 5; unknown/not
 observable 4; fail 1.** `eligible` is a source-capability count, not a claim
