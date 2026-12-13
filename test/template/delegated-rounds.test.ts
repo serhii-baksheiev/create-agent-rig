@@ -144,8 +144,9 @@ const createRepositoryComposedRoundsScenario: (
   const cfg = await writeAndPushConfig(dir, repositoryQueue);
   await branchAndPush(dir, 'fix/a');
   await exhaustBaseCap(dir, 'fix/a', cfg);
-  const delegated = await delegatedRunDir();
+  const delegated = await newRunDir();
   roots.push(delegated);
+  await declareAuthority(delegated, 'delegated');
 
   const guard = (expectedPrevious: string | null, checkpointName: string): void => {
     if (checkpoint !== expectedPrevious) {
@@ -3805,7 +3806,7 @@ describe(
     const completed = (predecessor: string, current: string): RepositoryComposedRoundsScenario => {
       expect(
         scenario,
-        `${current} requires its predecessor ${predecessor} to have set up the fixture`,
+        `${current} requires its predecessor ${predecessor} to have completed`,
       ).toBeDefined();
       expect(
         scenario!.completedCheckpoint(),
