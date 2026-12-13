@@ -132,9 +132,16 @@ const packageManagerFailureEvidence = (
 ) => {
   let otherStageMentions = 0;
   for (const line of child.output.split('\n')) {
-    if (!line.startsWith('stage=') && line.includes('stage=')) {
-      otherStageMentions += 1;
+    let mention = line.indexOf('stage=');
+    while (mention !== -1) {
+      if (mention !== 0) {
+        otherStageMentions += 1;
+      }
       if (otherStageMentions === EVIDENCE_COUNT_CAP) break;
+      mention = line.indexOf('stage=', mention + 'stage='.length);
+    }
+    if (otherStageMentions === EVIDENCE_COUNT_CAP) {
+      break;
     }
   }
   return [
@@ -144,7 +151,7 @@ const packageManagerFailureEvidence = (
     `selectedTest=${child.output.includes(PACKAGE_MANAGER_VERSION_TEST) ? 'reported' : 'not-seen'}`,
     `stageLineCount=${Math.min(records.length, EVIDENCE_COUNT_CAP)}`,
     `otherStageMentions=${otherStageMentions}`,
-    `timeout=${child.output.includes('Test timed out') ? 'known' : 'none'}`,
+    `timeoutText=${child.output.includes('Test timed out') ? 'seen' : 'not-seen'}`,
   ].join(' ');
 };
 
@@ -183,13 +190,30 @@ afterEach(() => {
     );
 
     const child = await runChildVitest(fixture, root, targetTest);
-    expect(child.code, child.output).not.toBe(0);
-    expect(child.output).toContain('RP659_CONTROLLED_AFTER_EACH');
-    expect(child.output).toContain('Error: RP659_CONTROLLED_AFTER_EACH');
-    expect(stripVTControlCharacters(child.output)).toMatch(/Tests\s+1 failed \| \d+ skipped/);
-    expect(child.output).not.toContain('No test files found');
-    expect(child.output).not.toMatch(/Error: (?!RP659_CONTROLLED_AFTER_EACH)/);
-    expect(child.output).not.toContain('AssertionError:');
+    expect(child.code, 'expected controlled child to fail').not.toBe(0);
+    expect(
+      child.output.includes('RP659_CONTROLLED_AFTER_EACH'),
+      'expected controlled afterEach marker',
+    ).toBe(true);
+    expect(
+      child.output.includes('Error: RP659_CONTROLLED_AFTER_EACH'),
+      'expected controlled afterEach error',
+    ).toBe(true);
+    expect(
+      /Tests\s+1 failed \| \d+ skipped/.test(stripVTControlCharacters(child.output)),
+      'expected controlled Vitest summary',
+    ).toBe(true);
+    expect(
+      child.output.includes('No test files found'),
+      'unexpected missing-test-files output',
+    ).toBe(false);
+    expect(
+      /Error: (?!RP659_CONTROLLED_AFTER_EACH)/.test(child.output),
+      'unexpected child error output',
+    ).toBe(false);
+    expect(child.output.includes('AssertionError:'), 'unexpected child assertion output').toBe(
+      false,
+    );
 
     assertPackageManagerFailureRecords(child);
   } finally {
@@ -210,8 +234,8 @@ const capturePackageManagerSuccess = async ({
     await mkdir(path.join(root, 'tmp'));
     await writeFile(fixture, `import ${JSON.stringify(suiteUrl)};\n`);
     const child = await runChildVitest(fixture, root, targetTest);
-    expect(child.code, child.output).toBe(0);
-    expect(child.output).not.toContain('stage=');
+    expect(child.code, 'expected successful child to exit zero').toBe(0);
+    expect(child.output.includes('stage='), 'unexpected successful child stage output').toBe(false);
   } finally {
     await removeFixture(root);
   }
@@ -243,7 +267,7 @@ describe('stage diagnostics', () => {
           ].join('\n'),
         },
         context:
-          'rp659-evidence childFailed=true controlledAfterEach=true selectedTest=reported stageLineCount=0 otherStageMentions=1 timeout=known',
+          'rp659-evidence childFailed=true controlledAfterEach=true selectedTest=reported stageLineCount=0 otherStageMentions=1 timeoutText=seen',
       },
       {
         child: {
@@ -258,7 +282,7 @@ describe('stage diagnostics', () => {
           ].join('\n'),
         },
         context:
-          'rp659-evidence childFailed=false controlledAfterEach=false selectedTest=not-seen stageLineCount=0 otherStageMentions=32 timeout=none',
+          'rp659-evidence childFailed=false controlledAfterEach=false selectedTest=not-seen stageLineCount=0 otherStageMentions=32 timeoutText=not-seen',
       },
     ];
 
@@ -404,13 +428,13 @@ describe('stage diagnostics', () => {
       {
         output: privateMalformedRecord,
         expectedEvidence:
-          'rp659-evidence childFailed=true controlledAfterEach=false selectedTest=not-seen stageLineCount=1 otherStageMentions=0 timeout=none',
+          'rp659-evidence childFailed=true controlledAfterEach=false selectedTest=not-seen stageLineCount=1 otherStageMentions=0 timeoutText=not-seen',
         privateMarkers: [privateCanary, privatePath, privateMalformedRecord],
       },
       {
         output: `${validRecord}\n${validRecord}`,
         expectedEvidence:
-          'rp659-evidence childFailed=true controlledAfterEach=false selectedTest=not-seen stageLineCount=2 otherStageMentions=0 timeout=none',
+          'rp659-evidence childFailed=true controlledAfterEach=false selectedTest=not-seen stageLineCount=2 otherStageMentions=0 timeoutText=not-seen',
         privateMarkers: [validRecord],
       },
     ];
@@ -434,6 +458,121 @@ describe('stage diagnostics', () => {
     expect(results.map(({ exposesRawCandidate }) => exposesRawCandidate)).toEqual(
       cases.map(() => false),
     );
+  });
+
+  it('keeps controlled fixture failure output private', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'rp659-private-failure-fixture-'));
+    const fixture = path.join(root, 'controlled-failure.test.mjs');
+    const marker = path.join(root, 'executed-marker');
+    const privateCanary = ['private', 'failure', 'output', 'RP659'].join('-');
+    const privatePath = `/private/tmp/${privateCanary}/child-output.log`;
+    try {
+      await writeFile(
+        fixture,
+        `import { writeFileSync } from 'node:fs';
+import { test } from ${JSON.stringify(vitestUrl)};
+
+test('emits unexpected child failure output', () => {
+  writeFileSync(${JSON.stringify(marker)}, 'executed');
+  process.stdout.write(${JSON.stringify(`${privateCanary} ${privatePath}\n`)});
+  throw new Error('RP659_UNEXPECTED_CHILD_FAILURE');
+});
+`,
+      );
+
+      let thrown: unknown;
+      try {
+        await capturePackageManagerFailure({
+          suiteUrl: pathToFileURL(fixture).href,
+          targetTest: 'emits unexpected child failure output',
+        });
+      } catch (error) {
+        thrown = error;
+      }
+
+      expect(await readFile(marker, 'utf8')).toBe('executed');
+      expect(thrown instanceof Error).toBe(true);
+      expect((thrown as Error).name).toBe('AssertionError');
+      const serialized = serializePackageManagerFailure(thrown);
+      expect(serialized.includes(privateCanary)).toBe(false);
+      expect(serialized.includes(privatePath)).toBe(false);
+    } finally {
+      await removeFixture(root);
+    }
+  });
+
+  it('keeps controlled fixture success output private', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'rp659-private-success-fixture-'));
+    const fixture = path.join(root, 'controlled-success.test.mjs');
+    const marker = path.join(root, 'executed-marker');
+    const privateCanary = ['private', 'success', 'output', 'RP659'].join('-');
+    const privatePath = `/private/tmp/${privateCanary}/child-output.log`;
+    try {
+      await writeFile(
+        fixture,
+        `import { writeFileSync } from 'node:fs';
+import { test } from ${JSON.stringify(vitestUrl)};
+
+test('emits unexpected successful child output', () => {
+  writeFileSync(${JSON.stringify(marker)}, 'executed');
+  process.stdout.write(${JSON.stringify(`${privateCanary} ${privatePath}\nstage=unexpected\n`)});
+});
+`,
+      );
+
+      let thrown: unknown;
+      try {
+        await capturePackageManagerSuccess({
+          suiteUrl: pathToFileURL(fixture).href,
+          targetTest: 'emits unexpected successful child output',
+        });
+      } catch (error) {
+        thrown = error;
+      }
+
+      expect(await readFile(marker, 'utf8')).toBe('executed');
+      expect(thrown instanceof Error).toBe(true);
+      expect((thrown as Error).name).toBe('AssertionError');
+      const serialized = serializePackageManagerFailure(thrown);
+      expect(serialized.includes(privateCanary)).toBe(false);
+      expect(serialized.includes(privatePath)).toBe(false);
+    } finally {
+      await removeFixture(root);
+    }
+  });
+
+  it('counts every unselected stage occurrence and labels timeout text', () => {
+    const { validRecord } = packageManagerPresentationFixture();
+    const cases = [
+      {
+        output: 'reporter stage=first stage=second',
+        expectedEvidence:
+          'rp659-evidence childFailed=true controlledAfterEach=false selectedTest=not-seen stageLineCount=0 otherStageMentions=2 timeoutText=not-seen',
+      },
+      {
+        output: `${validRecord} stage=second\nTest timed out in child text`,
+        expectedEvidence:
+          'rp659-evidence childFailed=true controlledAfterEach=false selectedTest=not-seen stageLineCount=1 otherStageMentions=1 timeoutText=seen',
+      },
+      {
+        output: `reporter ${Array.from({ length: 40 }, (_, ordinal) => `stage=${ordinal}`).join(' ')}`,
+        expectedEvidence:
+          'rp659-evidence childFailed=true controlledAfterEach=false selectedTest=not-seen stageLineCount=0 otherStageMentions=32 timeoutText=not-seen',
+      },
+    ];
+
+    const results = cases.map(({ output, expectedEvidence }) => {
+      const error = capturePackageManagerFailureAssertion({ code: 1, output });
+      return {
+        rejectsCardinality: error instanceof Error,
+        reportsEvidence: error instanceof Error && error.message.includes(expectedEvidence),
+      };
+    });
+
+    expect(results.map(({ rejectsCardinality }) => rejectsCardinality)).toEqual(
+      cases.map(() => true),
+    );
+    expect(results.map(({ reportsEvidence }) => reportsEvidence)).toEqual(cases.map(() => true));
   });
 
   it('keeps a successful installed pnpm version run silent', async () => {
