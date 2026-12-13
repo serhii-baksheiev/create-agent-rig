@@ -106,6 +106,283 @@ const { recordDecision } = (await import(pathToFileURL(scriptPath('run-journal.m
 
 type RunResult = { code: number; stdout: string; stderr: string; out: string };
 
+type RepositoryComposedCheckpoint = {
+  record?: RunResult;
+  round?: RunResult;
+  decisionCount?: number;
+  roundCount: number;
+};
+
+type RepositoryComposedRoundsScenario = {
+  completedCheckpoint: () => string | null;
+  setupAndConsumeH1: () => Promise<RepositoryComposedCheckpoint>;
+  recordAndConsumeH2: () => Promise<RepositoryComposedCheckpoint>;
+  recordAndConsumeH3: () => Promise<RepositoryComposedCheckpoint>;
+  recordAndConsumeH4: () => Promise<RepositoryComposedCheckpoint>;
+  recordAndConsumeH5: () => Promise<RepositoryComposedCheckpoint>;
+  recordAndConsumeH6: () => Promise<RepositoryComposedCheckpoint>;
+  recordAndConsumeH7: () => Promise<RepositoryComposedCheckpoint>;
+  refuseH8AndR11: () => Promise<{
+    eighthRecord: RunResult;
+    round11: RunResult;
+    decisionCount: number;
+    roundCount: number;
+  }>;
+  cleanup: () => Promise<void>;
+};
+
+// Deliberately unimplemented fixture support. The ordered cases below are the
+// Red contract for the smallest private helper that can retain the native
+// Git/CLI lifecycle while carrying one bounded scenario across checkpoints.
+const createRepositoryComposedRoundsScenario: () => Promise<RepositoryComposedRoundsScenario> =
+  async () => {
+    const roots: string[] = [];
+    let checkpoint: string | null = null;
+
+    // The real composed queue this repository runs, copied into an otherwise
+    // independent pushed Git fixture — the same precondition the monolithic
+    // H1-H8/R4-R11 case above builds, reused via the file's own fixtures.
+    const repositoryQueue = JSON.parse(
+      await readFile(path.join(repoRoot, '.claude', 'queue.json'), 'utf8'),
+    ) as unknown;
+    const { dir } = await newPushedProject(roots);
+    const cfg = await writeAndPushConfig(dir, repositoryQueue);
+    await branchAndPush(dir, 'fix/a');
+    await exhaustBaseCap(dir, 'fix/a', cfg);
+    const delegated = await delegatedRunDir();
+    roots.push(delegated);
+
+    const guard = (expectedPrevious: string | null, checkpointName: string): void => {
+      if (checkpoint !== expectedPrevious) {
+        throw new Error(
+          `createRepositoryComposedRoundsScenario: ${checkpointName} requires completed ` +
+            `checkpoint ${String(expectedPrevious)}, but the scenario is at ${String(checkpoint)}`,
+        );
+      }
+    };
+
+    const recordAndConsume = async (
+      expectedPrevious: string,
+      nextCheckpoint: string,
+      fileSuffix: string,
+      ordinal: string,
+      authorizationSuffix: string,
+    ): Promise<RepositoryComposedCheckpoint> => {
+      guard(expectedPrevious, nextCheckpoint);
+      await writeFile(path.join(dir, `${fileSuffix}.txt`), 'x');
+      await git(['add', '-A'], dir);
+      await git(['commit', '-q', '-m', fileSuffix], dir);
+      await git(['push', '-q'], dir);
+      const h = await head(dir);
+      const record = await runDelegated(
+        [
+          'record',
+          '--ticket',
+          'RP-1',
+          '--decision',
+          'extra-gate-round',
+          '--summary',
+          `${ordinal} repository-composed grant`,
+          '--head',
+          h,
+        ],
+        dir,
+        envFor(delegated),
+      );
+      if (record.code !== 0) {
+        return { record, roundCount: await roundsFor(cfg, 'fix/a') };
+      }
+      const decisionCount = (await readDecisionLines(dir, 'RP-1')).length;
+      await git(['add', '-A'], dir);
+      await git(['commit', '-q', '-m', `authorization${authorizationSuffix}`], dir);
+      await git(['push', '-q'], dir);
+      const round = await runGateRound(
+        ['--branch', 'fix/a', '--ticket', 'RP-1', '--authorized', '--config', cfg],
+        dir,
+        envFor(delegated),
+      );
+      const roundCount = await roundsFor(cfg, 'fix/a');
+      if (round.code === 0) checkpoint = nextCheckpoint;
+      return { record, round, decisionCount, roundCount };
+    };
+
+    return {
+      completedCheckpoint: () => checkpoint,
+      setupAndConsumeH1: async () => {
+        guard(null, 'H1/R4');
+        const h1 = await head(dir);
+        const record = await runDelegated(
+          [
+            'record',
+            '--ticket',
+            'RP-1',
+            '--decision',
+            'extra-gate-round',
+            '--summary',
+            'first repository-composed grant',
+            '--head',
+            h1,
+          ],
+          dir,
+          envFor(delegated),
+        );
+        if (record.code !== 0) {
+          return { record, roundCount: await roundsFor(cfg, 'fix/a') };
+        }
+        await git(['add', '-A'], dir);
+        await git(['commit', '-q', '-m', 'authorization'], dir);
+        await git(['push', '-q'], dir);
+        const round = await runGateRound(
+          ['--branch', 'fix/a', '--ticket', 'RP-1', '--authorized', '--config', cfg],
+          dir,
+          envFor(delegated),
+        );
+        const roundCount = await roundsFor(cfg, 'fix/a');
+        if (round.code === 0) checkpoint = 'H1/R4';
+        return { record, round, roundCount };
+      },
+      recordAndConsumeH2: () => recordAndConsume('H1/R4', 'H2/R5', 'fix', 'second', '-2'),
+      recordAndConsumeH3: () => recordAndConsume('H2/R5', 'H3/R6', 'fix-third', 'third', '-3'),
+      recordAndConsumeH4: () => recordAndConsume('H3/R6', 'H4/R7', 'fix-fourth', 'fourth', '-4'),
+      recordAndConsumeH5: () => recordAndConsume('H4/R7', 'H5/R8', 'fix-fifth', 'fifth', '-5'),
+      recordAndConsumeH6: () => recordAndConsume('H5/R8', 'H6/R9', 'fix-sixth', 'sixth', '-6'),
+      recordAndConsumeH7: () => recordAndConsume('H6/R9', 'H7/R10', 'fix-seventh', 'seventh', '-7'),
+      refuseH8AndR11: async () => {
+        guard('H7/R10', 'H8/R11');
+        await writeFile(path.join(dir, 'fix-eighth.txt'), 'x');
+        await git(['add', '-A'], dir);
+        await git(['commit', '-q', '-m', 'fix-eighth'], dir);
+        await git(['push', '-q'], dir);
+        const h8 = await head(dir);
+        const eighthRecord = await runDelegated(
+          [
+            'record',
+            '--ticket',
+            'RP-1',
+            '--decision',
+            'extra-gate-round',
+            '--summary',
+            'eighth repository-composed grant',
+            '--head',
+            h8,
+          ],
+          dir,
+          envFor(delegated),
+        );
+        const decisionCount = (await readDecisionLines(dir, 'RP-1')).length;
+        const round11 = await runGateRound(
+          ['--branch', 'fix/a', '--ticket', 'RP-1', '--authorized', '--config', cfg],
+          dir,
+          envFor(delegated),
+        );
+        const roundCount = await roundsFor(cfg, 'fix/a');
+        if (eighthRecord.code !== 0 && round11.code === 2) checkpoint = 'H8/R11';
+        return { eighthRecord, round11, decisionCount, roundCount };
+      },
+      cleanup: async () => {
+        await Promise.all(roots.map((root) => removeFixture(root)));
+      },
+    };
+  };
+
+type CommittedAuthorityPhase =
+  | 'fixture-config'
+  | 'branch'
+  | 'base-cap'
+  | 'authority-run'
+  | 'record'
+  | 'commit-push'
+  | 'reserve-fanout-consume';
+
+type FailureOnlyPhaseTiming = {
+  start: (phase: CommittedAuthorityPhase) => void;
+  complete: (phase: CommittedAuthorityPhase) => void;
+  finish: () => void;
+  captureFailure: () => void;
+};
+
+type FailureOnlyPhaseTimingOptions = {
+  now?: () => number;
+  emit?: (line: string) => void;
+  schedule?: (callback: () => void, delayMs: number) => unknown;
+  cancel?: (handle: unknown) => void;
+};
+
+// This is deliberately unimplemented test support. Its failure-only timer
+// may retain a bounded snapshot before the deadline, but it may emit only
+// after the public failure lifecycle calls captureFailure.
+// A fixed deadline budget, not derived from any phase's own elapsed time —
+// the same role RP-564's own `setTimeout(..., 29_000)` diagnostic above
+// plays for the monolithic case, scoped here to the whole committed-authority
+// control rather than to one stage.
+const COMMITTED_AUTHORITY_SNAPSHOT_DELAY_MS = 14_000;
+
+const createCommittedAuthorityFailureTiming: (
+  options?: FailureOnlyPhaseTimingOptions,
+) => FailureOnlyPhaseTiming = (options) => {
+  const now = options?.now ?? (() => Date.now());
+  const emit = options?.emit ?? ((line: string) => process.stderr.write(`${line}\n`));
+  const schedule =
+    options?.schedule ?? ((callback: () => void, delayMs: number) => setTimeout(callback, delayMs));
+  const cancel =
+    options?.cancel ??
+    ((handle: unknown) => {
+      // `handle` here is always what the default `schedule` above's own
+      // `setTimeout` returned.
+      clearTimeout(handle as ReturnType<typeof setTimeout>);
+    });
+
+  const completed: string[] = [];
+  let activePhase: CommittedAuthorityPhase | null = null;
+  let activeStartedAt = 0;
+  let timerHandle: unknown;
+  let sessionStarted = false;
+  let snapshot: string | null = null;
+  let emitted = false;
+
+  const takeSnapshot = (): void => {
+    if (snapshot !== null) return;
+    const activePart =
+      activePhase === null ? 'none=0ms' : `${activePhase}=${Math.round(now() - activeStartedAt)}ms`;
+    snapshot =
+      `RP-661 committed-authority stage timing: completed=[${completed.join(', ')}]; ` +
+      `active=${activePart}`;
+  };
+
+  return {
+    start: (phase) => {
+      if (snapshot !== null) return;
+      if (!sessionStarted) {
+        sessionStarted = true;
+        timerHandle = schedule(takeSnapshot, COMMITTED_AUTHORITY_SNAPSHOT_DELAY_MS);
+      }
+      activePhase = phase;
+      activeStartedAt = now();
+    },
+    complete: (phase) => {
+      if (snapshot !== null) return;
+      if (activePhase === phase) {
+        completed.push(`${phase}=${Math.round(now() - activeStartedAt)}ms`);
+        activePhase = null;
+      }
+    },
+    finish: () => {
+      if (timerHandle !== undefined) {
+        cancel(timerHandle);
+        timerHandle = undefined;
+      }
+    },
+    captureFailure: () => {
+      if (emitted) return;
+      takeSnapshot();
+      if (snapshot !== null) {
+        emit(snapshot);
+        emitted = true;
+      }
+    },
+  };
+};
+
 const run = (
   file: string,
   args: string[],
@@ -3524,333 +3801,172 @@ describe('queue/index.mjs gate-round --branch <b> --ticket <id> --authorized (RP
       await Promise.all(roots.map((root) => removeFixture(root)));
     }
   });
-
-  // Windows Actions run 45519854542 / job 138888690294 reached H6 after
-  // 13,729ms at its 14s diagnostic; only this eight-stage case needs 30s.
-  it('the repository-composed budget admits the H7 grant for R10, then refuses an eighth grant and R11 without counting it', async () => {
-    const roots: string[] = [];
-    const completedStages: string[] = [];
-    let activeStage = 'fixture setup through base-cap exhaustion';
-    let activeStageStartedAt = performance.now();
-    const stage = (next: string): void => {
-      const now = performance.now();
-      completedStages.push(`${activeStage}=${Math.round(now - activeStageStartedAt)}ms`);
-      activeStage = next;
-      activeStageStartedAt = now;
-    };
-    const stageDiagnostics = setTimeout(() => {
-      const elapsed = Math.round(performance.now() - activeStageStartedAt);
-      process.stderr.write(
-        `RP-564 H7 stage timing: completed=[${completedStages.join(', ')}]; ` +
-          `active=${activeStage}=${elapsed}ms\n`,
-      );
-    }, 29_000);
-    try {
-      // This is the real composed queue this repository runs, copied into an
-      // otherwise independent pushed Git fixture. It is deliberately not a
-      // hand-written maxDelegatedRounds: 2 test configuration.
-      const repositoryQueue = JSON.parse(
-        await readFile(path.join(repoRoot, '.claude', 'queue.json'), 'utf8'),
-      ) as unknown;
-      const { dir } = await newPushedProject(roots);
-      const cfg = await writeAndPushConfig(dir, repositoryQueue);
-      await branchAndPush(dir, 'fix/a');
-      await exhaustBaseCap(dir, 'fix/a', cfg);
-
-      stage('H1 authorization and R4');
-      const delegated = await delegatedRunDir();
-      roots.push(delegated);
-      const h1 = await head(dir);
-      const firstRecord = await runDelegated(
-        [
-          'record',
-          '--ticket',
-          'RP-1',
-          '--decision',
-          'extra-gate-round',
-          '--summary',
-          'first repository-composed grant',
-          '--head',
-          h1,
-        ],
-        dir,
-        envFor(delegated),
-      );
-      expect(firstRecord.code, firstRecord.out).toBe(0);
-      await git(['add', '-A'], dir);
-      await git(['commit', '-q', '-m', 'authorization'], dir);
-      await git(['push', '-q'], dir);
-
-      const round4 = await runGateRound(
-        ['--branch', 'fix/a', '--ticket', 'RP-1', '--authorized', '--config', cfg],
-        dir,
-        envFor(delegated),
-      );
-      expect(round4.code, round4.out).toBe(0);
-      expect(await roundsFor(cfg, 'fix/a')).toBe(4);
-
-      stage('H2 authorization and R5');
-      await writeFile(path.join(dir, 'fix.txt'), 'x');
-      await git(['add', '-A'], dir);
-      await git(['commit', '-q', '-m', 'fix'], dir);
-      await git(['push', '-q'], dir);
-      const h2 = await head(dir);
-
-      const secondRecord = await runDelegated(
-        [
-          'record',
-          '--ticket',
-          'RP-1',
-          '--decision',
-          'extra-gate-round',
-          '--summary',
-          'second repository-composed grant',
-          '--head',
-          h2,
-        ],
-        dir,
-        envFor(delegated),
-      );
-      expect(secondRecord.code, secondRecord.out).toBe(0);
-      expect(await readDecisionLines(dir, 'RP-1')).toHaveLength(2);
-      await git(['add', '-A'], dir);
-      await git(['commit', '-q', '-m', 'authorization-2'], dir);
-      await git(['push', '-q'], dir);
-
-      const round5 = await runGateRound(
-        ['--branch', 'fix/a', '--ticket', 'RP-1', '--authorized', '--config', cfg],
-        dir,
-        envFor(delegated),
-      );
-      expect(round5.code, round5.out).toBe(0);
-      expect(await roundsFor(cfg, 'fix/a')).toBe(5);
-
-      stage('H3 authorization and R6');
-      // A third authorization must be bound to a real new source head, not
-      // the prior authorization-only child that consumed R5.
-      await writeFile(path.join(dir, 'fix-third.txt'), 'x');
-      await git(['add', '-A'], dir);
-      await git(['commit', '-q', '-m', 'fix-third'], dir);
-      await git(['push', '-q'], dir);
-      const h3 = await head(dir);
-      const thirdRecord = await runDelegated(
-        [
-          'record',
-          '--ticket',
-          'RP-1',
-          '--decision',
-          'extra-gate-round',
-          '--summary',
-          'third repository-composed grant',
-          '--head',
-          h3,
-        ],
-        dir,
-        envFor(delegated),
-      );
-      expect(thirdRecord.code, thirdRecord.out).toBe(0);
-      expect(await readDecisionLines(dir, 'RP-1')).toHaveLength(3);
-      await git(['add', '-A'], dir);
-      await git(['commit', '-q', '-m', 'authorization-3'], dir);
-      await git(['push', '-q'], dir);
-
-      const round6 = await runGateRound(
-        ['--branch', 'fix/a', '--ticket', 'RP-1', '--authorized', '--config', cfg],
-        dir,
-        envFor(delegated),
-      );
-      expect(round6.code, round6.out).toBe(0);
-      expect(await roundsFor(cfg, 'fix/a')).toBe(6);
-
-      stage('H4 authorization and R7');
-      // A fourth authorization is likewise bound to an ordinary source
-      // commit, never to the authorization-only child that consumed R6.
-      await writeFile(path.join(dir, 'fix-fourth.txt'), 'x');
-      await git(['add', '-A'], dir);
-      await git(['commit', '-q', '-m', 'fix-fourth'], dir);
-      await git(['push', '-q'], dir);
-      const h4 = await head(dir);
-      const fourthRecord = await runDelegated(
-        [
-          'record',
-          '--ticket',
-          'RP-1',
-          '--decision',
-          'extra-gate-round',
-          '--summary',
-          'fourth repository-composed grant',
-          '--head',
-          h4,
-        ],
-        dir,
-        envFor(delegated),
-      );
-      expect(fourthRecord.code, fourthRecord.out).toBe(0);
-      expect(await readDecisionLines(dir, 'RP-1')).toHaveLength(4);
-      await git(['add', '-A'], dir);
-      await git(['commit', '-q', '-m', 'authorization-4'], dir);
-      await git(['push', '-q'], dir);
-
-      const round7 = await runGateRound(
-        ['--branch', 'fix/a', '--ticket', 'RP-1', '--authorized', '--config', cfg],
-        dir,
-        envFor(delegated),
-      );
-      expect(round7.code, round7.out).toBe(0);
-      expect(await roundsFor(cfg, 'fix/a')).toBe(7);
-
-      stage('H5 authorization and R8');
-      // The fifth grant also starts from an ordinary source commit, never an
-      // authorization-only child from the preceding delegated round.
-      await writeFile(path.join(dir, 'fix-fifth.txt'), 'x');
-      await git(['add', '-A'], dir);
-      await git(['commit', '-q', '-m', 'fix-fifth'], dir);
-      await git(['push', '-q'], dir);
-      const h5 = await head(dir);
-      const fifthRecord = await runDelegated(
-        [
-          'record',
-          '--ticket',
-          'RP-1',
-          '--decision',
-          'extra-gate-round',
-          '--summary',
-          'fifth repository-composed grant',
-          '--head',
-          h5,
-        ],
-        dir,
-        envFor(delegated),
-      );
-      expect(fifthRecord.code, fifthRecord.out).toBe(0);
-      expect(await readDecisionLines(dir, 'RP-1')).toHaveLength(5);
-      await git(['add', '-A'], dir);
-      await git(['commit', '-q', '-m', 'authorization-5'], dir);
-      await git(['push', '-q'], dir);
-
-      const round8 = await runGateRound(
-        ['--branch', 'fix/a', '--ticket', 'RP-1', '--authorized', '--config', cfg],
-        dir,
-        envFor(delegated),
-      );
-      expect(round8.code, round8.out).toBe(0);
-      expect(await roundsFor(cfg, 'fix/a')).toBe(8);
-
-      stage('H6 authorization and R9');
-      // The sixth grant must also start at a fresh ordinary source commit,
-      // never at the authorization-only child that consumed R8.
-      await writeFile(path.join(dir, 'fix-sixth.txt'), 'x');
-      await git(['add', '-A'], dir);
-      await git(['commit', '-q', '-m', 'fix-sixth'], dir);
-      await git(['push', '-q'], dir);
-      const h6 = await head(dir);
-      const sixthRecord = await runDelegated(
-        [
-          'record',
-          '--ticket',
-          'RP-1',
-          '--decision',
-          'extra-gate-round',
-          '--summary',
-          'sixth repository-composed grant',
-          '--head',
-          h6,
-        ],
-        dir,
-        envFor(delegated),
-      );
-      expect(sixthRecord.code, sixthRecord.out).toBe(0);
-      expect(await readDecisionLines(dir, 'RP-1')).toHaveLength(6);
-      await git(['add', '-A'], dir);
-      await git(['commit', '-q', '-m', 'authorization-6'], dir);
-      await git(['push', '-q'], dir);
-
-      const round9 = await runGateRound(
-        ['--branch', 'fix/a', '--ticket', 'RP-1', '--authorized', '--config', cfg],
-        dir,
-        envFor(delegated),
-      );
-      expect(round9.code, round9.out).toBe(0);
-      expect(await roundsFor(cfg, 'fix/a')).toBe(9);
-
-      stage('H7 authorization and R10');
-      // The seventh grant has its own new source head and is still admitted
-      // under the repository-composed allowance.
-      await writeFile(path.join(dir, 'fix-seventh.txt'), 'x');
-      await git(['add', '-A'], dir);
-      await git(['commit', '-q', '-m', 'fix-seventh'], dir);
-      await git(['push', '-q'], dir);
-      const h7 = await head(dir);
-      const seventhRecord = await runDelegated(
-        [
-          'record',
-          '--ticket',
-          'RP-1',
-          '--decision',
-          'extra-gate-round',
-          '--summary',
-          'seventh repository-composed grant',
-          '--head',
-          h7,
-        ],
-        dir,
-        envFor(delegated),
-      );
-      expect(seventhRecord.code, seventhRecord.out).toBe(0);
-      expect(await readDecisionLines(dir, 'RP-1')).toHaveLength(7);
-      await git(['add', '-A'], dir);
-      await git(['commit', '-q', '-m', 'authorization-7'], dir);
-      await git(['push', '-q'], dir);
-
-      const round10 = await runGateRound(
-        ['--branch', 'fix/a', '--ticket', 'RP-1', '--authorized', '--config', cfg],
-        dir,
-        envFor(delegated),
-      );
-      expect(round10.code, round10.out).toBe(0);
-      expect(await roundsFor(cfg, 'fix/a')).toBe(10);
-
-      stage('H8 refusal and R11 refusal');
-      // The eighth grant has its own new source head, so this refusal can
-      // only be the exhausted repository budget rather than stale authority.
-      await writeFile(path.join(dir, 'fix-eighth.txt'), 'x');
-      await git(['add', '-A'], dir);
-      await git(['commit', '-q', '-m', 'fix-eighth'], dir);
-      await git(['push', '-q'], dir);
-      const h8 = await head(dir);
-      const eighthRecord = await runDelegated(
-        [
-          'record',
-          '--ticket',
-          'RP-1',
-          '--decision',
-          'extra-gate-round',
-          '--summary',
-          'eighth repository-composed grant',
-          '--head',
-          h8,
-        ],
-        dir,
-        envFor(delegated),
-      );
-      expect(eighthRecord.code, eighthRecord.out).not.toBe(0);
-      expect(eighthRecord.out).toMatch(/delegated gate-round budget is spent.*7 of 7/i);
-      expect(await readDecisionLines(dir, 'RP-1')).toHaveLength(7);
-
-      const round11 = await runGateRound(
-        ['--branch', 'fix/a', '--ticket', 'RP-1', '--authorized', '--config', cfg],
-        dir,
-        envFor(delegated),
-      );
-      expect(round11.code, round11.out).toBe(2);
-      expect(round11.out).toMatch(/spent 10 gate rounds, the cap of 10/i);
-      expect(await roundsFor(cfg, 'fix/a')).toBe(10);
-    } finally {
-      clearTimeout(stageDiagnostics);
-      await Promise.all(roots.map((root) => removeFixture(root)));
-    }
-  }, 30_000);
 });
+
+// RP-661: the bounded checkpoint fixture remains private test support. Its
+// setup happens in this bounded case; no suite hook may hide its cost.
+describe(
+  'the repository-composed budget keeps each native H1–H8/R4–R11 checkpoint bounded',
+  { concurrent: false, shuffle: false },
+  () => {
+    let scenario: RepositoryComposedRoundsScenario | undefined;
+
+    const completed = (checkpoint: string): RepositoryComposedRoundsScenario => {
+      expect(scenario, `${checkpoint} requires its previous checkpoint fixture`).toBeDefined();
+      expect(
+        scenario!.completedCheckpoint(),
+        `${checkpoint} must not advance after a failed predecessor`,
+      ).toBe(checkpoint);
+      return scenario!;
+    };
+
+    it('sets up the pushed fixture and consumes H1/R4 before H2 can run', async () => {
+      scenario = await createRepositoryComposedRoundsScenario();
+      const result = await scenario.setupAndConsumeH1();
+      expect(result.record?.code, result.record?.out).toBe(0);
+      expect(result.round?.code, result.round?.out).toBe(0);
+      expect(result.roundCount).toBe(4);
+      expect(scenario.completedCheckpoint()).toBe('H1/R4');
+    });
+
+    it('records and consumes H2/R5 only after H1/R4 completed', async () => {
+      const result = await completed('H1/R4').recordAndConsumeH2();
+      expect(result.record?.code, result.record?.out).toBe(0);
+      expect(result.decisionCount).toBe(2);
+      expect(result.round?.code, result.round?.out).toBe(0);
+      expect(result.roundCount).toBe(5);
+      expect(scenario!.completedCheckpoint()).toBe('H2/R5');
+    });
+
+    it('records and consumes H3/R6 from a new ordinary source head', async () => {
+      const result = await completed('H2/R5').recordAndConsumeH3();
+      expect(result.record?.code, result.record?.out).toBe(0);
+      expect(result.decisionCount).toBe(3);
+      expect(result.round?.code, result.round?.out).toBe(0);
+      expect(result.roundCount).toBe(6);
+      expect(scenario!.completedCheckpoint()).toBe('H3/R6');
+    });
+
+    it('records and consumes H4/R7 from a new ordinary source head', async () => {
+      const result = await completed('H3/R6').recordAndConsumeH4();
+      expect(result.record?.code, result.record?.out).toBe(0);
+      expect(result.decisionCount).toBe(4);
+      expect(result.round?.code, result.round?.out).toBe(0);
+      expect(result.roundCount).toBe(7);
+      expect(scenario!.completedCheckpoint()).toBe('H4/R7');
+    });
+
+    it('records and consumes H5/R8 from a new ordinary source head', async () => {
+      const result = await completed('H4/R7').recordAndConsumeH5();
+      expect(result.record?.code, result.record?.out).toBe(0);
+      expect(result.decisionCount).toBe(5);
+      expect(result.round?.code, result.round?.out).toBe(0);
+      expect(result.roundCount).toBe(8);
+      expect(scenario!.completedCheckpoint()).toBe('H5/R8');
+    });
+
+    it('records and consumes H6/R9 from a new ordinary source head', async () => {
+      const result = await completed('H5/R8').recordAndConsumeH6();
+      expect(result.record?.code, result.record?.out).toBe(0);
+      expect(result.decisionCount).toBe(6);
+      expect(result.round?.code, result.round?.out).toBe(0);
+      expect(result.roundCount).toBe(9);
+      expect(scenario!.completedCheckpoint()).toBe('H6/R9');
+    });
+
+    it('admits H7/R10 as the seventh real grant and tenth real consume', async () => {
+      const result = await completed('H6/R9').recordAndConsumeH7();
+      expect(result.record?.code, result.record?.out).toBe(0);
+      expect(result.decisionCount).toBe(7);
+      expect(result.round?.code, result.round?.out).toBe(0);
+      expect(result.roundCount).toBe(10);
+      expect(scenario!.completedCheckpoint()).toBe('H7/R10');
+    });
+
+    it('refuses fresh-head H8 and R11 without advancing either durable count', async () => {
+      const result = await completed('H7/R10').refuseH8AndR11();
+      expect(result.eighthRecord.code).not.toBe(0);
+      expect(result.eighthRecord.out).toMatch(/delegated gate-round budget is spent.*7 of 7/i);
+      expect(result.decisionCount).toBe(7);
+      expect(result.round11.code, result.round11.out).toBe(2);
+      expect(result.round11.out).toMatch(/spent 10 gate rounds, the cap of 10/i);
+      expect(result.roundCount).toBe(10);
+      expect(scenario!.completedCheckpoint()).toBe('H8/R11');
+    });
+
+    afterAll(async () => {
+      await scenario?.cleanup();
+    });
+  },
+);
+
+describe(
+  'the committed-authority control retains failure-only phase timing',
+  { concurrent: false, shuffle: false },
+  () => {
+    it('keeps a successful control silent even after its pre-deadline timer captures a snapshot', () => {
+      let now = 0;
+      let scheduled: (() => void) | undefined;
+      let scheduledDelay: number | undefined;
+      const emitted: string[] = [];
+      const cancelled: unknown[] = [];
+      const handle = Symbol('committed-authority-timing');
+      const timing = createCommittedAuthorityFailureTiming({
+        now: () => now,
+        emit: (line) => emitted.push(line),
+        schedule: (callback, delayMs) => {
+          scheduled = callback;
+          scheduledDelay = delayMs;
+          return handle;
+        },
+        cancel: (timer) => cancelled.push(timer),
+      });
+
+      timing.start('fixture-config');
+      now = 12;
+      timing.complete('fixture-config');
+      timing.start('branch');
+      now = 14_000;
+      scheduled?.();
+      timing.finish();
+
+      expect(scheduledDelay).toBe(14_000);
+      expect(emitted).toEqual([]);
+      expect(cancelled).toEqual([handle]);
+    });
+
+    it('emits one frozen failure snapshot after finish and ignores later phase updates', () => {
+      let now = 0;
+      let scheduled: (() => void) | undefined;
+      const emitted: string[] = [];
+      const timing = createCommittedAuthorityFailureTiming({
+        now: () => now,
+        emit: (line) => emitted.push(line),
+        schedule: (callback) => {
+          scheduled = callback;
+          return Symbol('committed-authority-timing');
+        },
+        cancel: () => {},
+      });
+
+      timing.start('fixture-config');
+      now = 12;
+      timing.complete('fixture-config');
+      timing.start('branch');
+      now = 20;
+      scheduled?.();
+      timing.finish();
+      now = 30;
+      timing.complete('branch');
+      timing.captureFailure();
+      timing.captureFailure();
+
+      expect(emitted).toEqual([
+        'RP-661 committed-authority stage timing: completed=[fixture-config=12ms]; active=branch=8ms',
+      ]);
+    });
+  },
+);
 
 // --- the consuming call's own commit and authority requirements -----------
 //
@@ -4007,16 +4123,33 @@ describe('gate-round --authorized refuses a bypass of the committed-record and c
   // Control: the same committed, matching authorization, consumed by a call
   // that DOES run under a journalled delegated authority — exactly the
   // documented happy path, which none of the three refusals above may touch.
-  it('grants the round for a committed authorization consumed under a journalled delegated authority', async () => {
+  it('grants the round for a committed authorization consumed under a journalled delegated authority', async (context) => {
     const roots: string[] = [];
+    const timing = createCommittedAuthorityFailureTiming();
+    // Vitest 5.1.1 finishes before it reports the failure. finish therefore
+    // clears the timer but must preserve the snapshot captureFailure needs.
+    context.onTestFinished(() => timing.finish());
+    context.onTestFailed(() => timing.captureFailure());
     try {
+      timing.start('fixture-config');
       const { dir } = await newPushedProject(roots);
       const cfg = await writeAndPushConfig(dir, { adapter: 'plan-md' });
-      await branchAndPush(dir, 'fix/a');
-      await exhaustBaseCap(dir, 'fix/a', cfg);
+      timing.complete('fixture-config');
 
+      timing.start('branch');
+      await branchAndPush(dir, 'fix/a');
+      timing.complete('branch');
+
+      timing.start('base-cap');
+      await exhaustBaseCap(dir, 'fix/a', cfg);
+      timing.complete('base-cap');
+
+      timing.start('authority-run');
       const h = await head(dir);
       const delegated = await delegatedRunDir();
+      timing.complete('authority-run');
+
+      timing.start('record');
       const record = await runDelegated(
         [
           'record',
@@ -4033,12 +4166,17 @@ describe('gate-round --authorized refuses a bypass of the committed-record and c
         envFor(delegated),
       );
       expect(record.code, record.out).toBe(0);
+      timing.complete('record');
+
+      timing.start('commit-push');
       await git(['add', '-A'], dir);
       await git(['commit', '-q', '-m', 'authorization'], dir);
       await git(['push', '-q'], dir);
+      timing.complete('commit-push');
 
       // The one difference from the three refusals above: the consuming
       // call itself runs under the SAME delegated-authority run directory.
+      timing.start('reserve-fanout-consume');
       const result = await runGateRound(
         ['--branch', 'fix/a', '--ticket', 'RP-1', '--authorized', '--config', cfg],
         dir,
@@ -4046,6 +4184,7 @@ describe('gate-round --authorized refuses a bypass of the committed-record and c
       );
       expect(result.code, result.out).toBe(0);
       expect(await roundsFor(cfg, 'fix/a')).toBe(4);
+      timing.complete('reserve-fanout-consume');
     } finally {
       await Promise.all(roots.map((root) => removeFixture(root)));
     }
