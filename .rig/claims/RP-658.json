@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "ticket": "RP-658",
+  "fingerprints": {
+    "scope": {
+      "algorithm": "sha256",
+      "value": "2144ead5e8dcd02c6b296b054c7a7eaea8bad743483fd766c9a190cfd7112768",
+      "targetSha": "e71403eae195e26d12083ba7479967f78e3e8711"
+    },
+    "commentary": {
+      "algorithm": "sha256",
+      "value": "e4cea64757366c4e6d25f66d6780c5058e4bb7b469c8ab9c1af5a59bc1668c0f",
+      "count": 0
+    }
+  }
+}

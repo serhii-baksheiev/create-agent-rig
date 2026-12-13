@@ -20,8 +20,20 @@ that reproduces the bug.
 - Never delete, skip, or weaken a test to make a run green.
 - A flaky test is a defect to investigate, **not** a thing to re-run until it
   passes (see stop rules in `autonomy.md`).
-- Fast checks run pre-commit; the full suite runs in CI. Bypassing pre-commit
-  (`--no-verify`) is refused by a hook — fix the failure instead.
+- Fast checks run pre-commit; the full suite runs in CI. `block-no-verify`
+  rejects the text it recognises as a bypass or drift, but it cannot prove what
+  arbitrary shell text executes or that a local hook ran. The dependable PR
+  boundary is whole-tree CI that covers every local pre-commit check **and**
+  owner-configured required statuses. The correspondence is pinned in the
+  generator's `test/template/precommit-ci-correspondence.test.ts` (absent in a
+  generated rig) › "covers the current four hook checks in the named,
+  unconditional ci job", › "fails closed when pre-commit gains an executed
+  check without an explicit counterpart", › "reports a pre-commit check whose
+  counterpart is removed from ci", and › "refuses a ci unit-test step allowed
+  to continue after an error". Its shell-text limit is pinned separately in
+  the generator's `test/template/no-verify-drift-scope.test.ts` (absent in a
+  generated rig) › "still allows every spelling in LIMIT_CLASSES, by design,
+  today". Neither test inspects remote branch protection or rulesets.
 
 ## Branches and commits
 
@@ -82,8 +94,13 @@ that an absent report means a finding was fixed.
 
 This applies **once the project has a remote and CI checks** — a freshly
 generated project has neither, and until it does the branch discipline above is
-the whole of it. When they exist, a human-review change (see `autonomy.md`)
-travels one path to merge, in this order:
+the whole of it. A generated rig ships no CI workflow by default; its owner
+must add whole-tree CI for every local pre-commit check and configure the
+statuses required for merge. The generator's
+`test/template/precommit-ci-correspondence.test.ts` (absent in a generated rig)
+› "generates a default rig without CI workflows" proves only that absence, not
+any remote enforcement. When CI and required statuses exist, a human-review
+change (see `autonomy.md`) travels one path to merge, in this order:
 
 1. **Local checks** — the full suite, lint, typecheck, all green locally first.
    A red check is information, never something to retry until green (`autonomy.md`).
