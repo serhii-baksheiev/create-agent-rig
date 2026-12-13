@@ -1,10 +1,11 @@
 import { execFile, execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readdir, readFile, writeFile } from 'node:fs/promises';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, aroundEach, beforeEach, describe, expect, it } from 'vitest';
 import { stubCommand, type StubHandle } from '../helpers/stub-command.js';
 
 // RP-220 — verified, stale-safe tracker claims.
@@ -13,6 +14,22 @@ import { stubCommand, type StubHandle } from '../helpers/stub-command.js';
 // protocol around the mutation it already performs. Nothing here touches
 // production code: these are the failing (Red) tests that pin the contract
 // down before it exists.
+
+// RP-651: the same test-support failure-only capture package-manager-transport.test.ts
+// wires up, so the same-account claim race below can record its phases without
+// printing anything when the test passes.
+const { createStageDiagnostics } = await import(
+  new URL('./lib/stage-diagnostics.mjs', import.meta.url).href
+);
+const failureDiagnostics = createStageDiagnostics({ failureOnly: true });
+const testCapture = () => failureDiagnostics.testCapture();
+const testCaptureStore = new AsyncLocalStorage<ReturnType<typeof testCapture>>();
+
+aroundEach(async (runTest, context) => {
+  const capture = testCapture();
+  context.onTestFailed(() => capture.captureFailure());
+  await testCaptureStore.run(capture, runTest);
+});
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const scriptsDir = path.join(repoRoot, 'templates', 'agent-os', 'universal', '.claude', 'scripts');
@@ -1804,60 +1821,78 @@ describe('github-issues claim() is verified and stale-selection safe (RP-220)', 
   // stale-selection safe and verified against OTHER accounts; the SAME
   // account case is a stated, TESTED limit, never a claim of exclusivity.
   it('the documented same-account limit: two same-account controllers can both come back claimed:true (not a claim of exclusivity)', async () => {
-    installed = await installGhFake({
-      state: 'OPEN',
-      labels: [],
-      updatedAt: T0,
-      login: 'me',
-      events: [],
-      ownEventAt: bump(T0, 1000),
-      sameAccountRace: true,
-      duplicateWorkPulls: true,
-    });
-    const ticket = neutralTicket({ id: '42', updatedAt: T0 });
-    const rootA = await bootstrapProject(ticket, 'in-progress');
-    const rootB = await bootstrapProject(ticket, 'in-progress');
-    const runA = await nativeSelectionFor(rootA, ticket, T0);
-    const runB = await nativeSelectionFor(rootB, ticket, T0);
+    const capture = testCaptureStore.getStore();
+
+    const setupRace = async () => {
+      installed = await installGhFake({
+        state: 'OPEN',
+        labels: [],
+        updatedAt: T0,
+        login: 'me',
+        events: [],
+        ownEventAt: bump(T0, 1000),
+        sameAccountRace: true,
+        duplicateWorkPulls: true,
+      });
+      const ticket = neutralTicket({ id: '42', updatedAt: T0 });
+      const rootA = await bootstrapProject(ticket, 'in-progress');
+      const rootB = await bootstrapProject(ticket, 'in-progress');
+      const runA = await nativeSelectionFor(rootA, ticket, T0);
+      const runB = await nativeSelectionFor(rootB, ticket, T0);
+      return { ticket, rootA, rootB, runA, runB };
+    };
+    const { ticket, rootA, rootB, runA, runB } = await (capture
+      ? capture.run('fixture-stage', setupRace)
+      : setupRace());
 
     const [childA, childB] = await Promise.all([
-      runGithubClaimChild(ticket, rootA, runA),
-      runGithubClaimChild(ticket, rootB, runB),
+      capture
+        ? capture.run('node-subprocess', () => runGithubClaimChild(ticket, rootA, runA))
+        : runGithubClaimChild(ticket, rootA, runA),
+      capture
+        ? capture.run('node-subprocess', () => runGithubClaimChild(ticket, rootB, runB))
+        : runGithubClaimChild(ticket, rootB, runB),
     ]);
-    expect(childA.code, childA.stderr).toBe(0);
-    expect(childB.code, childB.stderr).toBe(0);
-    const resultA = JSON.parse(childA.stdout) as Record<string, unknown>;
-    const resultB = JSON.parse(childB.stdout) as Record<string, unknown>;
-    const raceDir = `${installed.statePath}.same-account-race`;
-    const raceMarkers = await readFile(
-      path.join(raceDir, `${Buffer.from(runA).toString('hex')}.final`),
-      'utf8',
-    );
-    expect(raceMarkers).toBe('');
-    expect(
-      await readFile(path.join(raceDir, `${Buffer.from(runB).toString('hex')}.final`), 'utf8'),
-    ).toBe('');
-    const finalState = JSON.parse(await readFile(installed.statePath, 'utf8')) as {
-      events: Array<{ event: string; label: { name: string }; actor: { login: string } }>;
-    };
-    expect(
-      finalState.events.filter(
-        (event) =>
-          event.event === 'labeled' &&
-          event.label.name === 'in-progress' &&
-          event.actor.login === 'me',
-      ),
-    ).toHaveLength(1);
 
-    expect(resultA, `controller A: ${JSON.stringify(resultA)}`).toMatchObject({
-      ok: true,
-      claimed: true,
-    });
-    expect(
-      resultB,
-      `the same-GitHub-account limit means a second controller under the identical login also ` +
-        `reads back as claimed:true — a stated, tested limit, never a claim of exclusivity: ${JSON.stringify(resultB)}`,
-    ).toMatchObject({ ok: true, claimed: true });
+    const assertRace = async () => {
+      const installedFake = installed;
+      if (installedFake === null) throw new Error('installGhFake was not set up');
+      expect(childA.code, childA.stderr).toBe(0);
+      expect(childB.code, childB.stderr).toBe(0);
+      const resultA = JSON.parse(childA.stdout) as Record<string, unknown>;
+      const resultB = JSON.parse(childB.stdout) as Record<string, unknown>;
+      const raceDir = `${installedFake.statePath}.same-account-race`;
+      const raceMarkers = await readFile(
+        path.join(raceDir, `${Buffer.from(runA).toString('hex')}.final`),
+        'utf8',
+      );
+      expect(raceMarkers).toBe('');
+      expect(
+        await readFile(path.join(raceDir, `${Buffer.from(runB).toString('hex')}.final`), 'utf8'),
+      ).toBe('');
+      const finalState = JSON.parse(await readFile(installedFake.statePath, 'utf8')) as {
+        events: Array<{ event: string; label: { name: string }; actor: { login: string } }>;
+      };
+      expect(
+        finalState.events.filter(
+          (event) =>
+            event.event === 'labeled' &&
+            event.label.name === 'in-progress' &&
+            event.actor.login === 'me',
+        ),
+      ).toHaveLength(1);
+
+      expect(resultA, `controller A: ${JSON.stringify(resultA)}`).toMatchObject({
+        ok: true,
+        claimed: true,
+      });
+      expect(
+        resultB,
+        `the same-GitHub-account limit means a second controller under the identical login also ` +
+          `reads back as claimed:true — a stated, tested limit, never a claim of exclusivity: ${JSON.stringify(resultB)}`,
+      ).toMatchObject({ ok: true, claimed: true });
+    };
+    await (capture ? capture.run('fixture-stage', assertRace) : assertRace());
   });
 
   // invariants.md, "State the limits — and test them": a limit sentence is
