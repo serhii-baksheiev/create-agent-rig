@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "ticket": "RP-546",
+  "fingerprints": {
+    "scope": {
+      "algorithm": "sha256",
+      "value": "0c11239468e09988e4578c328bca1ce568db6b247105e860088b018f349ba6e7",
+      "targetSha": "e71403eae195e26d12083ba7479967f78e3e8711"
+    },
+    "commentary": {
+      "algorithm": "sha256",
+      "value": "199fd1c8ec5bd73daf513c30c18d2007d65533e0b59e99eeecbbfd3b0b76b9b4",
+      "count": 9
+    }
+  },
+  "workflowClaim": {
+    "claimedState": "in-progress"
+  }
+}
