@@ -611,15 +611,22 @@ describe('run', () => {
     });
 
     try {
-      const script = "process.on('SIGTERM', () => process.exit(0));setInterval(() => {}, 1_000)";
+      const script = "process.on('SIGTERM', () => process.exit(1));setInterval(() => {}, 1_000)";
       const rejection = await run(process.execPath, ['-e', script], { timeout: 200 }).catch(
         (error: unknown) => error,
       );
 
       expect(rejection).toBeInstanceOf(Error);
       const failure = rejection as Error & { code?: unknown; cause?: { code?: unknown } };
-      expect(failure.code).toBeNull();
-      expect(failure.cause?.code).toBeNull();
+      expect(failure.message).toMatch(/timed out after 200 ms/i);
+      expect(failure.code).not.toBe(1_000_000);
+      expect(failure.code === null || failure.code === 1).toBe(true);
+      const reportCode = Object.getOwnPropertyDescriptor(failure, 'code');
+      const causeCode = Object.getOwnPropertyDescriptor(failure.cause ?? {}, 'code');
+      expect(reportCode?.get).toBeUndefined();
+      expect(reportCode?.value).toBe(failure.code);
+      expect(causeCode?.get).toBeUndefined();
+      expect(causeCode?.value).toBe(failure.code);
     } finally {
       if (original) Object.defineProperty(prototype, 'code', original);
       else delete prototype.code;

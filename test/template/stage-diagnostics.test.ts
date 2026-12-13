@@ -102,6 +102,41 @@ afterEach(() => {
  * afterEach failure is deliberately controlled so this test never pretends to
  * reproduce the retained pnpm timeout.
  */
+const PACKAGE_MANAGER_VERSION_TEST = 'runs the installed pnpm CLI directly and returns its version';
+const EVIDENCE_COUNT_CAP = 32;
+
+const packageManagerFailureEvidence = (
+  child: { code: number; output: string },
+  records: string[],
+) => {
+  let otherStageMentions = 0;
+  for (const line of child.output.split('\n')) {
+    if (!line.startsWith('stage=') && line.includes('stage=')) {
+      otherStageMentions += 1;
+      if (otherStageMentions === EVIDENCE_COUNT_CAP) break;
+    }
+  }
+  return [
+    'rp659-evidence',
+    `childFailed=${child.code !== 0}`,
+    `controlledAfterEach=${child.output.includes('RP659_CONTROLLED_AFTER_EACH')}`,
+    `selectedTest=${child.output.includes(PACKAGE_MANAGER_VERSION_TEST) ? 'reported' : 'not-seen'}`,
+    `stageLineCount=${Math.min(records.length, EVIDENCE_COUNT_CAP)}`,
+    `otherStageMentions=${otherStageMentions}`,
+    `timeout=${child.output.includes('Test timed out') ? 'known' : 'none'}`,
+  ].join(' ');
+};
+
+const assertPackageManagerFailureRecords = (child: { code: number; output: string }) => {
+  const records = child.output.split('\n').filter((line) => line.startsWith('stage='));
+  expect(records, packageManagerFailureEvidence(child, records)).toEqual([
+    expect.stringMatching(
+      /^stage=node-subprocess ordinal=1 event=FAILED state=settled elapsedMs=\d+ childPid=[1-9]\d* deadlineObserved=false childExitStatus=0 childExitSignal=none status=none signal=none stdoutBytes=[1-9]\d* stderrBytes=0$/,
+    ),
+  ]);
+  expect(records.join('\n')).not.toContain('RP659_CONTROLLED_AFTER_EACH');
+};
+
 const capturePackageManagerFailure = async ({
   suiteUrl,
   targetTest,
@@ -134,13 +169,7 @@ afterEach(() => {
     expect(child.output).not.toMatch(/Error: (?!RP659_CONTROLLED_AFTER_EACH)/);
     expect(child.output).not.toContain('AssertionError:');
 
-    const records = child.output.split('\n').filter((line) => line.startsWith('stage='));
-    expect(records).toEqual([
-      expect.stringMatching(
-        /^stage=node-subprocess ordinal=1 event=FAILED state=settled elapsedMs=\d+ childPid=[1-9]\d* deadlineObserved=false childExitStatus=0 childExitSignal=none status=none signal=none stdoutBytes=[1-9]\d* stderrBytes=0$/,
-      ),
-    ]);
-    expect(records.join('\n')).not.toContain('RP659_CONTROLLED_AFTER_EACH');
+    assertPackageManagerFailureRecords(child);
   } finally {
     await removeFixture(root);
   }
@@ -174,6 +203,61 @@ describe('stage diagnostics', () => {
       ).href,
       targetTest: 'runs the installed pnpm CLI directly and returns its version',
     });
+  });
+
+  it('adds bounded evidence context when the pnpm child record is absent', () => {
+    const privateCanary = ['private', 'child', 'output', 'RP659'].join('-');
+    const selectedTest = 'runs the installed pnpm CLI directly and returns its version';
+    const cases = [
+      {
+        child: {
+          code: 1,
+          output: [
+            `RP659_CONTROLLED_AFTER_EACH ${privateCanary}`,
+            'Error: RP659_CONTROLLED_AFTER_EACH',
+            `Tests 1 failed | 28 skipped\n${selectedTest}`,
+            `reporter-prefix stage=node-subprocess ${privateCanary}`,
+            'Test timed out in 60000ms',
+          ].join('\n'),
+        },
+        context:
+          'rp659-evidence childFailed=true controlledAfterEach=true selectedTest=reported stageLineCount=0 otherStageMentions=1 timeout=known',
+      },
+      {
+        child: {
+          code: 0,
+          output: [
+            `runtime ${privateCanary} /private/tmp/${privateCanary}/child-output.log`,
+            ...Array.from(
+              { length: 40 },
+              (_, ordinal) =>
+                `reporter-prefix stage=node-subprocess ordinal=${ordinal} ${privateCanary}`,
+            ),
+          ].join('\n'),
+        },
+        context:
+          'rp659-evidence childFailed=false controlledAfterEach=false selectedTest=not-seen stageLineCount=0 otherStageMentions=32 timeout=none',
+      },
+    ];
+
+    for (const { child, context } of cases) {
+      let thrown: unknown;
+      try {
+        assertPackageManagerFailureRecords(child);
+      } catch (error) {
+        thrown = error;
+      }
+
+      expect(thrown, 'the unchanged exact stage-record assertion must still fail').toBeInstanceOf(
+        Error,
+      );
+      const message = (thrown as Error).message;
+      expect(message).toContain(context);
+      expect(message.length).toBeLessThanOrEqual(256);
+      expect(message).not.toContain(privateCanary);
+      expect(message).not.toContain('reporter-prefix');
+      expect(message).not.toContain('/private/tmp');
+    }
   });
 
   it('keeps a successful installed pnpm version run silent', async () => {
@@ -1132,15 +1216,21 @@ test('RP650 actual direct gitClone', async () => {
       ].join('\n');
       let settled = false;
       let exitObserverRan = false;
+      const callbackRegistered = deferred<void>();
+      const allowCallbackCapture = deferred<void>();
+      const exitForwarded = deferred<void>();
       const started = capture.run(
         'node-subprocess',
         (captureLifecycle: SubprocessLifecycle | undefined) => {
           const lifecycle = {
             ...captureLifecycle,
             onExit: (code: unknown, signal: unknown) => {
-              captureLifecycle?.onExit?.(code, signal);
-              exitObserverRan = true;
-              capture.captureFailure();
+              callbackRegistered.resolve();
+              void allowCallbackCapture.promise.then(() => {
+                captureLifecycle?.onExit?.(code, signal);
+                exitObserverRan = true;
+                exitForwarded.resolve();
+              });
             },
           };
           return run(process.execPath, ['-e', directChildScript], { cwd: root, lifecycle });
@@ -1177,10 +1267,12 @@ test('RP650 actual direct gitClone', async () => {
       }
       expect(grandchildPid, 'owned descendant did not report its pid').toBeDefined();
       expect(directExited, 'direct child did not reach its exit handler').toBe(true);
-      await new Promise<void>((resolve) => setImmediate(resolve));
+      await callbackRegistered.promise;
       expect(settled).toBe(false);
 
-      if (!exitObserverRan) capture.captureFailure();
+      allowCallbackCapture.resolve();
+      await exitForwarded.promise;
+      capture.captureFailure();
       expect(lines).toEqual([
         expect.stringMatching(
           new RegExp(
