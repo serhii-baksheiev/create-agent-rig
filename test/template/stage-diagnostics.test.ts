@@ -981,6 +981,33 @@ test('RP650 actual direct gitClone', async () => {
     });
   });
 
+  // RP-657: this fixture-CLI caller failed on Windows Node 24 with no child
+  // evidence — the own-PR case first timed out, then a fork case gave
+  // pr=read but no match/unverifiable. This pins that the real
+  // `duplicate-work.mjs` invocation records a bounded failure-only
+  // node-subprocess stage, the same way the git callers above already do.
+  it('records a failed actual duplicate-work CLI invocation', async () => {
+    await captureExistingFailure({
+      suiteUrl: pathToFileURL(path.join(repoRoot, 'test', 'template', 'duplicate-work.test.ts'))
+        .href,
+      targetTest: "the checkout's own open PR",
+      expectedStage: 'stage=node-subprocess',
+    });
+  });
+
+  // RP-657: this fixture-CLI caller timed out at 15000ms on Windows Node 24
+  // with no child evidence. Pins that the real default-rig generation CLI
+  // invocation records a bounded failure-only node-subprocess stage.
+  it('records a failed actual default-rig generation CLI invocation', async () => {
+    await captureExistingFailure({
+      suiteUrl: pathToFileURL(
+        path.join(repoRoot, 'test', 'template', 'precommit-ci-correspondence.test.ts'),
+      ).href,
+      targetTest: 'generates a default rig without CI workflows',
+      expectedStage: 'stage=node-subprocess',
+    });
+  });
+
   it('refuses an unsafe or unbounded stage label before emitting it', async () => {
     const { createStageDiagnostics } = await load();
     const lines: string[] = [];
