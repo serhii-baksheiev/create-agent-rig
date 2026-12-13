@@ -855,12 +855,9 @@ describe('B2. `revalidate.mjs outcome --detection` (RP-549)', () => {
     });
   });
 
-  // RP-658: this used to be one `it` looping ten independently prepared
-  // cases (each building a fresh Git project, four `git` children) — on
-  // Windows CI the cumulative work crossed the per-test 15 000 ms budget.
-  // Partitioned into one bounded test per case so each gets its own budget;
-  // the wrapping `describe` below keeps the original sentence intact for the
-  // evidence pointer in `revalidate.mjs`, which cites it by exact text.
+  // RP-658: partitioned into one test per case so each gets its own timeout
+  // budget. The wrapping `describe` keeps the original sentence intact for
+  // the evidence pointer in `revalidate.mjs`, which cites it by exact text.
   describe('refuses absent, ineligible, foreign, malformed, and already-resolved selectors without writing an outcome or state', () => {
     const negativeSelectorCases: Array<{
       name: string;
@@ -939,9 +936,12 @@ describe('B2. `revalidate.mjs outcome --detection` (RP-549)', () => {
       },
     ];
 
-    it.each(negativeSelectorCases)(
-      'refuses a $name selector without writing an outcome or state',
-      async (testCase) => {
+    // A plain loop, not `it.each`'s `$name` interpolation: vitest truncates a
+    // long interpolated value for display, which would make the title for
+    // "owner-directed mode with a matching string ticket" unselectable by
+    // `-t`. Building the title here keeps it whole.
+    for (const testCase of negativeSelectorCases) {
+      it(`refuses a ${testCase.name} selector without writing an outcome or state`, async () => {
         const p = await project({ updated: T1 });
         if (testCase.otherRun) {
           const otherRun = path.join(p.dir, 'other-declared-run');
@@ -980,8 +980,8 @@ describe('B2. `revalidate.mjs outcome --detection` (RP-549)', () => {
         expect(await readFile(path.join(p.runDir, 'state.json'), 'utf8'), testCase.name).toBe(
           state,
         );
-      },
-    );
+      });
+    }
   });
 
   it('refuses --detection outside outcome before a tracker checkpoint, without writing events or state', async () => {
