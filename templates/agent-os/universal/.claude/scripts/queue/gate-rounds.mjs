@@ -22,6 +22,12 @@
  * `test/template/gate-round-evidence.test.ts` (absent in a generated rig) ›
  * "lets only one concurrent distinct fan-out spend the final base-cap slot" and ›
  * "records concurrent attempts to consume the same fan-out exactly once".
+ *
+ * ⚠ **Qualified by the orphan-lock reclaim below.** The reclaim trusts a same-host
+ * `process.kill(pid, 0)` ESRCH, so a live writer in another PID namespace sharing
+ * the counter can be reclaimed, and a lost increment goes unreported — stated in
+ * `test/template/gate-rounds.test.ts` (absent in a generated rig) ›
+ * "recovers a killed writer lock without losing the counter, receipt, reservation, or remaining cap".
  * `recordGateRound` remains deliberately unlocked for direct legacy callers, so
  * mixed legacy writers retain the pre-existing lost-increment race, pinned by
  * `test/template/concurrent-sessions.test.ts` (absent in a generated rig) ›

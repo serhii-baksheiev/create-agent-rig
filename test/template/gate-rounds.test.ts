@@ -918,6 +918,81 @@ describe('the CLI is what pr-ship calls, so the two failures have different exit
     }
   });
 
+  // RP-544: a reservation with two matching reviewer fan-outs is counted — the
+  // consume call writes both rounds to disk — before this command's own
+  // single-launch check throws. That throw must not read as "fix the cause and
+  // run step 0 again, retrying costs nothing": the retry already has two rounds
+  // on the counter.
+  it('a reservation-consume that finds two fan-outs persists the rounds, then fails saying state may have persisted', async () => {
+    const stages: Stages = createStageDiagnostics();
+    const roots: string[] = [];
+    try {
+      const cfg = await stages.run('config-setup', () => config(undefined, roots));
+      const root = path.join(path.dirname(cfg), '..');
+      const runDir = await stages.run('rundir-setup', () =>
+        mkdtemp(path.join(tmpdir(), 'gate-round-persisted-')),
+      );
+      roots.push(runDir);
+      const env = { ...process.env, RIG_RUN_DIR: runDir };
+
+      const reserved = await run(
+        ['gate-round', '--branch', 'fix/a', '--config', cfg, '--reserve'],
+        stages,
+        env,
+      );
+      expect(reserved.code, reserved.stderr).toBe(0);
+      const token = reserved.stdout.match(/\breservation\s+([^\s]+)/i)?.[1];
+      if (!token) {
+        throw new Error(
+          `gate-round --reserve did not emit a reservation token: ${reserved.stdout}`,
+        );
+      }
+      const headSha = gitIn(root, ['rev-parse', 'HEAD']);
+      recordDecision({
+        runDir,
+        gate: 'reviewer-fan-out',
+        verdict: 'launched',
+        headSha,
+        reviewers: ['code-reviewer'],
+        why: `gate-round reservation: ${token}`,
+        now: '2026-10-18T00:00:00.000Z',
+      });
+      recordDecision({
+        runDir,
+        gate: 'reviewer-fan-out',
+        verdict: 'launched',
+        headSha,
+        reviewers: ['security-scanner'],
+        why: `gate-round reservation: ${token}`,
+        now: '2026-10-18T00:00:01.000Z',
+      });
+
+      const consumed = await run(
+        ['gate-round', '--branch', 'fix/a', '--config', cfg, '--reservation', token],
+        stages,
+        env,
+      );
+      expect(consumed.code).toBe(1);
+      expect(consumed.stderr).toMatch(/multiple matching reviewer fan-outs/);
+      expect(consumed.stderr).toMatch(/may have persisted/);
+      expect(consumed.stderr).not.toMatch(/Nothing was counted/);
+      expect(consumed.stderr).not.toMatch(/run step 0 again/);
+
+      // The rounds the failing call counted are really on disk, not just the
+      // over-approximating flag's say-so.
+      const check = await run(
+        ['gate-round', '--branch', 'fix/a', '--config', cfg, '--check'],
+        stages,
+      );
+      expect(check.code, check.stderr).toBe(0);
+      expect(check.stdout).toMatch(/\b2 of\b/);
+    } finally {
+      await stages.run('fixture-teardown', async () => {
+        for (const root of roots) await removeFixture(root);
+      });
+    }
+  });
+
   it('takes maxGateRounds from the queue config', async () => {
     const cfg = await config({ adapter: 'plan-md', options: { maxGateRounds: 1 } });
     const first = await runRecordedGateRound(
