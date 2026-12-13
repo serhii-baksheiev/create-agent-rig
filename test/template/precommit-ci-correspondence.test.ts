@@ -12,12 +12,13 @@
 // failure-ignored counterparts.
 
 import { execFile } from 'node:child_process';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { mkdtemp, readFile, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
-import { describe, expect, it } from 'vitest';
+import { aroundEach, describe, expect, it } from 'vitest';
 
 import { removeFixture } from '../helpers/remove-fixture.js';
 
@@ -26,6 +27,23 @@ const preCommitPath = path.join(repoRoot, '.husky', 'pre-commit');
 const ciPath = path.join(repoRoot, '.github', 'workflows', 'ci.yml');
 const cliPath = path.join(repoRoot, 'packages', 'cli', 'dist', 'index.js');
 const exec = promisify(execFile);
+
+// RP-657: a failure-only, bounded child-process record (same shape as
+// revalidate.test.ts / revalidation-evidence.test.ts) — so a Windows run that
+// times out generating the default rig carries real subprocess evidence
+// instead of nothing.
+const { createStageDiagnostics } = await import(
+  pathToFileURL(path.join(repoRoot, 'test', 'template', 'lib', 'stage-diagnostics.mjs')).href
+);
+const failureDiagnostics = createStageDiagnostics({ failureOnly: true });
+const testCapture = () => failureDiagnostics.testCapture();
+const testCaptureStore = new AsyncLocalStorage<ReturnType<typeof testCapture>>();
+
+aroundEach(async (runTest, context) => {
+  const capture = testCapture();
+  context.onTestFailed(() => capture.captureFailure());
+  await testCaptureStore.run(capture, runTest);
+});
 
 type LocalCheck = 'staged-secret-sweep' | 'lint' | 'typecheck' | 'unit-tests';
 
@@ -130,17 +148,28 @@ const correspondenceOffenders = (hook: string, workflow: string): string[] => {
 
 describe('pre-commit and the checked-in ci job stay in correspondence', () => {
   it('generates a default rig without CI workflows', async () => {
-    const fixtureParent = await mkdtemp(path.join(tmpdir(), 'rp638-generated-rig-'));
+    const capture = testCaptureStore.getStore();
+    const fixtureParent = await (capture
+      ? capture.run('fixture-stage', () => mkdtemp(path.join(tmpdir(), 'rp638-generated-rig-')))
+      : mkdtemp(path.join(tmpdir(), 'rp638-generated-rig-')));
     const projectName = 'default-rig';
     const projectRoot = path.join(fixtureParent, projectName);
 
     try {
-      await exec(process.execPath, [cliPath, projectName], { cwd: fixtureParent });
-      await expect(readdir(path.join(projectRoot, '.github', 'workflows'))).rejects.toMatchObject({
-        code: 'ENOENT',
-      });
+      await (capture
+        ? capture.run('node-subprocess', () =>
+            exec(process.execPath, [cliPath, projectName], { cwd: fixtureParent }),
+          )
+        : exec(process.execPath, [cliPath, projectName], { cwd: fixtureParent }));
+      const assertNoCiWorkflows = () =>
+        expect(readdir(path.join(projectRoot, '.github', 'workflows'))).rejects.toMatchObject({
+          code: 'ENOENT',
+        });
+      await (capture ? capture.run('fixture-stage', assertNoCiWorkflows) : assertNoCiWorkflows());
     } finally {
-      await removeFixture(fixtureParent);
+      await (capture
+        ? capture.run('fixture-stage', () => removeFixture(fixtureParent))
+        : removeFixture(fixtureParent));
     }
   });
 
