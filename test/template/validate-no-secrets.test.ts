@@ -371,14 +371,28 @@ describe('validate-no-secrets --staged — the half a pre-commit hook runs', () 
     const addLiteralPath = ['update-index', '--add', '--cacheinfo', `100644,${blob},0:plain.txt`];
 
     // Git for Windows can reject this literal path before the scanner runs. That
-    // refusal is a fixture precondition, not a scanner-positive result: retain
-    // the all-platform ordinary-path control above, then prove this particular
-    // index entry was rejected and did not appear as a staged path.
+    // refusal is a fixture precondition, not a scanner-positive result: decide
+    // the branch from the REAL outcome of this exact command, then assert that
+    // the outcome matches what this platform is expected to produce — accepted
+    // everywhere but Windows, rejected with Git's own invalid-path error on
+    // Windows — so neither branch can silently pass if Git's behaviour ever
+    // stops matching that expectation.
+    let addError: unknown;
     try {
       await git(dir, addLiteralPath);
     } catch (error) {
-      if (process.platform !== 'win32') throw error;
-      expect(error).toMatchObject({
+      addError = error;
+    }
+    const accepted = addError === undefined;
+    const addFailure = addError as { stderr?: string; message?: string } | undefined;
+    expect(
+      accepted,
+      `git update-index --cacheinfo ...,0:plain.txt accepted=${accepted} on ${process.platform}` +
+        (addFailure ? `: ${addFailure.stderr ?? addFailure.message ?? ''}` : ''),
+    ).toBe(process.platform !== 'win32');
+
+    if (!accepted) {
+      expect(addError).toMatchObject({
         code: 128,
         stderr: expect.stringMatching(
           /^error: Invalid path '0:plain\.txt'\r?\nfatal: git update-index: --cacheinfo cannot add 0:plain\.txt\r?\n$/,
