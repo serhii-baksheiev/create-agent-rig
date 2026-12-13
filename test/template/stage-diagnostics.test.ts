@@ -46,7 +46,15 @@ const templateProject = projects.find(
 );
 const templateTimeout = templateProject?.test.testTimeout;
 
-const runChildVitest = (fixture: string, cwd: string, testNamePattern?: string) =>
+// Vitest 5 defaults `silent` to `'passed-only'`, so console output from a
+// passing test never reaches the child's output; `--silent=false` overrides
+// that for callers asserting on it.
+const runChildVitest = (
+  fixture: string,
+  cwd: string,
+  testNamePattern?: string,
+  extraArgs: string[] = [],
+) =>
   new Promise<{ code: number; output: string }>((resolve) => {
     execFile(
       process.execPath,
@@ -55,6 +63,7 @@ const runChildVitest = (fixture: string, cwd: string, testNamePattern?: string) 
         'run',
         '--testTimeout',
         String(templateTimeout),
+        ...extraArgs,
         path.basename(fixture),
         ...(testNamePattern ? ['-t', testNamePattern] : []),
       ],
@@ -1678,7 +1687,7 @@ afterEach(() => {
 `,
       );
 
-      const child = await runChildVitest(fixture, root, targetTest);
+      const child = await runChildVitest(fixture, root, targetTest, ['--silent=false']);
       expect(child.code, child.output).not.toBe(0);
       expect(child.output).toContain('RP651_CONTROLLED_AFTER_EACH');
       expect(child.output).toContain('Error: RP651_CONTROLLED_AFTER_EACH');
@@ -1744,7 +1753,7 @@ afterEach(() => {
       await mkdir(path.join(root, 'tmp'));
       await writeFile(fixture, `import ${JSON.stringify(suiteUrl)};\n`);
 
-      const child = await runChildVitest(fixture, root, targetTest);
+      const child = await runChildVitest(fixture, root, targetTest, ['--silent=false']);
       expect(child.code, child.output).toBe(0);
       expect(child.output).not.toContain('stage=');
     } finally {
