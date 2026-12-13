@@ -130,10 +130,6 @@ type RepositoryComposedRoundsScenario = {
   }>;
 };
 
-// Retains the native Git/CLI lifecycle while carrying one bounded scenario
-// across checkpoints. `roots` is owned by the caller (the describe block's
-// own `afterAll`), so a setup failure here still leaves every created
-// fixture dir reachable for cleanup.
 const createRepositoryComposedRoundsScenario: (
   roots: string[],
 ) => Promise<RepositoryComposedRoundsScenario> = async (roots) => {
@@ -304,13 +300,13 @@ type FailureOnlyPhaseTimingOptions = {
   cancel?: (handle: unknown) => void;
 };
 
-// A failure-only timer: it may retain a bounded snapshot before the
-// deadline, but it emits only after the public failure lifecycle calls
-// captureFailure.
 // A fixed deadline budget for the whole committed-authority control, not
 // derived from any phase's own elapsed time.
 const COMMITTED_AUTHORITY_SNAPSHOT_DELAY_MS = 14_000;
 
+// A failure-only timer: it may retain a bounded snapshot before the
+// deadline, but it emits only after the public failure lifecycle calls
+// captureFailure.
 const createCommittedAuthorityFailureTiming: (
   options?: FailureOnlyPhaseTimingOptions,
 ) => FailureOnlyPhaseTiming = (options) => {
@@ -3799,10 +3795,6 @@ describe('queue/index.mjs gate-round --branch <b> --ticket <id> --authorized (RP
 
 // RP-661: the bounded checkpoint fixture remains private test support. Its
 // setup happens in this bounded case; no suite hook may hide its cost.
-// `roots` is owned by this describe block, not by the scenario, so `afterAll`
-// removes every fixture dir created even when the factory never finishes
-// (a thrown setup step or a per-test timeout both still leave `scenario`
-// unassigned, but never leave `roots` empty).
 describe(
   'the repository-composed budget keeps each native H1–H8/R4–R11 checkpoint bounded',
   { concurrent: false, shuffle: false },
