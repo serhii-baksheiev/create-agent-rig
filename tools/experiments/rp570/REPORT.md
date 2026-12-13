@@ -11,13 +11,13 @@ effects.
 
 ## Bounded evidence
 
-| Source             | What was checked                                                     | Result and limit                                                                                                                                                                                                                                                                                                                |
-| ------------------ | -------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Native PATH CLI    | `command -v codex`, `codex --version`, `codex --help`                | The shell resolved a local CLI reporting `codex-cli 0.175.0`. Help establishes only the local CLI interface; it is not a model/provider observation.                                                                                                                                                                            |
-| Declared SDK       | `tools/dogfood/package.json:5-8`; `pnpm-lock.yaml:400-407,1782-1793` | The repository declares and resolves `@openai/codex-sdk`/`@openai/codex` `0.161.0`. The installed workspace package manifest at `tools/dogfood/node_modules/@openai/codex-sdk/package.json` also reports `0.161.0`; no SDK invocation was run. This is **not** evidence of the selected binary or an actual host.               |
-| Existing reader    | `.claude/scripts/token-report.mjs:3-45,56-115,531-538,2119-2184`     | A deterministic, read-only run-journal reader accepts `--since`, optional `--runs`, and `--json`; it groups declared model/effort and Codex usage without summing across harnesses. Absent numeric fields become `null`, not zero. It refuses an unconstrained window.                                                          |
-| Closed aggregate A | `tools/experiments/rp615/evidence/codex-hooks-trusted-main.json`     | 1,792 bytes; closed native aggregate with usage values, configuration hashes, and a bounded stderr tail. It records platform `win32`, Codex `exec --json` mode, and usage keys for model, input, cache read, output, and turns. Executable version, specific host/session identity, role, reasoning, and compaction are absent. |
-| Closed aggregate B | `tools/experiments/rp615/evidence/codex-quota.json`                  | 987 bytes; closed aggregate of persisted rate-limit event fields. It exposes a quota-percent, window, and reset shape, but its own reading says the attempted runs cannot yield per-attempt quota cost at that precision. No raw rollout was read.                                                                              |
+| Source             | What was checked                                                         | Result and limit                                                                                                                                                                                                                                                                                                                |
+| ------------------ | ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Native PATH CLI    | `command -v codex`, `codex --version`, `codex --help`                    | The shell resolved a local CLI reporting `codex-cli 0.175.0`. Help establishes only the local CLI interface; it is not a model/provider observation.                                                                                                                                                                            |
+| Declared SDK       | `tools/dogfood/package.json:5-8`; `pnpm-lock.yaml:400-407,1782-1793`     | The repository declares and resolves `@openai/codex-sdk`/`@openai/codex` `0.161.0`. The installed workspace package manifest at `tools/dogfood/node_modules/@openai/codex-sdk/package.json` also reports `0.161.0`; no SDK invocation was run. This is **not** evidence of the selected binary or an actual host.               |
+| Existing reader    | `.claude/scripts/token-report.mjs:3-45,56-115,531-538,755-764,2119-2184` | A deterministic, read-only run-journal reader accepts `--since`, optional `--runs`, and `--json`; it groups declared model/effort and Codex usage without summing across harnesses. Absent numeric fields become `null`, not zero. It refuses an unconstrained window.                                                          |
+| Closed aggregate A | `tools/experiments/rp615/evidence/codex-hooks-trusted-main.json`         | 1,792 bytes; closed native aggregate with usage values, configuration hashes, and a bounded stderr tail. It records platform `win32`, Codex `exec --json` mode, and usage keys for model, input, cache read, output, and turns. Executable version, specific host/session identity, role, reasoning, and compaction are absent. |
+| Closed aggregate B | `tools/experiments/rp615/evidence/codex-quota.json`                      | 987 bytes; closed aggregate of persisted rate-limit event fields. It exposes a quota-percent, window, and reset shape, but its own reading says the attempted runs cannot yield per-attempt quota cost at that precision. No raw rollout was read.                                                                              |
 
 Only those two closed artifacts were opened; each is below the 2 MiB limit.
 The named external RP-539 baseline-script directory was absent, so no external
@@ -132,8 +132,10 @@ public artifact and cannot be reconstructed from their hashes.
 
 Last historical observation: the constrained reader interface, PATH CLI
 identity, and two aggregate schemas were inspected without an active provider
-probe. Delivery verification rechecked source hashes and aggregate fields only;
-it added no provider or quota observation. Analysis/model overhead and remaining
+probe. Delivery verification rechecked source hashes and aggregate fields, and its
+review rescored Compaction from FAIL to NOT OBSERVABLE from the reader's
+coverage fields (`token-report.mjs:755-764`), which moved the ten-cell counts
+from eligible 9 / fail 1 to eligible 10 / fail 0; it added no provider or quota
+observation. Analysis/model overhead and remaining
 shared research budget remain **UNKNOWN**; reviewer calls for delivery governance
-are separate from research probes. The ten-cell counts and negative outcomes
-above are unchanged.
+are separate from research probes.
