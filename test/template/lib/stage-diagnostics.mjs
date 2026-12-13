@@ -6,6 +6,8 @@ const ownValue = (error, key) =>
     : undefined;
 const bytes = (value) =>
   Buffer.isBuffer(value) ? value.length : typeof value === 'string' ? Buffer.byteLength(value) : 0;
+const byteCount = (value, fallback) =>
+  Number.isSafeInteger(value) && value >= 0 ? value : bytes(fallback);
 const metadataOf = (value) => {
   const code = ownValue(value, 'code');
   const status = ownValue(value, 'status');
@@ -13,13 +15,18 @@ const metadataOf = (value) => {
   return {
     status: Number.isSafeInteger(code) ? code : Number.isSafeInteger(status) ? status : 'none',
     signal: typeof signal === 'string' && /^SIG[A-Z0-9]{1,16}$/.test(signal) ? signal : 'none',
-    stdoutBytes: bytes(ownValue(value, 'stdout')),
-    stderrBytes: bytes(ownValue(value, 'stderr')),
+    stdoutBytes: byteCount(ownValue(value, 'stdoutBytes'), ownValue(value, 'stdout')),
+    stderrBytes: byteCount(ownValue(value, 'stderrBytes'), ownValue(value, 'stderr')),
   };
 };
 
-const metadataText = ({ status, signal, stdoutBytes, stderrBytes }) =>
-  ` status=${status} signal=${signal} stdoutBytes=${stdoutBytes} stderrBytes=${stderrBytes}`;
+const metadataText = (
+  { status, signal, stdoutBytes, stderrBytes },
+  childPid = null,
+  deadlineObserved = null,
+  childExit = null,
+) =>
+  `${childPid === null ? '' : ` childPid=${childPid}`}${deadlineObserved === null ? '' : ` deadlineObserved=${deadlineObserved}`}${childExit === null ? '' : ` childExitStatus=${childExit.status} childExitSignal=${childExit.signal}`} status=${status} signal=${signal} stdoutBytes=${stdoutBytes} stderrBytes=${stderrBytes}`;
 
 const CAPTURE_CATEGORIES = new Set(['git-subprocess', 'node-subprocess', 'fixture-stage']);
 const MAX_CAPTURE_RECORDS = 32;
@@ -89,6 +96,9 @@ export const createStageDiagnostics = ({
                 started: now(),
                 finished: null,
                 metadata: null,
+                childPid: null,
+                deadlineObserved: null,
+                childExit: null,
               };
               records.push(record);
               return record;
@@ -111,8 +121,26 @@ export const createStageDiagnostics = ({
             };
             const run = async (label, operation) => {
               const record = beginCapture(label);
+              const lifecycle = {
+                onSpawn(pid) {
+                  try {
+                    if (Number.isSafeInteger(pid) && pid > 0) {
+                      record.childPid = pid;
+                      record.deadlineObserved = false;
+                    }
+                  } catch {
+                    // Diagnostics cannot affect the command lifecycle.
+                  }
+                },
+                onDeadline() {
+                  record.deadlineObserved = true;
+                },
+                onExit(code, signal) {
+                  record.childExit = metadataOf({ code, signal });
+                },
+              };
               try {
-                const value = await operation();
+                const value = await operation(lifecycle);
                 settle(record, value);
                 return value;
               } catch (error) {
@@ -132,7 +160,7 @@ export const createStageDiagnostics = ({
                       ? elapsed(now, record.started)
                       : Math.max(0, Math.round(finished - record.started));
                   emit(
-                    `stage=${record.label} ordinal=${record.ordinal} event=FAILED state=${state} elapsedMs=${duration}${metadataText(record.metadata ?? metadataOf(undefined))}`,
+                    `stage=${record.label} ordinal=${record.ordinal} event=FAILED state=${state} elapsedMs=${duration}${metadataText(record.metadata ?? metadataOf(undefined), record.childPid, record.deadlineObserved, record.childExit)}`,
                   );
                 }
               },
