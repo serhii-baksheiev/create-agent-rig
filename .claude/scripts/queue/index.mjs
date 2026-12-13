@@ -1261,7 +1261,12 @@ if (invokedDirectly()) {
     : stopConditionOf({ candidates: 0, skipped: result.skipped });
 
   if (args.command === 'list') {
-    process.stdout.write(`${JSON.stringify({ tickets, ...result }, null, 2)}\n`);
+    await new Promise((resolve, reject) => {
+      process.stdout.write(`${JSON.stringify({ tickets, ...result }, null, 2)}\n`, (error) => {
+        if (error) reject(error);
+        else resolve();
+      });
+    });
     process.exit(0);
   }
 

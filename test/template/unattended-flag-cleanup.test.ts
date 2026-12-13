@@ -63,23 +63,66 @@ interface CliResult {
   code: number;
   stdout: string;
   stderr: string;
+  fixtureEnumerationOrder?: 'forward' | 'reverse';
 }
 
-const runCli = (
+const runCli = async (
   args: string[],
   home: string,
   extraEnv: Record<string, string> = {},
-): Promise<CliResult> =>
-  new Promise((resolve) => {
+): Promise<CliResult> => {
+  const order = extraEnv.RIG_TEST_READDIR_ORDER;
+  const target = extraEnv.RIG_TEST_READDIR_TARGET;
+  const fixtureTarget = path.join(home, '.claude');
+  const fixtureOrder =
+    (order === 'forward' || order === 'reverse') && path.resolve(target ?? '') === fixtureTarget
+      ? order
+      : undefined;
+  const nonce = Math.random().toString(16).slice(2);
+  const bootstrap = path.join(home, `.rp641-readdir-${nonce}.cjs`);
+  const marker = path.join(home, `.rp641-readdir-${nonce}.marker`);
+  const childEnv: NodeJS.ProcessEnv = { ...process.env, HOME: home, ...extraEnv };
+
+  if (fixtureOrder) {
+    await writeFile(
+      bootstrap,
+      `const fs = require('node:fs');\n` +
+        `const { syncBuiltinESMExports } = require('node:module');\n` +
+        `const { resolve } = require('node:path');\n` +
+        `const originalReaddirSync = fs.readdirSync;\n` +
+        `const target = ${JSON.stringify(fixtureTarget)};\n` +
+        `const marker = ${JSON.stringify(marker)};\n` +
+        `fs.readdirSync = (directory, ...options) => {\n` +
+        `  const entries = originalReaddirSync(directory, ...options);\n` +
+        `  if (typeof directory !== 'string' || resolve(directory) !== target) return entries;\n` +
+        `  fs.writeFileSync(marker, ${JSON.stringify(fixtureOrder)});\n` +
+        `  return [...entries].sort((left, right) => String(left).localeCompare(String(right)))${fixtureOrder === 'reverse' ? '.reverse()' : ''};\n` +
+        `};\n` +
+        `syncBuiltinESMExports();\n`,
+    );
+  }
+
+  const result = await new Promise<CliResult>((resolve) => {
     execFile(
       process.execPath,
-      [scriptPath, ...args],
-      { env: { ...process.env, HOME: home, ...extraEnv } },
+      fixtureOrder ? ['--require', bootstrap, scriptPath, ...args] : [scriptPath, ...args],
+      { env: childEnv },
       (error, stdout, stderr) => {
         resolve({ code: error ? ((error as { code?: number }).code ?? 1) : 0, stdout, stderr });
       },
     );
   });
+
+  if (!fixtureOrder) return result;
+
+  try {
+    return (await readFile(marker, 'utf8')) === fixtureOrder
+      ? { ...result, fixtureEnumerationOrder: fixtureOrder }
+      : result;
+  } catch {
+    return result;
+  }
+};
 
 // Precondition, same reasoning as unattended-flag.test.ts: a pre-existing
 // record in a REAL home would make every "nothing scoped is armed" assertion
@@ -372,18 +415,104 @@ describe("unattended-flag.mjs list — read-only inventory of this project's che
   });
 
   it('a flag with no recorded `root` field is noted as having none, and is not called orphaned', async () => {
+    const candidatePaths: [string, string] = [
+      path.join(home, 'rp641-fixture', 'no-root'),
+      path.join(home, 'rp641-fixture', 'orphan'),
+    ];
+    const [noRootMarker, orphanRoot] = candidatePaths.sort((left, right) =>
+      scopedFlagName(left).localeCompare(scopedFlagName(right)),
+    );
+    const orphanBasename = scopedFlagName(orphanRoot);
+    expect(noRootMarker).not.toBe(orphanRoot);
+    expect(existsSync(noRootMarker)).toBe(false);
+    expect(existsSync(orphanRoot)).toBe(false);
+    expect(scopedFlagName(noRootMarker) < orphanBasename).toBe(true);
     await writeScopedFlag(undefined, 'RP-NOROOT', {
-      basenameOverride: scopedFlagName('no-root-marker'),
+      basenameOverride: scopedFlagName(noRootMarker),
     });
-    const result = await runCli(['list'], home);
+    // Keep an adjacent, separately-classified record in the same inventory.
+    // The assertion below must describe RP-NOROOT's row only: a broad output
+    // window can otherwise borrow "orphaned" from this next record.
+    await writeScopedFlag(orphanRoot, 'RP-ADJACENT-ORPHAN', {
+      basenameOverride: orphanBasename,
+    });
+    const result = await runCli(['list'], home, {
+      RIG_TEST_READDIR_ORDER: 'forward',
+      RIG_TEST_READDIR_TARGET: claudeDir(),
+    });
+    expect(result).toMatchObject({ fixtureEnumerationOrder: 'forward' });
     expect(result.code, result.stderr).toBe(0);
     const idx = result.stdout.indexOf('RP-NOROOT');
     expect(idx, result.stdout).toBeGreaterThan(-1);
-    const window = result.stdout.slice(idx, idx + 400);
-    expect(window).toMatch(
+    const orphanIdx = result.stdout.indexOf('RP-ADJACENT-ORPHAN');
+    expect(orphanIdx, result.stdout).toBeGreaterThan(-1);
+    expect(orphanIdx, result.stdout).toBeGreaterThan(idx);
+    const inventoryRows = result.stdout.split('\n');
+    const noRootRowIndex = inventoryRows.findIndex((line) => line.includes('RP-NOROOT'));
+    const orphanRowIndex = inventoryRows.findIndex((line) => line.includes('RP-ADJACENT-ORPHAN'));
+    expect(Math.abs(noRootRowIndex - orphanRowIndex), result.stdout).toBe(1);
+    const orphanLine = result.stdout.slice(orphanIdx).split('\n')[0];
+    expect(orphanLine).toMatch(/orphaned/i);
+    const noRootLine = result.stdout.slice(idx).split('\n')[0];
+    expect(noRootLine).toMatch(
       /no recorded root|no root recorded|root[^\n]{0,20}(unknown|absent|missing)/i,
     );
-    expect(window).not.toMatch(/orphaned/i);
+    expect(noRootLine).not.toMatch(/orphaned/i);
+    // This documents the original false failure: a broad window starting at
+    // the no-root row crosses into the next, independently orphaned row.
+    const oldCrossRowWindow = result.stdout.slice(idx, idx + 400);
+    expect(oldCrossRowWindow).toContain('RP-ADJACENT-ORPHAN');
+    expect(oldCrossRowWindow).toMatch(/orphaned/i);
+
+    // The production listing permits either directory-enumeration order. The
+    // fixture must request both orders explicitly, and mark each injection,
+    // rather than mistake a host's natural order for controlled coverage.
+    // `runCli` supplies this child-process-only test seam.
+    const reversed = await runCli(['list'], home, {
+      RIG_TEST_READDIR_ORDER: 'reverse',
+      RIG_TEST_READDIR_TARGET: claudeDir(),
+    });
+    expect(reversed).toMatchObject({ fixtureEnumerationOrder: 'reverse' });
+    expect(reversed.code, reversed.stderr).toBe(0);
+    const reversedNoRootIdx = reversed.stdout.indexOf('RP-NOROOT');
+    const reversedOrphanIdx = reversed.stdout.indexOf('RP-ADJACENT-ORPHAN');
+    expect(reversedNoRootIdx, reversed.stdout).toBeGreaterThan(-1);
+    expect(reversedOrphanIdx, reversed.stdout).toBeGreaterThan(-1);
+    expect(reversedOrphanIdx, reversed.stdout).toBeLessThan(reversedNoRootIdx);
+    const reversedOrphanLine = reversed.stdout.slice(reversedOrphanIdx).split('\n')[0];
+    expect(reversedOrphanLine).toMatch(/orphaned/i);
+    const reversedNoRootLine = reversed.stdout.slice(reversedNoRootIdx).split('\n')[0];
+    expect(reversedNoRootLine).toMatch(
+      /no recorded root|no root recorded|root[^\n]{0,20}(unknown|absent|missing)/i,
+    );
+    expect(reversedNoRootLine).not.toMatch(/orphaned/i);
+  });
+
+  it('runs the owned forward-order fixture through a HOME path containing a space and backslash', async () => {
+    const fixtureHome =
+      process.platform === 'win32'
+        ? path.join(home, 'fixture home', 'backslash')
+        : path.join(home, 'fixture home \\ backslash');
+    const fixtureClaudeDir = path.join(fixtureHome, '.claude');
+    const orphanRoot = path.join(fixtureHome, 'orphaned checkout');
+    await mkdir(fixtureClaudeDir, { recursive: true });
+    const fixtureFlagPath = path.join(fixtureClaudeDir, scopedFlagName(orphanRoot));
+    await writeFile(
+      fixtureFlagPath,
+      `${JSON.stringify({ item: 'RP-PATH-QUOTING', runDir: null, allow: [], root: orphanRoot })}\n`,
+    );
+
+    const result = await runCli(['list'], fixtureHome, {
+      RIG_TEST_READDIR_ORDER: 'forward',
+      RIG_TEST_READDIR_TARGET: fixtureClaudeDir,
+    });
+
+    expect(result.code, result.stderr).toBe(0);
+    expect(result).toMatchObject({ fixtureEnumerationOrder: 'forward' });
+    const row = result.stdout.slice(result.stdout.indexOf('RP-PATH-QUOTING')).split('\n')[0];
+    expect(row).toMatch(/RP-PATH-QUOTING: orphaned/i);
+    expect(row).toContain(orphanRoot);
+    expect(row).toContain(`Remedy: remove ${fixtureFlagPath}`);
   });
 
   it("a no-root flag's line names its exact flag file path, so an operator can inspect and remove it by path", async () => {

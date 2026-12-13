@@ -151,23 +151,42 @@ const completedReservationFromKey = (key) => {
   }
 };
 
+const RETRIED_CODES = new Set(['EPERM', 'EBUSY']);
+const READ_ATTEMPTS = 20;
+const READ_BACKOFF_MS = 10;
+
+// A synchronous pause: this module is synchronous end to end (the CLI counts a round
+// and exits), and `Atomics.wait` on a throwaway buffer is the one sleep that shape
+// allows without a spin.
+const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
 const readRoundState = (file) => {
   let raw;
-  try {
-    raw = readFileSync(file, 'utf8');
-  } catch (error) {
-    if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') {
-      return {
-        rounds: Object.create(null), receipts: Object.create(null), reservations: [],
-        completedReservations: [], releasedReservations: [],
-      };
+  let observedTransientRefusal = false;
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      raw = readFileSync(file, 'utf8');
+      break;
+    } catch (error) {
+      const code = error?.code;
+      if (RETRIED_CODES.has(code) && attempt < READ_ATTEMPTS) {
+        observedTransientRefusal = true;
+        pause(READ_BACKOFF_MS);
+        continue;
+      }
+      if (!observedTransientRefusal && (code === 'ENOENT' || code === 'ENOTDIR')) {
+        return {
+          rounds: Object.create(null), receipts: Object.create(null), reservations: [],
+          completedReservations: [], releasedReservations: [],
+        };
+      }
+      throw new Error(
+        `${file} could not be read (${code ?? 'unknown error'}), so the ` +
+          'gate rounds for this branch are unknown. Refusing rather than starting the ' +
+          'count again, which would hand this branch a full cap.',
+        { cause: error },
+      );
     }
-    throw new Error(
-      `${file} exists but could not be read (${error?.code ?? 'unknown error'}), so the ` +
-        'gate rounds for this branch are unknown. Refusing rather than starting the ' +
-        'count again, which would hand this branch a full cap.',
-      { cause: error },
-    );
   }
 
   let parsed;
@@ -643,13 +662,6 @@ const RENAME_ATTEMPTS = 20;
 const RENAME_BACKOFF_MS = 10;
 /** The whole budget a caller can spend pausing on a held-open counter. */
 export const RENAME_BUDGET_MS = RENAME_ATTEMPTS * RENAME_BACKOFF_MS;
-
-const RETRIED_CODES = new Set(['EPERM', 'EBUSY']);
-
-// A synchronous pause: this module is synchronous end to end (the CLI counts a round
-// and exits), and `Atomics.wait` on a throwaway buffer is the one sleep that shape
-// allows without a spin.
-const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 
 /**
  * Rename `temp` over `file`, retrying a Windows-style refusal within the budget.
