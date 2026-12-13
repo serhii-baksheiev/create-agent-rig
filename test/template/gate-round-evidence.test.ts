@@ -247,10 +247,10 @@ fs.writeFileSync = function(file, ...args) {
       while (!fs.existsSync(process.env.RP521_RESUME) && Date.now() < deadline) {
         const journalWaits = progress && fs.existsSync(progress) ? Number(fs.readFileSync(progress, 'utf8')) : 0;
         if (Number.isSafeInteger(journalWaits) && journalWaits > observedJournalWaits) {
+          observedJournalWaits = journalWaits;
           if (maxJournalWaits === 0 || journalWaits > maxJournalWaits) {
             throw new Error('counter write barrier exceeded journal lock bound');
           }
-          observedJournalWaits = journalWaits;
           deadline = Date.now() + ${inactivityDeadlineMs};
         }
         Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
@@ -584,7 +584,14 @@ syncBuiltinESMExports();
       run([...args, '--reservation', token!], env),
       run([...args, '--reservation', token!], env),
     ]);
-    const counterAfterCompletion = await counterAt(value.configPath, value.branch);
+    // RP-656: guarded so an unparseable counter file fails this assertion with
+    // the diagnostic below, never a JSON.parse error that replaces it.
+    let counterAfterCompletion: number;
+    try {
+      counterAfterCompletion = await counterAt(value.configPath, value.branch);
+    } catch {
+      counterAfterCompletion = Number.NaN;
+    }
     const diagnostic = concurrentConsumptionDiagnostic(results, counterAfterCompletion);
 
     expect(results.map(({ code }) => code).sort(), diagnostic).toEqual([0, 0]);
@@ -606,9 +613,7 @@ syncBuiltinESMExports();
     const parsed = JSON.parse(diagnostic) as Record<string, unknown>;
     expect(parsed.first, diagnostic).toMatchObject({ exitCode: 0 });
     expect(parsed.second, diagnostic).toMatchObject({ exitCode: 1 });
-    expect((parsed.second as { stderrCategory: string }).stderrCategory, diagnostic).toMatch(
-      /^[a-z][a-z-]*$/,
-    );
+    expect((parsed.second as { stderrCategory: string }).stderrCategory, diagnostic).toBe('busy');
     expect(diagnostic).not.toContain('secret');
     expect(parsed.counterAfterCompletion, diagnostic).toBe(2);
   });
@@ -2230,31 +2235,6 @@ syncBuiltinESMExports();
     },
   );
 
-  // RP-656: when a busy-failure assertion contradicts the child's own throw
-  // (observed on windows-e2e-node-22: appendFailure.failure was undefined
-  // while the child threw "...exceeded journal lock bound" for a test-supplied
-  // LOCK_MAX_ATTEMPTS of 80), the diagnostic must carry the bound the child
-  // itself parsed and its own progress count at the moment of the throw as
-  // fixed numeric fields, so the contradiction can be decided without rerunning.
-  it('captures the child-owned parsed lock bound and its progress at the moment of its own throw', async () => {
-    const value = await newFixture(2);
-    const throwLog = path.join(value.root, 'counter-write-throw');
-    const childBoundFile = path.join(value.root, 'counter-write-child-bound');
-    const progressAtThrowFile = path.join(value.root, 'counter-write-progress-at-throw');
-    await writeFile(throwLog, 'counter write barrier exceeded journal lock bound');
-    await writeFile(childBoundFile, '80');
-    await writeFile(progressAtThrowFile, '81');
-    const diagnostic = await barrierDiagnostic(
-      { stderr: [], throwLog, childBoundFile, progressAtThrowFile },
-      { mode: 'consumption', observedJournalWaits: 81, slowJournalWaits: 0, consumedExit: 1 },
-      undefined,
-      false,
-    );
-    const parsed = JSON.parse(diagnostic) as Record<string, unknown>;
-    expect(parsed.childParsedBound, diagnostic).toBe(80);
-    expect(parsed.childProgressAtThrow, diagnostic).toBe(81);
-  });
-
   it('keeps an admission barrier alive through bounded journal progress beyond its fixture-local inactivity window', async () => {
     const value = await newFixture(2);
     const runDir = await mkdtemp(path.join(tmpdir(), 'rp521-short-progress-'));
@@ -2406,6 +2386,55 @@ syncBuiltinESMExports();
     expect(Atomics.wait).toBe(originalWait);
     expect((await run([...args, '--reservation', token], env)).code).toBe(0);
     expect(await counterAt(value.configPath, value.branch)).toBe(1);
+  });
+
+  // RP-656: drives the real over-bound throw (not a hand-written fixture) and
+  // reads the child-owned bound/progress files through barrierDiagnostic, the
+  // same path a contradicting busy-failure assertion reads them through.
+  it('writes the child-owned bound and the progress it read at its own over-bound throw', async () => {
+    const value = await newFixture(2);
+    const runDir = await mkdtemp(path.join(tmpdir(), 'rp521-counter-over-bound-progress-'));
+    roots.push(runDir);
+    const env = { ...process.env, RIG_RUN_DIR: runDir };
+    const args = ['gate-round', '--branch', value.branch, '--config', value.configPath];
+    const token = await reserve(args, env);
+    await fanOut({
+      runDir,
+      headSha: value.head,
+      reviewers: ['code-reviewer'],
+      why: `gate-round reservation: ${token}`,
+    });
+    const { LOCK_MAX_ATTEMPTS } = await journal();
+    const barrier = await startCounterWriteBarrier({
+      value,
+      actionArgs: [...args, '--reservation', token],
+      env,
+      inactivityDeadlineMs: 1_000,
+      maxJournalWaits: LOCK_MAX_ATTEMPTS,
+    });
+    await waitForFile(barrier.marker);
+    const overBoundProgress = LOCK_MAX_ATTEMPTS + 1;
+    await writeFile(barrier.progress, String(overBoundProgress));
+
+    const exited = await barrier.exit;
+    const diagnostic = await barrierDiagnostic(
+      barrier,
+      { overBoundProgress, LOCK_MAX_ATTEMPTS, exited },
+      undefined,
+      false,
+    );
+    const parsed = JSON.parse(diagnostic) as {
+      childThrew: string | null;
+      childParsedBound: number | null;
+      childProgressAtThrow: number | null;
+    };
+
+    expect(exited, diagnostic).toBe(1);
+    expect(String(parsed.childThrew), diagnostic).toMatch(
+      /counter write barrier exceeded journal lock bound/,
+    );
+    expect(parsed.childParsedBound, diagnostic).toBe(LOCK_MAX_ATTEMPTS);
+    expect(parsed.childProgressAtThrow, diagnostic).toBe(overBoundProgress);
   });
 
   it('keeps another branch available when this branch has an unconsumed fan-out', async () => {
