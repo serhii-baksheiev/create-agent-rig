@@ -855,8 +855,11 @@ describe('B2. `revalidate.mjs outcome --detection` (RP-549)', () => {
     });
   });
 
-  it('refuses absent, ineligible, foreign, malformed, and already-resolved selectors without writing an outcome or state', async () => {
-    const cases: Array<{
+  // RP-658: partitioned into one test per case so each gets its own timeout
+  // budget. The wrapping `describe` keeps the original sentence intact for
+  // the evidence pointer in `revalidate.mjs`, which cites it by exact text.
+  describe('refuses absent, ineligible, foreign, malformed, and already-resolved selectors without writing an outcome or state', () => {
+    const negativeSelectorCases: Array<{
       name: string;
       selector?: string;
       event?: Record<string, unknown>;
@@ -933,43 +936,51 @@ describe('B2. `revalidate.mjs outcome --detection` (RP-549)', () => {
       },
     ];
 
-    for (const testCase of cases) {
-      const p = await project({ updated: T1 });
-      if (testCase.otherRun) {
-        const otherRun = path.join(p.dir, 'other-declared-run');
-        await mkdir(otherRun);
-        detection(otherRun, { id: testCase.selector });
-      } else if (testCase.event) {
-        detection(p.runDir, testCase.event);
-      }
-      if (testCase.resolved) {
-        journal.recordEvent({
-          runDir: p.runDir,
-          kind: 'revalidation-outcome',
-          data: {
-            detectionId: testCase.selector,
-            ticket: 'AR-1',
-            point: 'SELECT',
-            actionChanged: false,
-            actionRequired: false,
-            resolvedAt: '2026-10-01T08:10:00.000Z',
-          },
-          now: '2026-10-01T08:10:00.000Z',
-        });
-      }
-      const state = JSON.stringify({ sentinel: 'must not be rewritten' });
-      await writeFile(path.join(p.runDir, 'state.json'), state);
-      const before = await rawEvents(p.runDir);
-      const result = await outcome(p, [
-        ...testCase.subject,
-        '--detection',
-        ...(testCase.selector ? [testCase.selector] : []),
-        '--action-changed',
-        'false',
-      ]);
-      expect(result.code, `${testCase.name}: ${result.out}`).toBe(1);
-      expect(await rawEvents(p.runDir), testCase.name).toEqual(before);
-      expect(await readFile(path.join(p.runDir, 'state.json'), 'utf8'), testCase.name).toBe(state);
+    // A plain loop, not `it.each`'s `$name` interpolation: vitest truncates a
+    // long interpolated value for display, which would make the title for
+    // "owner-directed mode with a matching string ticket" unselectable by
+    // `-t`. Building the title here keeps it whole.
+    for (const testCase of negativeSelectorCases) {
+      it(`refuses a ${testCase.name} selector without writing an outcome or state`, async () => {
+        const p = await project({ updated: T1 });
+        if (testCase.otherRun) {
+          const otherRun = path.join(p.dir, 'other-declared-run');
+          await mkdir(otherRun);
+          detection(otherRun, { id: testCase.selector });
+        } else if (testCase.event) {
+          detection(p.runDir, testCase.event);
+        }
+        if (testCase.resolved) {
+          journal.recordEvent({
+            runDir: p.runDir,
+            kind: 'revalidation-outcome',
+            data: {
+              detectionId: testCase.selector,
+              ticket: 'AR-1',
+              point: 'SELECT',
+              actionChanged: false,
+              actionRequired: false,
+              resolvedAt: '2026-10-01T08:10:00.000Z',
+            },
+            now: '2026-10-01T08:10:00.000Z',
+          });
+        }
+        const state = JSON.stringify({ sentinel: 'must not be rewritten' });
+        await writeFile(path.join(p.runDir, 'state.json'), state);
+        const before = await rawEvents(p.runDir);
+        const result = await outcome(p, [
+          ...testCase.subject,
+          '--detection',
+          ...(testCase.selector ? [testCase.selector] : []),
+          '--action-changed',
+          'false',
+        ]);
+        expect(result.code, `${testCase.name}: ${result.out}`).toBe(1);
+        expect(await rawEvents(p.runDir), testCase.name).toEqual(before);
+        expect(await readFile(path.join(p.runDir, 'state.json'), 'utf8'), testCase.name).toBe(
+          state,
+        );
+      });
     }
   });
 

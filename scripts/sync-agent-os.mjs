@@ -226,7 +226,8 @@ function compose() {
   // permission, while generated rigs retain their one-round default in
   // delegated-decision.mjs.
   // See test/template/delegated-rounds.test.ts:
-  // "the repository-composed budget admits the H7 grant for R10, then refuses an eighth grant and R11 without counting it"
+  // "admits H7/R10 as the seventh real grant and tenth real consume",
+  // "refuses fresh-head H8 and R11 without advancing either durable count"
   // and "absent maxDelegatedRounds defaults to 1: a first record succeeds, a second for the same ticket+branch is refused".
   out.set(
     '.claude/queue.json',

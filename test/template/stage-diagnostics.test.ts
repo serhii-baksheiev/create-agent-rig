@@ -6,6 +6,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { stripVTControlCharacters } from 'node:util';
 import { describe, expect, it, vi } from 'vitest';
+import config from '../../vitest.config.js';
 import { removeFixture } from '../helpers/remove-fixture.js';
 import { run } from '../e2e/run.js';
 
@@ -36,6 +37,14 @@ const helperUrl = pathToFileURL(
 const vitestUrl = import.meta.resolve('vitest');
 const vitestCli = path.join(repoRoot, 'node_modules', 'vitest', 'vitest.mjs');
 const secret = 'do-not-log';
+const projects = (config as { test?: { projects?: unknown[] } }).test?.projects ?? [];
+const templateProject = projects.find(
+  (project): project is { test: { name: string; testTimeout?: number } } =>
+    typeof project === 'object' &&
+    project !== null &&
+    (project as { test?: { name?: string } }).test?.name === 'template',
+);
+const templateTimeout = templateProject?.test.testTimeout;
 
 const runChildVitest = (fixture: string, cwd: string, testNamePattern?: string) =>
   new Promise<{ code: number; output: string }>((resolve) => {
@@ -44,6 +53,8 @@ const runChildVitest = (fixture: string, cwd: string, testNamePattern?: string) 
       [
         vitestCli,
         'run',
+        '--testTimeout',
+        String(templateTimeout),
         path.basename(fixture),
         ...(testNamePattern ? ['-t', testNamePattern] : []),
       ],
@@ -458,6 +469,40 @@ describe('stage diagnostics', () => {
     expect(results.map(({ exposesRawCandidate }) => exposesRawCandidate)).toEqual(
       cases.map(() => false),
     );
+  });
+
+  it('gives isolated child Vitest the configured template default timeout', async () => {
+    const parentProjects = (config as { test?: { projects?: unknown[] } }).test?.projects ?? [];
+    const parentTemplateProject = parentProjects.find(
+      (project): project is { test: { name: string; testTimeout?: number } } =>
+        typeof project === 'object' &&
+        project !== null &&
+        (project as { test?: { name?: string } }).test?.name === 'template',
+    );
+    const configuredParentTimeout = parentTemplateProject?.test.testTimeout;
+    expect(configuredParentTimeout).toBeTypeOf('number');
+
+    const root = await mkdtemp(path.join(tmpdir(), 'rp660-child-timeout-'));
+    const fixture = path.join(root, 'child-timeout.test.mjs');
+    try {
+      await mkdir(path.join(root, 'tmp'));
+      await writeFile(
+        fixture,
+        `import { expect, test } from ${JSON.stringify(vitestUrl)};
+
+test('RP660 observes the configured parent default', (context) => {
+  process.stdout.write(\`RP660_CHILD_EFFECTIVE_TIMEOUT=\${context.task.timeout}\\n\`);
+  expect(context.task.timeout).toBe(${JSON.stringify(configuredParentTimeout)});
+});
+`,
+      );
+
+      const child = await runChildVitest(fixture, root);
+      expect(child.code, child.output).toBe(0);
+      expect(child.output).toContain(`RP660_CHILD_EFFECTIVE_TIMEOUT=${configuredParentTimeout}`);
+    } finally {
+      await removeFixture(root);
+    }
   });
 
   it('keeps controlled fixture failure output private', async () => {
