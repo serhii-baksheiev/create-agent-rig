@@ -159,6 +159,40 @@ const reserve = async (args: string[], env: NodeJS.ProcessEnv): Promise<string> 
   return token;
 };
 
+// RP-656: a fixed, bounded vocabulary — never the raw stderr text, which can
+// carry a local path or other detail a diagnostic must not repeat.
+const classifyStderrCategory = (stderr: string): string => {
+  const text = String(stderr ?? '');
+  if (text.trim() === '') return 'none';
+  if (/ebusy|resource busy|remained held/i.test(text)) return 'busy';
+  if (/enoent|no such file/i.test(text)) return 'not-found';
+  if (/eacces|eperm|permission denied/i.test(text)) return 'permission';
+  if (/etimedout|timed out|timeout/i.test(text)) return 'timeout';
+  return 'other';
+};
+
+const describeConsumerOutcome = (outcome: Pick<Exit, 'code' | 'stderr'>) => ({
+  exitCode: outcome.code,
+  stderrCategory: classifyStderrCategory(outcome.stderr),
+});
+
+// RP-656: when the two-consumer outcome diverges from the expected [0, 0] /
+// single-count shape (observed on windows-e2e-node-22 as [0, 1]), the
+// assertion failure must carry each consumer's exit code and a safe
+// classified stderr category, plus the counter read once both consumers had
+// completed — never the raw stderr text.
+const concurrentConsumptionDiagnostic = (
+  outcomes: [Pick<Exit, 'code' | 'stderr'>, Pick<Exit, 'code' | 'stderr'>],
+  counterAfterCompletion: number,
+): string => {
+  const [first, second] = outcomes;
+  return JSON.stringify({
+    first: describeConsumerOutcome(first),
+    second: describeConsumerOutcome(second),
+    counterAfterCompletion,
+  });
+};
+
 describe('RP-521 — gate-round consumes only recorded reviewer fan-out evidence', () => {
   const roots: string[] = [];
 
@@ -189,6 +223,11 @@ describe('RP-521 — gate-round consumes only recorded reviewer fan-out evidence
     const resume = path.join(value.root, 'counter-write-resume');
     const throwLog = path.join(value.root, 'counter-write-throw');
     const progress = path.join(value.root, 'journal-lock-progress');
+    // RP-656: the child's own view of the bound it parsed and its progress
+    // count at the moment of its own throw, so a contradicting busy-failure
+    // assertion can be decided from these files without rerunning.
+    const childBoundFile = path.join(value.root, 'counter-write-child-bound');
+    const progressAtThrowFile = path.join(value.root, 'counter-write-progress-at-throw');
     const preload = path.join(value.root, 'pause-counter-write.mjs');
     await writeFile(
       preload,
@@ -200,10 +239,10 @@ fs.writeFileSync = function(file, ...args) {
   if (!paused && String(file).startsWith(process.env.RP521_ROUNDS + '.') && String(file).endsWith('.tmp')) {
     paused = true;
     original.call(this, process.env.RP521_MARKER, 'before counter persistence');
+    const maxJournalWaits = Number(process.env.RP521_MAX_JOURNAL_WAITS ?? '0');
+    let observedJournalWaits = 0;
     try {
       const progress = process.env.RP521_PROGRESS;
-      const maxJournalWaits = Number(process.env.RP521_MAX_JOURNAL_WAITS ?? '0');
-      let observedJournalWaits = 0;
       let deadline = Date.now() + ${inactivityDeadlineMs};
       while (!fs.existsSync(process.env.RP521_RESUME) && Date.now() < deadline) {
         const journalWaits = progress && fs.existsSync(progress) ? Number(fs.readFileSync(progress, 'utf8')) : 0;
@@ -220,6 +259,12 @@ fs.writeFileSync = function(file, ...args) {
     } catch (error) {
       // RP-596: written only on the throw path, after the measured interval.
       original.call(this, process.env.RP521_THROWLOG, String(error?.message ?? error));
+      // RP-656: guarded separately so a write failure here never masks the
+      // original throw above.
+      try {
+        original.call(this, process.env.RP521_CHILD_BOUND, String(maxJournalWaits));
+        original.call(this, process.env.RP521_PROGRESS_AT_THROW, String(observedJournalWaits));
+      } catch {}
       throw error;
     }
   }
@@ -241,6 +286,8 @@ syncBuiltinESMExports();
           RP521_PROGRESS: progress,
           RP521_MAX_JOURNAL_WAITS: String(maxJournalWaits),
           RP521_THROWLOG: throwLog,
+          RP521_CHILD_BOUND: childBoundFile,
+          RP521_PROGRESS_AT_THROW: progressAtThrowFile,
         },
       },
     );
@@ -248,14 +295,40 @@ syncBuiltinESMExports();
     child.stderr.on('data', (chunk) => stderr.push(String(chunk)));
     const exit = new Promise<number | null>((resolve) => child.once('close', resolve));
 
-    return { marker, progress, resume, stderr, exit, throwLog };
+    return {
+      marker,
+      progress,
+      resume,
+      stderr,
+      exit,
+      throwLog,
+      childBoundFile,
+      progressAtThrowFile,
+    };
   };
 
   // RP-596: the facts a failing barrier case needs to tell its candidate
   // mechanisms apart (lock lost while parked, a non-journal error escaping the
   // append, a child throw). Read only after the measured interval.
+  // RP-656: reads the child-owned bound/progress files defensively — absence
+  // (the normal passing path) is reported as `null`, never thrown.
+  const readChildNumber = async (file: string | undefined): Promise<number | null> => {
+    if (!file) return null;
+    try {
+      const value = Number(await readFile(file, 'utf8'));
+      return Number.isFinite(value) ? value : null;
+    } catch {
+      return null;
+    }
+  };
+
   const barrierDiagnostic = async (
-    barrier: { stderr: string[]; throwLog: string },
+    barrier: {
+      stderr: string[];
+      throwLog: string;
+      childBoundFile?: string;
+      progressAtThrowFile?: string;
+    },
     facts: Record<string, unknown>,
     appendFailure: unknown,
     evidenceChanged: boolean,
@@ -269,10 +342,14 @@ syncBuiltinESMExports();
     } catch {
       childThrew = null;
     }
+    const childParsedBound = await readChildNumber(barrier.childBoundFile);
+    const childProgressAtThrow = await readChildNumber(barrier.progressAtThrowFile);
     return JSON.stringify({
       ...facts,
       childStderr: barrier.stderr.join('').slice(-2000),
       childThrew,
+      childParsedBound,
+      childProgressAtThrow,
       appendFailure:
         failure === undefined
           ? null
@@ -507,9 +584,33 @@ syncBuiltinESMExports();
       run([...args, '--reservation', token!], env),
       run([...args, '--reservation', token!], env),
     ]);
+    const counterAfterCompletion = await counterAt(value.configPath, value.branch);
+    const diagnostic = concurrentConsumptionDiagnostic(results, counterAfterCompletion);
 
-    expect(results.map(({ code }) => code).sort()).toEqual([0, 0]);
-    expect(await counterAt(value.configPath, value.branch)).toBe(1);
+    expect(results.map(({ code }) => code).sort(), diagnostic).toEqual([0, 0]);
+    expect(counterAfterCompletion, diagnostic).toBe(1);
+  });
+
+  // RP-656: when the two-child outcome diverges from [0, 0] (observed on
+  // windows-e2e-node-22 as [0, 1]), the assertion failure must carry each
+  // consumer's exit code plus a safe classified stderr category — never the
+  // raw stderr text — and the counter state as it stood once both consumers
+  // had completed, since the counter assertion below it is never reached.
+  it('builds a failure-only diagnostic naming each consumer outcome and the post-completion counter, without raw stderr text', () => {
+    const first = { code: 0, stderr: '' };
+    const second = {
+      code: 1,
+      stderr: "Error: EBUSY: resource busy or locked, open '/Users/secret/queue.json'",
+    };
+    const diagnostic = concurrentConsumptionDiagnostic([first, second], 2);
+    const parsed = JSON.parse(diagnostic) as Record<string, unknown>;
+    expect(parsed.first, diagnostic).toMatchObject({ exitCode: 0 });
+    expect(parsed.second, diagnostic).toMatchObject({ exitCode: 1 });
+    expect((parsed.second as { stderrCategory: string }).stderrCategory, diagnostic).toMatch(
+      /^[a-z][a-z-]*$/,
+    );
+    expect(diagnostic).not.toContain('secret');
+    expect(parsed.counterAfterCompletion, diagnostic).toBe(2);
   });
 
   it('refuses a post-launch call without the durable fan-out bound to its reservation', async () => {
@@ -2128,6 +2229,31 @@ syncBuiltinESMExports();
       expect(await counterAt(value.configPath, value.branch)).toBe(mode === 'release' ? 1 : 2);
     },
   );
+
+  // RP-656: when a busy-failure assertion contradicts the child's own throw
+  // (observed on windows-e2e-node-22: appendFailure.failure was undefined
+  // while the child threw "...exceeded journal lock bound" for a test-supplied
+  // LOCK_MAX_ATTEMPTS of 80), the diagnostic must carry the bound the child
+  // itself parsed and its own progress count at the moment of the throw as
+  // fixed numeric fields, so the contradiction can be decided without rerunning.
+  it('captures the child-owned parsed lock bound and its progress at the moment of its own throw', async () => {
+    const value = await newFixture(2);
+    const throwLog = path.join(value.root, 'counter-write-throw');
+    const childBoundFile = path.join(value.root, 'counter-write-child-bound');
+    const progressAtThrowFile = path.join(value.root, 'counter-write-progress-at-throw');
+    await writeFile(throwLog, 'counter write barrier exceeded journal lock bound');
+    await writeFile(childBoundFile, '80');
+    await writeFile(progressAtThrowFile, '81');
+    const diagnostic = await barrierDiagnostic(
+      { stderr: [], throwLog, childBoundFile, progressAtThrowFile },
+      { mode: 'consumption', observedJournalWaits: 81, slowJournalWaits: 0, consumedExit: 1 },
+      undefined,
+      false,
+    );
+    const parsed = JSON.parse(diagnostic) as Record<string, unknown>;
+    expect(parsed.childParsedBound, diagnostic).toBe(80);
+    expect(parsed.childProgressAtThrow, diagnostic).toBe(81);
+  });
 
   it('keeps an admission barrier alive through bounded journal progress beyond its fixture-local inactivity window', async () => {
     const value = await newFixture(2);
