@@ -104,6 +104,27 @@ afterEach(() => {
  */
 const PACKAGE_MANAGER_VERSION_TEST = 'runs the installed pnpm CLI directly and returns its version';
 const EVIDENCE_COUNT_CAP = 32;
+const PACKAGE_MANAGER_RECORD =
+  /^stage=node-subprocess ordinal=1 event=FAILED state=settled elapsedMs=\d+ childPid=[1-9]\d* deadlineObserved=false childExitStatus=0 childExitSignal=none status=none signal=none stdoutBytes=[1-9]\d* stderrBytes=0$/;
+
+const packageManagerFailureRecords = (output: string) => {
+  let candidate: string | undefined;
+  let stageMentionCount = 0;
+  for (const rawLine of output.split('\n')) {
+    const line = stripVTControlCharacters(rawLine);
+    let mention = line.indexOf('stage=');
+    while (mention !== -1) {
+      if (stageMentionCount < EVIDENCE_COUNT_CAP) stageMentionCount += 1;
+      if (stageMentionCount === 1) candidate = line.slice(mention).trim();
+      mention = line.indexOf('stage=', mention + 'stage='.length);
+    }
+  }
+  return candidate !== undefined &&
+    stageMentionCount === 1 &&
+    PACKAGE_MANAGER_RECORD.test(candidate)
+    ? [candidate]
+    : [];
+};
 
 const packageManagerFailureEvidence = (
   child: { code: number; output: string },
@@ -128,8 +149,9 @@ const packageManagerFailureEvidence = (
 };
 
 const assertPackageManagerFailureRecords = (child: { code: number; output: string }) => {
-  const records = child.output.split('\n').filter((line) => line.startsWith('stage='));
-  expect(records, packageManagerFailureEvidence(child, records)).toEqual([
+  const rawLineStartRecords = child.output.split('\n').filter((line) => line.startsWith('stage='));
+  const records = packageManagerFailureRecords(child.output);
+  expect(records, packageManagerFailureEvidence(child, rawLineStartRecords)).toEqual([
     expect.stringMatching(
       /^stage=node-subprocess ordinal=1 event=FAILED state=settled elapsedMs=\d+ childPid=[1-9]\d* deadlineObserved=false childExitStatus=0 childExitSignal=none status=none signal=none stdoutBytes=[1-9]\d* stderrBytes=0$/,
     ),
@@ -258,6 +280,160 @@ describe('stage diagnostics', () => {
       expect(message).not.toContain('reporter-prefix');
       expect(message).not.toContain('/private/tmp');
     }
+  });
+
+  const packageManagerPresentationFixture = () => {
+    const privateCanary = ['private', 'presentation', 'RP659'].join('-');
+    const privatePath = `/private/tmp/${privateCanary}/child-output.log`;
+    const privatePrefix = `reporter-prefix-${privateCanary}-${privatePath}`;
+    const privateSuffix = `reporter-suffix-${privateCanary}`;
+    const validRecord =
+      'stage=node-subprocess ordinal=1 event=FAILED state=settled elapsedMs=9 childPid=42 deadlineObserved=false childExitStatus=0 childExitSignal=none status=none signal=none stdoutBytes=17 stderrBytes=0';
+    const decorate = (candidate: string) =>
+      `\u001B[2K\u001B[0G${privatePrefix} ${candidate}\u001B[0m \t`;
+    const decorateWithTrailingText = (candidate: string, trailingText: string) =>
+      `\u001B[2K\u001B[0G${privatePrefix} ${candidate}${trailingText}\u001B[0m \t`;
+    return {
+      privateCanary,
+      privatePrefix,
+      privateSuffix,
+      privatePath,
+      validRecord,
+      decorate,
+      decorateWithTrailingText,
+    };
+  };
+
+  const capturePackageManagerFailureAssertion = (child: { code: number; output: string }) => {
+    try {
+      assertPackageManagerFailureRecords(child);
+    } catch (error) {
+      return error;
+    }
+    return undefined;
+  };
+
+  const serializePackageManagerFailure = (error: unknown) => {
+    const assertion = error as (Error & { actual?: unknown; expected?: unknown }) | undefined;
+    return JSON.stringify({
+      message: assertion?.message,
+      actual: assertion?.actual,
+      expected: assertion?.expected,
+    });
+  };
+
+  it('accepts one decorated scalar pnpm record from reporter presentation output', () => {
+    const { privateCanary, privatePrefix, privateSuffix, privatePath, validRecord, decorate } =
+      packageManagerPresentationFixture();
+    expect(capturePackageManagerFailureAssertion({ code: 1, output: validRecord })).toBeUndefined();
+
+    const decoratedOutput = decorate(validRecord);
+    const decoratedError = capturePackageManagerFailureAssertion({
+      code: 1,
+      output: decoratedOutput,
+    });
+    const serialized = serializePackageManagerFailure(decoratedError);
+    expect(serialized.includes(privateCanary)).toBe(false);
+    expect(serialized.includes(privatePrefix)).toBe(false);
+    expect(serialized.includes(privateSuffix)).toBe(false);
+    expect(serialized.includes(privatePath)).toBe(false);
+    expect(serialized.includes(decoratedOutput)).toBe(false);
+    expect(decoratedError).toBeUndefined();
+  });
+
+  it('rejects ambiguous presentation without exposing raw scalar candidates', () => {
+    const {
+      privateCanary,
+      privatePrefix,
+      privateSuffix,
+      privatePath,
+      validRecord,
+      decorate,
+      decorateWithTrailingText,
+    } = packageManagerPresentationFixture();
+    const malformedRecord = validRecord
+      .replace('childPid=42', 'childPid=not-a-number')
+      .replace('deadlineObserved=false', 'deadlineObserved=unknown')
+      .replace('stdoutBytes=17', 'stdoutBytes=not-a-byte-count');
+    const privateMalformedRecord = validRecord.replace(
+      'stderrBytes=0',
+      `stderrBytes=${privateCanary}-${privatePath}`,
+    );
+    const partialMalformedRecord = validRecord.replace('stderrBytes=0', 'stderrBytes=0oops');
+    const rejectedOutputs = [
+      `${privatePrefix} no scalar record ${privateSuffix}\n${privatePath}`,
+      decorate(`${validRecord} ${validRecord}`),
+      `${decorate(validRecord)}\n${decorate(validRecord)}`,
+      `${decorate(validRecord)}\n${decorate(malformedRecord)}`,
+      decorateWithTrailingText(validRecord, ` ${privateSuffix} ${privatePath}`),
+      decorateWithTrailingText(validRecord, ' extra=field'),
+      decorateWithTrailingText(validRecord, ' trailing-malformed-token'),
+      privateMalformedRecord,
+      decorate(privateMalformedRecord),
+      decorate(malformedRecord),
+      decorate(partialMalformedRecord),
+    ];
+
+    const results = rejectedOutputs.map((output) => {
+      const error = capturePackageManagerFailureAssertion({ code: 1, output });
+      const serialized = serializePackageManagerFailure(error);
+      return {
+        rejected: error instanceof Error,
+        exposesRawCandidate:
+          serialized.includes(privateCanary) ||
+          serialized.includes(privatePrefix) ||
+          serialized.includes(privateSuffix) ||
+          serialized.includes(privatePath) ||
+          serialized.includes(output),
+      };
+    });
+
+    expect(results.map(({ rejected }) => rejected)).toEqual(rejectedOutputs.map(() => true));
+    expect(results.map(({ exposesRawCandidate }) => exposesRawCandidate)).toEqual(
+      rejectedOutputs.map(() => false),
+    );
+  });
+
+  it('counts rejected plain stage mentions without exposing their contents', () => {
+    const { privateCanary, privatePath, validRecord } = packageManagerPresentationFixture();
+    const privateMalformedRecord = validRecord.replace(
+      'stderrBytes=0',
+      `stderrBytes=${privateCanary}-${privatePath}`,
+    );
+    const cases = [
+      {
+        output: privateMalformedRecord,
+        expectedEvidence:
+          'rp659-evidence childFailed=true controlledAfterEach=false selectedTest=not-seen stageLineCount=1 otherStageMentions=0 timeout=none',
+        privateMarkers: [privateCanary, privatePath, privateMalformedRecord],
+      },
+      {
+        output: `${validRecord}\n${validRecord}`,
+        expectedEvidence:
+          'rp659-evidence childFailed=true controlledAfterEach=false selectedTest=not-seen stageLineCount=2 otherStageMentions=0 timeout=none',
+        privateMarkers: [validRecord],
+      },
+    ];
+
+    const results = cases.map(({ output, expectedEvidence, privateMarkers }) => {
+      const error = capturePackageManagerFailureAssertion({ code: 1, output });
+      const serialized = serializePackageManagerFailure(error);
+      return {
+        rejectsCardinality: error instanceof Error,
+        reportsRawMentionCount: error instanceof Error && error.message.includes(expectedEvidence),
+        exposesRawCandidate: privateMarkers.some((marker) => serialized.includes(marker)),
+      };
+    });
+
+    expect(results.map(({ rejectsCardinality }) => rejectsCardinality)).toEqual(
+      cases.map(() => true),
+    );
+    expect(results.map(({ reportsRawMentionCount }) => reportsRawMentionCount)).toEqual(
+      cases.map(() => true),
+    );
+    expect(results.map(({ exposesRawCandidate }) => exposesRawCandidate)).toEqual(
+      cases.map(() => false),
+    );
   });
 
   it('keeps a successful installed pnpm version run silent', async () => {
