@@ -1,10 +1,24 @@
 import { mkdir, mkdtemp, writeFile } from 'node:fs/promises';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, aroundEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { packageManagerInvocation, run, runPackageManager } from '../e2e/run.js';
 import { removeFixture } from '../helpers/remove-fixture.js';
+
+const { createStageDiagnostics } = await import(
+  new URL('./lib/stage-diagnostics.mjs', import.meta.url).href
+);
+const failureDiagnostics = createStageDiagnostics({ failureOnly: true });
+const testCapture = () => failureDiagnostics.testCapture();
+const testCaptureStore = new AsyncLocalStorage<ReturnType<typeof testCapture>>();
+
+aroundEach(async (runTest, context) => {
+  const capture = testCapture();
+  context.onTestFailed(() => capture.captureFailure());
+  await testCaptureStore.run(capture, runTest);
+});
 
 // RP-158: each case of the `it.each` below is one package-manager CLI start,
 // and nothing else. On the hosted windows-latest full-suite job the pnpm start
@@ -44,10 +58,19 @@ describe('package-manager transport', () => {
     'runs the installed %s CLI directly and returns its version',
     { timeout: PACKAGE_MANAGER_START_CASE_TIMEOUT_MS },
     async (manager) => {
-      const { stdout } = await runPackageManager(manager, ['--version'], {
-        cwd: work,
-        timeout: PACKAGE_MANAGER_START_CHILD_TIMEOUT_MS,
-      });
+      const capture = testCaptureStore.getStore();
+      const runVersion = (lifecycle?: {
+        onSpawn?: (child: unknown) => void;
+        onDeadline?: () => void;
+      }) =>
+        runPackageManager(manager, ['--version'], {
+          cwd: work,
+          timeout: PACKAGE_MANAGER_START_CHILD_TIMEOUT_MS,
+          lifecycle,
+        });
+      const { stdout } = await (capture
+        ? capture.run('node-subprocess', runVersion)
+        : runVersion());
 
       expect(stdout.trim()).toMatch(/^\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/);
     },

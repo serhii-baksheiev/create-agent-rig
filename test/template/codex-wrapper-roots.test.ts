@@ -12,6 +12,7 @@ import { existsSync } from 'node:fs';
 import { cp, mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { describe, expect, it } from 'vitest';
@@ -21,6 +22,7 @@ import {
   preToolUseDeny,
   runWindowsCodexHost,
 } from '../helpers/codex-windows-wrapper.js';
+import type { WindowsWrapperResult } from '../helpers/codex-windows-wrapper.js';
 import { onlyOnWindows, skipUnless } from '../helpers/env.js';
 import { removeFixture } from '../helpers/remove-fixture.js';
 
@@ -41,14 +43,43 @@ const FORCE_PUSH = {
   tool_input: { command: 'git push --force origin master' },
 };
 
-function expectCodexDeny(result: { code: number; stdout: string; stderr: string }): void {
-  expect(result.code, result.stderr).toBe(0);
+function expectCodexDeny(result: WindowsWrapperResult): void {
+  expect(result.code, JSON.stringify({ childOutcome: result.childOutcome })).toBe(0);
   const deny = preToolUseDeny(result.stdout);
   expect(deny?.hookSpecificOutput?.hookEventName).toBe('PreToolUse');
   expect(deny?.hookSpecificOutput?.permissionDecision).toBe('deny');
   expect(deny?.hookSpecificOutput?.permissionDecisionReason).toEqual(expect.any(String));
   expect(deny?.hookSpecificOutput?.permissionDecisionReason).not.toBe('');
 }
+
+describe('Windows Codex denial assertion diagnostics (RP-653)', () => {
+  it('reports bounded child outcome evidence without copying child failure text', async () => {
+    const sentinel = 'RP653-private-child-text';
+    const error = Object.assign(new Error(sentinel), { killed: true, signal: 'SIGTERM' });
+    const result = await runWindowsCodexHost('ignored', FORCE_PUSH, process.cwd(), {}, undefined, {
+      execFile: (_command, _args, _options, callback) => {
+        const stdin = new PassThrough();
+        queueMicrotask(() => callback(error, sentinel, sentinel));
+        return { stdin };
+      },
+      now: (() => {
+        let value = 10;
+        return () => (value += 4);
+      })(),
+    });
+
+    let message = '';
+    try {
+      expectCodexDeny(result);
+    } catch (caught) {
+      message = caught instanceof Error ? caught.message : String(caught);
+    }
+    expect(message).toContain('childOutcome');
+    expect(message).toContain('killed');
+    expect(message).toContain('SIGTERM');
+    expect(message).not.toContain(sentinel);
+  });
+});
 
 async function rigAt(root: string): Promise<void> {
   await exec('git', ['init', '-q', root], { env: withoutGitLocation() });
