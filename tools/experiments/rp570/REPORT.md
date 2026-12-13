@@ -65,11 +65,11 @@ stated above. Unknown versions and modes remain explicit in each row.
 | Reset               | Version unknown; B: persisted `rate_limits` event aggregate | Aggregate B; no quota-reset field established in the inspected reader  | **PASS — observed** | Reset metadata alone does not establish provider/account attribution.                                                                     |
 | Session identity    | Runtime version/mode unobserved; static reader source only  | Reader controller/run grouping at `b3e619d6`                           | **NOT OBSERVABLE**  | Neither bounded artifact supplied a joinable native session identifier.                                                                   |
 | Agent role          | Runtime version/mode unobserved; static reader source only  | Reader `agentType` from `dispatch-start` at `b3e619d6`                 | **NOT OBSERVABLE**  | No bounded aggregate linked native activity to a Rig role; main-thread activity is not autonomy.                                          |
-| Compaction          | No version/mode established by the bounded sources          | No reader/aggregate field found in scope at `b3e619d6`                 | **FAIL**            | Do not infer it from turn completion or token counters.                                                                                   |
+| Compaction          | Runtime version/mode unobserved; static reader source only  | Reader `compactBoundaries`/`compactedRecords` at `b3e619d6`            | **NOT OBSERVABLE**  | Eligible coverage field, absent from the two bounded artifacts; do not infer it from turn completion or token counters.                   |
 | Safe storage/export | Runtime version/mode unobserved; reader CLI interface only  | Reader `--runs`, `--since`, `--json` at `b3e619d6`                     | **NOT OBSERVABLE**  | The interface does not confine caller-supplied input or establish a safe output-retention destination; its home guard covers wiring only. |
 
-Counts over the ten inventory cells: **eligible 9; observed 5; unknown/not
-observable 4; fail 1.** `eligible` is a source-capability count, not a claim
+Counts over the ten inventory cells: **eligible 10; observed 5; unknown/not
+observable 5; fail 0.** `eligible` is a source-capability count, not a claim
 that all values are present in one run. Analysis/model overhead is **UNKNOWN**;
 passive reads are not evidence of zero model cost.
 
