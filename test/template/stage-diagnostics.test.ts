@@ -1488,7 +1488,7 @@ test('RP650 actual direct gitClone', async () => {
     expect(exitArgs).not.toContain(canary);
   });
 
-  it('records an exited direct child while its inherited output keeps capture pending', async () => {
+  it('records a direct-child exit synchronously before wrapper settlement', async () => {
     type SubprocessLifecycle = {
       onSpawn?: (child: unknown) => void;
       onDeadline?: () => void;
@@ -1531,21 +1531,23 @@ test('RP650 actual direct gitClone', async () => {
       ].join('\n');
       let settled = false;
       let exitObserverRan = false;
+      let exitObserverFailure: unknown;
       const callbackRegistered = deferred<void>();
-      const allowCallbackCapture = deferred<void>();
-      const exitForwarded = deferred<void>();
       const started = capture.run(
         'node-subprocess',
         (captureLifecycle: SubprocessLifecycle | undefined) => {
           const lifecycle = {
             ...captureLifecycle,
             onExit: (code: unknown, signal: unknown) => {
-              callbackRegistered.resolve();
-              void allowCallbackCapture.promise.then(() => {
+              try {
+                expect(settled).toBe(false);
                 captureLifecycle?.onExit?.(code, signal);
+                capture.captureFailure();
                 exitObserverRan = true;
-                exitForwarded.resolve();
-              });
+              } catch (error) {
+                exitObserverFailure = error;
+              }
+              callbackRegistered.resolve();
             },
           };
           return run(process.execPath, ['-e', directChildScript], { cwd: root, lifecycle });
@@ -1583,11 +1585,11 @@ test('RP650 actual direct gitClone', async () => {
       expect(grandchildPid, 'owned descendant did not report its pid').toBeDefined();
       expect(directExited, 'direct child did not reach its exit handler').toBe(true);
       await callbackRegistered.promise;
-      expect(settled).toBe(false);
-
-      allowCallbackCapture.resolve();
-      await exitForwarded.promise;
-      capture.captureFailure();
+      if (exitObserverFailure !== undefined) throw exitObserverFailure;
+      // The actual direct-child exit boundary synchronously forwards the
+      // scalar exit observation and captures this still-pending wrapper. The
+      // controlled descendant is retained; this assertion is independent of
+      // how long its inherited pipe remains open.
       expect(lines).toEqual([
         expect.stringMatching(
           new RegExp(
