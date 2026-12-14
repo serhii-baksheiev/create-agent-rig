@@ -1,8 +1,10 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { constants as fsConstants } from 'node:fs';
 import { copyFile, link, mkdtemp, readFile, stat, writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import vm from 'node:vm';
 import { describe, expect, it, vi } from 'vitest';
 import { stubCommand } from '../helpers/stub-command.js';
 import { removeFixture } from '../helpers/remove-fixture.js';
@@ -61,6 +63,87 @@ describe('test/helpers/stub-command', () => {
       expect(out).toBe('real');
     } finally {
       stub.restore();
+    }
+  });
+
+  // RP-663: a win32 preload must answer only for its own fixture's
+  // executable, never for a same-name stub's. NODE_OPTIONS stacks across a
+  // lifetime, so this replays the two REAL preload sources `stubCommand`
+  // writes to disk, under Windows path semantics, through an isolated
+  // node:vm harness — deterministic and platform-independent.
+  it("on win32 a same-name older stub's preload in the chain does not answer for a newer stub's executable", async () => {
+    const older = await stubCommand('ghstub', 'return { stdout: "stale\\n" };');
+    try {
+      const newer = await stubCommand('ghstub', 'return { stdout: "current\\n" };');
+      try {
+        const olderSource = await readFile(path.join(older.bin, 'ghstub.preload.cjs'), 'utf8');
+        const newerSource = await readFile(path.join(newer.bin, 'ghstub.preload.cjs'), 'utf8');
+
+        const OLD_DIR = 'C:\\Users\\runneradmin\\AppData\\Local\\Temp\\stub-ghstub-OLD';
+        const NEW_DIR = 'C:\\Users\\runneradmin\\AppData\\Local\\Temp\\stub-ghstub-NEW';
+        // The newer fixture's own executable, observed through a
+        // differently-cased path than its own __dirname above.
+        const execPath =
+          'c:\\users\\RUNNERADMIN\\appdata\\local\\temp\\stub-ghstub-new\\ghstub.exe';
+
+        const EXIT_SENTINEL = { exited: true };
+        let stdout = '';
+        const fakeProcess = {
+          platform: 'win32',
+          env: {},
+          execPath,
+          argv: [execPath, 'C:\\work\\issue', 'list'],
+          stdout: {
+            write: (chunk: string) => {
+              stdout += chunk;
+              return true;
+            },
+          },
+          exit: () => {
+            throw EXIT_SENTINEL;
+          },
+        };
+        const realRequire = createRequire(import.meta.url);
+        const fakeRequire = (specifier: string) =>
+          specifier === 'node:path' || specifier === 'path' ? path.win32 : realRequire(specifier);
+
+        // The same CJS wrapper shape node compiles a preload into.
+        const runPreload = (source: string, dirname: string): void => {
+          const filename = path.win32.join(dirname, 'ghstub.preload.cjs');
+          const wrapped = `(function (exports, require, module, __filename, __dirname) {\n${source}\n})`;
+          // vm.runInNewContext returns `any`; this is exactly the wrapper
+          // shape built above, called immediately below.
+          const compiled = vm.runInNewContext(wrapped, { process: fakeProcess }) as (
+            exports: unknown,
+            require: (specifier: string) => unknown,
+            module: unknown,
+            filename: string,
+            dirname: string,
+          ) => void;
+          compiled({}, fakeRequire, { exports: {} }, filename, dirname);
+        };
+
+        let exited = false;
+        for (const { source, dirname } of [
+          { source: olderSource, dirname: OLD_DIR },
+          { source: newerSource, dirname: NEW_DIR },
+        ]) {
+          try {
+            runPreload(source, dirname);
+          } catch (error) {
+            if (error !== EXIT_SENTINEL) throw error;
+            exited = true;
+            break;
+          }
+        }
+
+        expect(stdout).toBe('current\n');
+        expect(exited).toBe(true);
+      } finally {
+        newer.restore();
+      }
+    } finally {
+      older.restore();
     }
   });
 
