@@ -1017,6 +1017,20 @@ test('RP650 actual direct gitClone', async () => {
     });
   });
 
+  // RP-665: this caller timed out at 15000ms on Windows Node 22 with no
+  // child/phase evidence at all. Pins that the real `revalidate.mjs`
+  // owner-directed detection-id CLI invocation records a bounded
+  // failure-only node-subprocess stage, the same way the cases above do.
+  it('records a failed actual owner-directed detection-id CLI invocation', async () => {
+    await captureExistingFailure({
+      suiteUrl: pathToFileURL(
+        path.join(repoRoot, 'test', 'template', 'owner-directed-revalidation.test.ts'),
+      ).href,
+      targetTest: 'gives two different branch states two different detection ids',
+      expectedStage: 'stage=node-subprocess',
+    });
+  });
+
   it('refuses an unsafe or unbounded stage label before emitting it', async () => {
     const { createStageDiagnostics } = await load();
     const lines: string[] = [];
