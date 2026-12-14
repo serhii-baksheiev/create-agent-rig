@@ -162,7 +162,9 @@ describes) — plus the run journal, revalidation and claim-records.
 `create-agent-rig init --layer runner` installs the runner layer and the
 workflow layer it implies. Its `.claude/runner.json` configuration is absent
 from Core-only and workflow-only installs, but remains a protected rulebook
-path whenever an unattended session is armed.
+path whenever an unattended session is armed. Pinned in the generator's
+`runner-install.test.ts` › "protects runner.json through the existing
+exported rulebook-path mechanism" (absent in a generated rig).
 
 **A queue claim is advisory, not a lock.** Selecting an item through the
 adapter records that a session took it up; nothing about the mechanism is

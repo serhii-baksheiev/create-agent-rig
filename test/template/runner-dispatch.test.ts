@@ -524,6 +524,96 @@ describe('RP-619 G4 — exceedsCeiling never reads a usage digest it could not i
   });
 });
 
+describe('RP-619 r4 C5 — exceedsCeiling never reads an unverifiable usage digest as within the ceiling', () => {
+  it('one row per unverifiable shape — NaN/string numTurns, a missing costUsd under a set budget, and an unrecognised source', async () => {
+    const { exceedsCeiling } = await load();
+
+    // Controller observation: the Red suite (8/73 failing) was already run
+    // in the controller's own session before this test was added; this test
+    // is the 9th. Every row below is hand-written, never produced by
+    // `usageOf`, so this cannot pass by the two functions merely agreeing
+    // with each other.
+    const rows: Array<
+      [string, Record<string, unknown>, { maxTurns: number; maxBudgetUsd: number | null }]
+    > = [
+      [
+        'NaN numTurns',
+        { source: 'result', numTurns: NaN, costUsd: 0.1, outputIsLowerBound: false },
+        { maxTurns: 10, maxBudgetUsd: null },
+      ],
+      [
+        'string numTurns',
+        { source: 'result', numTurns: '11', costUsd: 0.1, outputIsLowerBound: false },
+        { maxTurns: 10, maxBudgetUsd: null },
+      ],
+      [
+        'missing costUsd under a set budget',
+        { source: 'result', numTurns: 3, outputIsLowerBound: false },
+        { maxTurns: 10, maxBudgetUsd: 5 },
+      ],
+      [
+        'an unrecognised source',
+        { source: 'bogus-source', numTurns: 3, costUsd: 0.1, outputIsLowerBound: false },
+        { maxTurns: 10, maxBudgetUsd: null },
+      ],
+    ];
+
+    for (const [label, usage, config] of rows) {
+      const result = exceedsCeiling(usage, config);
+      expect
+        .soft(
+          result,
+          `row "${label}" must never read as within the ceiling: got ${JSON.stringify(result)}`,
+        )
+        .toEqual({ exceeded: true, reason: 'usage-unknown' });
+    }
+  });
+});
+
+describe('RP-619 r4 C5 — a result digest whose numTurns is entirely absent under a set maxTurns is unverifiable, never silently within the ceiling', () => {
+  it('a result-sourced usage with no numTurns field at all is usage-unknown, not a quiet pass', async () => {
+    const { exceedsCeiling } = await load();
+
+    // Hand-written, never produced by `usageOf`. `numTurns` is OMITTED
+    // entirely here, not set to any particular value — the "present but
+    // malformed" row (NaN/string numTurns) is already covered above; this
+    // is the distinct "absent altogether" shape C5 names. With maxTurns set
+    // and nothing to compare it against, the ceiling cannot be verified.
+    const result = exceedsCeiling(
+      { source: 'result', costUsd: 0.1, outputIsLowerBound: false },
+      { maxTurns: 10, maxBudgetUsd: null },
+    );
+
+    expect(result).toEqual({ exceeded: true, reason: 'usage-unknown' });
+  });
+});
+
+describe('RP-619 r4 C5 — regression guard: a stream-partial lower bound stays ceiling-unverified even when a budget ceiling is also set (controller decision 9, Jira c25567)', () => {
+  it('a stream-partial usage with no turn or cost reading is ceiling-unverified, never usage-unknown, whether or not maxBudgetUsd is configured', async () => {
+    const { exceedsCeiling } = await load();
+
+    // Controller decision 9 (Jira c25567, "Ceiling with stream-partial
+    // usage: compare the lower bound. Under the ceiling, journal
+    // ceiling-unverified and continue. A missing or unreadable digest stops
+    // the runner.") covers stream-partial unconditionally — it does not
+    // carve out "unless a budget ceiling happens to be configured too".
+    // Today's `exceedsCeiling` checks `budgetIsSet` (and therefore
+    // `costIsFinite`) BEFORE it ever reaches the `outputIsLowerBound` branch
+    // at the end, so a stream-partial reading with no costUsd and a
+    // maxBudgetUsd configured is read as `usage-unknown`, not
+    // `ceiling-unverified` — a stream-partial attempt that happens to run
+    // under a budget-limited config would stop the runner on every single
+    // attempt, which is exactly the "not exceeded" case decision 9 reserves
+    // for `ceiling-unverified`.
+    const result = exceedsCeiling(
+      { source: 'stream-partial', outputIsLowerBound: true },
+      { maxTurns: 10, maxBudgetUsd: 5 },
+    );
+
+    expect(result).toEqual({ exceeded: false, reason: 'ceiling-unverified' });
+  });
+});
+
 describe('RP-619 G3 — inspectInit never carries tool or account fields into the journal', () => {
   it('the result carries server names and a count, never tools or account fields', async () => {
     const { inspectInit } = await load();

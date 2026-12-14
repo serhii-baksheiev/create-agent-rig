@@ -1,5 +1,6 @@
 /** Outside Definition-of-Done checks for a runner attempt. */
 import { isRunnableDodEntry } from '../lib/dod-checks.mjs';
+import { minimalChildEnv } from './claude-dispatch.mjs';
 
 export async function runOutsideChecks({
   git,
@@ -64,7 +65,7 @@ export async function runOutsideChecks({
           '-c',
           command,
         ],
-        { cwd: worktree, env: { ...process.env, RIG_RUN_DIR: attemptDir } },
+        { cwd: worktree, env: minimalChildEnv({ RIG_RUN_DIR: attemptDir }) },
       );
       const canReadReport = typeof readCheckResult === 'function' && afterSeq !== null;
       const report = canReadReport

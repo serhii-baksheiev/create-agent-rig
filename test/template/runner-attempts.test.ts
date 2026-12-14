@@ -558,3 +558,117 @@ describe('RP-618 gate-round-2 blocker — a JSON-null record reconciles to hold 
     expect(onDiskAfter).toBe('null');
   });
 });
+
+describe('RP-619 r4 S3 — the attempt store never follows a symlinked ancestor', () => {
+  it('a symlinked rig-runner/ directory: acquire, listRecords and release each refuse, never reaching through it', async () => {
+    const { acquire, listRecords, release } = await load();
+    const commonDir = await newStore();
+    const item = 'RP-901';
+    const token = 'tok-901';
+
+    // The REAL attempts dir lives OUTSIDE commonDir; `rig-runner` inside
+    // commonDir is a symlink to it. A hand-written fixture record proves
+    // listRecords is reading through the symlink today, not production's
+    // own write.
+    const outsideRealDir = await newStore();
+    const realAttemptsDir = path.join(outsideRealDir, 'attempts');
+    await mkdir(realAttemptsDir, { recursive: true });
+    const realRecordPath = path.join(realAttemptsDir, `${item}.json`);
+    await writeFile(
+      realRecordPath,
+      JSON.stringify({ item, token, baseSha: 'b', branch: 'runner/901', worktree: '/w' }),
+    );
+    const { symlink } = await import('node:fs/promises');
+    await symlink(outsideRealDir, path.join(commonDir, 'rig-runner'));
+
+    // Read: listRecords must FAIL CLOSED (throw) rather than silently
+    // return an empty list — `runner.mjs:1049` reads
+    // `listRecords(...).length > 0` to decide whether an attempt is already
+    // in flight, so a silent `[]` here is read as "nothing in flight" even
+    // though a real record exists behind the symlink. That is not safe, so
+    // this must be a throw, not merely an empty answer.
+    expect
+      .soft(() => listRecords({ commonDir }), 'listRecords must throw, not silently return []')
+      .toThrow();
+
+    // Write: acquire for a DIFFERENT item must refuse — by throwing — rather
+    // than create a record inside the symlink target.
+    const otherItem = 'RP-902';
+    expect
+      .soft(
+        () =>
+          acquire({
+            commonDir,
+            item: otherItem,
+            token: 'tok-902',
+            baseSha: 'b',
+            branch: 'runner/902',
+            worktree: '/w',
+            now: '2026-01-01T00:00:00.000Z',
+          }),
+        'acquire must throw, not silently write through the symlink',
+      )
+      .toThrow();
+    expect.soft(existsSync(path.join(realAttemptsDir, `${otherItem}.json`))).toBe(false);
+
+    // Delete: release must refuse — by throwing — rather than reach through
+    // the symlink to delete the real, pre-existing record.
+    expect
+      .soft(
+        () => release({ commonDir, item }),
+        'release must throw, not silently delete through the symlink',
+      )
+      .toThrow();
+    expect.soft(existsSync(realRecordPath)).toBe(true);
+  });
+
+  it('a symlinked attempts/ directory (rig-runner itself real): acquire, listRecords and release each refuse', async () => {
+    const { acquire, listRecords, release } = await load();
+    const commonDir = await newStore();
+    const item = 'RP-903';
+    const token = 'tok-903';
+
+    await mkdir(path.join(commonDir, 'rig-runner'), { recursive: true });
+    const outsideRealDir = await newStore();
+    const realRecordPath = path.join(outsideRealDir, `${item}.json`);
+    await writeFile(
+      realRecordPath,
+      JSON.stringify({ item, token, baseSha: 'b', branch: 'runner/903', worktree: '/w' }),
+    );
+    const { symlink } = await import('node:fs/promises');
+    await symlink(outsideRealDir, path.join(commonDir, 'rig-runner', 'attempts'));
+
+    // Read: listRecords must FAIL CLOSED (throw), not silently return [].
+    expect
+      .soft(() => listRecords({ commonDir }), 'listRecords must throw, not silently return []')
+      .toThrow();
+
+    // Write: acquire for a DIFFERENT item must refuse — by throwing.
+    const otherItem = 'RP-904';
+    expect
+      .soft(
+        () =>
+          acquire({
+            commonDir,
+            item: otherItem,
+            token: 'tok-904',
+            baseSha: 'b',
+            branch: 'runner/904',
+            worktree: '/w',
+            now: '2026-01-01T00:00:00.000Z',
+          }),
+        'acquire must throw, not silently write through the symlink',
+      )
+      .toThrow();
+    expect.soft(existsSync(path.join(outsideRealDir, `${otherItem}.json`))).toBe(false);
+
+    // Delete: release must refuse — by throwing.
+    expect
+      .soft(
+        () => release({ commonDir, item }),
+        'release must throw, not silently delete through the symlink',
+      )
+      .toThrow();
+    expect.soft(existsSync(realRecordPath)).toBe(true);
+  });
+});

@@ -272,29 +272,82 @@ export function usageOf(events) {
  * @param {{ maxTurns: number, maxBudgetUsd: number | null }} config
  * @returns {{ exceeded: boolean, reason: string | null }}
  */
+// RP-619 r4 C5: the recognised `usageOf` sources. Anything else — a typo, a
+// future source nobody taught this function about — is unverifiable, never
+// silently read as within the ceiling.
+const KNOWN_USAGE_SOURCES = ['result', 'stream-partial', 'none'];
+
 export function exceedsCeiling(usage, config) {
-  if (usage.source === 'none') {
+  if (!KNOWN_USAGE_SOURCES.includes(usage.source) || usage.source === 'none') {
     return { exceeded: true, reason: 'usage-unknown' };
   }
 
-  if (typeof usage.numTurns === 'number' && usage.numTurns > config.maxTurns) {
+  // A `result` event is expected to always carry its own `numTurns` — absent
+  // entirely, NaN, or a string there is malformed, never "no turn count to
+  // compare". Scoped to `source === 'result'`: a `stream-partial` usage
+  // never carries `numTurns` at all by construction (`usageOf` does not
+  // track it for that source), so the same absence there is the expected
+  // shape, not a malformed one.
+  const isResult = usage.source === 'result';
+  const numTurnsIsFinite = typeof usage.numTurns === 'number' && Number.isFinite(usage.numTurns);
+  if (isResult && !numTurnsIsFinite) {
+    return { exceeded: true, reason: 'usage-unknown' };
+  }
+  if (numTurnsIsFinite && usage.numTurns > config.maxTurns) {
     return { exceeded: true, reason: 'max-turns-exceeded' };
   }
 
-  if (
-    typeof config.maxBudgetUsd === 'number' &&
-    config.maxBudgetUsd > 0 &&
-    typeof usage.costUsd === 'number' &&
-    usage.costUsd > config.maxBudgetUsd
-  ) {
+  const budgetIsSet = typeof config.maxBudgetUsd === 'number' && config.maxBudgetUsd > 0;
+  const costIsFinite = typeof usage.costUsd === 'number' && Number.isFinite(usage.costUsd);
+  if (budgetIsSet && costIsFinite && usage.costUsd > config.maxBudgetUsd) {
     return { exceeded: true, reason: 'budget-exceeded' };
   }
 
+  // Controller decision 9 (Jira c25567): a stream-partial lower bound is
+  // ceiling-unverified UNCONDITIONALLY — even when a budget ceiling is also
+  // configured and this usage carries no verifiable cost to check against
+  // it. This must be checked before the "budget set but unverifiable cost"
+  // fallback below, or a stream-partial attempt under a budget-limited
+  // config would read as usage-unknown on every single attempt, which is
+  // exactly the "not exceeded" case decision 9 reserves for
+  // ceiling-unverified.
   if (usage.outputIsLowerBound) {
     return { exceeded: false, reason: 'ceiling-unverified' };
   }
 
+  // A budget is configured but this (non-lower-bound) usage carries no
+  // verifiable cost — never read as "under budget" merely because nothing
+  // says otherwise.
+  if (budgetIsSet && !costIsFinite) {
+    return { exceeded: true, reason: 'usage-unknown' };
+  }
+
   return { exceeded: false, reason: null };
+}
+
+/**
+ * The one allowlist a session-authored child ever inherits from the runner's
+ * own environment (RP-619 r4 S1) — never `{...process.env}`, which would hand
+ * a DoD check or the Claude dispatch itself every ambient secret the runner
+ * process carries (`JIRA_*`, `GITHUB_TOKEN`, `GH_TOKEN`, `CLAUDE*`, any other
+ * `RIG_*`). `runner/checks.mjs` imports this rather than keeping a second
+ * list, per `invariants.md`'s "one mechanism, one implementation".
+ */
+export const MINIMAL_CHILD_ENV_ALLOWLIST = ['PATH', 'HOME', 'TMPDIR', 'LANG', 'USER'];
+
+/**
+ * @param {Record<string, string>} extra merged in after the allowlisted
+ *   ambient variables, so a caller-supplied value (e.g. `RIG_RUN_DIR`) always
+ *   wins over an ambient one of the same name.
+ * @returns {Record<string, string>}
+ */
+export function minimalChildEnv(extra = {}) {
+  const env = Object.fromEntries(
+    MINIMAL_CHILD_ENV_ALLOWLIST.filter((name) => typeof process.env[name] === 'string').map(
+      (name) => [name, process.env[name]],
+    ),
+  );
+  return { ...env, ...extra };
 }
 
 const runExec = async (attemptDir, configPath, promptFile) => {
@@ -311,12 +364,7 @@ const runExec = async (attemptDir, configPath, promptFile) => {
   }
   const mcpConfigPath = `${attemptDir}/empty-mcp.json`;
   await writeFile(mcpConfigPath, JSON.stringify({ mcpServers: {} }), 'utf8');
-  const childEnv = Object.fromEntries(
-    ['PATH', 'HOME', 'TMPDIR', 'LANG', 'USER']
-      .filter((name) => typeof process.env[name] === 'string')
-      .map((name) => [name, process.env[name]]),
-  );
-  childEnv.RIG_RUN_DIR = attemptDir;
+  const childEnv = minimalChildEnv({ RIG_RUN_DIR: attemptDir });
   const child = spawn('claude', buildClaudeArgv(config, { mcpConfigPath }), {
     stdio: ['pipe', 'pipe', 'ignore'],
     env: childEnv,

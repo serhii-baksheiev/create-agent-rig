@@ -133,8 +133,24 @@ export function outcomeOf({
     return { outcome: 'checks-failed', reason: 'check-failed', failedChecks, otherRefs };
   }
 
-  if (planLine !== null && planLine.presentOnBranch === true) {
-    return { outcome: 'hold', reason: 'plan-line-present', otherRefs };
+  if (planLine !== null) {
+    // `planLine` is `null` only for a tracker-backed item (no plan-md
+    // concept at all) — that stays completable. For a plan-md item it is
+    // either `{ item, presentOnBranch }` (a line this observer could read)
+    // or a non-object sentinel such as `'unreadable'` for a plan that could
+    // not be read, or whose line could not be determined. Only a positively
+    // confirmed `presentOnBranch: false` may continue toward `completed`;
+    // everything else — `presentOnBranch: true` or an unreadable plan — is
+    // `hold`, never silently laundered into `completed` (RP-619 r4 C1).
+    const presentOnBranch =
+      typeof planLine === 'object' && planLine !== null ? planLine.presentOnBranch : undefined;
+    if (presentOnBranch !== false) {
+      return {
+        outcome: 'hold',
+        reason: presentOnBranch === true ? 'plan-line-present' : 'plan-line-unreadable',
+        otherRefs,
+      };
+    }
   }
 
   return { outcome: 'completed', reason: 'pushed-ahead-checks-green', otherRefs };

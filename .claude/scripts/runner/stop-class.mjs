@@ -33,13 +33,21 @@ export function stopClassOf(checkResult, { interrupted }) {
   }
 
   const survivors = checkResult.survivors;
+  if (survivors === null || typeof survivors !== 'object') {
+    return { class: 'stop', action: 'stop-runner' };
+  }
 
-  const scanFailed =
-    survivors.outputFileScan === 'unavailable' || survivors.outputFileScan === 'failed';
-  const pidStillAlive = Array.isArray(survivors.remaining) && survivors.remaining.length > 0;
-  const groupNotEmpty = survivors.processGroupEmpty === false;
+  // RP-619 r4 C4: an ALLOW-list, not a deny-list. Only the exact clean shape
+  // — the group positively confirmed empty, the scan positively confirmed
+  // complete, and no pid proven still alive — may continue past this gate.
+  // Anything missing, malformed or merely unrecognised stops the runner
+  // instead of being read as "not proven unsafe, so safe".
+  const remaining = Array.isArray(survivors.remaining) ? survivors.remaining : null;
+  const pidProvenAlive = remaining === null || remaining.length > 0;
+  const groupProvenEmpty = survivors.processGroupEmpty === true;
+  const scanProvenComplete = survivors.outputFileScan === 'complete';
 
-  if (pidStillAlive || groupNotEmpty || scanFailed) {
+  if (pidProvenAlive || !groupProvenEmpty || !scanProvenComplete) {
     return { class: 'stop', action: 'stop-runner' };
   }
 
@@ -47,5 +55,11 @@ export function stopClassOf(checkResult, { interrupted }) {
     return { class: 'found-reaped', action: 'hold-item' };
   }
 
-  return { class: 'clean-unknown', action: 'continue' };
+  if (survivors.status === 'unknown') {
+    return { class: 'clean-unknown', action: 'continue' };
+  }
+
+  // A `status` that is neither of the two recognised values (missing or
+  // unrecognised) is unverifiable, never a silent `continue`.
+  return { class: 'stop', action: 'stop-runner' };
 }

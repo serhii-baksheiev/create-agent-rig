@@ -76,6 +76,35 @@ describe('RP-619 receipt security', () => {
     }
   });
 
+  it('RP-619 r4 C2 — accepts a resumed write of the SAME receipt, and still refuses a different one', async () => {
+    const parent = await mkdtemp(path.join(tmpdir(), 'runner-receipt-writer-resume-'));
+    const commonDir = path.join(parent, 'common');
+    const item = 'RP-619';
+    const receiptPath = path.join(commonDir, 'rig-runner', 'handed-back', `${item}.json`);
+    const { writeHandedBackReceipt } = await import(
+      `${checkoutUrl}?${Date.now()}-${Math.random()}`
+    );
+    const receipt = { branch: 'runner/RP-619-owned', headSha: 'a'.repeat(40) };
+
+    try {
+      // First write succeeds (normal case).
+      writeHandedBackReceipt({ commonDir, item, receipt });
+      // Simulates a kill right after `writeReceipt`, then a re-run of the
+      // SAME hand-back: writing the identical item/branch/head again must
+      // complete, not refuse forever.
+      expect(() => writeHandedBackReceipt({ commonDir, item, receipt })).not.toThrow();
+      await expect(readFile(receiptPath, 'utf8')).resolves.toBe(`${JSON.stringify(receipt)}\n`);
+
+      // A DIFFERENT receipt for the same item (foreign/mismatched) must
+      // still be refused, never silently replacing the resumable one.
+      const different = { branch: 'runner/RP-619-owned', headSha: 'b'.repeat(40) };
+      expect(() => writeHandedBackReceipt({ commonDir, item, receipt: different })).toThrow();
+      await expect(readFile(receiptPath, 'utf8')).resolves.toBe(`${JSON.stringify(receipt)}\n`);
+    } finally {
+      await removeFixture(parent);
+    }
+  });
+
   it('never overwrites an existing malformed receipt while writing', async () => {
     const parent = await mkdtemp(path.join(tmpdir(), 'runner-receipt-writer-security-'));
     const commonDir = path.join(parent, 'common');
@@ -161,6 +190,37 @@ describe('RP-619 receipt security', () => {
         'utf8',
       );
       await symlink(outside, path.join(commonDir, 'rig-runner', 'handed-back'));
+
+      expect(readHandedBackReceipt({ commonDir, item })).toBeNull();
+    } finally {
+      await removeFixture(parent);
+    }
+  });
+
+  it('RP-619 r4 C6 (pin, not new behaviour) — does not trust a receipt reached through a symlinked rig-runner ancestor', async () => {
+    // Characterisation test: `readHandedBackReceipt`'s existing
+    // `receiptDirectoriesAreSafe(dirname(dir), dir, ...)` call already
+    // checks the GRANDPARENT (`rig-runner`) as well as the parent
+    // (`handed-back`) — the test above only ever symlinked the parent. This
+    // pins the untested half of that same check; it must fail if the
+    // `dirname(dir)` half of that check is ever dropped.
+    const parent = await mkdtemp(path.join(tmpdir(), 'runner-receipt-reader-rig-runner-symlink-'));
+    const commonDir = path.join(parent, 'common');
+    const outside = path.join(parent, 'outside');
+    const item = 'RP-619';
+    const { readHandedBackReceipt } = await import(`${checkoutUrl}?${Date.now()}-${Math.random()}`);
+
+    try {
+      await mkdir(commonDir, { recursive: true });
+      await mkdir(path.join(outside, 'handed-back'), { recursive: true });
+      await writeFile(
+        path.join(outside, 'handed-back', `${item}.json`),
+        JSON.stringify({ branch: 'runner/RP-619-owned', headSha: 'a'.repeat(40) }),
+        'utf8',
+      );
+      // The symlink sits one level ABOVE the handed-back test above:
+      // `rig-runner` itself, not `rig-runner/handed-back`.
+      await symlink(outside, path.join(commonDir, 'rig-runner'));
 
       expect(readHandedBackReceipt({ commonDir, item })).toBeNull();
     } finally {

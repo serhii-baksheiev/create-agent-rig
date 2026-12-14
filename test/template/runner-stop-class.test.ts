@@ -232,3 +232,54 @@ describe('RP-619 G5 — stopClassOf: a group that is not empty stops the runner'
     });
   });
 });
+
+describe('RP-619 r4 C4 — stopClassOf is an allow-list: a malformed or unrecognised survivor shape never continues', () => {
+  it('one row per malformed shape — none of them is clean-unknown/continue', async () => {
+    const { stopClassOf } = await load();
+
+    const rows: Array<[string, Record<string, unknown>]> = [
+      // An empty survivors object: no status, no scan, no group answer.
+      ['empty survivors object', {}],
+      // A null processGroupEmpty is neither proven empty nor proven unsafe.
+      [
+        'null processGroupEmpty',
+        survivors({ status: 'unknown', processGroupEmpty: null, outputFileScan: 'complete' }),
+      ],
+      // A missing outputFileScan is not the same fact as 'complete'.
+      [
+        'missing outputFileScan',
+        survivors({ status: 'unknown', processGroupEmpty: true, outputFileScan: undefined }),
+      ],
+      // An unrecognised outputFileScan value is not 'complete' either.
+      [
+        'unknown outputFileScan value',
+        survivors({ status: 'unknown', processGroupEmpty: true, outputFileScan: 'mystery-scan' }),
+      ],
+      // A missing status.
+      [
+        'missing status',
+        survivors({ status: undefined, processGroupEmpty: true, outputFileScan: 'complete' }),
+      ],
+      // An unrecognised status value (neither 'found' nor 'unknown').
+      [
+        'unknown status value',
+        survivors({
+          status: 'mystery-status',
+          processGroupEmpty: true,
+          outputFileScan: 'complete',
+        }),
+      ],
+    ];
+
+    for (const [label, survivorsShape] of rows) {
+      const checkResult = baseCheckResult({ survivors: survivorsShape });
+      const result = stopClassOf(checkResult, { interrupted: false });
+      expect
+        .soft(
+          result,
+          `row "${label}" must not be read as clean-unknown/continue: got ${JSON.stringify(result)}`,
+        )
+        .not.toEqual({ class: 'clean-unknown', action: 'continue' });
+    }
+  });
+});

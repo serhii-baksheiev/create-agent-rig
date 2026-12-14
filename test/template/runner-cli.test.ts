@@ -15,8 +15,19 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
 import { gitEnv } from '../../packages/cli/src/lib/git-env.js';
+import { skipUnless } from '../helpers/env.js';
 import { removeFixture } from '../helpers/remove-fixture.js';
 import { stubCommand } from '../helpers/stub-command.js';
+
+/** The opposite of `onlyOnWindows()` — see check-run-graceful.test.ts's own
+ * copy of this helper for why it stays local rather than moving to env.ts. */
+const onlyOnPosix = (): { ok: boolean; reason: string } => ({
+  ok: process.platform !== 'win32',
+  reason:
+    "the runner refuses to run on win32 (macOS/POSIX only — runner.mjs's own configuration " +
+    'gate rejects it before dispatch), and these two tests drive a real runner session ' +
+    'end-to-end rather than exercising the unsupported-platform refusal itself',
+});
 
 /**
  * RP-619 — the actual runner entry point, not injected loop ports.
@@ -405,6 +416,152 @@ describe('RP-619 — runner.mjs CLI configuration gate', () => {
     ).toEqual([]);
   });
 
+  it('RP-619 r4 S2 — never runs a session-planted fsmonitor during post-session git', async (ctx) => {
+    skipUnless(ctx, onlyOnPosix().ok, onlyOnPosix().reason);
+    const rig = await fixture(JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }), {
+      attempt: true,
+      plan: '## Agent queue\n- ship runner fixture [runner-owned]\n\n## Operator queue\n',
+    });
+
+    // The marker script the fake session plants. It is written up front so
+    // the fake `claude` binary below can reference its path, but it is only
+    // ever CONFIGURED as `core.fsmonitor` from inside that binary, as its
+    // LAST act — after its own add/commit/push. Planting it any earlier
+    // would make the SESSION's own git calls trip the marker, and the
+    // session's git usage is legitimate behaviour the runner does not
+    // govern (r4 S2 is about the runner's own post-session git, not this).
+    // This isolates exactly the runner's post-session calls: status,
+    // rev-parse, merge-base, show, ls-remote, and the DoD check run.
+    const fsmonitorMarker = path.join(rig.root, 'fsmonitor-was-run');
+    const fsmonitorScript = path.join(rig.root, 'fake-fsmonitor.sh');
+    await writeFile(
+      fsmonitorScript,
+      `#!/bin/sh\ntouch ${JSON.stringify(fsmonitorMarker)}\nexit 1\n`,
+      'utf8',
+    );
+    await chmod(fsmonitorScript, 0o755);
+
+    await writeFile(
+      path.join(rig.bin, 'claude'),
+      `#!${process.execPath}\n` +
+        `import { execFileSync } from 'node:child_process';\n` +
+        `import { readFileSync, writeFileSync } from 'node:fs';\n` +
+        `const stream = ${JSON.stringify(FAKE_CLAUDE_STREAM)};\n` +
+        `writeFileSync(${JSON.stringify(rig.marker)}, 'called');\n` +
+        `process.stdout.write(stream);\n` +
+        `const plan = readFileSync('PLAN.md', 'utf8').split('\\n');\n` +
+        `const selected = plan.findIndex((line) => /\\[runner-owned\\]/i.test(line));\n` +
+        `if (selected >= 0) plan.splice(selected, 1);\n` +
+        `writeFileSync('PLAN.md', plan.join('\\n'));\n` +
+        `writeFileSync('runner-change.txt', 'completed\\n');\n` +
+        `execFileSync('git', ['add', 'PLAN.md', 'runner-change.txt']);\n` +
+        `execFileSync('git', ['commit', '-m', 'runner fixture']);\n` +
+        `execFileSync('git', ['push', 'origin', 'HEAD']);\n` +
+        `execFileSync('git', ['config', 'core.fsmonitor', ${JSON.stringify(fsmonitorScript)}]);\n`,
+      'utf8',
+    );
+    await chmod(path.join(rig.bin, 'claude'), 0o755);
+
+    const gh = await stubCommand(
+      'gh',
+      "process.stderr.write('none of the git remotes configured for this repository point to a known GitHub host\\n'); return { exitCode: 1 };",
+    );
+    let result: Result;
+    try {
+      result = await invoke(rig.root, {
+        ...rig.env,
+        ...gh.env,
+        PATH: `${rig.bin}${path.delimiter}${gh.bin}${path.delimiter}${process.env.PATH ?? ''}`,
+      });
+    } finally {
+      gh.restore();
+    }
+
+    expect(result!.code, `${result!.stdout}\n${result!.stderr}`).toBe(0);
+    await expect(fileText(fsmonitorMarker)).resolves.toBeNull();
+  });
+
+  it("RP-619 r4 S2 — post-session git runs with the minimal env, never the runner's full ambient process.env", async (ctx) => {
+    skipUnless(ctx, onlyOnPosix().ok, onlyOnPosix().reason);
+    const rig = await fixture(JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }), {
+      attempt: true,
+      plan: '## Agent queue\n- ship runner fixture [runner-owned]\n\n## Operator queue\n',
+    });
+
+    // A real `git` on PATH, ahead of the real one, that records every
+    // invocation's argv and received env before passing through to the real
+    // binary (resolved up front, outside the manipulated PATH). The runner's
+    // own post-session calls go through `gitResult`'s `withoutGitLocation()`
+    // — today that is `{...process.env}` minus a few GIT_* vars, so a
+    // runtime secret the runner process carries is still handed to this
+    // `git`. `git status --porcelain` (no other flags) is unique to
+    // `checks.mjs`'s post-session dirty check (`runOutsideChecks`, after the
+    // session's own push) — see templates/.../runner/checks.mjs:18 — so
+    // filtering calls on that exact argv isolates post-session git
+    // unambiguously from the session's own `add`/`commit`/`push`.
+    const realGit = (await run('which', ['git'])).stdout.trim();
+    const gitCallsFile = path.join(rig.root, 'git-calls.jsonl');
+    const gitBinDir = path.join(rig.root, 'git-bin');
+    await mkdir(gitBinDir);
+    await writeFile(
+      path.join(gitBinDir, 'git'),
+      `#!${process.execPath}\n` +
+        `import { appendFileSync } from 'node:fs';\n` +
+        `import { spawnSync } from 'node:child_process';\n` +
+        `const argv = process.argv.slice(2);\n` +
+        `appendFileSync(${JSON.stringify(gitCallsFile)}, JSON.stringify({ argv, env: process.env }) + '\\n');\n` +
+        `const result = spawnSync(${JSON.stringify(realGit)}, argv, { stdio: 'inherit' });\n` +
+        `process.exit(result.status ?? 1);\n`,
+      'utf8',
+    );
+    await chmod(path.join(gitBinDir, 'git'), 0o755);
+
+    const gh = await stubCommand(
+      'gh',
+      "process.stderr.write('none of the git remotes configured for this repository point to a known GitHub host\\n'); return { exitCode: 1 };",
+    );
+    let result: Result;
+    try {
+      result = await invoke(rig.root, {
+        ...rig.env,
+        ...gh.env,
+        // Secret-shaped ambient variables, runtime-assembled in this test
+        // process rather than written to disk anywhere, standing in for the
+        // shapes S1/S2 name: JIRA_*, GITHUB_TOKEN, and a foreign RIG_*.
+        JIRA_API_TOKEN: ['fixture', 'jira', 'token'].join('-'),
+        GITHUB_TOKEN: ['fixture', 'github', 'token'].join('-'),
+        RIG_FOREIGN_SECRET: ['fixture', 'foreign', 'rig', 'value'].join('-'),
+        PATH: `${gitBinDir}${path.delimiter}${rig.bin}${path.delimiter}${gh.bin}${path.delimiter}${process.env.PATH ?? ''}`,
+      });
+    } finally {
+      gh.restore();
+    }
+
+    expect(result!.code, `${result!.stdout}\n${result!.stderr}`).toBe(0);
+    const callsText = await fileText(gitCallsFile);
+    expect(callsText).not.toBeNull();
+    const calls = (callsText ?? '')
+      .trim()
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as { argv: string[]; env: Record<string, string> });
+    // The runner prefixes SESSION_SAFE_GIT_FLAGS (`-c core.fsmonitor=false
+    // …`) ahead of every `gitResult` call, so the test matches on the
+    // trailing two argv entries rather than the whole array.
+    const postSessionStatusCalls = calls.filter(
+      (call) =>
+        call.argv.length >= 2 &&
+        call.argv[call.argv.length - 2] === 'status' &&
+        call.argv[call.argv.length - 1] === '--porcelain',
+    );
+    expect(postSessionStatusCalls.length).toBeGreaterThan(0);
+    for (const call of postSessionStatusCalls) {
+      expect(call.env.JIRA_API_TOKEN).toBeUndefined();
+      expect(call.env.GITHUB_TOKEN).toBeUndefined();
+      expect(call.env.RIG_FOREIGN_SECRET).toBeUndefined();
+    }
+  });
+
   it('counts removal of the selected first plan line as completed while preserving an unselected runner-owned line', async () => {
     const rig = await fixture(JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }), {
       attempt: true,
@@ -685,5 +842,60 @@ process.exit(0);
           event.data?.outcome === 'pass',
       ),
     ).toBe(true);
+  });
+
+  it('RP-619 r4 C1 (runner level) — an unreadable plan at the pushed head ends as hold, never completed', async (ctx) => {
+    skipUnless(ctx, onlyOnPosix().ok, onlyOnPosix().reason);
+    const rig = await fixture(JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }), {
+      attempt: true,
+      plan: '## Agent queue\n- ship fixture [runner-owned]\n\n## Operator queue\n',
+    });
+
+    // Overwrite the fake Claude binary: instead of editing PLAN.md (the
+    // normal fixture), it DELETES it before pushing. `git show
+    // <pushedHead>:PLAN.md` then fails — the exact "unreadable plan at the
+    // pushed head" C1 names — and the runner must never read that failure
+    // as "no plan-md line, so completed".
+    await writeFile(
+      path.join(rig.bin, 'claude'),
+      `#!${process.execPath}\n` +
+        `import { execFileSync } from 'node:child_process';\n` +
+        `import { unlinkSync, writeFileSync } from 'node:fs';\n` +
+        `const stream = ${JSON.stringify(FAKE_CLAUDE_STREAM)};\n` +
+        `writeFileSync(${JSON.stringify(rig.marker)}, 'called');\n` +
+        `process.stdout.write(stream);\n` +
+        `unlinkSync('PLAN.md');\n` +
+        `writeFileSync('runner-change.txt', 'completed\\n');\n` +
+        `execFileSync('git', ['add', '-A']);\n` +
+        `execFileSync('git', ['commit', '-m', 'runner fixture deletes PLAN.md']);\n` +
+        `execFileSync('git', ['push', 'origin', 'HEAD']);\n`,
+      'utf8',
+    );
+    await chmod(path.join(rig.bin, 'claude'), 0o755);
+
+    const gh = await stubCommand(
+      'gh',
+      "process.stderr.write('none of the git remotes configured for this repository point to a known GitHub host\\n'); return { exitCode: 1 };",
+    );
+    let result: Result;
+    try {
+      result = await invoke(rig.root, {
+        ...rig.env,
+        ...gh.env,
+        PATH: `${rig.bin}${path.delimiter}${gh.bin}${path.delimiter}${process.env.PATH ?? ''}`,
+      });
+    } finally {
+      gh.restore();
+    }
+
+    expect(result!.code, `${result!.stdout}\n${result!.stderr}`).toBe(0);
+    expect(await fileText(rig.marker)).toBe('called');
+
+    const allEvents = await journalEventsBelow(rig.runDir);
+    const mainJournal = path.join(rig.runDir, 'events.jsonl');
+    const terminal = allEvents.find(
+      ({ file, event }) => file === mainJournal && event.kind === 'attempt-terminal',
+    );
+    expect(terminal?.event.data).toMatchObject({ outcome: 'hold' });
   });
 });

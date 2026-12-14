@@ -254,6 +254,33 @@ describe('RP-619 G6 — outcomeOf: plan-md line', () => {
   });
 });
 
+describe('RP-619 r4 C1 — outcomeOf: an unreadable plan-md plan is hold, never completed', () => {
+  it('for a plan-md item, a plan that could not be read (or whose line is unknown) is hold, not completed', async () => {
+    const { outcomeOf } = await load();
+    const { before, after } = pushedPair();
+
+    // The plan-md item's line could not be determined (an unreadable
+    // `git show`, or a configured planPath that does not resolve) — this is
+    // NOT the "no plan-md concept at all" case a tracker-backed item uses
+    // (which stays `planLine: null` and can complete). Everything else here
+    // is identical to the COMPLETED fixture above.
+    const result = outcomeOf({
+      before,
+      after,
+      baseSha: BASE_SHA,
+      attemptBranch: ATTEMPT_BRANCH,
+      branchAhead: true,
+      checks: GREEN_CHECKS,
+      planLine: 'unreadable',
+      defaultMove: 'none',
+    });
+
+    expect(result).toMatchObject({ outcome: 'hold' });
+    expect(typeof result.reason).toBe('string');
+    expect(result.reason.length).toBeGreaterThan(0);
+  });
+});
+
 describe('RP-619 G6 — outcomeOf: default-branch move attribution', () => {
   it('a default-branch move made by the attempt is hold; an external one is recorded and is not a stop; an unknown one is hold', async () => {
     const { outcomeOf } = await load();

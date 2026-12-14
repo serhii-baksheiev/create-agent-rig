@@ -550,4 +550,78 @@ describe('RP-619 G16 — startup reconciliation', () => {
       await removeFixture(commonDir);
     }
   });
+
+  it('RP-619 r4 C3 — a recovered interrupted attempt stops the runner, even alongside a retained completed record', async () => {
+    const [{ reconcileRunner }, attempts] = await Promise.all([loadRunner(), loadAttempts()]);
+    const commonDir = await realpath(
+      await mkdtemp(path.join(tmpdir(), 'runner-reconcile-mixed-retained-')),
+    );
+    const retainedItem = 'RP-619-retained-completed';
+    const deadItem = 'RP-619-recovered-interrupted';
+    try {
+      // One retained, journaled COMPLETED record — on its own this sets
+      // `retainedTerminal: true` and must never, by itself, cancel the stop
+      // that a DIFFERENT recovered-interrupted attempt in the same store
+      // requires.
+      attempts.acquire({
+        commonDir,
+        item: retainedItem,
+        token: 'rt1',
+        baseSha: 'base',
+        branch: 'runner/rt1',
+        worktree: '/fake/worktree',
+        now: '2026-12-10T00:00:00.000Z',
+      });
+      attempts.recordTerminal({
+        commonDir,
+        item: retainedItem,
+        token: 'rt1',
+        outcome: { outcome: 'completed', reason: 'pushed-ahead-checks-green' },
+        now: '2026-12-10T00:00:01.000Z',
+      });
+      await attempts.reconcileTerminal({
+        commonDir,
+        item: retainedItem,
+        journal: { hasTerminal: () => false, appendTerminal: async () => {} },
+        afterStep: () => {},
+      });
+
+      // A separate, registered-dead attempt that this run recovers to
+      // `interrupted`.
+      attempts.acquire({
+        commonDir,
+        item: deadItem,
+        token: 'd1',
+        baseSha: 'base',
+        branch: 'runner/d1',
+        worktree: '/fake/worktree',
+        now: '2026-12-10T00:01:00.000Z',
+      });
+      attempts.register({
+        commonDir,
+        item: deadItem,
+        token: 'd1',
+        checkRunPid: 42,
+        startTime: '2026-12-10T00:01:01.000Z',
+      });
+
+      const result = await reconcileRunner(
+        { commonDir },
+        {
+          attempts,
+          journal: { hasTerminal: () => false, appendTerminal: async () => {} },
+          reconcileUnattended: async () => ({ verdict: 'absent' }),
+          isAlive: (pid: number) => pid !== 42,
+          now: () => '2026-12-10T00:02:00.000Z',
+        },
+      );
+
+      // Controller decision (C3): no automatic retry — a recovered
+      // interrupted attempt stops the runner, whatever retained completed
+      // records are also present.
+      expect(result).toEqual(expect.objectContaining({ stop: true }));
+    } finally {
+      await removeFixture(commonDir);
+    }
+  });
 });

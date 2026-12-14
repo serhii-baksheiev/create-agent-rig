@@ -35,7 +35,7 @@ import { loadConfig, loadState, optionsWithPlanPath, resolveAdapter } from '../q
 import { parsePlan } from '../queue/plan-md.mjs';
 import * as attempts from './attempts.mjs';
 import { attributeDefaultMove } from './attribution.mjs';
-import { argvDigest, buildClaudeArgv, buildPrompt, exceedsCeiling } from './claude-dispatch.mjs';
+import { argvDigest, buildClaudeArgv, buildPrompt, exceedsCeiling, minimalChildEnv } from './claude-dispatch.mjs';
 import { runOutsideChecks } from './checks.mjs';
 import { loadRunnerConfig } from './config.mjs';
 import { outcomeOf } from './observer.mjs';
@@ -502,6 +502,11 @@ export const reconcileRunner = async (
   { attempts, journal, isAlive, reconcileUnattended, projectTerminal, now = () => new Date().toISOString() },
 ) => {
   let retainedTerminal = false;
+  // RP-619 r4 C3: no automatic retry. A freshly recovered `interrupted`
+  // attempt must stop the runner on its own — a retained COMPLETED record
+  // elsewhere in the same store must never cancel that, which is what
+  // `stop: !retainedTerminal` alone used to let happen.
+  let recoveredInterrupted = false;
   const clearRecordedUnattended = async (record) => {
     if (typeof reconcileUnattended !== 'function') return { verdict: 'hold' };
     try {
@@ -548,6 +553,7 @@ export const reconcileRunner = async (
 
     if ((await clearRecordedUnattended(record)).verdict === 'hold') return { stop: true };
 
+    recoveredInterrupted = true;
     attempts.recordTerminal({
       commonDir,
       item: record.item,
@@ -561,18 +567,47 @@ export const reconcileRunner = async (
     });
     await attempts.reconcileTerminal({ commonDir, item: record.item, journal, afterStep: () => {} });
   }
-  return { stop: !retainedTerminal };
+  return { stop: recoveredInterrupted || !retainedTerminal };
 };
+
+// `access('/dev/null/<hook-name>')` answers ENOTDIR, so git treats every
+// hook as absent rather than erroring (RP-619 r4 S2). Per the spec's own
+// `-c core.hooksPath=/dev/null`.
+const NO_SESSION_HOOKS_DIR = '/dev/null';
+
+/**
+ * Minimal decision (RP-619 r4 S2): every `gitResult` call below disables a
+ * session-planted `core.fsmonitor` and hooks outright (`-c
+ * core.fsmonitor=false -c core.hooksPath=/dev/null`), and resets
+ * `credential.helper`/`core.sshCommand` to the safe default rather than
+ * trusting whatever the shared `.git/config` says. Limit: this covers only
+ * `gitResult`'s own calls — `queue/checkout.mjs`'s `commonDirOf` and its
+ * `check-ref-format` call run their own git invocations outside this list.
+ */
+const SESSION_SAFE_GIT_FLAGS = [
+  '-c',
+  'core.fsmonitor=false',
+  '-c',
+  `core.hooksPath=${NO_SESSION_HOOKS_DIR}`,
+  '-c',
+  'credential.helper=',
+  '-c',
+  'core.sshCommand=ssh',
+];
 
 const gitResult = (args, cwd) => {
   try {
     return {
       status: 0,
-      stdout: execFileSync('git', args, {
+      stdout: execFileSync('git', [...SESSION_SAFE_GIT_FLAGS, ...args], {
         cwd,
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'pipe'],
-        env: withoutGitLocation(),
+        // RP-619 r4 S2 round 2: the same minimal allowlist S1 gives a DoD
+        // check (reused, not re-spelled), never the runner's full ambient
+        // `process.env` — `withoutGitLocation` still strips `GIT_DIR` et al.
+        // on top, though the allowlist never carries one of those names.
+        env: withoutGitLocation(minimalChildEnv()),
       }),
     };
   } catch (error) {
@@ -899,7 +934,28 @@ const runCliAttempt = async ({ root, configPath, config, runDir, ticket, journal
       const pushedHead = after.refs[attemptBranch];
       const ancestry = pushedHead ? gitResult(['merge-base', '--is-ancestor', baseSha, pushedHead], worktree) : null;
       const branchAhead = ancestry === null ? false : ancestry.status === 0 ? true : ancestry.status === 1 ? false : 'unknown';
-      const plan = pushedHead ? gitResult(['show', `${pushedHead}:PLAN.md`], worktree) : { status: 1, stdout: '' };
+      // Only a plan-md item has a plan-md line to lose at all — every other
+      // adapter (tracker-backed) keeps `planLine: null`, which `outcomeOf`
+      // reads as "no plan-md concept here" and lets complete on that ground
+      // alone. For a plan-md item, read the CONFIGURED plan path (not a
+      // hardcoded `PLAN.md`) at the pushed head: an unreadable plan or one
+      // whose line cannot be determined is `'unreadable'`, which `outcomeOf`
+      // holds on — never silently read as "the line is gone" (RP-619 r4 C1).
+      const planLine = (() => {
+        if (queueAdapter.name !== 'plan-md' || !pushedHead) return null;
+        const configuredPlanPath = queueOptions.planPath;
+        const absolutePlan = isAbsolute(configuredPlanPath)
+          ? configuredPlanPath
+          : resolve(root, configuredPlanPath);
+        const planRelative = relative(root, absolutePlan).replaceAll('\\', '/');
+        if (planRelative === '' || planRelative.startsWith('..')) return 'unreadable';
+        const plan = gitResult(['show', `${pushedHead}:${planRelative}`], worktree);
+        if (plan.status !== 0) return 'unreadable';
+        return {
+          item: ticket.id,
+          presentOnBranch: parsePlan(plan.stdout).some((candidate) => candidate.raw === ticket.raw),
+        };
+      })();
       return outcomeOf({
         before,
         after,
@@ -907,9 +963,7 @@ const runCliAttempt = async ({ root, configPath, config, runDir, ticket, journal
         attemptBranch,
         branchAhead,
         checks,
-        planLine: plan.status === 0
-          ? { item: ticket.id, presentOnBranch: parsePlan(plan.stdout).some((candidate) => candidate.raw === ticket.raw) }
-          : null,
+        planLine,
         defaultMove: attributeDefaultMove({
           git,
           worktree,

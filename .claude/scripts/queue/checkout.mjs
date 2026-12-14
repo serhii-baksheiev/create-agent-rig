@@ -186,7 +186,11 @@ export const handedBackReceiptPathOf = (commonDir, item) => {
 
 const receiptIo = { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, renameSync, writeFileSync };
 
-const receiptDirectoriesAreSafe = (runnerDir, dir, lstat) => {
+// Exported so the runner's attempt store (`runner/attempts.mjs`) can apply
+// the same non-symlink-ancestor check to its own store directories (RP-619
+// r4, the symlink-store class) — reused rather than re-spelled, per
+// `invariants.md`'s "one mechanism, one implementation".
+export const receiptDirectoriesAreSafe = (runnerDir, dir, lstat) => {
   for (const directory of [runnerDir, dir]) {
     try {
       if (lstat(directory).isSymbolicLink()) return false;
@@ -207,6 +211,16 @@ export const writeHandedBackReceipt = ({ commonDir, item, receipt }, io = receip
   io.mkdirSync(dir, { recursive: true });
   try {
     io.lstatSync(file);
+    // A resumed write of the SAME receipt is accepted (RP-619 r4 C2): a kill
+    // right after `writeReceipt` leaves no-overwrite refusing every later
+    // attempt forever, and per c25706 hand-back is the only exit for a
+    // completed attempt. Read through `readHandedBackReceipt` itself —
+    // never a second, looser copy of its trust checks — so a foreign,
+    // malformed or symlinked receipt at that path is never read as a match.
+    const existing = readHandedBackReceipt({ commonDir, item });
+    if (existing !== null && existing.branch === receipt.branch && existing.headSha === receipt.headSha) {
+      return;
+    }
     throw new Error(`hand-back receipt already exists for ${item}`);
   } catch (error) {
     if (error?.code !== 'ENOENT') throw error;

@@ -779,3 +779,63 @@ describe('RP-619 G8 — runOutsideChecks: a HEAD that is not the pushed head', (
     expect(calls).toEqual([]);
   });
 });
+
+describe("RP-619 r4 S1 — runOutsideChecks never hands a DoD child the runner's ambient secrets", () => {
+  it('a planted secret-shaped variable never reaches the spawned DoD check env, while RIG_RUN_DIR does', async () => {
+    const { runOutsideChecks } = await load();
+    const git = fakeGit({
+      'status --porcelain': { status: 0, stdout: '' },
+      'rev-parse HEAD': { status: 0, stdout: 'sha-head0001\n' },
+      'show sha-base0001:.claude/hooks/dod-checks.json': { status: 0, stdout: '["pnpm test"]\n' },
+    });
+    const { spawn, calls } = recordingSpawn([{ status: 0 }]);
+
+    // Runtime-assembled fake secret values (never a real-looking literal).
+    const fakeJiraToken = ['fake', 'jira', 'token', '0000'].join('-');
+    const fakeGithubToken = ['fake', 'gh', 'token', '0000'].join('-');
+    const plantedNames = [
+      'JIRA_API_TOKEN',
+      'GITHUB_TOKEN',
+      'GH_TOKEN',
+      'CLAUDE_API_KEY',
+      'RIG_SECRET_X',
+    ];
+    const previous = new Map(plantedNames.map((name) => [name, process.env[name]]));
+    process.env.JIRA_API_TOKEN = fakeJiraToken;
+    process.env.GITHUB_TOKEN = fakeGithubToken;
+    process.env.GH_TOKEN = fakeGithubToken;
+    process.env.CLAUDE_API_KEY = fakeJiraToken;
+    process.env.RIG_SECRET_X = fakeJiraToken;
+
+    try {
+      await runOutsideChecks({
+        git,
+        spawn,
+        readCheckCursor: cleanCheckCursor,
+        readCheckResult: cleanCheckResult,
+        worktree: '/fake/worktree',
+        baseSha: 'sha-base0001',
+        pushedHead: 'sha-head0001',
+        checkRun: CHECK_RUN_PATH,
+        attemptDir: '/fake/attempt-dir',
+        timeoutS: 300,
+        graceS: 20,
+      });
+    } finally {
+      for (const name of plantedNames) {
+        const original = previous.get(name);
+        if (original === undefined) delete process.env[name];
+        else process.env[name] = original;
+      }
+    }
+
+    expect(calls).toHaveLength(1);
+    const [call] = calls;
+    if (!call) throw new Error('expected the outside check to be spawned');
+    const env = call.options.env ?? {};
+    for (const name of plantedNames) {
+      expect(env).not.toHaveProperty(name);
+    }
+    expect(env).toMatchObject({ RIG_RUN_DIR: '/fake/attempt-dir' });
+  });
+});

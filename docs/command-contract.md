@@ -2495,25 +2495,60 @@ The runner layer's native command is
 `node .claude/scripts/runner/runner.mjs hand-back <item>`, invoked from the main
 checkout. It reads the configured queue
 adapter, preserves task status, and does not start a provider session. Invalid
-arguments or an absent/released attempt record refuse before ordinary runner
-selection; ownership or cleanup uncertainty also refuses hand-back.
+arguments refuse before ordinary runner selection or any run journal —
+`test/template/runner-handback-native.test.ts` (generator evidence, absent in
+a generated rig) › "refuses a hand-back without its item before selecting an
+ordinary runner item or creating a run journal". An absent or released
+attempt record refuses the same way — same file › "refuses an item whose
+attempt record was already released without entering the ordinary runner
+loop". Ownership or cleanup uncertainty also refuses hand-back — same file ›
+"refuses unsafe native ownership evidence and preserves the owned label,
+attempt record, and any foreign flag".
 
 Successful hand-back proves the existing attempt's worktree/branch and owned
 check-run cleanup, comments its branch/head, durably writes the exact local
 receipt `{branch, headSha}` under the git common directory, removes only the
-`runner-owned` label or PLAN marker, and releases the attempt record. It keeps
-the worktree and its progress. This is a return to ordinary queue admission,
-not a new Runner attempt or a provider-session resume. The adapter contract's
-`removeLabel` operation supports this exact ownership marker and refuses other
-labels; it does not close or claim the task.
+`runner-owned` label or PLAN marker, and releases the attempt record —
+`test/template/runner-handback-native.test.ts` (generator evidence, absent in
+a generated rig) › "hands back an owned PLAN attempt only after writing its
+exact branch/head receipt, then removes the runner label and releases its
+record". It keeps the worktree and its progress. This is a return to
+ordinary queue admission, not a new Runner attempt or a provider-session
+resume. The adapter contract's `removeLabel` operation supports this exact
+ownership marker and refuses other labels; it does not close or claim the
+task — `test/template/runner-adapter-remove-label.test.ts` (generator
+evidence, absent in a generated rig) › "Jira removes only runner-owned,
+preserving every other label and never transitions the issue".
+
+A completed attempt keeps its record and stays out of both selectors until
+hand-back: the native dispatch loop does not reselect it —
+`test/template/runner-round2-recovery.test.ts` (generator evidence, absent in
+a generated rig) › "keeps a journaled completed item awaiting owner hand-back
+while dispatching the next eligible item once" — and the ordinary 1.x
+`SELECT` refuses any item still labelled `runner-owned` —
+`test/template/queue-lifecycle.test.ts` (generator evidence, absent in a
+generated rig) › "selectionOf rejects an item labelled runner-owned, like
+parked or later". Hand-back itself requires the exact origin branch
+head — `test/template/runner-handback-native.test.ts`
+(generator evidence, absent in a generated rig) › "refuses a native
+hand-back when its owned local head was not pushed to origin" and › "refuses
+a native hand-back when origin has a different head for the owned branch".
 
 The receipt permits only that branch at that remote SHA through duplicate-work;
-it does not relax SELECT, tracked-baseline, checkout or run binding. Tests:
-`runner-handback-native.test.ts`, `runner-adapter-remove-label.test.ts`,
-`runner-resume-admission.test.ts`, `runner-receipt-security.test.ts` and
-`runner-receipt-durability.test.ts` under `test/template/` (generator evidence,
-absent in a generated rig). These experimental script and receipt surfaces
-remain outside the 1.x stability guarantee.
+it does not relax SELECT, tracked-baseline, checkout or run binding —
+`test/template/runner-resume-admission.test.ts` (generator evidence, absent
+in a generated rig) › "excludes only the receipt branch at its recorded
+remote head from duplicate-work" and › "keeps a receipted branch as
+duplicate-work after its remote head moves". The receipt is read only
+against its exact schema, failing closed for anything malformed, foreign,
+unsafe or ambiguous, and is durably fsynced before the label removal it
+gates — `test/template/runner-receipt-security.test.ts` (generator evidence,
+absent in a generated rig) › "reads only the exact receipt schema and fails
+closed for malformed, foreign, unsafe, or ambiguous bytes" and
+`test/template/runner-receipt-durability.test.ts` (generator evidence,
+absent in a generated rig) › "fsyncs the receipt before rename and fsyncs
+its POSIX directory only after the receipt is visible". These experimental
+script and receipt surfaces remain outside the 1.x stability guarantee.
 
 ## Deprecation policy and ledger
 
