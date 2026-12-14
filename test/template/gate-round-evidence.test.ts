@@ -159,6 +159,40 @@ const reserve = async (args: string[], env: NodeJS.ProcessEnv): Promise<string> 
   return token;
 };
 
+// RP-656: a fixed, bounded vocabulary — never the raw stderr text, which can
+// carry a local path or other detail a diagnostic must not repeat.
+const classifyStderrCategory = (stderr: string): string => {
+  const text = String(stderr ?? '');
+  if (text.trim() === '') return 'none';
+  if (/ebusy|resource busy|remained held/i.test(text)) return 'busy';
+  if (/enoent|no such file/i.test(text)) return 'not-found';
+  if (/eacces|eperm|permission denied/i.test(text)) return 'permission';
+  if (/etimedout|timed out|timeout/i.test(text)) return 'timeout';
+  return 'other';
+};
+
+const describeConsumerOutcome = (outcome: Pick<Exit, 'code' | 'stderr'>) => ({
+  exitCode: outcome.code,
+  stderrCategory: classifyStderrCategory(outcome.stderr),
+});
+
+// RP-656: when the two-consumer outcome diverges from the expected [0, 0] /
+// single-count shape (observed on windows-e2e-node-22 as [0, 1]), the
+// assertion failure must carry each consumer's exit code and a safe
+// classified stderr category, plus the counter read once both consumers had
+// completed — never the raw stderr text.
+const concurrentConsumptionDiagnostic = (
+  outcomes: [Pick<Exit, 'code' | 'stderr'>, Pick<Exit, 'code' | 'stderr'>],
+  counterAfterCompletion: number,
+): string => {
+  const [first, second] = outcomes;
+  return JSON.stringify({
+    first: describeConsumerOutcome(first),
+    second: describeConsumerOutcome(second),
+    counterAfterCompletion,
+  });
+};
+
 describe('RP-521 — gate-round consumes only recorded reviewer fan-out evidence', () => {
   const roots: string[] = [];
 
@@ -189,6 +223,11 @@ describe('RP-521 — gate-round consumes only recorded reviewer fan-out evidence
     const resume = path.join(value.root, 'counter-write-resume');
     const throwLog = path.join(value.root, 'counter-write-throw');
     const progress = path.join(value.root, 'journal-lock-progress');
+    // RP-656: the child's own view of the bound it parsed and its progress
+    // count at the moment of its own throw, so a contradicting busy-failure
+    // assertion can be decided from these files without rerunning.
+    const childBoundFile = path.join(value.root, 'counter-write-child-bound');
+    const progressAtThrowFile = path.join(value.root, 'counter-write-progress-at-throw');
     const preload = path.join(value.root, 'pause-counter-write.mjs');
     await writeFile(
       preload,
@@ -200,18 +239,18 @@ fs.writeFileSync = function(file, ...args) {
   if (!paused && String(file).startsWith(process.env.RP521_ROUNDS + '.') && String(file).endsWith('.tmp')) {
     paused = true;
     original.call(this, process.env.RP521_MARKER, 'before counter persistence');
+    const maxJournalWaits = Number(process.env.RP521_MAX_JOURNAL_WAITS ?? '0');
+    let observedJournalWaits = 0;
     try {
       const progress = process.env.RP521_PROGRESS;
-      const maxJournalWaits = Number(process.env.RP521_MAX_JOURNAL_WAITS ?? '0');
-      let observedJournalWaits = 0;
       let deadline = Date.now() + ${inactivityDeadlineMs};
       while (!fs.existsSync(process.env.RP521_RESUME) && Date.now() < deadline) {
         const journalWaits = progress && fs.existsSync(progress) ? Number(fs.readFileSync(progress, 'utf8')) : 0;
         if (Number.isSafeInteger(journalWaits) && journalWaits > observedJournalWaits) {
+          observedJournalWaits = journalWaits;
           if (maxJournalWaits === 0 || journalWaits > maxJournalWaits) {
             throw new Error('counter write barrier exceeded journal lock bound');
           }
-          observedJournalWaits = journalWaits;
           deadline = Date.now() + ${inactivityDeadlineMs};
         }
         Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
@@ -220,6 +259,12 @@ fs.writeFileSync = function(file, ...args) {
     } catch (error) {
       // RP-596: written only on the throw path, after the measured interval.
       original.call(this, process.env.RP521_THROWLOG, String(error?.message ?? error));
+      // RP-656: guarded separately so a write failure here never masks the
+      // original throw above.
+      try {
+        original.call(this, process.env.RP521_CHILD_BOUND, String(maxJournalWaits));
+        original.call(this, process.env.RP521_PROGRESS_AT_THROW, String(observedJournalWaits));
+      } catch {}
       throw error;
     }
   }
@@ -241,6 +286,8 @@ syncBuiltinESMExports();
           RP521_PROGRESS: progress,
           RP521_MAX_JOURNAL_WAITS: String(maxJournalWaits),
           RP521_THROWLOG: throwLog,
+          RP521_CHILD_BOUND: childBoundFile,
+          RP521_PROGRESS_AT_THROW: progressAtThrowFile,
         },
       },
     );
@@ -248,14 +295,40 @@ syncBuiltinESMExports();
     child.stderr.on('data', (chunk) => stderr.push(String(chunk)));
     const exit = new Promise<number | null>((resolve) => child.once('close', resolve));
 
-    return { marker, progress, resume, stderr, exit, throwLog };
+    return {
+      marker,
+      progress,
+      resume,
+      stderr,
+      exit,
+      throwLog,
+      childBoundFile,
+      progressAtThrowFile,
+    };
   };
 
   // RP-596: the facts a failing barrier case needs to tell its candidate
   // mechanisms apart (lock lost while parked, a non-journal error escaping the
   // append, a child throw). Read only after the measured interval.
+  // RP-656: reads the child-owned bound/progress files defensively — absence
+  // (the normal passing path) is reported as `null`, never thrown.
+  const readChildNumber = async (file: string | undefined): Promise<number | null> => {
+    if (!file) return null;
+    try {
+      const value = Number(await readFile(file, 'utf8'));
+      return Number.isFinite(value) ? value : null;
+    } catch {
+      return null;
+    }
+  };
+
   const barrierDiagnostic = async (
-    barrier: { stderr: string[]; throwLog: string },
+    barrier: {
+      stderr: string[];
+      throwLog: string;
+      childBoundFile?: string;
+      progressAtThrowFile?: string;
+    },
     facts: Record<string, unknown>,
     appendFailure: unknown,
     evidenceChanged: boolean,
@@ -269,10 +342,14 @@ syncBuiltinESMExports();
     } catch {
       childThrew = null;
     }
+    const childParsedBound = await readChildNumber(barrier.childBoundFile);
+    const childProgressAtThrow = await readChildNumber(barrier.progressAtThrowFile);
     return JSON.stringify({
       ...facts,
       childStderr: barrier.stderr.join('').slice(-2000),
       childThrew,
+      childParsedBound,
+      childProgressAtThrow,
       appendFailure:
         failure === undefined
           ? null
@@ -507,9 +584,38 @@ syncBuiltinESMExports();
       run([...args, '--reservation', token!], env),
       run([...args, '--reservation', token!], env),
     ]);
+    // RP-656: guarded so an unparseable counter file fails this assertion with
+    // the diagnostic below, never a JSON.parse error that replaces it.
+    let counterAfterCompletion: number;
+    try {
+      counterAfterCompletion = await counterAt(value.configPath, value.branch);
+    } catch {
+      counterAfterCompletion = Number.NaN;
+    }
+    const diagnostic = concurrentConsumptionDiagnostic(results, counterAfterCompletion);
 
-    expect(results.map(({ code }) => code).sort()).toEqual([0, 0]);
-    expect(await counterAt(value.configPath, value.branch)).toBe(1);
+    expect(results.map(({ code }) => code).sort(), diagnostic).toEqual([0, 0]);
+    expect(counterAfterCompletion, diagnostic).toBe(1);
+  });
+
+  // RP-656: when the two-child outcome diverges from [0, 0] (observed on
+  // windows-e2e-node-22 as [0, 1]), the assertion failure must carry each
+  // consumer's exit code plus a safe classified stderr category — never the
+  // raw stderr text — and the counter state as it stood once both consumers
+  // had completed, since the counter assertion below it is never reached.
+  it('builds a failure-only diagnostic naming each consumer outcome and the post-completion counter, without raw stderr text', () => {
+    const first = { code: 0, stderr: '' };
+    const second = {
+      code: 1,
+      stderr: "Error: EBUSY: resource busy or locked, open '/Users/secret/queue.json'",
+    };
+    const diagnostic = concurrentConsumptionDiagnostic([first, second], 2);
+    const parsed = JSON.parse(diagnostic) as Record<string, unknown>;
+    expect(parsed.first, diagnostic).toMatchObject({ exitCode: 0 });
+    expect(parsed.second, diagnostic).toMatchObject({ exitCode: 1 });
+    expect((parsed.second as { stderrCategory: string }).stderrCategory, diagnostic).toBe('busy');
+    expect(diagnostic).not.toContain('secret');
+    expect(parsed.counterAfterCompletion, diagnostic).toBe(2);
   });
 
   it('refuses a post-launch call without the durable fan-out bound to its reservation', async () => {
@@ -784,7 +890,7 @@ syncBuiltinESMExports();
         'const writeFileSync = fs.writeFileSync;',
         'fs.writeFileSync = (file, ...rest) => {',
         '  const result = writeFileSync(file, ...rest);',
-        "  if (file.startsWith(`${process.env.RP521_COUNTER_PATH}.`) && file.endsWith('.tmp')) {",
+        "  if (typeof file === 'string' && file.startsWith(`${process.env.RP521_COUNTER_PATH}.`) && file.endsWith('.tmp')) {",
         "    fs.writeFileSync(process.env.RP521_TEMP_MARKER, 'written\\n');",
         '    const started = Date.now();',
         '    while (!fs.existsSync(process.env.RP521_TEMP_RELEASE)) {',
@@ -889,6 +995,60 @@ syncBuiltinESMExports();
       expect(invalidPidTemp.stderr).toMatch(/working tree is dirty/i);
       await unlink(invalidTemp);
     }
+  });
+
+  it('treats only the current untracked counter reclaim marker as internal state', async () => {
+    const value = await newFixture();
+    const runDir = await mkdtemp(path.join(tmpdir(), 'rp544-current-reclaim-marker-'));
+    roots.push(runDir);
+    const repo = path.dirname(path.dirname(value.configPath));
+    const counterPath = value.configPath.replace(/(\.json)?$/, '.gate-rounds.json');
+    const reclaimPath = `${counterPath}.lock.reclaim`;
+    const foreignReclaimPath = path.join(repo, '.claude', 'foreign.gate-rounds.json.lock.reclaim');
+    const lookalikeReclaimPath = `${reclaimPath}.tmp`;
+    const receiptKey = `\u0000rig:gate-round-evidence:${JSON.stringify([value.branch, 'retained-receipt'])}`;
+    const counterContents = JSON.stringify({ [value.branch]: 2, [receiptKey]: 1 });
+    const args = ['gate-round', '--check', '--branch', value.branch, '--config', value.configPath];
+    const env = { ...process.env, RIG_RUN_DIR: runDir };
+    const check = () => run(args, env);
+
+    await writeFile(counterPath, counterContents);
+    const baseline = await check();
+
+    await writeFile(reclaimPath, 'reclaiming\n');
+    const reclaimStatus = git(repo, ['status', '--porcelain', '--untracked-files=all']);
+    const currentReclaim = await check();
+    await unlink(reclaimPath);
+
+    await writeFile(foreignReclaimPath, 'foreign reclaim\n');
+    const foreignReclaim = await check();
+    await unlink(foreignReclaimPath);
+
+    await writeFile(lookalikeReclaimPath, 'lookalike reclaim\n');
+    const lookalikeReclaim = await check();
+    await unlink(lookalikeReclaimPath);
+
+    await writeFile(reclaimPath, 'tracked reclaim\n');
+    git(repo, ['add', reclaimPath]);
+    git(repo, ['commit', '-q', '-m', 'track current counter reclaim marker']);
+    git(repo, ['push', '-q']);
+    await writeFile(reclaimPath, 'changed tracked reclaim\n');
+    const trackedReclaim = await check();
+    await writeFile(reclaimPath, 'tracked reclaim\n');
+
+    await writeFile(path.join(repo, 'unrelated-source.txt'), 'source dirt\n');
+    const sourceDirt = await check();
+    await unlink(path.join(repo, 'unrelated-source.txt'));
+
+    expect(baseline.code, baseline.stderr).toBe(0);
+    expect(reclaimStatus).toBe('?? .claude/queue.gate-rounds.json.lock.reclaim');
+    expect(currentReclaim.code, currentReclaim.stderr).toBe(0);
+    for (const result of [foreignReclaim, lookalikeReclaim, trackedReclaim, sourceDirt]) {
+      expect(result.code).toBe(1);
+      expect(result.stderr).toMatch(/working tree is dirty/i);
+    }
+    expect(await readFile(counterPath, 'utf8')).toBe(counterContents);
+    expect(await counterAt(value.configPath, value.branch)).toBe(2);
   });
 
   it('refuses to resume a reservation token from a different declared run', async () => {
@@ -1123,6 +1283,205 @@ syncBuiltinESMExports();
     ).toThrow(/remained held/);
     expect(await readFile(roundsPath, 'utf8')).toBe(beforeRounds);
     expect(await readFile(lockPath, 'utf8')).toBe(beforeLock);
+  });
+
+  it('reports persisted counter state when owned lock cleanup fails after consuming a fan-out', async () => {
+    const value = await newFixture();
+    const runDir = await mkdtemp(path.join(tmpdir(), 'rp544-cli-owned-lock-removal-'));
+    roots.push(runDir);
+    const env = { ...process.env, RIG_RUN_DIR: runDir };
+    const args = ['gate-round', '--branch', value.branch, '--config', value.configPath];
+    const reservation = await reserve(args, env);
+    await fanOut({
+      runDir,
+      headSha: value.head,
+      reviewers: ['code-reviewer'],
+      why: `gate-round reservation: ${reservation}`,
+    });
+    const counterPath = value.configPath.replace(/(\.json)?$/, '.gate-rounds.json');
+    const lockPath = `${counterPath}.lock`;
+    const preload = path.join(value.root, 'fail-owned-counter-lock-removal.cjs');
+    await writeFile(
+      preload,
+      [
+        "const fs = require('node:fs');",
+        "const { syncBuiltinESMExports } = require('node:module');",
+        'const rmSync = fs.rmSync;',
+        'fs.rmSync = (target, options) => {',
+        "  if (target === process.env.RP544_LOCK_PATH) throw Object.assign(new Error('injected owned lock removal failure'), { code: 'EPERM' });",
+        '  return rmSync(target, options);',
+        '};',
+        'syncBuiltinESMExports();',
+        '',
+      ].join('\n'),
+    );
+
+    const result = await run([...args, '--reservation', reservation], {
+      ...env,
+      NODE_OPTIONS: `--require=${preload}`,
+      RP544_LOCK_PATH: lockPath,
+    });
+
+    expect(result.code).toBe(1);
+    expect(result.stderr).toMatch(/persist|uncertain|may.*count/i);
+    expect(result.stderr).toMatch(/inspect.*(?:counter|receipt)|(?:counter|receipt).*inspect/i);
+    expect(result.stderr).not.toMatch(/retrying costs nothing|before any round is counted/i);
+    expect(await counterAt(value.configPath, value.branch)).toBe(1);
+    const stored = JSON.parse(await readFile(counterPath, 'utf8')) as Record<string, unknown>;
+    expect(
+      Object.entries(stored).some(
+        ([key, count]) =>
+          key.startsWith('\u0000rig:gate-round-evidence:') &&
+          key.includes(value.branch) &&
+          count === 1,
+      ),
+    ).toBe(true);
+    expect(existsSync(lockPath)).toBe(true);
+  });
+
+  it('reports a persisted reservation when owned lock cleanup fails after reserving', async () => {
+    const value = await newFixture();
+    const runDir = await mkdtemp(path.join(tmpdir(), 'rp544-cli-owned-lock-reserve-'));
+    roots.push(runDir);
+    const env = { ...process.env, RIG_RUN_DIR: runDir };
+    const args = ['gate-round', '--branch', value.branch, '--config', value.configPath];
+    const counterPath = value.configPath.replace(/(\.json)?$/, '.gate-rounds.json');
+    const lockPath = `${counterPath}.lock`;
+    const preload = path.join(value.root, 'fail-owned-reservation-lock-removal.cjs');
+    await writeFile(
+      preload,
+      [
+        "const fs = require('node:fs');",
+        "const { syncBuiltinESMExports } = require('node:module');",
+        'const rmSync = fs.rmSync;',
+        'fs.rmSync = (target, options) => {',
+        "  if (target === process.env.RP544_LOCK_PATH) throw Object.assign(new Error('injected owned lock removal failure'), { code: 'EPERM' });",
+        '  return rmSync(target, options);',
+        '};',
+        'syncBuiltinESMExports();',
+        '',
+      ].join('\n'),
+    );
+
+    const result = await run([...args, '--reserve'], {
+      ...env,
+      NODE_OPTIONS: `--require=${preload}`,
+      RP544_LOCK_PATH: lockPath,
+    });
+
+    expect(result.code).toBe(1);
+    expect(result.stderr).toMatch(/persist|uncertain|may.*count/i);
+    expect(result.stderr).toMatch(
+      /inspect.*(?:counter|reservation)|(?:counter|reservation).*inspect/i,
+    );
+    expect(result.stderr).not.toMatch(/retrying costs nothing|before any round is counted/i);
+    expect(await counterAt(value.configPath, value.branch)).toBe(0);
+    const stored = JSON.parse(await readFile(counterPath, 'utf8')) as Record<string, unknown>;
+    expect(
+      Object.entries(stored).some(
+        ([key, count]) => key.startsWith('\u0000rig:gate-round-reservation:') && count === 1,
+      ),
+    ).toBe(true);
+    expect(existsSync(lockPath)).toBe(true);
+  });
+
+  it('reports a persisted released reservation when owned lock cleanup fails after releasing', async () => {
+    const value = await newFixture();
+    const runDir = await mkdtemp(path.join(tmpdir(), 'rp544-cli-owned-lock-release-'));
+    roots.push(runDir);
+    const env = { ...process.env, RIG_RUN_DIR: runDir };
+    const args = ['gate-round', '--branch', value.branch, '--config', value.configPath];
+    const reservation = await reserve(args, env);
+    const counterPath = value.configPath.replace(/(\.json)?$/, '.gate-rounds.json');
+    const lockPath = `${counterPath}.lock`;
+    const preload = path.join(value.root, 'fail-owned-release-lock-removal.cjs');
+    await writeFile(
+      preload,
+      [
+        "const fs = require('node:fs');",
+        "const { syncBuiltinESMExports } = require('node:module');",
+        'const rmSync = fs.rmSync;',
+        'fs.rmSync = (target, options) => {',
+        "  if (target === process.env.RP544_LOCK_PATH) throw Object.assign(new Error('injected owned lock removal failure'), { code: 'EPERM' });",
+        '  return rmSync(target, options);',
+        '};',
+        'syncBuiltinESMExports();',
+        '',
+      ].join('\n'),
+    );
+
+    const result = await run([...args, '--release', '--reservation', reservation], {
+      ...env,
+      NODE_OPTIONS: `--require=${preload}`,
+      RP544_LOCK_PATH: lockPath,
+    });
+
+    expect(result.code).toBe(1);
+    expect(result.stderr).toMatch(/persist|uncertain|may.*count/i);
+    expect(result.stderr).toMatch(
+      /inspect.*(?:counter|reservation)|(?:counter|reservation).*inspect/i,
+    );
+    expect(result.stderr).not.toMatch(/retrying costs nothing|before any round is counted/i);
+    expect(await counterAt(value.configPath, value.branch)).toBe(0);
+    const stored = JSON.parse(await readFile(counterPath, 'utf8')) as Record<string, unknown>;
+    expect(
+      Object.entries(stored).some(
+        ([key, count]) =>
+          key.startsWith('\u0000rig:gate-round-reservation-released:') && count === 1,
+      ),
+    ).toBe(true);
+    expect(
+      Object.keys(stored).some((key) => key.startsWith('\u0000rig:gate-round-evidence:')),
+    ).toBe(false);
+    expect(existsSync(lockPath)).toBe(true);
+  });
+
+  it('reports persisted tokenless fan-out reconciliation when owned lock cleanup fails', async () => {
+    const value = await newFixture();
+    const runDir = await mkdtemp(path.join(tmpdir(), 'rp544-cli-owned-lock-reconcile-'));
+    roots.push(runDir);
+    const env = { ...process.env, RIG_RUN_DIR: runDir };
+    const args = ['gate-round', '--branch', value.branch, '--config', value.configPath];
+    await fanOut({ runDir, headSha: value.head, reviewers: ['code-reviewer'] });
+    const counterPath = value.configPath.replace(/(\.json)?$/, '.gate-rounds.json');
+    const lockPath = `${counterPath}.lock`;
+    const preload = path.join(value.root, 'fail-owned-reconcile-lock-removal.cjs');
+    await writeFile(
+      preload,
+      [
+        "const fs = require('node:fs');",
+        "const { syncBuiltinESMExports } = require('node:module');",
+        'const rmSync = fs.rmSync;',
+        'fs.rmSync = (target, options) => {',
+        "  if (target === process.env.RP544_LOCK_PATH) throw Object.assign(new Error('injected owned lock removal failure'), { code: 'EPERM' });",
+        '  return rmSync(target, options);',
+        '};',
+        'syncBuiltinESMExports();',
+        '',
+      ].join('\n'),
+    );
+
+    const result = await run([...args, '--reconcile'], {
+      ...env,
+      NODE_OPTIONS: `--require=${preload}`,
+      RP544_LOCK_PATH: lockPath,
+    });
+
+    expect(result.code).toBe(1);
+    expect(result.stderr).toMatch(/persist|uncertain|may.*count/i);
+    expect(result.stderr).toMatch(/inspect.*(?:counter|receipt)|(?:counter|receipt).*inspect/i);
+    expect(result.stderr).not.toMatch(/retrying costs nothing|before any round is counted/i);
+    expect(await counterAt(value.configPath, value.branch)).toBe(1);
+    const stored = JSON.parse(await readFile(counterPath, 'utf8')) as Record<string, unknown>;
+    expect(
+      Object.entries(stored).some(
+        ([key, count]) =>
+          key.startsWith('\u0000rig:gate-round-evidence:') &&
+          key.includes(value.branch) &&
+          count === 1,
+      ),
+    ).toBe(true);
+    expect(existsSync(lockPath)).toBe(true);
   });
 
   it('shares the default counter path across linked worktrees but not independent clones', async () => {
@@ -2280,6 +2639,55 @@ syncBuiltinESMExports();
     expect(Atomics.wait).toBe(originalWait);
     expect((await run([...args, '--reservation', token], env)).code).toBe(0);
     expect(await counterAt(value.configPath, value.branch)).toBe(1);
+  });
+
+  // RP-656: drives the real over-bound throw (not a hand-written fixture) and
+  // reads the child-owned bound/progress files through barrierDiagnostic, the
+  // same path a contradicting busy-failure assertion reads them through.
+  it('writes the child-owned bound and the progress it read at its own over-bound throw', async () => {
+    const value = await newFixture(2);
+    const runDir = await mkdtemp(path.join(tmpdir(), 'rp521-counter-over-bound-progress-'));
+    roots.push(runDir);
+    const env = { ...process.env, RIG_RUN_DIR: runDir };
+    const args = ['gate-round', '--branch', value.branch, '--config', value.configPath];
+    const token = await reserve(args, env);
+    await fanOut({
+      runDir,
+      headSha: value.head,
+      reviewers: ['code-reviewer'],
+      why: `gate-round reservation: ${token}`,
+    });
+    const { LOCK_MAX_ATTEMPTS } = await journal();
+    const barrier = await startCounterWriteBarrier({
+      value,
+      actionArgs: [...args, '--reservation', token],
+      env,
+      inactivityDeadlineMs: 1_000,
+      maxJournalWaits: LOCK_MAX_ATTEMPTS,
+    });
+    await waitForFile(barrier.marker);
+    const overBoundProgress = LOCK_MAX_ATTEMPTS + 1;
+    await writeFile(barrier.progress, String(overBoundProgress));
+
+    const exited = await barrier.exit;
+    const diagnostic = await barrierDiagnostic(
+      barrier,
+      { overBoundProgress, LOCK_MAX_ATTEMPTS, exited },
+      undefined,
+      false,
+    );
+    const parsed = JSON.parse(diagnostic) as {
+      childThrew: string | null;
+      childParsedBound: number | null;
+      childProgressAtThrow: number | null;
+    };
+
+    expect(exited, diagnostic).toBe(1);
+    expect(String(parsed.childThrew), diagnostic).toMatch(
+      /counter write barrier exceeded journal lock bound/,
+    );
+    expect(parsed.childParsedBound, diagnostic).toBe(LOCK_MAX_ATTEMPTS);
+    expect(parsed.childProgressAtThrow, diagnostic).toBe(overBoundProgress);
   });
 
   it('keeps another branch available when this branch has an unconsumed fan-out', async () => {

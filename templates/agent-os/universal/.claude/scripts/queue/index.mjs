@@ -407,6 +407,7 @@ if (invokedDirectly()) {
   // a local file and a local config; a Jira outage must not hand a run unlimited
   // rounds.
   if (args.command === 'gate-round') {
+    let gateRoundStateMayHavePersisted = false;
     try {
       if (
         (args.check && (args.reserve || args.release || args.reconcile || args.reservation !== null)) ||
@@ -592,6 +593,7 @@ if (invokedDirectly()) {
           ticket,
           authorizationHead,
         };
+        gateRoundStateMayHavePersisted = true;
         const reserved = reserveGateRound({
           branch: args.branch,
           roundsPath,
@@ -697,6 +699,7 @@ if (invokedDirectly()) {
         if (reservation === null || reservation.runDir !== runDir) {
           throw new Error('the gate-round reservation does not belong to this declared run.');
         }
+        gateRoundStateMayHavePersisted = true;
         const released = releaseGateRoundReservation({
           branch: args.branch,
           roundsPath,
@@ -716,6 +719,7 @@ if (invokedDirectly()) {
       }
       if (args.reconcile) {
         if (!runDir) throw new Error('--reconcile needs a declared RIG_RUN_DIR to scope historic evidence.');
+        gateRoundStateMayHavePersisted = true;
         const reconciled = reconcileEvidenceGateRounds({
           branch: args.branch,
           roundsPath,
@@ -736,6 +740,7 @@ if (invokedDirectly()) {
         if (!runDir) throw new Error('--reservation needs the declared run that holds it.');
         let binding = null;
         let fanOuts = 0;
+        gateRoundStateMayHavePersisted = true;
         const consumed = consumeReservedEvidenceGateRound({
           branch: args.branch,
           roundsPath,
@@ -825,9 +830,12 @@ if (invokedDirectly()) {
       // read as a spent cap.
       process.stderr.write(
         `gate-round could not run: ${error.message}\n` +
-          '  This is NOT an exhausted cap (that is exit 2). Fix the cause and run step ' +
-          '0 again: a bad config, a bad cap, a detached checkout, a dirty tree or an ' +
-          'unpushed HEAD is refused before any round is counted, so retrying costs nothing.\n',
+          (gateRoundStateMayHavePersisted
+            ? '  This is NOT an exhausted cap (that is exit 2). Gate-round state or a receipt may have ' +
+              'persisted. Inspect the counter and receipt before deciding whether to retry.\n'
+            : '  This is NOT an exhausted cap (that is exit 2). Fix the cause and run step ' +
+              '0 again: a bad config, a bad cap, a detached checkout, a dirty tree or an ' +
+              'unpushed HEAD is refused before any round is counted, so retrying costs nothing.\n'),
       );
       process.exit(1);
     }
