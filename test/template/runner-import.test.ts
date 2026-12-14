@@ -1629,6 +1629,156 @@ describe('RP-619 S2 — verifyAttempt', () => {
     }
   });
 
+  // `foldHardRefusedCandidate`/`canonicalRulebookPath` fold a component with
+  // plain `toLowerCase()`, which is NOT Unicode case folding:
+  // `'ſ'.toLowerCase() === 'ſ'` (U+017F LATIN SMALL LETTER LONG S never
+  // becomes `s`), while default case-insensitive APFS resolves `ſ` to `s` —
+  // so `.huſky` opens the real `.husky` on that filesystem. This is a
+  // DIFFERENT defect from the ASCII-case/trailing-dot one pinned above: that
+  // fold already handles `.GITHUB`/`.Husky`/trailing dots correctly, and
+  // would keep passing even if this long-s gap were fixed by some OTHER
+  // means — so it needs its own, separate instance set. Six spellings, each
+  // landing in a different one of the two gates this file's header
+  // describes (the hard-refused list, and the rulebook allow gate), with an
+  // EMPTY `allowRulebook` so no allow entry could otherwise explain an
+  // accept. The controller's decision for this round is a portable-filename
+  // allowlist that refuses any non-ASCII-portable component before either
+  // gate runs, which closes this fold gap (and every other Unicode fold) at
+  // once — so this test deliberately does not pin which refusal CODE fires,
+  // only that one does. The `ls-tree` check is an independent-oracle
+  // confirmation, exactly like the case/trailing-dot test above, that the
+  // committed tree really carries the long-s byte sequence and not a
+  // filesystem-folded ASCII spelling.
+  it('refuses every U+017F long-s fold variant of a protected path, even though toLowerCase does not fold it (APFS does)', async (ctx) => {
+    skipUnless(ctx, process.platform !== 'win32', WIN32_REASON);
+    const instances = [
+      { token: 'a7b8c9d0', segments: ['.huſky'], filename: 'pre-commit' },
+      { token: 'b8c9d0e1', segments: [] as string[], filename: 'package.jſon' },
+      { token: 'c9d0e1f2', segments: ['ſcripts'], filename: 'build.mjs' },
+      { token: 'd0e1f2a3', segments: ['.rig-ſession-run'], filename: 'j.json' },
+      { token: 'e1f2a3b4', segments: ['.claude', 'hookſ'], filename: 'dod-checks.json' },
+      { token: 'f2a3b4c5', segments: ['.claude'], filename: 'ſettings.json' },
+    ];
+
+    for (const instance of instances) {
+      const committedPath = [...instance.segments, instance.filename].join('/');
+      await withRoot(async (root) => {
+        const { mirror, stateDir, base } = await setupMirror(root, instance.token);
+        const clone = path.join(stateDir, instance.token, 'clone');
+        await cloneAt({
+          mirror,
+          ref: `refs/rig/base/${instance.token}`,
+          dest: clone,
+          branch: `runner/RP-619-${instance.token}`,
+        });
+        await mkdir(path.join(clone, ...instance.segments), { recursive: true });
+        await writeFile(path.join(clone, ...instance.segments, instance.filename), '[]\n', 'utf8');
+        gitOk(['add', '-A'], clone);
+        gitOk(['commit', '-q', '-m', `add ${committedPath}`], clone);
+        const head = pushHead(clone, mirror, `refs/heads/attempt-${instance.token}`);
+
+        // Independent-oracle check, as in the case/trailing-dot test above:
+        // the committed tree really carries the long-s spelling, not a
+        // filesystem-folded ASCII one. `-c core.quotepath=false` is needed
+        // here (unlike the ASCII-only case/trailing-dot fixture above)
+        // because a non-ASCII byte in a path is C-quoted by `ls-tree`'s
+        // default `core.quotepath`, same as the `git diff --raw` quoting
+        // this file's header and the non-ASCII tests above already document.
+        const committedPaths = gitOk(
+          ['-c', 'core.quotepath=false', 'ls-tree', '-r', '--name-only', 'HEAD'],
+          clone,
+        )
+          .split('\n')
+          .filter(Boolean);
+        expect(committedPaths, `${committedPath} (fixture spelling check)`).toContain(
+          committedPath,
+        );
+
+        const compiled = compileScope(['**']);
+        if (!compiled.ok) throw new Error(`fixture scope failed to compile: ${compiled.reason}`);
+
+        const { verifyAttempt } = await load();
+        const result = await verifyAttempt({
+          mirror,
+          base,
+          head,
+          scope: compiled.scope,
+          allowRulebook: [],
+          tokenValues: [instance.token],
+        });
+
+        // Deliberately not pinned to a refusal code (see comment above): any
+        // non-empty `refused`/`reason` passes, but `{ ok: true }` does not.
+        expect(result, committedPath).toEqual({
+          refused: expect.stringMatching(/\S/),
+          reason: expect.stringMatching(/\S/),
+        });
+      });
+    }
+  });
+
+  // Controller decision for this round: rather than chase Unicode case-fold
+  // special cases one codepoint at a time, `verifyAttempt` is to accept only
+  // PORTABLE path names — every changed path must match the POSIX portable
+  // filename character set per component (`[A-Za-z0-9._-]`, components
+  // joined by `/`) — refused with a NEW code, `path-not-portable`, before any
+  // other path check. This closes the long-s fold above and every other
+  // Unicode fold (zero-width joiners/non-joiners, the Kelvin sign, HFS+
+  // ignorable code points, NTFS upcase-table variants) at once, because none
+  // of those bytes is in the portable set. A zero-width joiner (U+200D) is
+  // the instance pinned here: it is explicitly NOT a case-fold variant (the
+  // security-scanner report's own probe found U+200C/U+200D do NOT resolve
+  // to an existing file on APFS — "Not a bypass" for the fold gap), so this
+  // test is isolated from the long-s test above and pins the allowlist rule
+  // itself, independent of any filesystem-folding behaviour. This test is
+  // expected to fail until the allowlist check exists: no code in
+  // `verifyAttempt` today refuses on character class at all.
+  it('refuses a changed path containing a zero-width joiner, as a portable-filename-grammar violation', async (ctx) => {
+    skipUnless(ctx, process.platform !== 'win32', WIN32_REASON);
+    await withRoot(async (root) => {
+      const token = 'a3b4c5d6';
+      const { mirror, stateDir, base } = await setupMirror(root, token);
+      const clone = path.join(stateDir, token, 'clone');
+      await cloneAt({
+        mirror,
+        ref: `refs/rig/base/${token}`,
+        dest: clone,
+        branch: `runner/RP-619-${token}`,
+      });
+      await mkdir(path.join(clone, 'src'), { recursive: true });
+      const filename = 'a‍b.txt'; // zero-width joiner between 'a' and 'b'
+      await writeFile(path.join(clone, 'src', filename), 'ordinary content\n', 'utf8');
+      gitOk(['add', '-A'], clone);
+      gitOk(['commit', '-q', '-m', 'add a filename with a zero-width joiner'], clone);
+      const head = pushHead(clone, mirror, `refs/heads/attempt-${token}`);
+
+      // Independent-oracle check: the committed tree really carries the
+      // zero-width joiner byte sequence, not a stripped/normalised name.
+      const committedPaths = gitOk(
+        ['-c', 'core.quotepath=false', 'ls-tree', '-r', '--name-only', 'HEAD'],
+        clone,
+      )
+        .split('\n')
+        .filter(Boolean);
+      expect(committedPaths).toContain(`src/${filename}`);
+
+      const compiled = compileScope(['**']);
+      if (!compiled.ok) throw new Error(`fixture scope failed to compile: ${compiled.reason}`);
+
+      const { verifyAttempt } = await load();
+      const result = await verifyAttempt({
+        mirror,
+        base,
+        head,
+        scope: compiled.scope,
+        allowRulebook: [],
+        tokenValues: [token],
+      });
+
+      expect(result).toEqual({ refused: 'path-not-portable', reason: expect.any(String) });
+    });
+  });
+
   // `cat-file -p` runs through `execFileSync` with Node's default 1 MiB
   // `maxBuffer`; the surrounding `catch { continue; }` then skips BOTH
   // `findSecretValues` and the `tokenValues` sweep for that blob — and skips
@@ -1760,6 +1910,65 @@ describe('RP-619 S2 — verifyAttempt', () => {
         refused: expect.stringMatching(/\S/),
         reason: expect.stringMatching(/\S/),
       });
+    });
+  });
+
+  // DIFFERENT from the "oversize blob + swept secret" case above: that one
+  // is unreadable past Node's `maxBuffer` (now sized from the blob's own
+  // `cat-file -s`, so the fix there is "read the whole blob"). This blob IS
+  // fully read — `maxBuffer` is sized from its real byte count, so
+  // `cat-file -p` succeeds — but `findSecretValues` (`lib/secrets.mjs`)
+  // slices its input to `DEFAULT_SCAN_LIMIT` (2 MiB = 2,097,152 bytes)
+  // before scanning, and reports nothing about what it never looked at. A
+  // `github-pat` shape placed after ~2,100,000 bytes of padding — past that
+  // 2 MiB cap, short of any size limit that would make the blob unreadable —
+  // must still be refused `secret-in-diff`: "never truncated and swept
+  // short" (this file's own header) is a promise about EVERY byte, not just
+  // the first 2 MiB. `tokenValues` deliberately excludes the shaped value,
+  // so only `findSecretValues` scanning past its default limit can be what
+  // refuses this (the literal `tokenValues` sweep, which scans the whole
+  // blob via a plain `includes`, is not what is under test here).
+  it('refuses a blob carrying a secrets.mjs credential shape placed past the 2 MiB default scan limit', async (ctx) => {
+    skipUnless(ctx, process.platform !== 'win32', WIN32_REASON);
+    await withRoot(async (root) => {
+      const token = 'b4c5d6e7';
+      const ghpPrefix = 'ghp_';
+      const ghpTail = 'N3wR8sJ5uK0dF2hC9yEz';
+      const shapedValue = `${ghpPrefix}${ghpTail}`;
+      const { mirror, stateDir, base } = await setupMirror(root, token);
+      const clone = path.join(stateDir, token, 'clone');
+      await cloneAt({
+        mirror,
+        ref: `refs/rig/base/${token}`,
+        dest: clone,
+        branch: `runner/RP-619-${token}`,
+      });
+      await mkdir(path.join(clone, 'src'), { recursive: true });
+      const padding = 'x'.repeat(2_100_000);
+      await writeFile(
+        path.join(clone, 'src', 'deep-leak.txt'),
+        `${padding}${shapedValue}\n`,
+        'utf8',
+      );
+      gitOk(['add', '-A'], clone);
+      gitOk(['commit', '-q', '-m', 'leak a credential shape past the 2 MiB scan limit'], clone);
+      const head = pushHead(clone, mirror, `refs/heads/attempt-${token}`);
+
+      const compiled = compileScope(['src/**']);
+      if (!compiled.ok) throw new Error(`fixture scope failed to compile: ${compiled.reason}`);
+
+      const { verifyAttempt } = await load();
+      const result = await verifyAttempt({
+        mirror,
+        base,
+        head,
+        scope: compiled.scope,
+        allowRulebook: [],
+        tokenValues: [token],
+      });
+
+      expect(result).toEqual({ refused: 'secret-in-diff', reason: expect.any(String) });
+      expect(JSON.stringify(result)).not.toContain(shapedValue);
     });
   });
 
@@ -2091,6 +2300,67 @@ describe('RP-619 S2 — verifyAttempt', () => {
 
       expect(result).toEqual({ refused: 'secret-in-diff', reason: expect.any(String) });
       expect(JSON.stringify(result)).not.toContain(`${akiaPrefix}${akiaTail}`);
+    });
+  });
+
+  // This file's own header (`import.mjs:55-56`) claims "a blob or path name
+  // carrying a `secrets.mjs` credential shape" is refused, but the
+  // path-name sweep loop only checks the `tokenValues` variants
+  // (`sweepVariants`) — `findSecretValues` is called on blob content alone.
+  // This is a DIFFERENT instance from "refuses a path name carrying the
+  // secret value" below: that test puts a `tokenValues` entry in the path
+  // name (the literal sweep, already implemented); this one puts a
+  // `secrets.mjs`-recognised SHAPE in the path name, with that shape absent
+  // from `tokenValues` entirely, so a Green that only widens the existing
+  // `tokenValues`-in-path check cannot pass this test — only calling
+  // `findSecretValues` on the path itself can. A `github-pat` shape
+  // (`gh[pousr]_[A-Za-z0-9]{20,}`), assembled at runtime from two literals —
+  // a 4-character prefix and a separate 20-character tail — so neither
+  // literal in this source is itself a 16+-character credential-shaped
+  // value.
+  it('refuses a path name carrying a secrets.mjs credential shape, not just a swept tokenValues entry, and never echoes it', async (ctx) => {
+    skipUnless(ctx, process.platform !== 'win32', WIN32_REASON);
+    await withRoot(async (root) => {
+      const token = 'd2e3f4a5';
+      const ghpPrefix = 'ghp_';
+      const ghpTail = 'Q7bK2vM9xT4yL1pR6zAo';
+      const shapedValue = `${ghpPrefix}${ghpTail}`;
+      const { mirror, stateDir, base } = await setupMirror(root, token);
+      const clone = path.join(stateDir, token, 'clone');
+      await cloneAt({
+        mirror,
+        ref: `refs/rig/base/${token}`,
+        dest: clone,
+        branch: `runner/RP-619-${token}`,
+      });
+      await mkdir(path.join(clone, 'src'), { recursive: true });
+      const namedPath = path.join('src', `notes-${shapedValue}.txt`);
+      await writeFile(path.join(clone, namedPath), 'ordinary, secret-free content\n', 'utf8');
+      gitOk(['add', '-A'], clone);
+      gitOk(['commit', '-q', '-m', 'add a file named after a credential shape'], clone);
+      const head = pushHead(clone, mirror, `refs/heads/attempt-${token}`);
+
+      const compiled = compileScope(['src/**']);
+      if (!compiled.ok) throw new Error(`fixture scope failed to compile: ${compiled.reason}`);
+
+      const { verifyAttempt } = await load();
+      // `tokenValues` deliberately does NOT contain `shapedValue` — only the
+      // unrelated ref-naming token — so the existing `tokenValues`-in-path
+      // sweep cannot be what refuses this.
+      const result = await verifyAttempt({
+        mirror,
+        base,
+        head,
+        scope: compiled.scope,
+        allowRulebook: [],
+        tokenValues: [token],
+      });
+
+      expect(result).toEqual({
+        refused: expect.stringMatching(/\S/),
+        reason: expect.stringMatching(/\S/),
+      });
+      expect(JSON.stringify(result)).not.toContain(shapedValue);
     });
   });
 

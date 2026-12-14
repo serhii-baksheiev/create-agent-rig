@@ -49,11 +49,17 @@
  * non-widening `allowRulebook` entry (`isWidening`, `unattended-flag.mjs`)
  * that is itself the path's own prefix — with `.claude/queue.board` refused
  * even then, the same carve-out `guard-rulebook.mjs` enforces for a live
- * edit — and even once legitimised, still judged against `scope` like any
- * other path: the allow-list exempts a rulebook path from the rulebook gate,
- * never from scope; an ordinary path against `scope` (`pathInScope`,
- * `scope.mjs`); and a blob or path name carrying a `secrets.mjs` credential
- * shape or a swept `tokenValues` entry in its raw, base64, hex or reversed
+ * edit — and even once legitimised, still judged against the POSIX-portable
+ * filename grammar and then `scope` like any other path: a `path-not-portable`
+ * refusal when any `/`-separated component is empty, is `.`/`..`, or carries a
+ * byte outside `[A-Za-z0-9._-]`, deliberately ahead of `scope` but behind the
+ * hard-refused and rulebook checks above so their own, more specific codes
+ * still fire first on a path that matches one of them; the allow-list exempts
+ * a rulebook path from the rulebook gate, never from the portable check or
+ * from scope; an ordinary path against `scope` (`pathInScope`, `scope.mjs`);
+ * and a blob or path NAME carrying a `secrets.mjs` credential shape
+ * (`findSecretValues`, called on the path text itself, not only on blob
+ * content) or a swept `tokenValues` entry in its raw, base64, hex or reversed
  * form. Every refusal `reason` in this function is a fixed phrase — never
  * the path, the canonical rulebook spelling, or the blob content — so no
  * refusal can echo what it refused, regardless of which check ran first.
@@ -70,17 +76,21 @@
  *     plain add for is not specially handled;
  *   - the diff is read with `-z`, so a path is never C-quoted
  *     (`core.quotepath`) and every check sees the raw path bytes;
- *   - the secret sweep is exactly `findSecretValues` (`lib/secrets.mjs`)
- *     plus a literal match on each `tokenValues` entry and its base64, hex
- *     and reversed forms — not every encoding, and not an entropy
- *     analyser; `lib/secrets.mjs`'s own header states what shapes it knows;
+ *   - the secret sweep is exactly `findSecretValues` (`lib/secrets.mjs`),
+ *     called on both the path text and the blob content, plus a literal
+ *     match on each `tokenValues` entry and its base64, hex and reversed
+ *     forms — not every encoding, and not an entropy analyser;
+ *     `lib/secrets.mjs`'s own header states what shapes it knows;
  *   - a changed blob is read with a `maxBuffer` sized from its own
  *     `cat-file -s`, not a fixed cap — so a blob the sweep cannot read for
  *     any reason (oversize for a fixed cap, or corrupt) is refused rather
  *     than silently skipped, never truncated and swept short: a read past
  *     `maxBuffer` throws, and the throw is what the refusal is built from;
  *     this module does not independently re-verify the size `cat-file -s`
- *     reported.
+ *     reported. `findSecretValues` is called with `limit` set to the blob's
+ *     own read length, never its 2 MiB `DEFAULT_SCAN_LIMIT` default, so a
+ *     credential shape placed past that default is still found rather than
+ *     silently left unswept.
  *
  * Pinned by `test/template/runner-import.test.ts` (absent in a generated
  * rig) › "copies a plain regular file within the size bound", › "refuses a
@@ -107,8 +117,14 @@
  * size (oversize blob + swept secret) or outright corruption (unreadable
  * blob, no secret at all)", › "never echoes a swept secret value back in a
  * refusal — importBundle's ref-name reason, and the four path-echoing
- * verifyAttempt reasons", and › "refuses an allowed rulebook path that is
- * outside the item scope".
+ * verifyAttempt reasons", › "refuses an allowed rulebook path that is
+ * outside the item scope", › "refuses every U+017F long-s fold variant of a
+ * protected path, even though toLowerCase does not fold it (APFS does)", ›
+ * "refuses a changed path containing a zero-width joiner, as a
+ * portable-filename-grammar violation", › "refuses a path name carrying a
+ * secrets.mjs credential shape, not just a swept tokenValues entry, and
+ * never echoes it", and › "refuses a blob carrying a secrets.mjs credential
+ * shape placed past the 2 MiB default scan limit".
  */
 import { execFileSync } from 'node:child_process';
 import { constants as fsConstants } from 'node:fs';
@@ -152,6 +168,26 @@ const isHardRefusedPath = (rel) => {
     entry.endsWith('/') ? folded.startsWith(entry) : folded === entry,
   );
 };
+
+/** The POSIX portable filename character set, one component at a time. */
+const PORTABLE_COMPONENT = /^[A-Za-z0-9._-]+$/;
+
+/**
+ * Whether every `/`-separated component of a changed path is non-empty, is
+ * neither `.` nor `..`, and matches the POSIX portable filename character
+ * set. Refused ahead of `scope` (but behind the hard-refused and rulebook
+ * checks, which name their own, more specific codes first), rather than
+ * chasing each Unicode case-fold special case individually: any byte outside
+ * `[A-Za-z0-9._-]` is refused, whatever it is — see
+ * `test/template/runner-import.test.ts` (absent in a generated rig) ›
+ * "refuses every U+017F long-s fold variant of a protected path, even though
+ * toLowerCase does not fold it (APFS does)" and › "refuses a changed path
+ * containing a zero-width joiner, as a portable-filename-grammar violation".
+ */
+const isPortablePath = (rel) =>
+  rel
+    .split('/')
+    .every((component) => component !== '.' && component !== '..' && PORTABLE_COMPONENT.test(component));
 
 const gitEnv = () => ({
   ...withoutGitLocation(minimalChildEnv()),
@@ -394,8 +430,15 @@ export async function verifyAttempt({ mirror, base, head, scope, allowRulebook, 
         return { refused: 'diff-out-of-scope', reason: 'a rulebook path has no covering allow entry' };
       }
       // A legitimising allow entry exempts a rulebook path from the
-      // RULEBOOK gate only — it still has to pass `scope` below like any
-      // other path, so this falls through rather than `continue`s.
+      // RULEBOOK gate only — it still has to pass the portable-filename
+      // grammar and `scope` below like any other path, so this falls
+      // through rather than `continue`s.
+    }
+    if (!isPortablePath(entry.path)) {
+      return {
+        refused: 'path-not-portable',
+        reason: 'a changed path name is not a portable POSIX filename',
+      };
     }
     if (!pathInScope(scope, entry.path)) {
       return { refused: 'diff-out-of-scope', reason: 'a changed path is outside the item scope' };
@@ -404,6 +447,12 @@ export async function verifyAttempt({ mirror, base, head, scope, allowRulebook, 
 
   const variants = sweepVariants(tokenValues);
   for (const entry of entries) {
+    if (findSecretValues(entry.path).length > 0) {
+      return {
+        refused: 'secret-in-diff',
+        reason: 'a changed path name carries a recognised credential shape',
+      };
+    }
     if (variants.some((value) => entry.path.includes(value))) {
       return { refused: 'secret-in-diff', reason: 'a changed path name carries a swept secret value' };
     }
@@ -434,7 +483,10 @@ export async function verifyAttempt({ mirror, base, head, scope, allowRulebook, 
         reason: 'a changed blob could not be read for the secret sweep',
       };
     }
-    if (findSecretValues(blob).length > 0) {
+    // `limit` is the blob's own length, never `findSecretValues`'s 2 MiB
+    // `DEFAULT_SCAN_LIMIT` default — a shape placed past that default must
+    // still be found, not silently left unswept.
+    if (findSecretValues(blob, { limit: blob.length }).length > 0) {
       return {
         refused: 'secret-in-diff',
         reason: 'a changed blob carries a recognised credential shape',
