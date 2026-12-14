@@ -86,16 +86,11 @@ describe('the root manifest is publish-complete', () => {
     expect(compareSemver(root.version, highestReleased)).toBeGreaterThan(0);
   });
 
-  it('puts the 1.7.2 release candidate first and preserves the published 1.7.1, 1.7.0, 1.6.1, 1.6.0, 1.5.2, 1.5.1 and 1.5.0 history', async () => {
+  it('puts the published 1.7.2 first and preserves the published 1.7.1, 1.7.0, 1.6.1, 1.6.0, 1.5.2, 1.5.1 and 1.5.0 history', async () => {
     const changelog = await readFile(path.join(repoRoot, 'CHANGELOG.md'), 'utf8');
-    // RP-374: the previous form of this regex required the heading's digits
-    // to be followed immediately by a newline, so a "(release candidate)"
-    // suffix fell outside the match and the heading was skipped rather than
-    // read — the candidate suffix must be matched explicitly, not relied on
-    // to be absent.
-    const first = changelog.match(
-      /^## (\d+\.\d+\.\d+)(?: \(release candidate\))?\n([\s\S]*?)(?=^## \d+\.\d+\.\d+)/m,
-    );
+    // 1.7.2 is published: its current heading is the plain release form.
+    // Candidate syntax remains valid for release preflight, but not here.
+    const first = changelog.match(/^## (\d+\.\d+\.\d+)\n([\s\S]*?)(?=^## \d+\.\d+\.\d+)/m);
     expect(first?.[1]).toBe('1.7.2');
     // The named subjects of THIS release, so an entry copied forward fails.
     for (const ticket of ['RP-520', 'RP-521', 'RP-523', 'RP-524', 'RP-541', 'RP-542', 'RP-545']) {
@@ -419,10 +414,10 @@ describe('the root manifest is publish-complete', () => {
     );
   });
 
-  it('records published 1.7.1 as `latest` and 1.7.2 pending acceptance and freeze', async () => {
+  it('records published 1.7.2 as `latest` and Runner Preview & Stabilization planned for 1.8.0', async () => {
     const plan = await readFile(path.join(repoRoot, 'PLAN.md'), 'utf8');
-    // The 30 Nov 2026 published 1.7.1 reconciliation and retained 1.7.0
-    // history keep their registry identities literal.
+    // The 11 Dec 2026 published 1.7.2 reconciliation and retained 1.7.1 and
+    // 1.7.0 history keep their registry identities literal.
     // 🔴 This assertion has been wrong in BOTH directions now, one release
     // apart, and it carries a guard for each.
     //
@@ -450,17 +445,25 @@ describe('the root manifest is publish-complete', () => {
     // those would grow a list forever against a shape that cannot recur.
     //
     expect(plan).toMatch(
-      /npm contains published `1\.7\.1`\s*\r?\n>\s*\(`gitHead` `3e927da1389f205acc1406f2b431379cedd931fe`\); `latest` is `1\.7\.1`\./,
+      /npm contains published `1\.7\.2`\s*\r?\n>\s*\(`gitHead` `e6ecdb1af0418d02abd0d1c43b0b33233ab7dc02`\); `latest` is `1\.7\.2`\./,
     );
-    expect(plan).toMatch(/`latest` is `1\.7\.1`/);
-    expect(plan).toMatch(/Current release:\*\* 1\.7\.1/);
+    expect(plan).toMatch(/`latest` is `1\.7\.2`/);
+    expect(plan).toMatch(/Current release:\*\* 1\.7\.2/);
+    expect(plan).toMatch(
+      /published `1\.7\.1`\s*\r?\n>\s*\(`gitHead` `3e927da1389f205acc1406f2b431379cedd931fe`\)/,
+    );
     expect(plan).toMatch(
       /The preceding reconciliation \(16 Oct 2026\) recorded published `1\.7\.0`\s*\r?\n>\s*\(`gitHead` `abf675e698dafad3cee26806ec0afffc230af6cc`\)\./,
     );
-    expect(plan).toMatch(/`1\.7\.2` is being prepared; acceptance and freeze remain pending/);
+    expect(plan).toMatch(/## Runner Preview & Stabilization \(planned 1\.8\.0\)/);
+    expect(plan).toMatch(/`1\.8\.0` is planned; acceptance and freeze remain pending/);
     expect(plan).not.toMatch(/`latest` is `1\.7\.0`/);
     expect(plan).not.toMatch(/`?1\.7\.0`? is `latest`/);
-    expect(plan).not.toMatch(/`1\.7\.1` is being prepared/);
+    expect(plan).not.toMatch(/`latest` is `1\.7\.1`/);
+    expect(plan).not.toMatch(/`?1\.7\.1`? is `latest`/);
+    expect(plan).not.toMatch(
+      /`?1\.7\.2`? is (?:the [^.`]*)?(?:being )?prepared|`?1\.7\.2`? prepared|`?1\.7\.2`? is the release candidate|1\.7\.2 publish pending|owner publishes `?1\.7\.2`?|`?1\.7\.2`? is waiting on the owner|`?1\.7\.2`? acceptance and freeze remain pending/,
+    );
     expect(plan).not.toMatch(
       /`?1\.6\.1`? is (?:the [^.`]*)?(?:being )?prepared|`?1\.6\.1`? prepared|`?1\.6\.1`? is the release candidate|1\.6\.1 publish pending|owner publishes `?1\.6\.1`?|`?1\.6\.1`? is waiting on the owner/,
     );
@@ -501,9 +504,10 @@ describe('the root manifest is publish-complete', () => {
     expect(plan).not.toMatch(/`?0\.7\.0`? is `latest`/);
     expect(plan).not.toMatch(/`?0\.6\.2`? is `latest`/);
     expect(plan).not.toMatch(/`1\.7\.0` is the Outcome Evidence minor being prepared/);
-    expect(plan).not.toMatch(/Status \(1\.7\.2 published/);
-    expect(plan).not.toMatch(/`?1\.7\.2`? is `latest`/);
+    expect(plan).not.toMatch(/Status \(1\.8\.0 published/);
+    expect(plan).not.toMatch(/`?1\.8\.0`? is (?:the )?release candidate|`?1\.8\.0`? is published/i);
     expect(plan).not.toMatch(/`?1\.7\.2`? is frozen|frozen (?:release candidate )?`?1\.7\.2`?/i);
+    expect(plan).not.toMatch(/`?1\.8\.0`? is frozen|frozen (?:release candidate )?`?1\.8\.0`?/i);
     expect(plan).not.toMatch(/`?1\.7\.1`? is frozen|frozen (?:release candidate )?`?1\.7\.1`?/i);
 
     // 🔴 What is deliberately NOT here any more, so the next reader does not
