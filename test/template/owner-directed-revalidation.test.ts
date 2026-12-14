@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { existsSync } from 'node:fs';
 import { cp, mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -31,6 +32,11 @@ const { withoutGitLocation } = (await import(
 const { createStageDiagnostics } = await import(
   pathToFileURL(path.join(repoRoot, 'test/template/lib/stage-diagnostics.mjs')).href
 );
+// RP-665: scoped to the single test below, not a file-wide hook — every other
+// test in this file keeps running the plain, uninstrumented path.
+const failureDiagnostics = createStageDiagnostics({ failureOnly: true });
+const testCapture = () => failureDiagnostics.testCapture();
+const testCaptureStore = new AsyncLocalStorage<ReturnType<typeof testCapture>>();
 
 const journal = (await import(pathToFileURL(path.join(scriptsDir, 'run-journal.mjs')).href)) as {
   recordDecision: (input: {
@@ -52,7 +58,12 @@ interface Run {
   out: string;
 }
 
-const run = (file: string, args: string[], cwd: string, env: NodeJS.ProcessEnv): Promise<Run> =>
+const runOperation = (
+  file: string,
+  args: string[],
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+): Promise<Run> =>
   new Promise((resolve) => {
     execFile(file, args, { cwd, env }, (error, stdout, stderr) => {
       resolve({
@@ -63,6 +74,20 @@ const run = (file: string, args: string[], cwd: string, env: NodeJS.ProcessEnv):
       });
     });
   });
+
+const run = (file: string, args: string[], cwd: string, env: NodeJS.ProcessEnv): Promise<Run> => {
+  const capture = testCaptureStore.getStore();
+  return capture
+    ? capture.run(file === 'git' ? 'git-subprocess' : 'node-subprocess', () =>
+        runOperation(file, args, cwd, env),
+      )
+    : runOperation(file, args, cwd, env);
+};
+
+const fixtureStage = <T>(operation: () => Promise<T>): Promise<T> => {
+  const capture = testCaptureStore.getStore();
+  return capture?.run('fixture-stage', operation) ?? operation();
+};
 
 const git = async (args: string[], cwd: string): Promise<string> => {
   const result = await run(
@@ -648,21 +673,32 @@ describe('revalidate.mjs — an owner-directed HOLD can be answered (RP-94)', ()
   // answer a retry of the same checkpoint. That is the tradeoff
   // `answerUnverifiable`'s identity already makes, and the test below pins both
   // halves of it.
-  it('gives two different branch states two different detection ids', async () => {
-    const first = await fixture();
-    await first.moveMain(['a.txt']);
-    const a = await jsonOf(await ownerDirected(first, ['--json']));
+  // RP-665: this caller timed out on Windows with no child/phase evidence at
+  // all. Scoped to this one test (not a file-wide hook) so a forced failure
+  // leaves a bounded node-subprocess record behind — see
+  // stage-diagnostics.test.ts › "records a failed actual owner-directed
+  // detection-id CLI invocation".
+  it('gives two different branch states two different detection ids', async (context) => {
+    const capture = testCapture();
+    context.onTestFailed(() => capture.captureFailure());
+    await testCaptureStore.run(capture, async () => {
+      const first = await fixtureStage(fixture);
+      await fixtureStage(() => first.moveMain(['a.txt']));
+      const a = await jsonOf(await ownerDirected(first, ['--json']));
 
-    // Advance the shared history while retaining the feature's content, then
-    // publish a new main change. A second bare origin contributes no coverage.
-    await git(['merge', '-q', '--no-edit', '-s', 'ours', 'origin/master'], first.clone);
-    await first.moveMain(['a.txt']);
-    const b = await jsonOf(await ownerDirected(first, ['--json']));
+      // Advance the shared history while retaining the feature's content, then
+      // publish a new main change. A second bare origin contributes no coverage.
+      await fixtureStage(() =>
+        git(['merge', '-q', '--no-edit', '-s', 'ours', 'origin/master'], first.clone),
+      );
+      await fixtureStage(() => first.moveMain(['a.txt']));
+      const b = await jsonOf(await ownerDirected(first, ['--json']));
 
-    // same mode, same point, same `source` — and still distinguishable
-    expect(a.source).toEqual(b.source);
-    expect(a.main.mergeBase).not.toBe(b.main.mergeBase);
-    expect((a as unknown as { id: string }).id).not.toBe((b as unknown as { id: string }).id);
+      // same mode, same point, same `source` — and still distinguishable
+      expect(a.source).toEqual(b.source);
+      expect(a.main.mergeBase).not.toBe(b.main.mergeBase);
+      expect((a as unknown as { id: string }).id).not.toBe((b as unknown as { id: string }).id);
+    });
   });
 
   it('gives the same branch state the same id on a retry, so one outcome answers the retry too', async () => {
