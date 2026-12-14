@@ -390,6 +390,11 @@ describe('every authored git spawn passes an explicit environment', () => {
     // directly. Both copies, template and synced, carry the same call sites.
     'templates/agent-os/universal/.claude/scripts/runner/import.mjs',
     '.claude/scripts/runner/import.mjs',
+    // The post-session pipeline spawns `git` directly (reading the trusted
+    // DoD list, publishing). Both copies, template and synced, carry the
+    // same call sites.
+    'templates/agent-os/universal/.claude/scripts/runner/pipeline.mjs',
+    '.claude/scripts/runner/pipeline.mjs',
   ];
 
   it.each(files)('%s', async (rel) => {

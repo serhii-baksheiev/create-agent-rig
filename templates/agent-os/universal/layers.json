@@ -138,6 +138,7 @@
     ".claude/scripts/runner/isolation.mjs",
     ".claude/scripts/runner/mirror.mjs",
     ".claude/scripts/runner/observer.mjs",
+    ".claude/scripts/runner/pipeline.mjs",
     ".claude/scripts/runner/runner.mjs",
     ".claude/scripts/runner/scope.mjs",
     ".claude/scripts/runner/stop-class.mjs",
