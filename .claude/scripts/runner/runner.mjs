@@ -815,6 +815,16 @@ const nativeHandBackProof = async (record, commonDir, { root, ticket, adapterNam
 const handBackNativeAttempt = async ({ root, commonDir, item, journal, queueAdapter, queueOptions }) => {
   const record = attempts.listRecords({ commonDir }).find((candidate) => candidate.item === item);
   if (!record) throw new Error(`hand-back refused: no attempt record for ${item}`);
+  // The existing receipt schema's exact `{branch, headSha}` keys cannot
+  // express a retained-with-bundle attempt at all — no branch was ever
+  // pushed — so this is refused here, before the generic proof below, with
+  // a message naming the owner decision still open: a receipt `kind` field.
+  if (record.terminal?.outcome?.outcome === 'retained-with-bundle') {
+    throw new Error(
+      `hand-back refused: ${item} is retained-with-bundle, which the receipt schema cannot ` +
+        'express — an owner decision on a receipt `kind` field is needed before this can hand back',
+    );
+  }
   const ticket = await queueAdapter.find(item, queueOptions);
   const proof = await nativeHandBackProof(record, commonDir, {
     root,

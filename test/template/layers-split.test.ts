@@ -159,7 +159,8 @@ describe('layers.json — the core/workflow split (RP-180)', () => {
   // RP-619 S1 adds `mirror.mjs` (the runner-owned bare mirror and its phase
   // clones). RP-619 S2 adds `scope.mjs` (the operator scope glob grammar) and
   // `import.mjs` (the host-side import/verify/build pipeline). `pipeline.mjs`
-  // (the post-session pipeline composing them) joined it too.
+  // (the post-session pipeline composing them) joined it too. `recovery.mjs`
+  // (start-up recovery and the archive-before-removal boundary) joined it too.
   it('ships `runner` as exactly its own nine files, overlapping neither other layer', async () => {
     const manifest = await layers();
     expect(manifest.runner).toEqual([
@@ -173,6 +174,7 @@ describe('layers.json — the core/workflow split (RP-180)', () => {
       '.claude/scripts/runner/mirror.mjs',
       '.claude/scripts/runner/observer.mjs',
       '.claude/scripts/runner/pipeline.mjs',
+      '.claude/scripts/runner/recovery.mjs',
       '.claude/scripts/runner/runner.mjs',
       '.claude/scripts/runner/scope.mjs',
       '.claude/scripts/runner/stop-class.mjs',
