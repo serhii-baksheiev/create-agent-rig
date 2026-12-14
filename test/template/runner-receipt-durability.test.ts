@@ -4,7 +4,18 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { skipUnless } from '../helpers/env.js';
 import { removeFixture } from '../helpers/remove-fixture.js';
+
+/** The opposite of `onlyOnWindows()` — see check-run-graceful.test.ts's own
+ * copy of this helper for why it stays local rather than moving to env.ts. */
+const onlyOnPosix = (): { ok: boolean; reason: string } => ({
+  ok: process.platform !== 'win32',
+  reason:
+    "the runner refuses to run on win32 (macOS/POSIX only — runner.mjs's own configuration " +
+    'gate rejects it before dispatch), and these two tests drive a real runner session ' +
+    'end-to-end rather than exercising the unsupported-platform refusal itself',
+});
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const checkoutUrl = pathToFileURL(
@@ -73,7 +84,8 @@ const instrumentedIo = (receiptPath: string, { failFileFsync = false } = {}) => 
 };
 
 describe('RP-619 hand-back receipt durability', () => {
-  it('fsyncs the receipt before rename and fsyncs its POSIX directory only after the receipt is visible', async () => {
+  it('fsyncs the receipt before rename and fsyncs its POSIX directory only after the receipt is visible', async (ctx) => {
+    skipUnless(ctx, onlyOnPosix().ok, onlyOnPosix().reason);
     const commonDir = await mkdtemp(path.join(tmpdir(), 'runner-receipt-durable-posix-'));
     const item = 'RP-619';
     const receiptPath = path.join(commonDir, 'rig-runner', 'handed-back', `${item}.json`);

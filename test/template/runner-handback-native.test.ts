@@ -5,6 +5,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
+import { skipUnless } from '../helpers/env.js';
 import { removeFixture } from '../helpers/remove-fixture.js';
 import { gitEnv } from '../../packages/cli/src/lib/git-env.js';
 
@@ -12,6 +13,16 @@ import { gitEnv } from '../../packages/cli/src/lib/git-env.js';
  * RP-619 PR3b — the native hand-back CLI uses the common adapter contract.
  * Label removal must be explicit, never an adapter-specific side channel.
  */
+
+/** The opposite of `onlyOnWindows()` — see check-run-graceful.test.ts's own
+ * copy of this helper for why it stays local rather than moving to env.ts. */
+const onlyOnPosix = (): { ok: boolean; reason: string } => ({
+  ok: process.platform !== 'win32',
+  reason:
+    "the runner refuses to run on win32 (macOS/POSIX only — runner.mjs's own configuration " +
+    'gate rejects it before dispatch), and these two tests drive a real runner session ' +
+    'end-to-end rather than exercising the unsupported-platform refusal itself',
+});
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const scripts = path.join(repoRoot, 'templates', 'agent-os', 'universal', '.claude', 'scripts');
@@ -236,7 +247,8 @@ describe('RP-619 PR3b — native hand-back command contract', () => {
     });
   });
 
-  it('refuses an item whose attempt record was already released without entering the ordinary runner loop', async () => {
+  it('refuses an item whose attempt record was already released without entering the ordinary runner loop', async (ctx) => {
+    skipUnless(ctx, onlyOnPosix().ok, onlyOnPosix().reason);
     const root = await mkdtemp(path.join(tmpdir(), 'runner-handback-native-released-'));
     roots.push(root);
     await cp(
@@ -266,7 +278,8 @@ describe('RP-619 PR3b — native hand-back command contract', () => {
     });
   });
 
-  it('hands back an owned PLAN attempt only after writing its exact branch/head receipt, then removes the runner label and releases its record', async () => {
+  it('hands back an owned PLAN attempt only after writing its exact branch/head receipt, then removes the runner label and releases its record', async (ctx) => {
+    skipUnless(ctx, onlyOnPosix().ok, onlyOnPosix().reason);
     const root = await mkdtemp(path.join(tmpdir(), 'runner-handback-native-owned-'));
     roots.push(root);
     const ownedWorktree = path.join(root, 'owned-attempt');
@@ -452,7 +465,8 @@ describe('RP-619 PR3b — native hand-back command contract', () => {
     ).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
-  it('hands back a retained found-reaped hold only after the owned clean receipt still proves its branch and head', async () => {
+  it('hands back a retained found-reaped hold only after the owned clean receipt still proves its branch and head', async (ctx) => {
+    skipUnless(ctx, onlyOnPosix().ok, onlyOnPosix().reason);
     const fixture = await ownedFixture();
     const record = JSON.parse(await readFile(fixture.attemptPath, 'utf8'));
     record.terminal = {
@@ -473,7 +487,8 @@ describe('RP-619 PR3b — native hand-back command contract', () => {
     ).resolves.toBe(`${JSON.stringify({ branch: 'runner/1-owned', headSha: fixture.headSha })}\n`);
   });
 
-  it('hands back a journaled completed attempt only after its owned branch and head still prove exact', async () => {
+  it('hands back a journaled completed attempt only after its owned branch and head still prove exact', async (ctx) => {
+    skipUnless(ctx, onlyOnPosix().ok, onlyOnPosix().reason);
     const fixture = await ownedFixture();
     const record = JSON.parse(await readFile(fixture.attemptPath, 'utf8'));
     record.terminal = {
@@ -550,7 +565,8 @@ describe('RP-619 PR3b — native hand-back command contract', () => {
     }
   });
 
-  it('refuses unsafe native ownership evidence and preserves the owned label, attempt record, and any foreign flag', async () => {
+  it('refuses unsafe native ownership evidence and preserves the owned label, attempt record, and any foreign flag', async (ctx) => {
+    skipUnless(ctx, onlyOnPosix().ok, onlyOnPosix().reason);
     const scenarios: Array<{
       name: string;
       mutate: (

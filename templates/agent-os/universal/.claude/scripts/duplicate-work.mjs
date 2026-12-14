@@ -531,7 +531,20 @@ if (invokedDirectly()) {
   const origin = originStatus(cwd);
   const branches = remoteBranches(cwd, origin);
   const prs = openPrs(parsed.ticket, cwd, origin);
-  const handedBackReceipt = readHandedBackReceipt({ commonDir: commonDirOf(cwd), item: parsed.ticket });
+  // `commonDirOf` rethrows any git failure it does not recognise as
+  // permissive (ENOENT, "not a git repository") — uncaught here, that
+  // crashes the CLI before any verdict is printed, which is worse than the
+  // verdict the already-computed sources (origin/branches/PRs) deserve to
+  // report. A receipt can only SUPPRESS a match (see `classify` below), so
+  // treating an unresolvable common dir as "no receipt" (`null`) never
+  // hides duplicate work — it only means this one extra signal is absent,
+  // same as if the item had never been handed back at all.
+  let handedBackReceipt;
+  try {
+    handedBackReceipt = readHandedBackReceipt({ commonDir: commonDirOf(cwd), item: parsed.ticket });
+  } catch {
+    handedBackReceipt = null;
+  }
   const result = classify({ ticket: parsed.ticket, ownBranch, branches, prs, handedBackReceipt });
   const exitCode = EXIT_CODES[result.verdict];
 

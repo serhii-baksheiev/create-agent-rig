@@ -6,6 +6,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
 import { gitEnv } from '../../packages/cli/src/lib/git-env.js';
+import { skipUnless } from '../helpers/env.js';
 import { removeFixture } from '../helpers/remove-fixture.js';
 import { stubCommand } from '../helpers/stub-command.js';
 
@@ -27,6 +28,16 @@ const unattendedFlagUrl = pathToFileURL(
 ).href;
 const loadAttempts = () => import(attemptsUrl);
 const run = promisify(execFile);
+/** The opposite of `onlyOnWindows()` — see check-run-graceful.test.ts's own
+ * copy of this helper for why it stays local rather than moving to env.ts. */
+const onlyOnPosix = (): { ok: boolean; reason: string } => ({
+  ok: process.platform !== 'win32',
+  reason:
+    "the runner refuses to run on win32 (macOS/POSIX only — runner.mjs's own configuration " +
+    'gate rejects it before dispatch), and these two tests drive a real runner session ' +
+    'end-to-end rather than exercising the unsupported-platform refusal itself',
+});
+
 const roots: string[] = [];
 
 const nativeUnattended = async (
@@ -100,8 +111,7 @@ describe('RP-619 G16 — native runner CLI startup reconciliation', () => {
       now: '2026-12-10T00:01:00.000Z',
     });
 
-    const preloadForOptions = preload.replace(/\\\\/g, '/');
-    const nodeOptions = [process.env.NODE_OPTIONS, `--import "${preloadForOptions}"`]
+    const nodeOptions = [process.env.NODE_OPTIONS, `--import=${pathToFileURL(preload).href}`]
       .filter(Boolean)
       .join(' ');
     const env = {
@@ -362,7 +372,8 @@ describe('RP-619 G16 — native runner CLI startup reconciliation', () => {
     ]);
   });
 
-  it('records a confirmed-dead registered check-run as interrupted, clears its owned flag, and stops before a new runner-owned item dispatches', async () => {
+  it('records a confirmed-dead registered check-run as interrupted, clears its owned flag, and stops before a new runner-owned item dispatches', async (ctx) => {
+    skipUnless(ctx, onlyOnPosix().ok, onlyOnPosix().reason);
     const root = await mkdtemp(path.join(tmpdir(), 'runner-cli-reconcile-dead-'));
     roots.push(root);
     const runDir = path.join(root, 'fresh-run');
@@ -503,12 +514,10 @@ describe('RP-619 G16 — native runner CLI startup reconciliation', () => {
       }),
     ]);
 
-    const preloadForOptions = preload.replace(/\\\\/g, '/');
-    const homePreloadForOptions = homePreload.replace(/\\\\/g, '/');
     const nodeOptions = [
       process.env.NODE_OPTIONS,
-      `--import "${homePreloadForOptions}"`,
-      `--import "${preloadForOptions}"`,
+      `--import=${pathToFileURL(homePreload).href}`,
+      `--import=${pathToFileURL(preload).href}`,
     ]
       .filter(Boolean)
       .join(' ');
@@ -599,7 +608,8 @@ describe('RP-619 G16 — native runner CLI startup reconciliation', () => {
     expect(worktrees).toEqual([`worktree ${await realpath(root)}`]);
   });
 
-  it('holds a confirmed-dead record when its scoped unattended flag names another item, retaining it before any next dispatch', async () => {
+  it('holds a confirmed-dead record when its scoped unattended flag names another item, retaining it before any next dispatch', async (ctx) => {
+    skipUnless(ctx, onlyOnPosix().ok, onlyOnPosix().reason);
     const root = await mkdtemp(path.join(tmpdir(), 'runner-cli-reconcile-foreign-flag-'));
     roots.push(root);
     const runDir = path.join(root, 'fresh-run');
@@ -704,12 +714,10 @@ describe('RP-619 G16 — native runner CLI startup reconciliation', () => {
       flagIntent: { item, runDir: priorAttemptDir },
     });
 
-    const preloadForOptions = preload.replace(/\\\\/g, '/');
-    const homePreloadForOptions = homePreload.replace(/\\\\/g, '/');
     const nodeOptions = [
       process.env.NODE_OPTIONS,
-      `--import "${homePreloadForOptions}"`,
-      `--import "${preloadForOptions}"`,
+      `--import=${pathToFileURL(homePreload).href}`,
+      `--import=${pathToFileURL(preload).href}`,
     ]
       .filter(Boolean)
       .join(' ');

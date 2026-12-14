@@ -617,6 +617,37 @@ describe('duplicate-work CLI — real git evidence, a stubbed gh', () => {
     }
   });
 
+  it('exit 3, verdict unverifiable — a git failure that is neither "no origin" (exit 2) nor "not a git repository" must not crash the CLI before any verdict is printed (RP-619 regression: commonDirOf is called unguarded, outside any try, at CLI top level)', async () => {
+    // `commonDirOf`'s own catch treats only TWO git failures as permissive:
+    // ENOENT (git missing) and stderr matching /not a git repository|not a
+    // work tree/i — every other git failure is a rethrow. That call,
+    // `commonDirOf(cwd)`, sits as a bare argument to `readHandedBackReceipt`
+    // at CLI top level, outside any try/catch, so the throw is never caught:
+    // the process crashes with an uncaught exception instead of reporting
+    // the `unverifiable` verdict every OTHER unreadable-git-source case in
+    // this file reports (see the non-repo-cwd test just above). The stub's
+    // exit code is deliberately 1, not `NO_ORIGIN_EXIT_CODE` (2), so this is
+    // never read as "no origin" (which would make the expected verdict
+    // `clean`, not `unverifiable`), and its stderr is deliberately unrelated
+    // to both of `commonDirOf`'s permissive messages — the exact gap this
+    // test pins. `git` itself is stubbed, so no further real git call is
+    // made against the shared `checkout` fixture after this point.
+    const git = await stubCommand(
+      'git',
+      "process.stderr.write('fatal: unable to read current working directory: No such file or directory (simulated, unrelated to no-origin/not-a-git-repository)\\n'); return { exitCode: 1 };",
+    );
+    const gh = await ghListing([]);
+    try {
+      const result = await runCli(checkout, ['--ticket', 'RP-9036', '--json'], hermeticEnv());
+      expect(result.code, result.out).toBe(3);
+      const parsed = JSON.parse(result.stdout.trim()) as DuplicateWorkResult;
+      expect(parsed.verdict, result.out).toBe('unverifiable');
+    } finally {
+      gh.restore();
+      git.restore();
+    }
+  });
+
   it('exit 0, verdict clean — gh answers "not a known GitHub host", so the PR source is not-applicable (decided by gh, not URL text)', async () => {
     // The rule this pins: a `gh` failure whose stderr contains "none of the
     // git remotes configured for this repository point to a known GitHub

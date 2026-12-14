@@ -2,8 +2,9 @@ import { execFile } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
+import { skipUnless } from '../helpers/env.js';
 import { removeFixture } from '../helpers/remove-fixture.js';
 
 /**
@@ -35,6 +36,16 @@ const dispatch = path.join(
   'runner',
   'claude-dispatch.mjs',
 );
+
+/** The opposite of `onlyOnWindows()` — see check-run-graceful.test.ts's own
+ * copy of this helper for why it stays local rather than moving to env.ts. */
+const onlyOnPosix = (): { ok: boolean; reason: string } => ({
+  ok: process.platform !== 'win32',
+  reason:
+    "the runner refuses to run on win32 (macOS/POSIX only — runner.mjs's own configuration " +
+    'gate rejects it before dispatch), and these two tests drive a real runner session ' +
+    'end-to-end rather than exercising the unsupported-platform refusal itself',
+});
 
 const roots: string[] = [];
 afterEach(async () => {
@@ -99,9 +110,7 @@ const fixture = async (
     `import { createRequire, syncBuiltinESMExports } from 'node:module';\nconst require = createRequire(import.meta.url);\nconst childProcess = require('node:child_process');\nconst originalSpawn = childProcess.spawn;\nconst fixtureScript = process.env.RUNNER_EXEC_FIXTURE_SCRIPT;\nconst fixtureEnv = Object.fromEntries(Object.entries(process.env).filter(([name]) => name.startsWith('RUNNER_EXEC_')));\nchildProcess.spawn = (command, args, options) => command === 'claude' ? originalSpawn(process.execPath, [fixtureScript, ...args], { ...options, env: { ...options.env, ...fixtureEnv } }) : originalSpawn(command, args, options);\nsyncBuiltinESMExports();\n`,
     'utf8',
   );
-  // Forward slashes and quotes are required in NODE_OPTIONS on Windows.
-  const preloadForOptions = preload.replace(/\\/g, '/');
-  const nodeOptions = [process.env.NODE_OPTIONS, `--import "${preloadForOptions}"`]
+  const nodeOptions = [process.env.NODE_OPTIONS, `--import=${pathToFileURL(preload).href}`]
     .filter(Boolean)
     .join(' ');
   return {
@@ -118,7 +127,8 @@ const fixture = async (
 };
 
 describe('RP-619 G15 — exec mode validates its CLI before spawning Claude', () => {
-  it('invalid CLI arguments exit 2 and leave the test-owned Claude executable unspawned', async () => {
+  it('invalid CLI arguments exit 2 and leave the test-owned Claude executable unspawned', async (ctx) => {
+    skipUnless(ctx, onlyOnPosix().ok, onlyOnPosix().reason);
     const { root, attemptDir, env } = await fixture('');
     const marker = path.join(root, 'claude-spawned');
 
@@ -131,7 +141,8 @@ describe('RP-619 G15 — exec mode validates its CLI before spawning Claude', ()
     await expect(readFile(marker, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
-  it('an invalid runner config exits 2 and leaves the test-owned Claude executable unspawned', async () => {
+  it('an invalid runner config exits 2 and leaves the test-owned Claude executable unspawned', async (ctx) => {
+    skipUnless(ctx, onlyOnPosix().ok, onlyOnPosix().reason);
     const events = `${JSON.stringify({ type: 'system', subtype: 'init', mcp_servers: [] })}\n`;
     const { root, attemptDir, configPath, env } = await fixture(events, {
       config: { ...SUCCESS_CONFIG, allowedTools: ['--max-turns'] },
@@ -149,7 +160,8 @@ describe('RP-619 G15 — exec mode validates its CLI before spawning Claude', ()
 });
 
 describe('RP-619 G15 — exec mode uses the hardened builder argv', () => {
-  it('the spawned Claude process receives the configured ceiling, permission mode, allowlist and strict empty MCP configuration', async () => {
+  it('the spawned Claude process receives the configured ceiling, permission mode, allowlist and strict empty MCP configuration', async (ctx) => {
+    skipUnless(ctx, onlyOnPosix().ok, onlyOnPosix().reason);
     const rootConfig = {
       permissionMode: 'acceptEdits',
       allowedTools: ['Edit', 'Write'],
@@ -192,7 +204,8 @@ describe('RP-619 G15 — exec mode uses the hardened builder argv', () => {
 });
 
 describe('RP-619 G15 — exec mode fails closed on malformed stream JSON', () => {
-  it('a malformed first line returns the untrusted exit, writes a bounded refusal digest and never relays the raw line', async () => {
+  it('a malformed first line returns the untrusted exit, writes a bounded refusal digest and never relays the raw line', async (ctx) => {
+    skipUnless(ctx, onlyOnPosix().ok, onlyOnPosix().reason);
     const malformed = '{not-json-and-not-safe-to-relay}';
     const { attemptDir, configPath, env } = await fixture(`${malformed}\n`, { hold: true });
 
@@ -211,7 +224,8 @@ describe('RP-619 G15 — exec mode fails closed on malformed stream JSON', () =>
 });
 
 describe('RP-619 G15 — exec mode bounds one stream line before parsing it', () => {
-  it('a newline-less line over 64 KiB kills a held producer before it can keep the attempt open', async () => {
+  it('a newline-less line over 64 KiB kills a held producer before it can keep the attempt open', async (ctx) => {
+    skipUnless(ctx, onlyOnPosix().ok, onlyOnPosix().reason);
     const oversized = `unterminated-stream-${'x'.repeat(64 * 1024 + 1)}`;
     const { attemptDir, configPath, env } = await fixture(oversized, { hold: true });
     const started = Date.now();
@@ -229,7 +243,8 @@ describe('RP-619 G15 — exec mode bounds one stream line before parsing it', ()
     expect(JSON.parse(rawDigest).init).toEqual({ trusted: false, servers: [], count: 0 });
   });
 
-  it('a watchdog-bounded newline-less producer returns refusal before the caller must terminate it', async () => {
+  it('a watchdog-bounded newline-less producer returns refusal before the caller must terminate it', async (ctx) => {
+    skipUnless(ctx, onlyOnPosix().ok, onlyOnPosix().reason);
     const oversized = `unterminated-watchdog-${'x'.repeat(64 * 1024 + 1)}`;
     const { root, attemptDir, configPath, env } = await fixture(oversized, { hold: true });
     const pidMarker = path.join(root, 'claude.pid');
@@ -255,7 +270,8 @@ describe('RP-619 G15 — exec mode bounds one stream line before parsing it', ()
     }
   });
 
-  it('a finite line over 64 KiB returns the untrusted exit and leaves only a bounded refusal digest', async () => {
+  it('a finite line over 64 KiB returns the untrusted exit and leaves only a bounded refusal digest', async (ctx) => {
+    skipUnless(ctx, onlyOnPosix().ok, onlyOnPosix().reason);
     const oversized = JSON.stringify({
       type: 'system',
       subtype: 'init',
@@ -277,7 +293,8 @@ describe('RP-619 G15 — exec mode bounds one stream line before parsing it', ()
     expect(rawDigest).not.toContain('padding');
   });
 
-  it('a line over 64 KiB returns the untrusted exit and leaves only a bounded refusal digest', async () => {
+  it('a line over 64 KiB returns the untrusted exit and leaves only a bounded refusal digest', async (ctx) => {
+    skipUnless(ctx, onlyOnPosix().ok, onlyOnPosix().reason);
     const oversized = JSON.stringify({
       type: 'system',
       subtype: 'init',
@@ -301,7 +318,8 @@ describe('RP-619 G15 — exec mode bounds one stream line before parsing it', ()
 });
 
 describe('RP-619 G15 — exec mode bounds retained stream events', () => {
-  it('more than 10,000 small events refuse rather than accepting a late result beyond the retention cap', async () => {
+  it('more than 10,000 small events refuse rather than accepting a late result beyond the retention cap', async (ctx) => {
+    skipUnless(ctx, onlyOnPosix().ok, onlyOnPosix().reason);
     const lateSubtype = 'late-result-must-not-be-accepted';
     const events = [
       { type: 'system', subtype: 'init', mcp_servers: [] },
@@ -335,7 +353,8 @@ describe('RP-619 G15 — exec mode bounds retained stream events', () => {
 });
 
 describe('RP-619 G15 — exec mode rejects an unexpected live init event', () => {
-  it('an unexpected init kills the fake Claude child, returns the distinct untrusted exit and records names without account data', async () => {
+  it('an unexpected init kills the fake Claude child, returns the distinct untrusted exit and records names without account data', async (ctx) => {
+    skipUnless(ctx, onlyOnPosix().ok, onlyOnPosix().reason);
     const account = 'x';
     const events = `${JSON.stringify({
       type: 'system',
@@ -365,7 +384,8 @@ describe('RP-619 G15 — exec mode rejects an unexpected live init event', () =>
 });
 
 describe('RP-619 G15 — exec mode refuses a stream with no init event', () => {
-  it('a non-init stream is stopped, returns the same untrusted exit and records no invented clean init', async () => {
+  it('a non-init stream is stopped, returns the same untrusted exit and records no invented clean init', async (ctx) => {
+    skipUnless(ctx, onlyOnPosix().ok, onlyOnPosix().reason);
     const events = `${JSON.stringify({
       type: 'assistant',
       message: { id: 'first-message', usage: { input_tokens: 1, output_tokens: 1 } },
@@ -385,7 +405,8 @@ describe('RP-619 G15 — exec mode refuses a stream with no init event', () => {
 });
 
 describe('RP-619 G15 — exec mode recognizes known hook lifecycle events before init', () => {
-  it('accepts known hook lifecycle events before a trusted init while retaining only the trusted init and result usage', async () => {
+  it('accepts known hook lifecycle events before a trusted init while retaining only the trusted init and result usage', async (ctx) => {
+    skipUnless(ctx, onlyOnPosix().ok, onlyOnPosix().reason);
     const hookStartedSentinel = 'hook-started-detail-must-not-escape';
     const hookResponseSentinel = 'hook-response-detail-must-not-escape';
     const events = [
@@ -434,7 +455,8 @@ describe('RP-619 G15 — exec mode recognizes known hook lifecycle events before
     expect(rawDigest).not.toContain('hook_name');
   });
 
-  it('refuses an unknown system subtype before a later trusted init', async () => {
+  it('refuses an unknown system subtype before a later trusted init', async (ctx) => {
+    skipUnless(ctx, onlyOnPosix().ok, onlyOnPosix().reason);
     const unknownSentinel = 'unknown-system-detail-must-not-escape';
     const events = [
       { type: 'system', subtype: 'hook_unrecognized', detail: unknownSentinel },
@@ -465,7 +487,8 @@ describe('RP-619 G15 — exec mode recognizes known hook lifecycle events before
 });
 
 describe('RP-619 G15 — exec mode reduces a trusted completed stream', () => {
-  it('a clean init and result write a bounded digest with usage and subtype while raw stream data never reaches stdout', async () => {
+  it('a clean init and result write a bounded digest with usage and subtype while raw stream data never reaches stdout', async (ctx) => {
+    skipUnless(ctx, onlyOnPosix().ok, onlyOnPosix().reason);
     const rawSentinel = 'raw-stream-detail-must-not-escape';
     const rawFirst = `${rawSentinel}${'x'.repeat(35 * 1024)}`;
     const rawSecond = 'y'.repeat(35 * 1024);
@@ -519,7 +542,8 @@ describe('RP-619 G15 — exec mode reduces a trusted completed stream', () => {
 });
 
 describe('RP-619 G15 — exec mode gives Claude an isolated runner environment', () => {
-  it('does not inherit ambient credentials, Claude or foreign Rig variables, while preserving the minimal execution context', async () => {
+  it('does not inherit ambient credentials, Claude or foreign Rig variables, while preserving the minimal execution context', async (ctx) => {
+    skipUnless(ctx, onlyOnPosix().ok, onlyOnPosix().reason);
     const events = `${JSON.stringify({ type: 'system', subtype: 'init', mcp_servers: [] })}\n`;
     const { root, attemptDir, configPath, env } = await fixture(events);
     const environmentPath = path.join(root, 'claude-environment.json');
@@ -562,7 +586,8 @@ describe('RP-619 G15 — exec mode gives Claude an isolated runner environment',
     });
   });
 
-  it('preserves USER as the native authentication locator without inheriting the ambient environment', async () => {
+  it('preserves USER as the native authentication locator without inheriting the ambient environment', async (ctx) => {
+    skipUnless(ctx, onlyOnPosix().ok, onlyOnPosix().reason);
     const events = `${JSON.stringify({ type: 'system', subtype: 'init', mcp_servers: [] })}\n`;
     const { root, attemptDir, configPath, env } = await fixture(events);
     const userPath = path.join(root, 'claude-user');
@@ -583,7 +608,8 @@ describe('RP-619 G15 — exec mode gives Claude an isolated runner environment',
 });
 
 describe('RP-619 security — exec mode carries private prompts outside argv', () => {
-  it('passes the exact private prompt over stdin while neither the spawned Claude argv nor the dispatcher command line contains it', async () => {
+  it('passes the exact private prompt over stdin while neither the spawned Claude argv nor the dispatcher command line contains it', async (ctx) => {
+    skipUnless(ctx, onlyOnPosix().ok, onlyOnPosix().reason);
     const events = `${JSON.stringify({ type: 'system', subtype: 'init', mcp_servers: [] })}\n`;
     const { root, attemptDir, configPath, env } = await fixture(events);
     const privatePrompt = 'private tracker body: account notes that must not enter argv';
@@ -608,7 +634,8 @@ describe('RP-619 security — exec mode carries private prompts outside argv', (
 });
 
 describe('RP-619 security — exec mode confines private prompt files to the owned attempt', () => {
-  it('refuses a prompt file outside the attempt directory before spawning Claude and names the containment failure', async () => {
+  it('refuses a prompt file outside the attempt directory before spawning Claude and names the containment failure', async (ctx) => {
+    skipUnless(ctx, onlyOnPosix().ok, onlyOnPosix().reason);
     const events = `${JSON.stringify({ type: 'system', subtype: 'init', mcp_servers: [] })}\n`;
     const { root, attemptDir, configPath, env } = await fixture(events);
     const outsidePrompt = path.join(root, 'outside-prompt.txt');
@@ -629,7 +656,8 @@ describe('RP-619 security — exec mode confines private prompt files to the own
     await expect(readFile(marker, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
-  it('refuses an attempt-local symlink before spawning Claude and names the regular-file failure', async () => {
+  it('refuses an attempt-local symlink before spawning Claude and names the regular-file failure', async (ctx) => {
+    skipUnless(ctx, onlyOnPosix().ok, onlyOnPosix().reason);
     const events = `${JSON.stringify({ type: 'system', subtype: 'init', mcp_servers: [] })}\n`;
     const { root, attemptDir, configPath, env } = await fixture(events);
     const outsidePrompt = path.join(root, 'outside-prompt.txt');
@@ -653,7 +681,8 @@ describe('RP-619 security — exec mode confines private prompt files to the own
     await expect(readFile(marker, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
-  it('refuses a prompt file over 64 KiB before spawning Claude without relaying its contents', async () => {
+  it('refuses a prompt file over 64 KiB before spawning Claude without relaying its contents', async (ctx) => {
+    skipUnless(ctx, onlyOnPosix().ok, onlyOnPosix().reason);
     const events = `${JSON.stringify({ type: 'system', subtype: 'init', mcp_servers: [] })}\n`;
     const { root, attemptDir, configPath, env } = await fixture(events);
     const promptFile = path.join(attemptDir, 'oversized-prompt.txt');
