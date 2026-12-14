@@ -10,10 +10,13 @@
  *
  * So on win32 the stub IS a real executable: a link to the running node
  * binary named `<name>.exe`, plus `NODE_OPTIONS=--require <preload>` — the
- * preload runs before node resolves its main script, sees that it is running
- * as `<name>`, answers from the handler, and exits. Any other node child
- * under the same NODE_OPTIONS sees a basename that is not `<name>` and
- * returns at once. Measured in `test/template/stub-command.test.ts`.
+ * preload runs before node resolves its main script, sees that
+ * `process.execPath` names *this preload's own* `<name>.exe` (the file
+ * beside the preload itself, compared ignoring case and separator),
+ * answers from the handler, and exits. Any other node child under the same
+ * NODE_OPTIONS — a different fixture's executable, or an ordinary node
+ * invocation — does not match and returns at once. Measured in
+ * `test/template/stub-command.test.ts`.
  *
  * Limit: node reads the stub's first argument before the preload runs, so an
  * invocation whose first word is a node flag (`--version`, `-c`) is answered
@@ -84,11 +87,15 @@ export const materializeStubExecutable = async (
 
 const preloadSource = (name: string, handlerBody: string): string => `'use strict';
 const path = require('node:path');
-// win32: the binary itself is named after the command; POSIX: the shell
-// wrapper marks the exec with an environment variable. Either way an
-// ordinary node child under the same NODE_OPTIONS matches neither.
+// win32: process.execPath must name THIS preload's own fixture executable
+// (the file beside the preload, __dirname/<name>.exe), compared ignoring
+// case and separator. POSIX: the shell wrapper marks the exec with an
+// environment variable. Either way an ordinary node child under the same
+// NODE_OPTIONS matches neither.
+const normalize = (p) => p.toLowerCase().replace(/\\//g, '\\\\');
 const isStub =
-  path.basename(process.execPath).replace(/\\.exe$/i, '') === ${JSON.stringify(name)} ||
+  normalize(process.execPath) ===
+    normalize(path.join(__dirname, ${JSON.stringify(`${name}.exe`)})) ||
   process.env.__STUB_COMMAND === ${JSON.stringify(name)};
 if (!isStub) {
   // not the stub
