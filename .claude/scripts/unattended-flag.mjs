@@ -184,7 +184,10 @@ const FOLDED_RULEBOOK_PREFIXES = RULEBOOK_PREFIXES.map((prefix) => prefix.toLowe
  * generated rig) › "isRulebookPath: a trailing dot or space on a path
  * component is judged the same as the component with it stripped (RP-243)".
  */
-const stripTrailingDotsAndSpaces = (component) => {
+// Exported so another module folding a path for a DIFFERENT matching
+// purpose can share this exact per-component rule rather than re-deriving
+// it — `invariants.md`, "one mechanism, one implementation".
+export const stripTrailingDotsAndSpaces = (component) => {
   if (/^\.+$/.test(component)) return component;
   let end = component.length;
   while (end > 0) {

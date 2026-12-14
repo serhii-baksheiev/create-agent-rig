@@ -14,29 +14,49 @@
  * `importBundle({ mirror, bundle, base, token })` reads the bundle's own
  * text header directly — never trusting `git bundle verify` alone, which
  * passes a bundle this pipeline must still refuse (a satisfiable but wrong
- * prerequisite). It accepts only a bundle naming exactly one ref, spelled
- * `HEAD` or under `refs/heads/`, whose one prerequisite is exactly `base`,
- * and lands it at `refs/quarantine/<token>/head` with a plain `git fetch`
+ * prerequisite, or a truncated pack past the header — both pass `verify`,
+ * which only reads the header and checks the prerequisite is satisfiable).
+ * It accepts only a bundle naming exactly one ref, spelled `HEAD` or under
+ * `refs/heads/`, whose one prerequisite is exactly `base`. Only once those
+ * header checks pass does it run `git bundle verify` against the mirror as
+ * a second, defence-in-depth gate, then lands the bundle at
+ * `refs/quarantine/<token>/head` with `git fetch -c fetch.fsckObjects=true`
  * from the bundle file — never writing any other ref, including a tag or
  * `refs/replace/*`, both of which the header check alone refuses by
- * namespace.
+ * namespace. `fsckObjects` refuses a structurally malformed object (for
+ * example, a tree with two entries sharing one name) before it ever enters
+ * the mirror. A `bundle-invalid` reason is always a fixed phrase, naming
+ * neither the ref, the bundle's own `error.message`, nor git's stderr — a
+ * session names its own ref, and a reason that embedded the fetch argv or
+ * stderr verbatim could echo a secret value the session wove into that ref
+ * name.
  *
  * `verifyAttempt({ mirror, base, head, scope, allowRulebook, tokenValues })`
  * checks, in order: history shape (two codes this file names itself, since
  * neither the plan nor the design note does — `no-change` for `head ===
  * base`, `history-not-linear` for a merge commit or a base that is not an
- * ancestor); the four hard-refused paths (`.github/`, `.husky/`,
- * `.claude/hooks/dod-checks.json`, `.rig-session-run/`), refused whatever
- * the scope or the rulebook allow-list say; a new symlink or gitlink mode,
- * refused regardless of scope; a rulebook path, legitimised only by a
+ * ancestor); the six hard-refused paths (`.github/`, `.husky/`,
+ * `.claude/hooks/dod-checks.json`, `.rig-session-run/`, `package.json`,
+ * `scripts/`), refused whatever the scope or the rulebook allow-list say —
+ * matched against the path
+ * NFC-normalised (as `scope.mjs` does for a scope match) and, per
+ * component, case-folded with trailing dots/spaces stripped
+ * (`stripTrailingDotsAndSpaces`, `unattended-flag.mjs`, the same stripping
+ * the rulebook gate applies), so a case or trailing-dot variant that
+ * resolves to the same file on APFS/NTFS is refused identically to its
+ * canonical spelling; a new symlink or gitlink
+ * mode, refused regardless of scope; a rulebook path, legitimised only by a
  * non-widening `allowRulebook` entry (`isWidening`, `unattended-flag.mjs`)
  * that is itself the path's own prefix — with `.claude/queue.board` refused
  * even then, the same carve-out `guard-rulebook.mjs` enforces for a live
- * edit; an ordinary path against `scope` (`pathInScope`, `scope.mjs`); and a
- * blob or path name carrying a `secrets.mjs` credential shape or a swept
- * `tokenValues` entry in its raw, base64, hex or reversed form. A refusal's
- * `reason` is always built from the path or a fixed phrase, never from the
- * blob content or a swept value, so no refusal can echo what it refused.
+ * edit — and even once legitimised, still judged against `scope` like any
+ * other path: the allow-list exempts a rulebook path from the rulebook gate,
+ * never from scope; an ordinary path against `scope` (`pathInScope`,
+ * `scope.mjs`); and a blob or path name carrying a `secrets.mjs` credential
+ * shape or a swept `tokenValues` entry in its raw, base64, hex or reversed
+ * form. Every refusal `reason` in this function is a fixed phrase — never
+ * the path, the canonical rulebook spelling, or the blob content — so no
+ * refusal can echo what it refused, regardless of which check ran first.
  *
  * `buildCommit({ mirror, base, head, message, committer, token })` runs
  * `git commit-tree <head^{tree}> -p <base> -m <message>` with `committer`
@@ -48,13 +68,19 @@
  *     delete and an add, never a rename, so a path that only reaches its
  *     new location through a rename the scope would also have covered a
  *     plain add for is not specially handled;
- *   - `git diff --raw` quotes a path carrying a tab, a newline or other
- *     unusual bytes (`core.quotepath`); this parser splits on a literal
- *     tab and does not unquote one;
+ *   - the diff is read with `-z`, so a path is never C-quoted
+ *     (`core.quotepath`) and every check sees the raw path bytes;
  *   - the secret sweep is exactly `findSecretValues` (`lib/secrets.mjs`)
  *     plus a literal match on each `tokenValues` entry and its base64, hex
  *     and reversed forms — not every encoding, and not an entropy
- *     analyser; `lib/secrets.mjs`'s own header states what shapes it knows.
+ *     analyser; `lib/secrets.mjs`'s own header states what shapes it knows;
+ *   - a changed blob is read with a `maxBuffer` sized from its own
+ *     `cat-file -s`, not a fixed cap — so a blob the sweep cannot read for
+ *     any reason (oversize for a fixed cap, or corrupt) is refused rather
+ *     than silently skipped, never truncated and swept short: a read past
+ *     `maxBuffer` throws, and the throw is what the refusal is built from;
+ *     this module does not independently re-verify the size `cat-file -s`
+ *     reported.
  *
  * Pinned by `test/template/runner-import.test.ts` (absent in a generated
  * rig) › "copies a plain regular file within the size bound", › "refuses a
@@ -68,8 +94,21 @@
  * even when the allow-list names it exactly", › "hard-refuses a change
  * under .github/ even when scope is **", › "refuses a blob carrying the raw
  * secret value, and never echoes it in the refusal", › "has exactly one
- * parent, the base — not the session head and not a merge", and › "is
- * stored at refs/rig/built/<token>, matching the returned sha".
+ * parent, the base — not the session head and not a merge", › "is
+ * stored at refs/rig/built/<token>, matching the returned sha", › "refuses
+ * a bundle carrying a structurally malformed object (duplicate tree
+ * entries), with no quarantine ref created", › "hard-refuses a non-ASCII
+ * path under .github/ even when scope is ** (git diff --raw quoting, no
+ * -z)", › "resolves the two remaining non-ASCII-quoting instances: .husky/
+ * hard-refused, .claude/hooks/ rulebook-refused (git diff --raw, no -z)", ›
+ * "hard-refuses every case/trailing-dot spelling variant of a hard-refused
+ * path, even when the rulebook allow-list would otherwise legitimise it", ›
+ * "refuses a blob the secret sweep cannot read, whether the cause is sheer
+ * size (oversize blob + swept secret) or outright corruption (unreadable
+ * blob, no secret at all)", › "never echoes a swept secret value back in a
+ * refusal — importBundle's ref-name reason, and the four path-echoing
+ * verifyAttempt reasons", and › "refuses an allowed rulebook path that is
+ * outside the item scope".
  */
 import { execFileSync } from 'node:child_process';
 import { constants as fsConstants } from 'node:fs';
@@ -77,7 +116,7 @@ import { mkdir, open, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { withoutGitLocation } from '../git-env.mjs';
 import { findSecretValues } from '../lib/secrets.mjs';
-import { canonicalRulebookPath, isWidening } from '../unattended-flag.mjs';
+import { canonicalRulebookPath, isWidening, stripTrailingDotsAndSpaces } from '../unattended-flag.mjs';
 import { minimalChildEnv } from './claude-dispatch.mjs';
 import { pathInScope } from './scope.mjs';
 
@@ -87,10 +126,32 @@ export const HARD_REFUSED_PATHS = Object.freeze([
   '.husky/',
   '.claude/hooks/dod-checks.json',
   '.rig-session-run/',
+  'package.json',
+  'scripts/',
 ]);
 
-const isHardRefusedPath = (rel) =>
-  HARD_REFUSED_PATHS.some((entry) => (entry.endsWith('/') ? rel.startsWith(entry) : rel === entry));
+/**
+ * NFC-normalise, case-fold and strip each component's trailing dots/spaces
+ * (`stripTrailingDotsAndSpaces`) — the same folding the rulebook gate
+ * (`canonicalRulebookPath`) and `scope.mjs` already apply, so a path that
+ * resolves to the same file on a case-insensitive or trailing-dot-folding
+ * filesystem (APFS, NTFS) is judged identically to its canonical spelling.
+ */
+const foldHardRefusedCandidate = (rel) =>
+  rel
+    .normalize('NFC')
+    .split('/')
+    .map((component) => stripTrailingDotsAndSpaces(component).toLowerCase())
+    .join('/');
+
+const FOLDED_HARD_REFUSED_PATHS = HARD_REFUSED_PATHS.map(foldHardRefusedCandidate);
+
+const isHardRefusedPath = (rel) => {
+  const folded = foldHardRefusedCandidate(rel);
+  return FOLDED_HARD_REFUSED_PATHS.some((entry) =>
+    entry.endsWith('/') ? folded.startsWith(entry) : folded === entry,
+  );
+};
 
 const gitEnv = () => ({
   ...withoutGitLocation(minimalChildEnv()),
@@ -184,30 +245,68 @@ export async function importBundle({ mirror, bundle, base, token }) {
     return { refused: 'bundle-invalid', reason: 'the bundle prerequisite does not match the expected base' };
   }
 
-  const target = `refs/quarantine/${token}/head`;
   const env = gitEnv();
+  const resolvedBundle = path.resolve(bundle);
+
+  // Defence-in-depth, never the only gate (this file's own header): a
+  // satisfiable-but-wrong prerequisite, or a truncated pack past the header,
+  // both pass `bundle verify` — the header checks above and the fsck'd fetch
+  // below are what actually decide this.
   try {
-    execFileSync(
-      'git',
-      ['-C', mirror, 'fetch', '--no-tags', '--quiet', path.resolve(bundle), `${ref.name}:${target}`],
-      { encoding: 'utf8', env },
-    );
-  } catch (error) {
-    return {
-      refused: 'bundle-invalid',
-      reason: `importing the bundle failed: ${error?.message ?? 'git fetch failed'}`,
-    };
+    execFileSync('git', ['-C', mirror, 'bundle', 'verify', resolvedBundle], {
+      encoding: 'utf8',
+      env: env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+  } catch {
+    return { refused: 'bundle-invalid', reason: 'the bundle failed verification against the mirror' };
+  }
+
+  const target = `refs/quarantine/${token}/head`;
+  const fetchArgs = [
+    '-C',
+    mirror,
+    '-c',
+    'fetch.fsckObjects=true',
+    'fetch',
+    '--no-tags',
+    '--quiet',
+    resolvedBundle,
+    `${ref.name}:${target}`,
+  ];
+  try {
+    execFileSync('git', fetchArgs, { encoding: 'utf8', env: env, stdio: ['ignore', 'pipe', 'pipe'] });
+  } catch {
+    // Fixed phrase only: the argv above carries the session's own ref name,
+    // and git's stderr is session-influenced text too, so neither reaches
+    // the reason (this file's header; a session could otherwise smuggle a
+    // swept secret value out through the ref it names).
+    return { refused: 'bundle-invalid', reason: 'importing the bundle into the mirror failed' };
   }
   return execFileSync('git', ['-C', mirror, 'rev-parse', target], { encoding: 'utf8', env }).trim();
 }
 
-/** One raw `git diff --raw` line, as `{ oldMode, newMode, oldSha, newSha, status, path }`. */
-function parseRawDiffLine(line) {
-  const tab = line.indexOf('\t');
-  const meta = line.slice(0, tab).slice(1).trim().split(/\s+/);
-  const [oldMode, newMode, oldSha, newSha, status] = meta;
-  const paths = line.slice(tab + 1).split('\t');
-  return { oldMode, newMode, oldSha, newSha, status, path: paths[paths.length - 1] };
+/**
+ * `git diff --raw --no-renames -z` output, NUL-split rather than parsed from
+ * the default tab/newline form. Without `-z`, git C-quotes a path carrying a
+ * non-ASCII byte (`core.quotepath`), and a quoted string never matches a
+ * `startsWith('.github/')`-style check or `canonicalRulebookPath` at all —
+ * `-z` never quotes, so every check below sees the raw path.
+ *
+ * With `--no-renames`, each record is exactly two NUL-terminated fields: the
+ * `:oldmode newmode oldsha newsha status` line (no score, since a rename/copy
+ * status never appears without `-M`/`-C`), then the path.
+ */
+function parseRawDiffZ(output) {
+  const tokens = output.split('\0');
+  if (tokens.length > 0 && tokens[tokens.length - 1] === '') tokens.pop();
+  const entries = [];
+  for (let i = 0; i + 1 < tokens.length; i += 2) {
+    const meta = tokens[i].slice(1).trim().split(/\s+/);
+    const [oldMode, newMode, oldSha, newSha, status] = meta;
+    entries.push({ oldMode, newMode, oldSha, newSha, status, path: tokens[i + 1] });
+  }
+  return entries;
 }
 
 const ZERO_SHA = /^0+$/;
@@ -258,24 +357,21 @@ export async function verifyAttempt({ mirror, base, head, scope, allowRulebook, 
 
   let rawDiff;
   try {
-    rawDiff = git(['diff', '--raw', '--no-renames', base, head]).trim();
+    rawDiff = git(['diff', '--raw', '--no-renames', '-z', base, head]);
   } catch {
     return { refused: 'history-not-linear', reason: 'could not diff base and head' };
   }
-  const entries = rawDiff === '' ? [] : rawDiff.split('\n').map(parseRawDiffLine);
+  const entries = rawDiff === '' ? [] : parseRawDiffZ(rawDiff);
 
   for (const entry of entries) {
     if (isHardRefusedPath(entry.path)) {
-      return { refused: 'hard-refused-path', reason: `${entry.path} is refused regardless of scope` };
+      return { refused: 'hard-refused-path', reason: 'a changed path is refused regardless of scope' };
     }
   }
 
   for (const entry of entries) {
     if (entry.newMode === '120000' || entry.newMode === '160000') {
-      return {
-        refused: 'diff-out-of-scope',
-        reason: `${entry.path} is a new symlink or gitlink, never in scope`,
-      };
+      return { refused: 'diff-out-of-scope', reason: 'a new symlink or gitlink is never in scope' };
     }
   }
 
@@ -295,15 +391,14 @@ export async function verifyAttempt({ mirror, base, head, scope, allowRulebook, 
         (entryAllow) => canonical === entryAllow || canonical.startsWith(entryAllow),
       );
       if (!allowed) {
-        return {
-          refused: 'diff-out-of-scope',
-          reason: `${canonical} is a rulebook path with no covering allow entry`,
-        };
+        return { refused: 'diff-out-of-scope', reason: 'a rulebook path has no covering allow entry' };
       }
-      continue;
+      // A legitimising allow entry exempts a rulebook path from the
+      // RULEBOOK gate only — it still has to pass `scope` below like any
+      // other path, so this falls through rather than `continue`s.
     }
     if (!pathInScope(scope, entry.path)) {
-      return { refused: 'diff-out-of-scope', reason: `${entry.path} is outside the item scope` };
+      return { refused: 'diff-out-of-scope', reason: 'a changed path is outside the item scope' };
     }
   }
 
@@ -318,15 +413,35 @@ export async function verifyAttempt({ mirror, base, head, scope, allowRulebook, 
     if (ZERO_SHA.test(entry.newSha)) continue;
     let blob;
     try {
-      blob = git(['cat-file', '-p', entry.newSha]);
+      const sizeOutput = git(['cat-file', '-s', entry.newSha]).trim();
+      const size = Number.parseInt(sizeOutput, 10);
+      if (!Number.isInteger(size) || size < 0) {
+        throw new Error('cat-file -s did not report a usable size');
+      }
+      // Sized from the blob's own declared size, never Node's 1 MiB default
+      // `maxBuffer` — a blob this sweep cannot read, for any reason (too
+      // large for that default, or a corrupted loose object), must be
+      // refused, never silently skipped past both the credential-shape and
+      // the swept-value check below.
+      blob = execFileSync('git', ['-C', mirror, 'cat-file', '-p', entry.newSha], {
+        encoding: 'utf8',
+        env: env,
+        maxBuffer: size + 1024,
+      });
     } catch {
-      continue;
+      return {
+        refused: 'secret-in-diff',
+        reason: 'a changed blob could not be read for the secret sweep',
+      };
     }
     if (findSecretValues(blob).length > 0) {
-      return { refused: 'secret-in-diff', reason: `${entry.path} carries a recognised credential shape` };
+      return {
+        refused: 'secret-in-diff',
+        reason: 'a changed blob carries a recognised credential shape',
+      };
     }
     if (variants.some((value) => blob.includes(value))) {
-      return { refused: 'secret-in-diff', reason: `${entry.path} carries a swept secret value` };
+      return { refused: 'secret-in-diff', reason: 'a changed blob carries a swept secret value' };
     }
   }
 

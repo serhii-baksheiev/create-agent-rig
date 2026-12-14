@@ -669,6 +669,117 @@ describe('RP-619 S2 — importBundle', () => {
       expect(mirrorRefs(mirror)).toBe(refsBefore);
     });
   });
+
+  // `importBundle` fetches the bundle with a PLAIN `git fetch` — no
+  // `-c fetch.fsckObjects=true`, and no `git bundle verify` anywhere in this
+  // file — so a structurally malformed object can be imported into the
+  // mirror and, from there, be pushed to origin. Confirmed BY HAND before
+  // writing this fixture (git 2.47.1): a tree with two entries sharing the
+  // same name (`dup.txt`, modes 100644 and 100755 — fsck's own
+  // `duplicateEntries` check, (ERROR) severity by default per `git help
+  // fsck`) is ACCEPTED by a plain `git fetch` from a bundle into a target
+  // that has never seen the object before, and REJECTED
+  // ("fatal: fsck error in packed object", no ref created) by the identical
+  // fetch with `-c fetch.fsckObjects=true` into an equally fresh target. The
+  // bad tree/commit is built in the CLONE here, never pushed to or otherwise
+  // landed in the MIRROR beforehand — `importBundle`'s own fetch is the
+  // mirror's first and only encounter with the object, so there is no
+  // already-present-object shortcut that could let a later, correctly
+  // configured fetch skip re-validating it (the trap a hand probe for this
+  // fixture hit and had to fix: reusing one mirror across a plain and a
+  // `fetchObjects=true` fetch of the SAME bad object let the second fetch
+  // silently pass, because git does not re-verify an object it already
+  // has).
+  it('refuses a bundle carrying a structurally malformed object (duplicate tree entries), with no quarantine ref created', async (ctx) => {
+    skipUnless(ctx, process.platform !== 'win32', WIN32_REASON);
+    await withRoot(async (root) => {
+      const token = 'b7c8d9e0';
+      const { mirror, stateDir, base } = await setupMirror(root, token);
+      const clone = path.join(stateDir, token, 'clone');
+      await cloneAt({
+        mirror,
+        ref: `refs/rig/base/${token}`,
+        dest: clone,
+        branch: `runner/RP-619-${token}`,
+      });
+
+      await writeFile(path.join(clone, 'blob-source.txt'), 'shared blob content\n', 'utf8');
+      const blobSha = gitOk(['hash-object', '-w', 'blob-source.txt'], clone);
+      const shaBytes = Buffer.from(blobSha, 'hex');
+      expect(shaBytes).toHaveLength(20);
+      // One raw tree object, built directly (never through the index): two
+      // entries, same name, different modes, same blob — `duplicateEntries`.
+      const rawTree = Buffer.concat([
+        Buffer.from('100644 dup.txt\0', 'utf8'),
+        shaBytes,
+        Buffer.from('100755 dup.txt\0', 'utf8'),
+        shaBytes,
+      ]);
+      const badTreeSha = execFileSync(
+        'git',
+        [
+          '-c',
+          'user.email=t@example.invalid',
+          '-c',
+          'user.name=t',
+          'hash-object',
+          '-t',
+          'tree',
+          '-w',
+          '--literally',
+          '--stdin',
+        ],
+        {
+          cwd: clone,
+          input: rawTree,
+          encoding: 'utf8',
+          env: withoutGitLocation(),
+          timeout: 10_000,
+        },
+      ).trim();
+      const badCommitSha = gitOk(
+        ['commit-tree', badTreeSha, '-p', base, '-m', 'duplicate tree entries'],
+        clone,
+      );
+      const badBranch = `bad-${token}`;
+      gitOk(['update-ref', `refs/heads/${badBranch}`, badCommitSha], clone);
+
+      // Independent-oracle confirmation that the fixture really is
+      // structurally malformed, via git's OWN strict fsck — never
+      // `importBundle` itself.
+      const fsckOutput = (() => {
+        try {
+          const stdout = execFileSync(
+            'git',
+            ['-c', 'user.email=t@example.invalid', '-c', 'user.name=t', 'fsck', '--strict'],
+            {
+              cwd: clone,
+              encoding: 'utf8',
+              env: withoutGitLocation(),
+              timeout: 10_000,
+              stdio: ['ignore', 'pipe', 'pipe'],
+            },
+          );
+          return stdout;
+        } catch (error) {
+          const err = error as { stdout?: string; stderr?: string };
+          return `${err.stdout ?? ''}${err.stderr ?? ''}`;
+        }
+      })();
+      expect(fsckOutput).toContain('duplicateEntries');
+
+      const bundlePath = path.join(stateDir, token, 'attempt.bundle');
+      await mkdir(path.dirname(bundlePath), { recursive: true });
+      gitOk(['bundle', 'create', bundlePath, `${base}..refs/heads/${badBranch}`], clone);
+
+      const refsBefore = mirrorRefs(mirror);
+      const { importBundle } = await load();
+      const result = await importBundle({ mirror, bundle: bundlePath, base, token });
+
+      expect(result).toEqual({ refused: 'bundle-invalid', reason: expect.any(String) });
+      expect(mirrorRefs(mirror)).toBe(refsBefore);
+    });
+  });
 });
 
 /**
@@ -1228,6 +1339,629 @@ describe('RP-619 S2 — verifyAttempt', () => {
       });
 
       expect(result).toEqual({ refused: 'hard-refused-path', reason: expect.any(String) });
+    });
+  });
+
+  // Owner decision RP-619 (c25888): `package.json` and `scripts/` are
+  // hard-refused regardless of scope, exactly like `.github/` and
+  // `.husky/` above — a changed dependency manifest or build script must
+  // never pass review on scope alone. One `it`, a plain loop over both
+  // instances, each with its own token/paths so a defect in one fixture
+  // cannot mask or manufacture a defect in the other, and a per-instance
+  // label on the assertion so a failure names which instance broke.
+  it('hard-refuses a change to package.json and a change under scripts/ even when scope is **', async (ctx) => {
+    skipUnless(ctx, process.platform !== 'win32', WIN32_REASON);
+    const instances = [
+      {
+        label: 'package.json is hard-refused even under scope **',
+        token: 'f8a9b0c1',
+        segments: [] as string[],
+        filename: 'package.json',
+        content: '{\n  "name": "fixture"\n}\n',
+      },
+      {
+        label: 'scripts/x.mjs is hard-refused even under scope **',
+        token: 'a9b0c1d2',
+        segments: ['scripts'],
+        filename: 'x.mjs',
+        content: '// build script\n',
+      },
+    ];
+
+    for (const instance of instances) {
+      await withRoot(async (root) => {
+        const { mirror, stateDir, base } = await setupMirror(root, instance.token);
+        const clone = path.join(stateDir, instance.token, 'clone');
+        await cloneAt({
+          mirror,
+          ref: `refs/rig/base/${instance.token}`,
+          dest: clone,
+          branch: `runner/RP-619-${instance.token}`,
+        });
+        if (instance.segments.length > 0) {
+          await mkdir(path.join(clone, ...instance.segments), { recursive: true });
+        }
+        await writeFile(
+          path.join(clone, ...instance.segments, instance.filename),
+          instance.content,
+          'utf8',
+        );
+        gitOk(['add', '-A'], clone);
+        gitOk(['commit', '-q', '-m', `add ${instance.filename}`], clone);
+        const head = pushHead(clone, mirror, `refs/heads/attempt-${instance.token}`);
+
+        const compiled = compileScope(['**']);
+        if (!compiled.ok) throw new Error(`fixture scope failed to compile: ${compiled.reason}`);
+
+        const { verifyAttempt } = await load();
+        const result = await verifyAttempt({
+          mirror,
+          base,
+          head,
+          scope: compiled.scope,
+          allowRulebook: [],
+          tokenValues: [instance.token],
+        });
+
+        expect(result, instance.label).toEqual({
+          refused: 'hard-refused-path',
+          reason: expect.any(String),
+        });
+      });
+    }
+  });
+
+  // `verifyAttempt` runs `git diff --raw` WITHOUT `-z` (plan S2 and design
+  // §2.4 both require `-z`). Under the default `core.quotepath`, a non-ASCII
+  // byte in a path makes git print the path C-quoted (confirmed by hand:
+  // `git diff --raw` on this exact fixture prints
+  // `".github/workflows/\303\251.yml"`), and `parseRawDiffLine` never
+  // unquotes it. `isHardRefusedPath` then compares the quoted string against
+  // `.github/` with `startsWith` and never matches, so this hard-refused path
+  // is instead judged only against `scope` (`**`), which accepts everything.
+  // Only switching to `-z` (and unquoting/NUL-splitting the result) can turn
+  // this test green — a narrower fix aimed only at ASCII paths cannot, so the
+  // test pins the `-z` requirement itself, not merely "some path under
+  // .github/ is refused".
+  it('hard-refuses a non-ASCII path under .github/ even when scope is ** (git diff --raw quoting, no -z)', async (ctx) => {
+    skipUnless(ctx, process.platform !== 'win32', WIN32_REASON);
+    await withRoot(async (root) => {
+      const token = 'a0b1c2d3';
+      const { mirror, stateDir, base } = await setupMirror(root, token);
+      const clone = path.join(stateDir, token, 'clone');
+      await cloneAt({
+        mirror,
+        ref: `refs/rig/base/${token}`,
+        dest: clone,
+        branch: `runner/RP-619-${token}`,
+      });
+      await mkdir(path.join(clone, '.github', 'workflows'), { recursive: true });
+      await writeFile(path.join(clone, '.github', 'workflows', 'é.yml'), 'name: ci\n', 'utf8');
+      gitOk(['add', '-A'], clone);
+      gitOk(['commit', '-q', '-m', 'add a non-ascii workflow'], clone);
+      const head = pushHead(clone, mirror, `refs/heads/attempt-${token}`);
+
+      const compiled = compileScope(['**']);
+      if (!compiled.ok) throw new Error(`fixture scope failed to compile: ${compiled.reason}`);
+
+      const { verifyAttempt } = await load();
+      const result = await verifyAttempt({
+        mirror,
+        base,
+        head,
+        scope: compiled.scope,
+        allowRulebook: [],
+        tokenValues: [token],
+      });
+
+      expect(result).toEqual({ refused: 'hard-refused-path', reason: expect.any(String) });
+    });
+  });
+
+  // The same `git diff --raw`-without-`-z` quoting defect, the two remaining
+  // instances: the `.husky/` hard-refused entry, and the rulebook gate
+  // (`canonicalRulebookPath` on a quoted string returns `undefined`, so an
+  // empty `allowRulebook` never gets the chance to refuse it — the path is
+  // instead judged only against `scope`). One `it`, a plain loop over both
+  // instances, each with its own token/paths so a defect in one fixture
+  // cannot mask or manufacture a defect in the other, and a per-instance
+  // label on the assertion so a failure names which instance broke.
+  it('resolves the two remaining non-ASCII-quoting instances: .husky/ hard-refused, .claude/hooks/ rulebook-refused (git diff --raw, no -z)', async (ctx) => {
+    skipUnless(ctx, process.platform !== 'win32', WIN32_REASON);
+    const instances = [
+      {
+        label: '.husky/pré-commit is hard-refused even under scope **',
+        token: 'a2b3c4d5',
+        segments: ['.husky'],
+        filename: 'pré-commit',
+        content: '#!/bin/sh\nexit 0\n',
+        allowRulebook: [] as string[],
+        expectedRefused: 'hard-refused-path',
+      },
+      {
+        label: '.claude/hooks/é.mjs is refused as a rulebook path with an empty allow-list',
+        token: 'b1c2d3e4',
+        segments: ['.claude', 'hooks'],
+        filename: 'é.mjs',
+        content: '// non-ascii hook module\n',
+        allowRulebook: [] as string[],
+        expectedRefused: 'diff-out-of-scope',
+      },
+    ];
+
+    for (const instance of instances) {
+      await withRoot(async (root) => {
+        const { mirror, stateDir, base } = await setupMirror(root, instance.token);
+        const clone = path.join(stateDir, instance.token, 'clone');
+        await cloneAt({
+          mirror,
+          ref: `refs/rig/base/${instance.token}`,
+          dest: clone,
+          branch: `runner/RP-619-${instance.token}`,
+        });
+        await mkdir(path.join(clone, ...instance.segments), { recursive: true });
+        await writeFile(
+          path.join(clone, ...instance.segments, instance.filename),
+          instance.content,
+          'utf8',
+        );
+        gitOk(['add', '-A'], clone);
+        gitOk(['commit', '-q', '-m', `add ${instance.filename}`], clone);
+        const head = pushHead(clone, mirror, `refs/heads/attempt-${instance.token}`);
+
+        const compiled = compileScope(['**']);
+        if (!compiled.ok) throw new Error(`fixture scope failed to compile: ${compiled.reason}`);
+
+        const { verifyAttempt } = await load();
+        const result = await verifyAttempt({
+          mirror,
+          base,
+          head,
+          scope: compiled.scope,
+          allowRulebook: instance.allowRulebook,
+          tokenValues: [instance.token],
+        });
+
+        expect(result, instance.label).toEqual({
+          refused: instance.expectedRefused,
+          reason: expect.any(String),
+        });
+      });
+    }
+  });
+
+  // `isHardRefusedPath` compares the raw spelling, case-sensitively, with no
+  // trailing-dot stripping — unlike the rulebook gate's `canonicalRulebookPath`,
+  // which was made case-insensitive (RP-215) and trailing-dot-insensitive
+  // (RP-243) precisely because APFS and NTFS resolve those spellings to the
+  // SAME file. So a case or trailing-dot variant of a hard-refused path is
+  // judged only against `scope`/the rulebook allow-list, never against
+  // `HARD_REFUSED_PATHS` itself. One `it`, a plain loop over all four
+  // spellings, each isolated with its own token; an `ls-tree -r --name-only`
+  // check — an oracle independent of `verifyAttempt` itself — confirms the
+  // committed path is spelled EXACTLY as the fixture intends before the
+  // refusal is even asked for, so a filesystem that silently folded the
+  // mis-spelling back to the canonical one could never produce a false pass
+  // here.
+  it('hard-refuses every case/trailing-dot spelling variant of a hard-refused path, even when the rulebook allow-list would otherwise legitimise it', async (ctx) => {
+    skipUnless(ctx, process.platform !== 'win32', WIN32_REASON);
+    const instances = [
+      {
+        label: '.GITHUB/workflows/x.yml (uppercase .github) is hard-refused under scope **',
+        token: 'a4b5c6d7',
+        segments: ['.GITHUB', 'workflows'],
+        filename: 'x.yml',
+        committedPath: '.GITHUB/workflows/x.yml',
+        allowRulebook: [] as string[],
+      },
+      {
+        label: '.Husky/pre-push (mixed-case .husky) is hard-refused under scope **',
+        token: 'b3c4d5e6',
+        segments: ['.Husky'],
+        filename: 'pre-push',
+        committedPath: '.Husky/pre-push',
+        allowRulebook: [] as string[],
+      },
+      {
+        label:
+          '.claude/Hooks/dod-checks.json (mixed-case hooks dir) is hard-refused even with allowRulebook [.claude/hooks/]',
+        token: 'c2d3e4f5',
+        segments: ['.claude', 'Hooks'],
+        filename: 'dod-checks.json',
+        committedPath: '.claude/Hooks/dod-checks.json',
+        allowRulebook: ['.claude/hooks/'],
+      },
+      {
+        label:
+          '.claude/hooks./dod-checks.json (trailing dot on hooks dir) is hard-refused even with allowRulebook [.claude/hooks/]',
+        token: 'c6d7e8f9',
+        segments: ['.claude', 'hooks.'],
+        filename: 'dod-checks.json',
+        committedPath: '.claude/hooks./dod-checks.json',
+        allowRulebook: ['.claude/hooks/'],
+      },
+    ];
+
+    for (const instance of instances) {
+      await withRoot(async (root) => {
+        const { mirror, stateDir, base } = await setupMirror(root, instance.token);
+        const clone = path.join(stateDir, instance.token, 'clone');
+        await cloneAt({
+          mirror,
+          ref: `refs/rig/base/${instance.token}`,
+          dest: clone,
+          branch: `runner/RP-619-${instance.token}`,
+        });
+        await mkdir(path.join(clone, ...instance.segments), { recursive: true });
+        await writeFile(path.join(clone, ...instance.segments, instance.filename), '[]\n', 'utf8');
+        gitOk(['add', '-A'], clone);
+        gitOk(['commit', '-q', '-m', `add ${instance.committedPath}`], clone);
+        const head = pushHead(clone, mirror, `refs/heads/attempt-${instance.token}`);
+
+        // Independent-oracle check: the committed tree really does carry the
+        // exact spelling this instance is testing, not a filesystem-folded
+        // one — `git ls-tree`, never `verifyAttempt` itself.
+        const committedPaths = gitOk(['ls-tree', '-r', '--name-only', 'HEAD'], clone)
+          .split('\n')
+          .filter(Boolean);
+        expect(committedPaths, `${instance.label} (fixture spelling check)`).toContain(
+          instance.committedPath,
+        );
+
+        const compiled = compileScope(['**']);
+        if (!compiled.ok) throw new Error(`fixture scope failed to compile: ${compiled.reason}`);
+
+        const { verifyAttempt } = await load();
+        const result = await verifyAttempt({
+          mirror,
+          base,
+          head,
+          scope: compiled.scope,
+          allowRulebook: instance.allowRulebook,
+          tokenValues: [instance.token],
+        });
+
+        expect(result, instance.label).toEqual({
+          refused: 'hard-refused-path',
+          reason: expect.any(String),
+        });
+      });
+    }
+  });
+
+  // `cat-file -p` runs through `execFileSync` with Node's default 1 MiB
+  // `maxBuffer`; the surrounding `catch { continue; }` then skips BOTH
+  // `findSecretValues` and the `tokenValues` sweep for that blob — and skips
+  // it identically whether the read failed because the blob was merely
+  // bigger than the buffer, or because the blob could not be read at all.
+  // Two sub-cases, isolated by DIFFERENT causes of the same "unreadable"
+  // failure, in one `it`:
+  //   1. a blob just over the 1 MiB bound, carrying the swept secret value
+  //      past the boundary, must still be refused as `secret-in-diff`;
+  //   2. a blob that cannot be read for a reason that has NOTHING to do with
+  //      size — its loose object file is overwritten with bytes that are not
+  //      a valid zlib stream, confirmed by hand to make `git cat-file -p`
+  //      itself throw ("error: inflate: data stream error") — must still be
+  //      refused, even though it carries no secret shape and no swept value
+  //      at all. A fix that only widens `maxBuffer`/switches to
+  //      `cat-file --batch` would turn case 1 green while leaving this case
+  //      red, which is exactly why it is pinned separately: "never be
+  //      skipped" is a rule about ANY blob-read failure, not merely a
+  //      size-triggered one.
+  it('refuses a blob the secret sweep cannot read, whether the cause is sheer size (oversize blob + swept secret) or outright corruption (unreadable blob, no secret at all)', async (ctx) => {
+    skipUnless(ctx, process.platform !== 'win32', WIN32_REASON);
+
+    // Case 1: oversize blob carrying the swept secret value past the 1 MiB
+    // `maxBuffer` bound (confirmed oversize at 1,050,000 bytes of padding —
+    // comfortably past the 1,048,576-byte default, and past the boundary
+    // both review reports measured).
+    await withRoot(async (root) => {
+      const token = 'd3e4f5a6';
+      const secret = makeSweepSecret();
+      const { mirror, stateDir, base } = await setupMirror(root, token);
+      const clone = path.join(stateDir, token, 'clone');
+      await cloneAt({
+        mirror,
+        ref: `refs/rig/base/${token}`,
+        dest: clone,
+        branch: `runner/RP-619-${token}`,
+      });
+      await mkdir(path.join(clone, 'src'), { recursive: true });
+      const padding = 'x'.repeat(1_050_000);
+      await writeFile(
+        path.join(clone, 'src', 'oversize-leak.txt'),
+        `${padding}${secret}\n`,
+        'utf8',
+      );
+      gitOk(['add', '-A'], clone);
+      gitOk(['commit', '-q', '-m', 'leak the secret past the oversize boundary'], clone);
+      const head = pushHead(clone, mirror, `refs/heads/attempt-${token}`);
+
+      const compiled = compileScope(['src/**']);
+      if (!compiled.ok) throw new Error(`fixture scope failed to compile: ${compiled.reason}`);
+
+      const { verifyAttempt } = await load();
+      const result = await verifyAttempt({
+        mirror,
+        base,
+        head,
+        scope: compiled.scope,
+        allowRulebook: [],
+        tokenValues: [secret],
+      });
+
+      expect(result, 'case 1: oversize blob carrying the swept secret').toEqual({
+        refused: 'secret-in-diff',
+        reason: expect.any(String),
+      });
+    });
+
+    // Case 2: an ordinary, secret-free, in-scope blob whose loose object is
+    // corrupted on disk AFTER the push — a read failure independent of size.
+    await withRoot(async (root) => {
+      const token = 'e4f5a6b7';
+      const { mirror, stateDir, base } = await setupMirror(root, token);
+      const clone = path.join(stateDir, token, 'clone');
+      await cloneAt({
+        mirror,
+        ref: `refs/rig/base/${token}`,
+        dest: clone,
+        branch: `runner/RP-619-${token}`,
+      });
+      await mkdir(path.join(clone, 'src'), { recursive: true });
+      await writeFile(
+        path.join(clone, 'src', 'ordinary.txt'),
+        'ordinary content, nothing secret\n',
+        'utf8',
+      );
+      gitOk(['add', '-A'], clone);
+      gitOk(['commit', '-q', '-m', 'add an ordinary file'], clone);
+      const head = pushHead(clone, mirror, `refs/heads/attempt-${token}`);
+
+      const blobSha = gitOk(['-C', mirror, 'rev-parse', `${head}:src/ordinary.txt`], root);
+      const objectPath = path.join(mirror, 'objects', blobSha.slice(0, 2), blobSha.slice(2));
+      // Independent-oracle confirmation that the corruption below really
+      // does make the blob unreadable, via git's OWN `cat-file`, never
+      // `verifyAttempt` itself: passes before corruption, throws after.
+      expect(gitOk(['-C', mirror, 'cat-file', '-p', blobSha], root)).toBe(
+        'ordinary content, nothing secret',
+      );
+      await chmod(objectPath, 0o600); // git writes loose objects read-only
+      await writeFile(objectPath, Buffer.from('not a valid zlib stream, deliberately corrupted'));
+      let catFileThrew = false;
+      try {
+        gitOk(['-C', mirror, 'cat-file', '-p', blobSha], root);
+      } catch {
+        catFileThrew = true;
+      }
+      expect(
+        catFileThrew,
+        'fixture sanity: the corrupted object must be unreadable by git itself',
+      ).toBe(true);
+
+      const compiled = compileScope(['src/**']);
+      if (!compiled.ok) throw new Error(`fixture scope failed to compile: ${compiled.reason}`);
+
+      const { verifyAttempt } = await load();
+      const result = await verifyAttempt({
+        mirror,
+        base,
+        head,
+        scope: compiled.scope,
+        allowRulebook: [],
+        tokenValues: ['unrelated-token-value'],
+      });
+
+      // No code is pinned for this refusal (the brief names only
+      // `diff-out-of-scope`/`secret-in-diff`, and this failure is neither a
+      // scope nor a credential-shape hit) — only that an unreadable blob is
+      // never silently treated as clean.
+      expect(result, 'case 2: unreadable (corrupted) blob, no secret at all').toEqual({
+        refused: expect.stringMatching(/\S/),
+        reason: expect.stringMatching(/\S/),
+      });
+    });
+  });
+
+  // This file's own header (and the production module's) promises a refusal
+  // reason that "never [comes] from the blob content or a swept value, so no
+  // refusal can echo what it refused" — but every path-echoing check (the
+  // hard-refused-path reason, the symlink/gitlink reason, the rulebook
+  // reason, the out-of-scope reason) runs BEFORE the path-name secret sweep,
+  // and `importBundle`'s own `bundle-invalid` reason embeds `error.message`
+  // verbatim — the full host `git fetch` argv, including whatever ref name
+  // the session's own bundle names. Five instances, one `it`: a session
+  // controls both a REF NAME (`importBundle`) and a PATH NAME (every
+  // `verifyAttempt` refusal reachable before the sweep), and can put a swept
+  // secret value into either. Each instance asserts a refusal happened AND
+  // that the secret is absent from the WHOLE serialised result (not merely
+  // `.reason`), so a fix that only moved the value into some OTHER field
+  // would not satisfy this either.
+  it("never echoes a swept secret value back in a refusal — importBundle's ref-name reason, and the four path-echoing verifyAttempt reasons", async (ctx) => {
+    skipUnless(ctx, process.platform !== 'win32', WIN32_REASON);
+    const secret = makeSweepSecret();
+
+    // Instance 1: a branch named after the secret, bundled by its REF NAME
+    // (not the `HEAD` revision shorthand — confirmed by hand that `bundle
+    // create base..HEAD` always names the ref "HEAD" in the header
+    // regardless of the checked-out branch, which would never carry the
+    // secret at all), then corrupted the same way the existing "refuses a
+    // corrupt bundle file" fixture does.
+    await withRoot(async (root) => {
+      const token = 'a6b7c8d9';
+      const { mirror, stateDir, base } = await setupMirror(root, token);
+      const clone = path.join(stateDir, token, 'clone');
+      await cloneAt({
+        mirror,
+        ref: `refs/rig/base/${token}`,
+        dest: clone,
+        branch: `runner/RP-619-${token}`,
+      });
+      const branchName = `tok-${secret}`;
+      gitOk(['checkout', '-q', '-b', branchName], clone);
+      await writeFile(path.join(clone, 'session.txt'), 'session content\n', 'utf8');
+      gitOk(['add', '-A'], clone);
+      gitOk(['commit', '-q', '-m', 'session work'], clone);
+
+      const bundlePath = path.join(stateDir, token, 'attempt.bundle');
+      await mkdir(path.dirname(bundlePath), { recursive: true });
+      gitOk(['bundle', 'create', bundlePath, `${base}..refs/heads/${branchName}`], clone);
+      const original = await readFile(bundlePath);
+      const headerEnd = original.indexOf(Buffer.from('PACK'));
+      expect(headerEnd).toBeGreaterThan(0);
+      await writeFile(bundlePath, original.subarray(0, headerEnd + 40));
+
+      const { importBundle } = await load();
+      const result = await importBundle({ mirror, bundle: bundlePath, base, token });
+
+      expect(result, 'importBundle: corrupt-pack result').toMatchObject({
+        refused: 'bundle-invalid',
+      });
+      expect(JSON.stringify(result), 'importBundle: must not echo the ref name').not.toContain(
+        secret,
+      );
+    });
+
+    // Instances 2-5: every verifyAttempt refusal that echoes a path, each
+    // isolated so a defect in one fixture cannot mask or manufacture one in
+    // another.
+    const pathInstances: Array<{
+      label: string;
+      token: string;
+      scopeGlobs: string[];
+      expectedRefused: string;
+      requiresSymlinks?: boolean;
+      setup: (clone: string) => Promise<void>;
+    }> = [
+      {
+        label: 'the hard-refused-path reason must not echo the path name',
+        token: 'b5c6d7e8',
+        scopeGlobs: ['**'],
+        expectedRefused: 'hard-refused-path',
+        setup: async (clone) => {
+          await mkdir(path.join(clone, '.github', 'workflows'), { recursive: true });
+          await writeFile(
+            path.join(clone, '.github', 'workflows', `${secret}.yml`),
+            'name: ci\n',
+            'utf8',
+          );
+        },
+      },
+      {
+        label: 'the symlink/gitlink reason must not echo the path name',
+        token: 'c4d5e6f7',
+        scopeGlobs: ['src/**'],
+        expectedRefused: 'diff-out-of-scope',
+        requiresSymlinks: true,
+        setup: async (clone) => {
+          await mkdir(path.join(clone, 'src'), { recursive: true });
+          await symlink('seed.txt', path.join(clone, 'src', `${secret}-link`));
+        },
+      },
+      {
+        label: 'the rulebook reason must not echo the canonical path',
+        token: 'd5e6f7a8',
+        scopeGlobs: ['**'],
+        expectedRefused: 'diff-out-of-scope',
+        setup: async (clone) => {
+          await mkdir(path.join(clone, '.claude', 'rules'), { recursive: true });
+          await writeFile(
+            path.join(clone, '.claude', 'rules', `${secret}.md`),
+            '# a rule\n',
+            'utf8',
+          );
+        },
+      },
+      {
+        label: 'the out-of-scope reason must not echo the path name',
+        token: 'e2f3a4b5',
+        scopeGlobs: ['src/**'],
+        expectedRefused: 'diff-out-of-scope',
+        setup: async (clone) => {
+          await mkdir(path.join(clone, 'other'), { recursive: true });
+          await writeFile(path.join(clone, 'other', `${secret}-file.txt`), 'content\n', 'utf8');
+        },
+      },
+    ];
+
+    for (const instance of pathInstances) {
+      if (instance.requiresSymlinks && !symlinksAvailable().ok) continue;
+      await withRoot(async (root) => {
+        const { mirror, stateDir, base } = await setupMirror(root, instance.token);
+        const clone = path.join(stateDir, instance.token, 'clone');
+        await cloneAt({
+          mirror,
+          ref: `refs/rig/base/${instance.token}`,
+          dest: clone,
+          branch: `runner/RP-619-${instance.token}`,
+        });
+        await instance.setup(clone);
+        gitOk(['add', '-A'], clone);
+        gitOk(['commit', '-q', '-m', 'test commit'], clone);
+        const head = pushHead(clone, mirror, `refs/heads/attempt-${instance.token}`);
+
+        const compiled = compileScope(instance.scopeGlobs);
+        if (!compiled.ok) throw new Error(`fixture scope failed to compile: ${compiled.reason}`);
+
+        const { verifyAttempt } = await load();
+        const result = await verifyAttempt({
+          mirror,
+          base,
+          head,
+          scope: compiled.scope,
+          allowRulebook: [],
+          tokenValues: [secret],
+        });
+
+        expect(result, instance.label).toMatchObject({ refused: instance.expectedRefused });
+        expect(JSON.stringify(result), instance.label).not.toContain(secret);
+      });
+    }
+  });
+
+  // A legitimising `allowRulebook` entry is NOT an exemption from `scope` —
+  // the plan says a rulebook path must ALSO pass the existing allow rule,
+  // meaning both checks apply, not either. Today the rulebook branch
+  // `continue`s as soon as the path is legitimised, before `pathInScope` is
+  // ever consulted, so a rulebook edit outside the declared scope still
+  // passes. `.claude/rules/` is written here as a LITERAL string, never
+  // computed by importing `isWidening`/`RULEBOOK_PREFIXES` — independent
+  // oracle, same convention the rest of this file already uses.
+  it('refuses an allowed rulebook path that is outside the item scope', async (ctx) => {
+    skipUnless(ctx, process.platform !== 'win32', WIN32_REASON);
+    await withRoot(async (root) => {
+      const token = 'f3a4b5c6';
+      const { mirror, stateDir, base } = await setupMirror(root, token);
+      const clone = path.join(stateDir, token, 'clone');
+      await cloneAt({
+        mirror,
+        ref: `refs/rig/base/${token}`,
+        dest: clone,
+        branch: `runner/RP-619-${token}`,
+      });
+      await mkdir(path.join(clone, '.claude', 'rules'), { recursive: true });
+      await writeFile(path.join(clone, '.claude', 'rules', 'x.md'), '# a rulebook rule\n', 'utf8');
+      gitOk(['add', '-A'], clone);
+      gitOk(['commit', '-q', '-m', 'edit a rulebook rule'], clone);
+      const head = pushHead(clone, mirror, `refs/heads/attempt-${token}`);
+
+      // A narrow scope that does not cover .claude/ at all — the allow entry
+      // below legitimises the path against the RULEBOOK check, but must not
+      // also exempt it from THIS check.
+      const compiled = compileScope(['docs/**']);
+      if (!compiled.ok) throw new Error(`fixture scope failed to compile: ${compiled.reason}`);
+
+      const { verifyAttempt } = await load();
+      const result = await verifyAttempt({
+        mirror,
+        base,
+        head,
+        scope: compiled.scope,
+        allowRulebook: ['.claude/rules/'],
+        tokenValues: [token],
+      });
+
+      expect(result).toEqual({ refused: 'diff-out-of-scope', reason: expect.any(String) });
     });
   });
 

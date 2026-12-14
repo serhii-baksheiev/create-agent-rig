@@ -1070,6 +1070,189 @@ process.exit(0);
     ).toBe(originAheadHead);
   });
 
+  // RP-619 R6: the `git` wrapper inside `runCliAttempt` fetches origin's
+  // default branch before `worktree add`, and holds with `origin-fetch-failed`
+  // when that fetch itself fails. A `git` on PATH ahead of the real one
+  // intercepts ONLY that one fetch call (matched by `argv.includes('fetch')`
+  // and the default-branch ref — never `argv[0] === 'fetch'`, because the
+  // runner prefixes SESSION_SAFE_GIT_FLAGS (`-c core.fsmonitor=false …`)
+  // ahead of every `gitResult` call, so the subcommand is never argv[0]) and
+  // fails it; every other git invocation (`ls-remote`, the worktree add
+  // itself, the session's own add/commit/push) passes through to the real
+  // binary untouched.
+  it('holds with origin-fetch-failed when the pre-worktree-add fetch of origin’s default branch itself fails (RP-619 R6)', async () => {
+    const rig = await fixture(JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }), {
+      attempt: true,
+      plan: '## Agent queue\n- never reached because the fetch fails [runner-owned]\n\n## Operator queue\n',
+    });
+    const originDefault = (
+      await run('git', ['--git-dir', rig.origin, 'symbolic-ref', '--short', 'HEAD'], {
+        env: gitEnv(),
+      })
+    ).stdout.trim();
+
+    const realGit = (await run('which', ['git'])).stdout.trim();
+    const gitBinDir = path.join(rig.root, 'git-bin');
+    await mkdir(gitBinDir);
+    await writeFile(
+      path.join(gitBinDir, 'git'),
+      `#!${process.execPath}\n` +
+        `import { spawnSync } from 'node:child_process';\n` +
+        `const argv = process.argv.slice(2);\n` +
+        `const isTargetFetch = argv.includes('fetch') && argv.includes(${JSON.stringify(`refs/heads/${originDefault}`)});\n` +
+        `if (isTargetFetch) {\n` +
+        `  process.stderr.write('simulated origin fetch failure\\n');\n` +
+        `  process.exit(1);\n` +
+        `}\n` +
+        `const result = spawnSync(${JSON.stringify(realGit)}, argv, { stdio: 'inherit' });\n` +
+        `process.exit(result.status ?? 1);\n`,
+      'utf8',
+    );
+    await chmod(path.join(gitBinDir, 'git'), 0o755);
+
+    const gh = await stubCommand(
+      'gh',
+      "process.stderr.write('none of the git remotes configured for this repository point to a known GitHub host\\n'); return { exitCode: 1 };",
+    );
+    let result: Result;
+    try {
+      result = await invoke(rig.root, {
+        ...rig.env,
+        ...gh.env,
+        PATH: `${gitBinDir}${path.delimiter}${rig.bin}${path.delimiter}${gh.bin}${path.delimiter}${process.env.PATH ?? ''}`,
+      });
+    } finally {
+      gh.restore();
+    }
+
+    const output = `${result!.stdout}\n${result!.stderr}`;
+    if (process.platform === 'win32') {
+      expect(result!.code).not.toBe(0);
+      expect(output).toMatch(/macOS|win32|unsupported/i);
+      expect(await fileText(rig.marker)).toBeNull();
+      return;
+    }
+
+    // The fetch failure is hit before Claude is ever dispatched.
+    expect(await fileText(rig.marker), output).toBeNull();
+
+    const allEvents = await journalEventsBelow(rig.runDir);
+    const terminal = allEvents.find(({ event }) => event.kind === 'attempt-terminal');
+    expect(
+      terminal?.event.data,
+      `${output}\nattempt-terminal: ${JSON.stringify(terminal?.event.data)}`,
+    ).toMatchObject({ outcome: 'hold', reason: 'origin-fetch-failed' });
+  });
+
+  // RP-619 R6: `origin-base-missing` is the RACE branch — origin's default
+  // branch moves between the `ls-remote` snapshot (`ctx.baseSha`) and the
+  // fetch the `git` wrapper runs just before `worktree add`. A sibling clone
+  // with a ready, unpushed commit simulates a host-side merge that lands
+  // exactly inside that window: the `git` shim intercepts the SAME targeted
+  // fetch as the `origin-fetch-failed` test above, but instead of failing
+  // it, pushes the sibling's commit to origin's default branch FIRST, then
+  // lets the real fetch through — so the fetch succeeds, but the fetched
+  // head is no longer `ctx.baseSha`.
+  it("holds with origin-base-missing when origin's default branch moves between the ls-remote snapshot and the pre-worktree-add fetch (RP-619 R6)", async () => {
+    const rig = await fixture(JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }), {
+      attempt: true,
+      plan: '## Agent queue\n- never reached because origin moves mid-fetch [runner-owned]\n\n## Operator queue\n',
+    });
+    const originDefault = (
+      await run('git', ['--git-dir', rig.origin, 'symbolic-ref', '--short', 'HEAD'], {
+        env: gitEnv(),
+      })
+    ).stdout.trim();
+
+    const other = await mkdtemp(path.join(tmpdir(), 'runner-cli-origin-race-'));
+    roots.push(other);
+    await run('git', ['clone', '-q', rig.origin, other], { env: gitEnv() });
+    await run('git', ['-C', other, 'config', 'user.name', 'Racing controller'], {
+      env: gitEnv(),
+    });
+    await run('git', ['-C', other, 'config', 'user.email', 'racing@example.invalid'], {
+      env: gitEnv(),
+    });
+    await writeFile(path.join(other, 'race-merge.txt'), 'merged mid-fetch\n', 'utf8');
+    await run('git', ['-C', other, 'add', 'race-merge.txt'], { env: gitEnv() });
+    await run(
+      'git',
+      ['-C', other, 'commit', '-qm', 'a host-side merge landed between ls-remote and fetch'],
+      {
+        env: gitEnv(),
+      },
+    );
+    // Not pushed yet — the shim below pushes it at the exact moment the
+    // targeted fetch fires, never before.
+
+    const realGit = (await run('which', ['git'])).stdout.trim();
+    const gitBinDir = path.join(rig.root, 'git-bin');
+    await mkdir(gitBinDir);
+    await writeFile(
+      path.join(gitBinDir, 'git'),
+      `#!${process.execPath}\n` +
+        `import { spawnSync } from 'node:child_process';\n` +
+        `const argv = process.argv.slice(2);\n` +
+        `const isTargetFetch = argv.includes('fetch') && argv.includes(${JSON.stringify(`refs/heads/${originDefault}`)});\n` +
+        `if (isTargetFetch) {\n` +
+        `  const push = spawnSync(${JSON.stringify(realGit)}, ['-C', ${JSON.stringify(other)}, 'push', '-q', 'origin', ${JSON.stringify(`HEAD:${originDefault}`)}], { stdio: 'inherit' });\n` +
+        `  if (push.status !== 0) {\n` +
+        `    process.stderr.write('race fixture: failed to advance origin before the fetch\\n');\n` +
+        `    process.exit(push.status ?? 1);\n` +
+        `  }\n` +
+        `}\n` +
+        `const result = spawnSync(${JSON.stringify(realGit)}, argv, { stdio: 'inherit' });\n` +
+        `process.exit(result.status ?? 1);\n`,
+      'utf8',
+    );
+    await chmod(path.join(gitBinDir, 'git'), 0o755);
+
+    const gh = await stubCommand(
+      'gh',
+      "process.stderr.write('none of the git remotes configured for this repository point to a known GitHub host\\n'); return { exitCode: 1 };",
+    );
+    let result: Result;
+    try {
+      result = await invoke(rig.root, {
+        ...rig.env,
+        ...gh.env,
+        PATH: `${gitBinDir}${path.delimiter}${rig.bin}${path.delimiter}${gh.bin}${path.delimiter}${process.env.PATH ?? ''}`,
+      });
+    } finally {
+      gh.restore();
+    }
+
+    const output = `${result!.stdout}\n${result!.stderr}`;
+    if (process.platform === 'win32') {
+      expect(result!.code).not.toBe(0);
+      expect(output).toMatch(/macOS|win32|unsupported/i);
+      expect(await fileText(rig.marker)).toBeNull();
+      return;
+    }
+
+    // Fixture sanity: origin's default branch really did move during the
+    // run, i.e. the shim's mid-fetch push actually landed.
+    const originHeadAfter = (
+      await run('git', ['--git-dir', rig.origin, 'rev-parse', `refs/heads/${originDefault}`], {
+        env: gitEnv(),
+      })
+    ).stdout.trim();
+    const raceCommit = (
+      await run('git', ['-C', other, 'rev-parse', 'HEAD'], { env: gitEnv() })
+    ).stdout.trim();
+    expect(originHeadAfter, output).toBe(raceCommit);
+
+    // The race is hit before Claude is ever dispatched.
+    expect(await fileText(rig.marker), output).toBeNull();
+
+    const allEvents = await journalEventsBelow(rig.runDir);
+    const terminal = allEvents.find(({ event }) => event.kind === 'attempt-terminal');
+    expect(
+      terminal?.event.data,
+      `${output}\nattempt-terminal: ${JSON.stringify(terminal?.event.data)}`,
+    ).toMatchObject({ outcome: 'hold', reason: 'origin-base-missing' });
+  });
+
   it('runs a native attempt from a generated rig whose filesystem path contains a space', async () => {
     const rig = await fixture(JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }), {
       attempt: true,

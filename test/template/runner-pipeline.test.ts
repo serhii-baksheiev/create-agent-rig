@@ -723,7 +723,12 @@ describe('RP-619 S4 — afterSession: fail-closed cases, each retained with no n
       expect(result.sessionEnded).toBe(true);
       expect(result.branchPublished).toBe(false);
       expect(result.outcome).toBe('retained-with-bundle');
-      expect(result.reason).toBe('outside.txt is outside the item scope');
+      // Security fix: a refusal reason never echoes the offending path, so a
+      // token-named path can never leak through it — the module now returns
+      // this fixed phrase for every out-of-scope path, not one built from
+      // the path itself.
+      expect(result.reason).toBe('a changed path is outside the item scope');
+      expect(result.reason).not.toContain('outside.txt');
       expect(remoteRefs(f.origin, root)).toBe(refsBefore);
 
       // No `p3` ("check") container is ever created, so the DoD list could

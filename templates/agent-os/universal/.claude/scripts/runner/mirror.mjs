@@ -22,10 +22,6 @@
  *     runner-owned config file and `GIT_CONFIG_NOSYSTEM=1`, plus `-c
  *     protocol.allow=never -c protocol.file.allow=always`.
  *
- * Neither caller is this module's own concern yet: nothing in this
- * repository imports `createMirror`, `fetchBase` or `cloneAt` outside this
- * file's tests.
- *
  * ⚠ Limit: `protocol.file.allow=always` is a process-wide git setting, not
  * one git can scope to a single path — nothing here stops the command from
  * reading a file:// URL outside `<stateDir>`.

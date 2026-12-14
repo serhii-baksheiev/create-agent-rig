@@ -161,7 +161,7 @@ describe('layers.json — the core/workflow split (RP-180)', () => {
   // `import.mjs` (the host-side import/verify/build pipeline). `pipeline.mjs`
   // (the post-session pipeline composing them) joined it too. `recovery.mjs`
   // (start-up recovery and the archive-before-removal boundary) joined it too.
-  it('ships `runner` as exactly its own nine files, overlapping neither other layer', async () => {
+  it('ships `runner` as exactly its own fifteen files, overlapping neither other layer', async () => {
     const manifest = await layers();
     expect(manifest.runner).toEqual([
       '.claude/scripts/runner/attempts.mjs',
