@@ -959,6 +959,117 @@ process.exit(0);
     expect(runnerBase).not.toBe(localAheadHead);
   });
 
+  it("dispatches the attempt and bases it on origin's new head when origin's default branch is ahead of the main checkout's local object store (RP-619 R6)", async () => {
+    // RP-619 round 6: the runner prompt and design note both say the attempt
+    // branch starts from origin's default branch. Origin's default branch
+    // moving past what the main checkout's object store holds — with no
+    // fetch in between — is the normal state after an owner merges a PR on
+    // the host. A sibling clone simulates that host-side merge here: it
+    // advances origin's default branch with a commit `rig.root` never
+    // fetches.
+    const rig = await fixture(JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }), {
+      attempt: true,
+      plan: '## Agent queue\n- attempt starts even when origin is ahead of the local object store [runner-owned]\n\n## Operator queue\n',
+    });
+    const originDefault = (
+      await run('git', ['--git-dir', rig.origin, 'symbolic-ref', '--short', 'HEAD'], {
+        env: gitEnv(),
+      })
+    ).stdout.trim();
+
+    const other = await mkdtemp(path.join(tmpdir(), 'runner-cli-origin-ahead-'));
+    roots.push(other);
+    await run('git', ['clone', '-q', rig.origin, other], { env: gitEnv() });
+    await run('git', ['-C', other, 'config', 'user.name', 'Other controller'], { env: gitEnv() });
+    await run('git', ['-C', other, 'config', 'user.email', 'other@example.invalid'], {
+      env: gitEnv(),
+    });
+    await writeFile(path.join(other, 'host-side-merge.txt'), 'merged on the host\n', 'utf8');
+    await run('git', ['-C', other, 'add', 'host-side-merge.txt'], { env: gitEnv() });
+    await run(
+      'git',
+      ['-C', other, 'commit', '-qm', 'a host-side merge the main checkout never fetched'],
+      { env: gitEnv() },
+    );
+    await run('git', ['-C', other, 'push', '-q', 'origin', `HEAD:${originDefault}`], {
+      env: gitEnv(),
+    });
+
+    const originAheadHead = (
+      await run('git', ['--git-dir', rig.origin, 'rev-parse', `refs/heads/${originDefault}`], {
+        env: gitEnv(),
+      })
+    ).stdout.trim();
+
+    // Confirm the fixture actually reproduces "origin ahead of the local
+    // object store": `rig.root` never fetched after `other` pushed.
+    const hasObject = await run('git', ['-C', rig.root, 'cat-file', '-e', originAheadHead], {
+      env: gitEnv(),
+    })
+      .then(() => true)
+      .catch(() => false);
+    expect(hasObject).toBe(false);
+
+    const gh = await stubCommand(
+      'gh',
+      "process.stderr.write('none of the git remotes configured for this repository point to a known GitHub host\\n'); return { exitCode: 1 };",
+    );
+    let result: Result;
+    try {
+      result = await invoke(rig.root, {
+        ...rig.env,
+        ...gh.env,
+        PATH: `${rig.bin}${path.delimiter}${gh.bin}${path.delimiter}${process.env.PATH ?? ''}`,
+      });
+    } finally {
+      gh.restore();
+    }
+
+    const output = `${result!.stdout}\n${result!.stderr}`;
+    if (process.platform === 'win32') {
+      expect(result!.code).not.toBe(0);
+      expect(output).toMatch(/macOS|win32|unsupported/i);
+      expect(await fileText(rig.marker)).toBeNull();
+      return;
+    }
+
+    // Carries the attempt's own terminal record into the failure message, so
+    // a red run names its outcome (e.g. `worktree-add-failed`) directly
+    // rather than leaving the reader to re-run the fixture by hand.
+    const allEvents = await journalEventsBelow(rig.runDir);
+    const terminal = allEvents.find(({ event }) => event.kind === 'attempt-terminal');
+    expect(
+      await fileText(rig.marker),
+      `${output}\nattempt-terminal: ${JSON.stringify(terminal?.event.data)}`,
+    ).toBe('called');
+
+    const refs = (
+      await run(
+        'git',
+        ['--git-dir', rig.origin, 'for-each-ref', '--format=%(refname:short)', 'refs/heads/'],
+        { env: gitEnv() },
+      )
+    ).stdout
+      .split('\n')
+      .filter(Boolean);
+    const runnerBranch = refs.find((ref) => ref.startsWith('runner/'));
+    expect(runnerBranch, output).toBeDefined();
+
+    // Same technique as the local-ahead test above: the fake claude stub
+    // makes exactly one commit on top of the worktree's starting point, so
+    // that commit's parent IS the base the runner actually chose.
+    const runnerBase = (
+      await run('git', ['--git-dir', rig.origin, 'rev-parse', `refs/heads/${runnerBranch}^`], {
+        env: gitEnv(),
+      })
+    ).stdout.trim();
+
+    expect(
+      runnerBase,
+      `attempt base was ${runnerBase}, origin's new (unfetched) head is ${originAheadHead}`,
+    ).toBe(originAheadHead);
+  });
+
   it('runs a native attempt from a generated rig whose filesystem path contains a space', async () => {
     const rig = await fixture(JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }), {
       attempt: true,

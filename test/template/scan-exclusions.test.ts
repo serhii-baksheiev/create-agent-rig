@@ -254,6 +254,7 @@ describe('the scanners that can reach .claude/ use the shared list, and the rest
       'runner-cli-run-dir.test.ts', // RP-619: walks a private mkdtemp fixture
       'runner-cli.test.ts', // RP-619: recursively reads only a private mkdtemp fixture
       'runner-interrupt.test.ts', // RP-619: inspects a private mkdtemp fixture's attempt directory
+      'runner-mirror.test.ts', // RP-619: walks private mkdtemp mirror/clone fixtures, never .claude/
       'token-report.test.ts',
       'tracker-credentials-correspondence.test.ts',
     ]);

@@ -253,7 +253,7 @@ export const runAttempt = async (ctx, ports) => {
   }
   const worktreeAdded = await ports.git(['worktree', 'add', ctx.worktree, ctx.branch]);
   if (worktreeAdded.status !== 0) {
-    const outcome = { outcome: 'hold', reason: 'worktree-add-failed' };
+    const outcome = { outcome: 'hold', reason: worktreeAdded.reason ?? 'worktree-add-failed' };
     await ports.attempts.recordTerminal({
       commonDir: ctx.commonDir,
       item: ctx.item,
@@ -908,6 +908,17 @@ const runCliAttempt = async ({ root, configPath, config, runDir, ticket, journal
   };
   const git = (args, options = {}) => {
     if (args[0] === 'worktree' && args[1] === 'add') {
+      // `ctx.baseSha` came from the `ls-remote` snapshot above, which reads
+      // origin's advertised refs without fetching any object, so the main
+      // checkout's own store may not have it yet. Fetch that branch and
+      // confirm the fetched head still matches the snapshot before adding
+      // the worktree.
+      const fetched = gitResult(['fetch', '--no-tags', 'origin', `refs/heads/${defaultBranch}`], root);
+      if (fetched.status !== 0) return { ...fetched, reason: 'origin-fetch-failed' };
+      const fetchedHead = gitResult(['rev-parse', 'FETCH_HEAD'], root);
+      if (fetchedHead.status !== 0 || fetchedHead.stdout.trim() !== ctx.baseSha) {
+        return { status: 1, stdout: fetchedHead.stdout, reason: 'origin-base-missing' };
+      }
       return gitResult(['worktree', 'add', '-b', branch, worktree, ctx.baseSha], root);
     }
     return gitResult(args, options.cwd ?? root);

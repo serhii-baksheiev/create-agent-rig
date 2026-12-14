@@ -380,6 +380,12 @@ describe('every authored git spawn passes an explicit environment', () => {
     // `--root` resolves to a genuine toplevel (RP-258 round 2).
     'test/template/unattended-flag.test.ts',
     'test/template/concurrent-sessions.test.ts',
+    // RP-619 S1: the runner-owned bare mirror and its phase clones spawn
+    // `git` directly (`createMirror`, `fetchBase`, `cloneAt`,
+    // `assertMirrorUnshared`). Both copies, template and synced, carry the
+    // same call sites.
+    'templates/agent-os/universal/.claude/scripts/runner/mirror.mjs',
+    '.claude/scripts/runner/mirror.mjs',
   ];
 
   it.each(files)('%s', async (rel) => {

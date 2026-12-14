@@ -150,6 +150,14 @@
 //   recognise (no boundary-bounded occurrence of the id anywhere in the ref)
 //   is not seen — an untested design limit: fuzzy title matching is
 //   deliberately ruled out above for exactly this trade-off.
+// - A handed-back receipt that cannot be read (`commonDirOf` or
+//   `readHandedBackReceipt` throwing) forces the verdict `unverifiable`,
+//   even when `branch`/`pr` both report `read` — a missing receipt would
+//   otherwise let `classify` suppress a match on the checkout's own branch
+//   with nothing confirming it is the receipted one —
+//   `test/template/duplicate-work.test.ts` (absent in a generated rig) ›
+//   "reports unverifiable, never clean, for a receipted own branch whose
+//   origin head moved past the receipt".
 import { execFileSync } from 'node:child_process';
 import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -531,21 +539,20 @@ if (invokedDirectly()) {
   const origin = originStatus(cwd);
   const branches = remoteBranches(cwd, origin);
   const prs = openPrs(parsed.ticket, cwd, origin);
-  // `commonDirOf` rethrows any git failure it does not recognise as
-  // permissive (ENOENT, "not a git repository") — uncaught here, that
-  // crashes the CLI before any verdict is printed, which is worse than the
-  // verdict the already-computed sources (origin/branches/PRs) deserve to
-  // report. A receipt can only SUPPRESS a match (see `classify` below), so
-  // treating an unresolvable common dir as "no receipt" (`null`) never
-  // hides duplicate work — it only means this one extra signal is absent,
-  // same as if the item had never been handed back at all.
+  // `commonDirOf`/`readHandedBackReceipt` can throw (see Limits above): a
+  // failed read is tracked separately and forces `unverifiable` below,
+  // rather than being handed to `classify` indistinguishably from "never
+  // handed back".
   let handedBackReceipt;
+  let receiptReadFailed = false;
   try {
     handedBackReceipt = readHandedBackReceipt({ commonDir: commonDirOf(cwd), item: parsed.ticket });
   } catch {
     handedBackReceipt = null;
+    receiptReadFailed = true;
   }
   const result = classify({ ticket: parsed.ticket, ownBranch, branches, prs, handedBackReceipt });
+  if (receiptReadFailed) result.verdict = 'unverifiable';
   const exitCode = EXIT_CODES[result.verdict];
 
   // Printed BEFORE the journal write below, deliberately: exit 1 must never
