@@ -2,22 +2,26 @@
 
 The rule lives in `layers.json`'s `runner` array (RP-617). This file records
 why the runner is not part of the base install, which parts of it are
-already on disk, and which parts are a controller decision this record
-cites rather than a shipped mechanism — the two must not be read as the
-same thing.
+already on disk, and which parts are a decision this record cites rather
+than a shipped mechanism — the two must not be read as the same thing.
 
 ## Context
 
-An earlier position ruled a production runner out of scope for this
-generator (controller decision RP-604, comment c25458). That position is
-reversed here: a runner now exists, but only as a separate, experimental,
-opt-in layer that a rig requests with `--layer runner`. Requesting it
-always implies the workflow layer too — generator evidence (absent in a
-generated rig): `test/e2e/init.test.ts` › "installs the runner layer (and
-the workflow layer it implies) when given --layer runner". The base
-install stays process-free and dependency-free either way: a rig that
-never asks for `runner` has no runner file, and the `process` array in
-`layers.json` is unchanged by this layer existing.
+An earlier position — no production runner, no third runner authority —
+came from RP-538 and the 2026-11-24 backlog reconciliation, and is
+recorded in RP-604 (comment c25451). The owner's decision in RP-604
+(comment c25458) reverses it: build the runner as a thin four-step loop;
+the runner stays a separate optional layer, and the base install stays
+process-free and dependency-free. A runner now exists, but only as a
+separate, experimental, opt-in layer that a rig requests with
+`--layer runner`. Requesting it always implies the workflow layer too —
+generator evidence (absent in a generated rig): `test/e2e/init.test.ts`
+› "installs the runner layer (and the workflow layer it implies) when
+given --layer runner". A rig that never asks for `runner` has no runner
+file, and the `process` array in `layers.json` is unchanged by this
+layer existing — `test/template/layers-split.test.ts` (absent in a
+generated rig) › "ships `runner` as exactly its two runner scripts plus
+its decision record, overlapping neither other layer".
 
 ## Decision 1 — a thin loop over this project's own parts, not an adopted orchestrator
 
@@ -40,9 +44,9 @@ merits — only that the thin-loop shape was chosen without needing it.
 The owner approved a trust model for how a runner-driven attempt reaches a
 reviewable commit without handing the session push access or operator
 credentials (RP-619, comments c25831, c25838, c25888). No part of the list
-below has an implementation or a test behind it yet; each bullet is cited
-to its RP-619 comment, and a later implementation is expected to add its
-own test pointers in place of this paragraph:
+below has an implementation or a test behind it yet, and a later
+implementation is expected to add its own test pointers in place of this
+paragraph:
 
 - the session itself runs isolated — one container runtime instance per
   phase of the attempt — with no operator credentials inside it;
@@ -60,7 +64,7 @@ own test pointers in place of this paragraph:
 
 ## Decision 2a — already shipped ahead of the trust model: eligibility and hand-back (RP-618)
 
-RP-618 landed two pieces ahead of, and separate from, the RP-619 trust
+RP-618 landed the following ahead of, and separate from, the RP-619 trust
 model above — they are not part of it, and their being shipped says
 nothing about whether Decision 2's list is:
 
@@ -88,26 +92,27 @@ An item carrying the `runner-owned` label (design note v2, comment c25502,
 item c) is rejected by the ordinary 1.x selector —
 `test/template/queue-lifecycle.test.ts` (absent in a generated rig) ›
 "selectionOf rejects an item labelled runner-owned, like parked or later
-(RP-618 refusal 1)" — and returns to the ordinary queue only through the
-`handBack` procedure Decision 2a cites, never by the label simply
-expiring.
+(RP-618 refusal 1)".
 
-## Decision 4 — completion is judged from outside the session
+## Decision 4 — completion is judged from outside the session: decided, not shipped (RP-619)
 
-Whether an attempt produced anything real is decided from origin refs and
-this project's own checks, never from anything the session itself reports
-about its own run.
+The decision is that whether an attempt produced anything real will be
+judged from origin refs and this project's own checks, never from
+anything the session itself reports about its own run. No part of this
+has an implementation or a test behind it yet.
 
-## Decision 5 — each subscription stays in its own client, and scope is deliberately narrow
+## Decision 5 — each subscription stays in its own client, and scope is deliberately narrow: decided, not shipped (RP-403)
 
 The runner's v0 scope is narrow on purpose, and each boundary below is a
-decision, not a measured absence (RP-403):
+decision, not a measured absence or shipped behaviour:
 
-- a model is only ever reached through the one client its subscription is
-  for — a Claude model only through Claude Code;
-- preview supports Claude Code on macOS only;
+- one client per subscription — a Claude model only through Claude Code;
+- preview: Claude Code on macOS only (RP-612 design note v2, comment
+  c25502, item g);
 - no Codex runner, no OpenCode runner, no Windows runner, no PR/gate
   automation, no multi-host.
+
+No part of this has an implementation or a test behind it yet.
 
 ## Decision 6 — the runner owns none of the gate vocabulary
 
@@ -130,3 +135,13 @@ elevated spacing, and same-account resume (RP-528, RP-529, RP-530,
 RP-532, RP-533, RP-551, RP-557), tracked as `superseded-2.0`. The tier
 audit, the REGRESSION latch, security and review gates, and Outcome
 Evidence still stand.
+
+## Consequences
+
+- Changing which files the `runner` layer installs means editing the
+  `runner` array in `layers.json` and
+  `test/template/layers-split.test.ts` (absent in a generated rig)
+  together, in the same change.
+- Each section marked "decided, not shipped" above (Decision 2, Decision
+  4, Decision 5) becomes a description of shipped behaviour only in the
+  change that adds its own test pointer in place of the tracker citation.

@@ -855,6 +855,28 @@ describe('`--help` no longer claims the runner layer carries no files (RP-618 D8
   });
 });
 
+// RP-537: `--layer runner` now also installs its own decision record
+// (`docs/decisions/runner-layer.md`) alongside the two runner scripts — three
+// files of its own, not two. Scoped to the `--layer runner` paragraph, up to
+// the next option, because `--help` is hard-wrapped across several lines and
+// the count this test pins belongs to that one option, not to the page as a
+// whole.
+describe("`--help` counts the runner layer's own files correctly (RP-537)", () => {
+  it("top-level --help names the runner layer's own files as three, not two", async () => {
+    const run = await runCli(repo, ['--help']);
+
+    expect(run.code, run.stderr).toBe(0);
+    const start = run.stdout.indexOf('--layer runner');
+    const end = run.stdout.indexOf('--preset <name>', start);
+    expect(start).toBeGreaterThanOrEqual(0);
+    expect(end).toBeGreaterThan(start);
+    const runnerParagraph = run.stdout.slice(start, end).replace(/\s+/g, ' ');
+
+    expect(runnerParagraph).not.toMatch(/its own two files/i);
+    expect(runnerParagraph).toMatch(/three files/i);
+  });
+});
+
 // RP-239 (onboarding-friction triage, comment 20140), finding A1: no
 // subcommand accepts `--help` today — each one falls through to whatever
 // that subcommand does with an argument it does not recognise (a

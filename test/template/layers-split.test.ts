@@ -147,14 +147,10 @@ describe('layers.json — the core/workflow split (RP-180)', () => {
     expect(Object.keys(await layers()).sort()).toEqual(['process', 'runner', 'workflow']);
   });
 
-  // RP-537: the runner layer's own decision record joins the two attempt-store
-  // files — installed only with `runner`, so base (process-only) installs
-  // stay unchanged, per the controller's decision for RP-537. Title kept
-  // verbatim (not re-worded to mention the record) because
-  // `docs/command-contract.md` cites this exact test name by `›` pointer
-  // (RP-184's every-pointer-resolves check) — renaming it would turn that
-  // citation dead as an unrelated side effect of this change.
-  it('ships `runner` as exactly its own two attempt-store files, overlapping neither other layer', async () => {
+  // RP-537: the runner layer's own decision record joins the two runner
+  // scripts — installed only with `runner`, so base (process-only) installs
+  // stay unchanged, per the controller's decision for RP-537.
+  it('ships `runner` as exactly its two runner scripts plus its decision record, overlapping neither other layer', async () => {
     const manifest = await layers();
     expect(manifest.runner).toEqual([
       '.claude/scripts/runner/attempts.mjs',
