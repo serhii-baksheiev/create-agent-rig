@@ -1,10 +1,11 @@
 import { execFile } from 'node:child_process';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { existsSync } from 'node:fs';
 import { chmod, copyFile, mkdir, mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { aroundEach, beforeAll, describe, expect, it } from 'vitest';
 import { stubCommand, type StubHandle } from '../helpers/stub-command.js';
 
 // RP-222 — "Detect duplicate ticket branches and PRs before parallel work".
@@ -42,6 +43,23 @@ const skillPath = (...parts: string[]) =>
   path.join(universalDir, '.claude', 'skills', ...parts, 'SKILL.md');
 
 const { readFile } = await import('node:fs/promises');
+
+// RP-657: a failure-only, bounded child-process record (same shape as
+// revalidate.test.ts / revalidation-evidence.test.ts) — so a Windows run that
+// times out or gives no match/unverifiable answer carries real subprocess
+// evidence instead of nothing.
+const { createStageDiagnostics } = await import(
+  pathToFileURL(path.join(repoRoot, 'test', 'template', 'lib', 'stage-diagnostics.mjs')).href
+);
+const failureDiagnostics = createStageDiagnostics({ failureOnly: true });
+const testCapture = () => failureDiagnostics.testCapture();
+const testCaptureStore = new AsyncLocalStorage<ReturnType<typeof testCapture>>();
+
+aroundEach(async (runTest, context) => {
+  const capture = testCapture();
+  context.onTestFailed(() => capture.captureFailure());
+  await testCaptureStore.run(capture, runTest);
+});
 
 // --- git plumbing, following revalidate.test.ts's gitFixture shape ---------
 
@@ -133,7 +151,7 @@ interface DuplicateWorkResult {
   sources: DuplicateWorkSourceStatus[];
 }
 
-const runCli = (
+const runCliOperation = (
   cwd: string,
   args: string[],
   env: NodeJS.ProcessEnv,
@@ -153,6 +171,17 @@ const runCli = (
       },
     );
   });
+
+const runCli = (
+  cwd: string,
+  args: string[],
+  env: NodeJS.ProcessEnv,
+): Promise<{ code: number; out: string; stdout: string; stderr: string }> => {
+  const capture = testCaptureStore.getStore();
+  return capture
+    ? capture.run('node-subprocess', () => runCliOperation(cwd, args, env))
+    : runCliOperation(cwd, args, env);
+};
 
 const runCliJson = async (
   cwd: string,
