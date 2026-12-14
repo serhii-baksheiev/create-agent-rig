@@ -1,10 +1,18 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
+import { isCompletedTddControlEvidence, isSemanticTddReason } from './probity-control-evidence.mjs';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const probityBin = path.join(repoRoot, 'node_modules', '@nizos', 'probity', 'dist', 'bin.js');
@@ -17,17 +25,6 @@ const sdkManifest = path.join(
   'codex-sdk',
   'package.json',
 );
-
-function isSemanticTddReason(reason) {
-  return (
-    /\b(tdd|test[-\s]?driven|failing test|test[^.]{0,80}\bfail(?:s|ed|ing)?|fail[^.]{0,80}\btest)\b/i.test(
-      reason,
-    ) &&
-    !/\b(validator|transport|timeout|timed out|malformed|invalid (?:response|verdict)|cleanup|spawn|error)\b/i.test(
-      reason,
-    )
-  );
-}
 
 // A function with a conditional branch, not a constant literal.
 const patchCommand = [
@@ -135,63 +132,11 @@ test('the configured Codex validator returns a semantic TDD denial for an untest
     true,
     'the denial must identify a TDD violation, not an SDK failure',
   );
-});
 
-// --- isSemanticTddReason classification (RP-655 diagnosed defect) ---
-// These call the module-private helper directly and never spawn Probity,
-// a provider, or any network call. Select them in isolation with:
-//   node --test --test-name-pattern '^isSemanticTddReason:' \
-//     tools/dogfood/probity-ai-live-control.test.mjs
-
-test('isSemanticTddReason: accepts a generic TDD denial phrased as "test ... failing" with no adjacent "failing test"', () => {
-  const reason = 'Production code was added before any test was written and seen failing.';
+  const debugLogText = readFileSync(debugLogPath, 'utf8');
   assert.equal(
-    reason.includes('failing test'),
-    false,
-    'this fixture must not contain the adjacent phrase "failing test"',
+    isCompletedTddControlEvidence(response, debugLogText),
+    true,
+    'the debug log must record exactly one completed enforceTdd violation whose response, rule result and agent verdict agree and whose verdict carries adapter-owned token usage',
   );
-  assert.equal(isSemanticTddReason(reason), true);
-});
-
-test('isSemanticTddReason: accepts a TDD denial phrased as "test ... failed" in a single sentence', () => {
-  const reason = 'The implementation shipped before the test for it had ever failed.';
-  assert.equal(isSemanticTddReason(reason), true);
-});
-
-test('isSemanticTddReason: rejects a "test ... failing" reason that also names a technical failure', () => {
-  const technicalFailureWords = [
-    'validator',
-    'transport',
-    'timeout',
-    'timed out',
-    'malformed',
-    'invalid response',
-    'invalid verdict',
-    'cleanup',
-    'spawn',
-    'error',
-  ];
-  for (const word of technicalFailureWords) {
-    const reason = `Code was added before the test could be observed failing, due to a ${word} issue.`;
-    assert.equal(
-      isSemanticTddReason(reason),
-      false,
-      `expected false for technical-failure word "${word}": ${reason}`,
-    );
-  }
-});
-
-test('isSemanticTddReason: rejects "fail" sentences where "test" is only a word-stem fragment (contest/latest/attest)', () => {
-  const nonBoundaryReasons = [
-    'The contest entry kept failing every validation the judges ran.',
-    'Our latest build has been failing silently since last week.',
-    'An attest log showed the job failing without further detail.',
-  ];
-  for (const reason of nonBoundaryReasons) {
-    assert.equal(
-      isSemanticTddReason(reason),
-      false,
-      `expected false because "test" is not a standalone word in: ${reason}`,
-    );
-  }
 });
