@@ -386,6 +386,10 @@ describe('every authored git spawn passes an explicit environment', () => {
     // same call sites.
     'templates/agent-os/universal/.claude/scripts/runner/mirror.mjs',
     '.claude/scripts/runner/mirror.mjs',
+    // RP-619 S2: the host-side import/verify/build pipeline spawns `git`
+    // directly. Both copies, template and synced, carry the same call sites.
+    'templates/agent-os/universal/.claude/scripts/runner/import.mjs',
+    '.claude/scripts/runner/import.mjs',
   ];
 
   it.each(files)('%s', async (rel) => {

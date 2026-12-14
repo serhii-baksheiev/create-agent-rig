@@ -157,7 +157,8 @@ describe('layers.json — the core/workflow split (RP-180)', () => {
   // RP-619 G20 adds the opt-in runner configuration itself: core and workflow
   // installs must not receive a file that enables runner execution.
   // RP-619 S1 adds `mirror.mjs` (the runner-owned bare mirror and its phase
-  // clones). RP-619 S2 adds `scope.mjs` (the operator scope glob grammar).
+  // clones). RP-619 S2 adds `scope.mjs` (the operator scope glob grammar) and
+  // `import.mjs` (the host-side import/verify/build pipeline).
   it('ships `runner` as exactly its own nine files, overlapping neither other layer', async () => {
     const manifest = await layers();
     expect(manifest.runner).toEqual([
@@ -166,6 +167,7 @@ describe('layers.json — the core/workflow split (RP-180)', () => {
       '.claude/scripts/runner/checks.mjs',
       '.claude/scripts/runner/claude-dispatch.mjs',
       '.claude/scripts/runner/config.mjs',
+      '.claude/scripts/runner/import.mjs',
       '.claude/scripts/runner/mirror.mjs',
       '.claude/scripts/runner/observer.mjs',
       '.claude/scripts/runner/runner.mjs',
