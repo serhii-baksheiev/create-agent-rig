@@ -1,6 +1,6 @@
 /**
  * The runner's own selection restriction and hand-back (RP-618 — design note
- * v2 c25502, item c).
+ * v2 c25502, item c). Rationale and scope for the runner layer as a whole: docs/decisions/runner-layer.md
  * All upstream test pointers in this script name the generator suite, absent in a generated rig.
  *
  * The runner never calls `next`, `claim` or `continuation` — it lists items
