@@ -40,18 +40,9 @@ blockers.
      bounded"). That buys one round for the authorized head; any other exit 2
      from it — budget spent, no committed authorization for this head, or no
      delegated run — is a stop that belongs to the owner.
-   - **1** — the command itself failed (unreadable config, unreadable counter,
-     detached checkout), **or the checkout cannot ship**: a dirty working tree,
-     a branch with no upstream, or commits the upstream has not seen. Nothing
-     was counted. This is **not** an exhausted cap: fix the cause — commit and
-     push — and run step 0 again. Treating it as exhaustion escalates a healthy
-     item. A rig with no remote can never pass this step — by design: the PR
-     flow, and this gate with it, begins when the project has a remote
-     (`workflow.md`, "PR flow"). The refusal exists because two rounds were once counted ahead of a
-     commit pre-commit then refused, so the counter and the fan-out's verdicts
-     named a head that never shipped — pinned in the generator's
-     `test/template/gate-rounds.test.ts` — absent in a generated rig — ›
-     "refuses to count a round on a dirty tree, and counts nothing".
+   - **1** — the command itself failed. It prints one of two different closing lines, and which one it printed decides what "nothing was counted" means here:
+     - **"This is NOT an exhausted cap (that is exit 2). Fix the cause and run step 0 again: a bad config, a bad cap, a detached checkout, a dirty tree or an unpushed HEAD is refused before any round is counted, so retrying costs nothing."** — unreadable config, unreadable counter, detached checkout, or **the checkout cannot ship**: a dirty working tree, a branch with no upstream, or commits the upstream has not seen. Nothing was counted. This is **not** an exhausted cap: fix the cause — commit and push — and run step 0 again. Treating it as exhaustion escalates a healthy item. A rig with no remote can never pass this step — by design: the PR flow, and this gate with it, begins when the project has a remote (`workflow.md`, "PR flow"). The refusal exists because two rounds were once counted ahead of a commit pre-commit then refused, so the counter and the fan-out's verdicts named a head that never shipped — pinned in the generator's `test/template/gate-rounds.test.ts` — absent in a generated rig — › "refuses to count a round on a dirty tree, and counts nothing".
+     - **"This is NOT an exhausted cap (that is exit 2). Gate-round state or a receipt may have persisted. Inspect the counter and receipt before deciding whether to retry."** — printed once the command has reached the point of creating, releasing, reconciling, or consuming a reservation and the failure surfaces at or after that point, so a write to the counter, receipt, or reservation may already have landed. Inspect the counter and receipt before deciding whether to retry, exactly as the message says — pinned in the generator's `test/template/gate-rounds.test.ts` (absent in a generated rig) › "a reservation-consume that finds two fan-outs persists the rounds, then fails saying state may have persisted".
 
    The cap is **3 by default**, and no shipped `.claude/queue.json` carries the key
    — the default lives in `core.mjs` as `DEFAULT_MAX_GATE_ROUNDS`. A project that

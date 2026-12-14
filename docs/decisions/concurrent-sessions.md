@@ -39,11 +39,17 @@ rows below are the contract a later `doctor` (RP-21) can report against.
 | `concurrent-sessions/linked-worktree` | `.claude/queue.state.json` (the spacing ration), `.claude/gate-rounds.json` (the per-branch round counter), the kill switch, and the one `.git` object store | both files resolve to the **main** checkout on purpose (`mainCheckoutRoot`); the state reader refuses a torn or mis-shaped file, but selection snapshots a valid tier before listing candidates and has no arbitration with a concurrent close — so a selection already in flight can use the pre-close tier and take an elevated item after another session closes one; the evidence-backed counter writer serializes admission and consumption with an exclusive counter lock, then persists through a per-pid temp file and rename; the direct legacy `recordGateRound` API remains unlocked, so mixed legacy writers retain the measured lost-increment race; on Windows a rename over a counter another process holds open is refused with `EPERM`, so the rename is retried within a fixed budget, and a loser past it removes its temp file and reports the code | `test/template/queue.test.ts` › "records a close made inside a worktree into the main checkout"; `test/template/queue.test.ts` › "refuses a state file holding %s"; `test/template/queue.test.ts` › "a selector holding a pre-close snapshot can still take an elevated item after another worktree closes one"; `test/template/gate-round-evidence.test.ts` › "admits only one simultaneous final-slot reservation across declared runs" and › "records concurrent attempts to consume the same fan-out exactly once"; `test/template/concurrent-sessions.test.ts` › "eight concurrent recordGateRound calls all exit 0 and leave one parseable counter between one and eight"; `test/template/gate-rounds.test.ts` › "retries the rename while another process holds the counter open, and still counts the round" | `DEGRADED` |
 | `concurrent-sessions/same-directory` | the working tree, the unattended flag, the board selector `.claude/queue.board`, and — if the sessions declare the same run directory — the run journal | nothing between sessions: the second `on` replaces the first session's item and allow-list without refusal, and one `off` disarms both; `verify` detects the mismatch after the fact; two runs whose appends claim the same journal `seq` are refused rather than merged — interleaved appends are not what that check sees | `test/template/concurrent-sessions.test.ts` › "a second `on` in the same checkout replaces the first item, verify for the first item then refuses, and one `off` disarms both"; `test/template/run-journal.test.ts` › "prints the item but refuses baseline creation when the run directory holds a broken sequence" | `UNSUPPORTED` |
 
-With a pre-existing counter lock, admission fails without removing the lock or
-changing the rounds — see `test/template/gate-round-evidence.test.ts`
-› "refuses a pre-existing counter lock without removing it or changing rounds".
-The bounded investigation of recovery after writer termination is
-[RP-544](https://sbaksheiev.atlassian.net/browse/RP-544).
+With an unrecognised lock — one whose content is not the `pid:nonce` owner
+format, or whose recorded owner is alive or unverifiable — admission fails
+without removing the lock or changing the rounds; see
+`test/template/gate-round-evidence.test.ts` › "refuses a pre-existing counter
+lock without removing it or changing rounds". A lock whose recorded owner is
+confirmed dead on this host is reclaimed and admission proceeds; see
+`test/template/gate-rounds.test.ts` › "recovers a killed writer lock without
+losing the counter, receipt, reservation, or remaining cap". The reclaim
+trusts a same-host `process.kill(pid, 0)` ESRCH, so a live writer in another
+PID namespace sharing the counter can be reclaimed, and a lost increment goes
+unreported.
 This limit does not justify deleting another live writer's lock or resetting
 the branch's rounds.
 
