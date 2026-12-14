@@ -857,13 +857,24 @@ const runCliAttempt = async ({ root, configPath, config, runDir, ticket, journal
   const branch = `runner/${ticket.id}-${tokenPrefix}`;
   const worktree = join(root, '.claude', 'worktrees', `runner-${ticket.id}-${tokenPrefix}`);
   const attemptDir = join(runDir, 'attempts', token);
-  const base = gitResult(['rev-parse', 'HEAD'], root);
   const defaultRef = gitResult(['ls-remote', '--symref', 'origin', 'HEAD'], root);
   const defaultBranch = defaultRef.stdout
     .split('\n')
     .map((line) => line.match(/^ref:\s+refs\/heads\/([^\s]+)\s+HEAD$/)?.[1])
     .find(Boolean);
-  if (base.status !== 0 || base.stdout.trim() === '' || defaultRef.status !== 0 || !defaultBranch) {
+  if (defaultRef.status !== 0 || !defaultBranch) {
+    throw new Error('could not resolve the attempt base branch');
+  }
+  // The attempt branch starts from ORIGIN's default-branch head, never the
+  // main checkout's own local HEAD — the main checkout can be ahead of
+  // origin (an unpushed local commit between runner invocations) without
+  // the attempt's base moving with it. `originSnapshot` is the SAME
+  // mechanism the observer and origin-ref checks below already use to read
+  // origin's refs fresh, rather than a second origin lookup. Fails closed:
+  // an origin whose default branch cannot be resolved here never falls
+  // back to local HEAD.
+  const base = originSnapshot(root, defaultBranch);
+  if (!base.defaultSha) {
     throw new Error('could not resolve the attempt base branch');
   }
   mkdirSync(attemptDir, { recursive: true });
@@ -873,7 +884,7 @@ const runCliAttempt = async ({ root, configPath, config, runDir, ticket, journal
     commonDir,
     item: ticket.id,
     token,
-    baseSha: base.stdout.trim(),
+    baseSha: base.defaultSha,
     branch,
     worktree,
     runDir: attemptDir,

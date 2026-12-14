@@ -875,6 +875,90 @@ process.exit(0);
     ).toBe(true);
   });
 
+  it("bases the attempt branch on origin's default-branch head, not the main checkout's locally-ahead HEAD", async () => {
+    // RP-619 design note v2 and the runner prompt both tell the session the
+    // attempt branch starts from origin's default branch. The main checkout
+    // can be ahead of that (an unpushed local commit between runner
+    // invocations) without the attempt's base moving with it.
+    const rig = await fixture(JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }), {
+      attempt: true,
+      plan: '## Agent queue\n- base the attempt on origin default, not local HEAD [runner-owned]\n\n## Operator queue\n',
+    });
+    const originDefault = (
+      await run('git', ['--git-dir', rig.origin, 'symbolic-ref', '--short', 'HEAD'], {
+        env: gitEnv(),
+      })
+    ).stdout.trim();
+    const defaultBefore = (
+      await run('git', ['--git-dir', rig.origin, 'rev-parse', `refs/heads/${originDefault}`], {
+        env: gitEnv(),
+      })
+    ).stdout.trim();
+
+    await writeFile(path.join(rig.root, 'local-ahead.txt'), 'local ahead\n', 'utf8');
+    await run('git', ['-C', rig.root, 'add', 'local-ahead.txt'], { env: gitEnv() });
+    await run('git', ['-C', rig.root, 'commit', '-qm', 'local commit never pushed to origin'], {
+      env: gitEnv(),
+    });
+    const localAheadHead = (
+      await run('git', ['-C', rig.root, 'rev-parse', 'HEAD'], { env: gitEnv() })
+    ).stdout.trim();
+    expect(localAheadHead).not.toBe(defaultBefore);
+
+    const gh = await stubCommand(
+      'gh',
+      "process.stderr.write('none of the git remotes configured for this repository point to a known GitHub host\\n'); return { exitCode: 1 };",
+    );
+    let result: Result;
+    try {
+      result = await invoke(rig.root, {
+        ...rig.env,
+        ...gh.env,
+        PATH: `${rig.bin}${path.delimiter}${gh.bin}${path.delimiter}${process.env.PATH ?? ''}`,
+      });
+    } finally {
+      gh.restore();
+    }
+
+    const output = `${result!.stdout}\n${result!.stderr}`;
+    if (process.platform === 'win32') {
+      expect(result!.code).not.toBe(0);
+      expect(output).toMatch(/macOS|win32|unsupported/i);
+      expect(await fileText(rig.marker)).toBeNull();
+      return;
+    }
+
+    expect(result!.code, output).toBe(0);
+    expect(await fileText(rig.marker)).toBe('called');
+
+    const refs = (
+      await run(
+        'git',
+        ['--git-dir', rig.origin, 'for-each-ref', '--format=%(refname:short)', 'refs/heads/'],
+        { env: gitEnv() },
+      )
+    ).stdout
+      .split('\n')
+      .filter(Boolean);
+    const runnerBranch = refs.find((ref) => ref.startsWith('runner/'));
+    expect(runnerBranch).toBeDefined();
+
+    // The fake claude stub makes exactly one commit on top of the worktree's
+    // starting point, so that commit's parent on the pushed branch IS the
+    // base the runner actually chose for the attempt.
+    const runnerBase = (
+      await run('git', ['--git-dir', rig.origin, 'rev-parse', `refs/heads/${runnerBranch}^`], {
+        env: gitEnv(),
+      })
+    ).stdout.trim();
+
+    expect(
+      runnerBase,
+      `attempt base was ${runnerBase} (origin default ${defaultBefore}, local-ahead HEAD ${localAheadHead})`,
+    ).toBe(defaultBefore);
+    expect(runnerBase).not.toBe(localAheadHead);
+  });
+
   it('runs a native attempt from a generated rig whose filesystem path contains a space', async () => {
     const rig = await fixture(JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }), {
       attempt: true,
