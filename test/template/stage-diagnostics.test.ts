@@ -1031,6 +1031,25 @@ test('RP650 actual direct gitClone', async () => {
     });
   });
 
+  // RP-665: the historical Windows job 151700122142 timed out in this exact
+  // test, "refuses a GitHub claim when native duplicate-work advances the
+  // selected issue timestamp" (queue-claim-verified.test.ts), with no stage
+  // evidence at all. Pins that the real caller's five ordered phases —
+  // bootstrapProject, nativeSelectionFor, installGhFake, the synchronous
+  // in-process `claim(...)` run as a stage, and the postcondition
+  // assertions — are recorded in order as fixture-stage stages, the same way
+  // the git/node-subprocess cases above are already bounded.
+  it('records a failed actual GitHub claim native duplicate-work timestamp race', async () => {
+    await captureExistingFailure({
+      suiteUrl: pathToFileURL(
+        path.join(repoRoot, 'test', 'template', 'queue-claim-verified.test.ts'),
+      ).href,
+      targetTest:
+        'refuses a GitHub claim when native duplicate-work advances the selected issue timestamp',
+      expectedStage: 'stage=fixture-stage ordinal=5 event=FAILED state=settled',
+    });
+  });
+
   it('refuses an unsafe or unbounded stage label before emitting it', async () => {
     const { createStageDiagnostics } = await load();
     const lines: string[] = [];
