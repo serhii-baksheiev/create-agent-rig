@@ -46,7 +46,15 @@ const templateProject = projects.find(
 );
 const templateTimeout = templateProject?.test.testTimeout;
 
-const runChildVitest = (fixture: string, cwd: string, testNamePattern?: string) =>
+// Vitest 5 defaults `silent` to `'passed-only'`, so console output from a
+// passing test never reaches the child's output; `--silent=false` overrides
+// that for callers asserting on it.
+const runChildVitest = (
+  fixture: string,
+  cwd: string,
+  testNamePattern?: string,
+  extraArgs: string[] = [],
+) =>
   new Promise<{ code: number; output: string }>((resolve) => {
     execFile(
       process.execPath,
@@ -55,6 +63,7 @@ const runChildVitest = (fixture: string, cwd: string, testNamePattern?: string) 
         'run',
         '--testTimeout',
         String(templateTimeout),
+        ...extraArgs,
         path.basename(fixture),
         ...(testNamePattern ? ['-t', testNamePattern] : []),
       ],
@@ -981,6 +990,33 @@ test('RP650 actual direct gitClone', async () => {
     });
   });
 
+  // RP-657: this fixture-CLI caller failed on Windows Node 24 with no child
+  // evidence — the own-PR case first timed out, then a fork case gave
+  // pr=read but no match/unverifiable. This pins that the real
+  // `duplicate-work.mjs` invocation records a bounded failure-only
+  // node-subprocess stage, the same way the git callers above already do.
+  it('records a failed actual duplicate-work CLI invocation', async () => {
+    await captureExistingFailure({
+      suiteUrl: pathToFileURL(path.join(repoRoot, 'test', 'template', 'duplicate-work.test.ts'))
+        .href,
+      targetTest: "the checkout's own open PR",
+      expectedStage: 'stage=node-subprocess',
+    });
+  });
+
+  // RP-657: this fixture-CLI caller timed out at 15000ms on Windows Node 24
+  // with no child evidence. Pins that the real default-rig generation CLI
+  // invocation records a bounded failure-only node-subprocess stage.
+  it('records a failed actual default-rig generation CLI invocation', async () => {
+    await captureExistingFailure({
+      suiteUrl: pathToFileURL(
+        path.join(repoRoot, 'test', 'template', 'precommit-ci-correspondence.test.ts'),
+      ).href,
+      targetTest: 'generates a default rig without CI workflows',
+      expectedStage: 'stage=node-subprocess',
+    });
+  });
+
   it('refuses an unsafe or unbounded stage label before emitting it', async () => {
     const { createStageDiagnostics } = await load();
     const lines: string[] = [];
@@ -1653,6 +1689,101 @@ test('RP650 actual direct gitClone', async () => {
       }
       await writeFile(releaseFile, 'release');
       await running?.catch(() => undefined);
+      await removeFixture(root);
+    }
+  });
+
+  it('names setup and both same-account claim-child stages as failure-only evidence, bracketed by an assertion stage (RP-651)', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'rp651-'));
+    const fixture = path.join(root, 'same-account-claim.test.mjs');
+    const suiteUrl = pathToFileURL(
+      path.join(repoRoot, 'test', 'template', 'queue-claim-verified.test.ts'),
+    ).href;
+    const targetTest = 'the documented same-account limit';
+    try {
+      await mkdir(path.join(root, 'tmp'));
+      await writeFile(
+        fixture,
+        `import { afterEach } from ${JSON.stringify(vitestUrl)};
+import ${JSON.stringify(suiteUrl)};
+
+afterEach(() => {
+  process.stderr.write('RP651_CONTROLLED_AFTER_EACH\\n');
+  throw new Error('RP651_CONTROLLED_AFTER_EACH');
+});
+`,
+      );
+
+      const child = await runChildVitest(fixture, root, targetTest, ['--silent=false']);
+      expect(child.code, child.output).not.toBe(0);
+      expect(child.output).toContain('RP651_CONTROLLED_AFTER_EACH');
+      expect(child.output).toContain('Error: RP651_CONTROLLED_AFTER_EACH');
+      expect(stripVTControlCharacters(child.output)).toMatch(/Tests\s+1 failed \| \d+ skipped/);
+      expect(child.output).not.toContain('No test files found');
+      expect(child.output).not.toMatch(/Error: (?!RP651_CONTROLLED_AFTER_EACH)/);
+      expect(child.output).not.toContain('AssertionError:');
+
+      // Every "stage=" mention must be a well-formed, bounded record — a
+      // loose filter that only kept matching lines would let a raw-path or
+      // malformed line through silently.
+      const stageMentions = child.output
+        .split('\n')
+        .map((line) => stripVTControlCharacters(line))
+        .filter((line) => line.includes('stage='));
+      const stageRecord =
+        /^stage=(fixture-stage|git-subprocess|node-subprocess) ordinal=\d+ event=FAILED state=settled elapsedMs=\d+(?: childPid=\d+ deadlineObserved=(?:true|false))?(?: childExitStatus=\S+ childExitSignal=\S+)? status=\S+ signal=\S+ stdoutBytes=\d+ stderrBytes=\d+$/;
+      for (const line of stageMentions) {
+        expect(line, `malformed or unbounded stage record:\n${line}`).toMatch(stageRecord);
+        expect(line).not.toContain(root);
+        expect(line).not.toContain(tmpdir());
+      }
+
+      const ordinalOf = (line: string) => Number(/ordinal=(\d+)/.exec(line)?.[1]);
+      const fixtureStageLines = stageMentions.filter((line) =>
+        line.startsWith('stage=fixture-stage'),
+      );
+      const claimChildLines = stageMentions.filter((line) =>
+        line.startsWith('stage=node-subprocess'),
+      );
+      const claimChildOrdinals = new Set(claimChildLines.map(ordinalOf));
+      const fixtureOrdinals = fixtureStageLines.map(ordinalOf);
+
+      expect(
+        fixtureOrdinals.length,
+        `expected a setup fixture-stage record and a later assertion fixture-stage record; child output:\n${child.output}`,
+      ).toBeGreaterThanOrEqual(2);
+      expect(
+        claimChildOrdinals.size,
+        `missing distinct node-subprocess records for both concurrent same-account claim children; child output:\n${child.output}`,
+      ).toBeGreaterThanOrEqual(2);
+      // Setup runs first and the post-race assertion stage runs last, with
+      // both claim-child records strictly in between.
+      expect(Math.min(...fixtureOrdinals)).toBeLessThan(Math.min(...claimChildOrdinals));
+      expect(Math.max(...fixtureOrdinals)).toBeGreaterThan(Math.max(...claimChildOrdinals));
+      // Each child's claim result is written to its own stdout.
+      for (const line of claimChildLines) {
+        expect(line).toMatch(/stdoutBytes=[1-9]\d*/);
+      }
+    } finally {
+      await removeFixture(root);
+    }
+  });
+
+  it('stays silent for the same-account claim test when it does not fail (RP-651)', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'rp651-ok-'));
+    const fixture = path.join(root, 'same-account-claim-ok.test.mjs');
+    const suiteUrl = pathToFileURL(
+      path.join(repoRoot, 'test', 'template', 'queue-claim-verified.test.ts'),
+    ).href;
+    const targetTest = 'the documented same-account limit';
+    try {
+      await mkdir(path.join(root, 'tmp'));
+      await writeFile(fixture, `import ${JSON.stringify(suiteUrl)};\n`);
+
+      const child = await runChildVitest(fixture, root, targetTest, ['--silent=false']);
+      expect(child.code, child.output).toBe(0);
+      expect(child.output).not.toContain('stage=');
+    } finally {
       await removeFixture(root);
     }
   });
