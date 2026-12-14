@@ -168,6 +168,7 @@ describe('layers.json — the core/workflow split (RP-180)', () => {
       '.claude/scripts/runner/claude-dispatch.mjs',
       '.claude/scripts/runner/config.mjs',
       '.claude/scripts/runner/import.mjs',
+      '.claude/scripts/runner/isolation.mjs',
       '.claude/scripts/runner/mirror.mjs',
       '.claude/scripts/runner/observer.mjs',
       '.claude/scripts/runner/runner.mjs',
