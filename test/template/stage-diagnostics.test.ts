@@ -1510,6 +1510,10 @@ test('RP650 actual direct gitClone', async () => {
           },
         } satisfies SubprocessLifecycle,
       });
+      // Attach the rejection handler synchronously, at creation, so the
+      // promise is never briefly unhandled between advanceTimersByTimeAsync
+      // (which settles it) and this test observing the result.
+      const deadlineOutcome = deadlineRun.catch((error: unknown) => error);
 
       let pid: number | undefined;
       for (let attempts = 0; attempts < 200 && pid === undefined; attempts += 1) {
@@ -1524,7 +1528,7 @@ test('RP650 actual direct gitClone', async () => {
       expect(pid, 'controlled child did not report its actual pid').toBeDefined();
 
       await vi.advanceTimersByTimeAsync(500);
-      const failure = await deadlineRun.catch((error: unknown) => error);
+      const failure = await deadlineOutcome;
       expect(deadlineObserverRan).toBe(true);
       expect(failure).toBeInstanceOf(Error);
       expect((failure as Error).message).toMatch(/timed out/i);
