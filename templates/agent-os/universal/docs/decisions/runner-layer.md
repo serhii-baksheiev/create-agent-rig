@@ -114,9 +114,13 @@ decision, not a measured absence or shipped behaviour:
 
 No part of this has an implementation or a test behind it yet.
 
-## Decision 6 — the runner owns none of the gate vocabulary
+## Decision 6 — the runner owns none of the gate vocabulary: decided, not shipped (RP-604)
 
-The runner does not own verdicts, coverage, applicability, or freshness.
+The owner decided (RP-604, comment c25451): the runner launches, observes
+and stops sessions; it does not decide verdicts, coverage or freshness,
+which remain with the existing governance contracts. Applicability comes
+from the RP-537 item text. No part of this has an implementation or a
+test behind it yet.
 
 ## Decision 7 — stop conditions for the runner itself (RP-403)
 
@@ -143,5 +147,7 @@ Evidence still stand.
   `test/template/layers-split.test.ts` (absent in a generated rig)
   together, in the same change.
 - Each section marked "decided, not shipped" above (Decision 2, Decision
-  4, Decision 5) becomes a description of shipped behaviour only in the
-  change that adds its own test pointer in place of the tracker citation.
+  4, Decision 5, Decision 6) becomes a description of shipped behaviour
+  only in the change that adds its own test pointer in place of the
+  tracker citation.
+- Decision 7's stop conditions are decided policy, not a mechanism.
