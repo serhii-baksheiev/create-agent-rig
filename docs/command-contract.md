@@ -2517,8 +2517,12 @@ ordinary queue admission, not a new Runner attempt or a provider-session
 resume. The adapter contract's `removeLabel` operation supports this exact
 ownership marker and refuses other labels; it does not close or claim the
 task — `test/template/runner-adapter-remove-label.test.ts` (generator
-evidence, absent in a generated rig) › "Jira removes only runner-owned,
-preserving every other label and never transitions the issue".
+evidence, absent in a generated rig) › "GitHub deletes the exact encoded
+runner-owned issue label", › "PLAN removes only the selected trailing
+runner-owned marker", › "PLAN refuses labels other than the exact
+runner-owned marker without changing bytes", and › "Jira removes only
+runner-owned, preserving every other label and never transitions the
+issue".
 
 A completed attempt keeps its record and stays out of both selectors until
 hand-back: the native dispatch loop does not reselect it —
@@ -2534,12 +2538,14 @@ head — `test/template/runner-handback-native.test.ts`
 hand-back when its owned local head was not pushed to origin" and › "refuses
 a native hand-back when origin has a different head for the owned branch".
 
-The receipt permits only that branch at that remote SHA through duplicate-work;
-it does not relax SELECT, tracked-baseline, checkout or run binding —
-`test/template/runner-resume-admission.test.ts` (generator evidence, absent
-in a generated rig) › "excludes only the receipt branch at its recorded
-remote head from duplicate-work" and › "keeps a receipted branch as
-duplicate-work after its remote head moves". The receipt is read only
+The receipt permits only that branch at that remote SHA through duplicate-work
+— `test/template/runner-resume-admission.test.ts` (generator evidence,
+absent in a generated rig) › "excludes only the receipt branch at its
+recorded remote head from duplicate-work" and › "keeps a receipted branch as
+duplicate-work after its remote head moves". It does not relax SELECT,
+checkout or run binding — same file › "admits a tracked native SELECT in the
+same checkout after an exact hand-back receipt" and › "refuses a native
+SELECT when the declared run belongs to another checkout". The receipt is read only
 against its exact schema, failing closed for anything malformed, foreign,
 unsafe or ambiguous, and is durably fsynced before the label removal it
 gates — `test/template/runner-receipt-security.test.ts` (generator evidence,

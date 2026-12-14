@@ -120,7 +120,10 @@ receipt is visible — `runner-receipt-durability.test.ts` (absent in a
 generated rig) › "fsyncs the receipt before rename and fsyncs its POSIX
 directory only after the receipt is visible". The adapter removes only the
 `runner-owned` marker and never transitions the task —
-`runner-adapter-remove-label.test.ts` (absent in a generated rig) › "Jira
+`runner-adapter-remove-label.test.ts` (absent in a generated rig) › "GitHub
+deletes the exact encoded runner-owned issue label", › "PLAN removes only
+the selected trailing runner-owned marker", › "PLAN refuses labels other
+than the exact runner-owned marker without changing bytes", and › "Jira
 removes only runner-owned, preserving every other label and never
 transitions the issue". The existing worktree and progress stay in place. An
 absent or released record is a refusal, not permission to reconstruct an
@@ -142,12 +145,15 @@ origin" and › "refuses a native hand-back when origin has a different head
 for the owned branch".
 
 After successful hand-back, ordinary SELECT and claim admission still require
-their original checkout, run and tracked-baseline binding. `duplicate-work`
+their original checkout and run binding — `runner-resume-admission.test.ts`
+(absent in a generated rig) › "admits a tracked native SELECT in the same
+checkout after an exact hand-back receipt" and › "refuses a native SELECT
+when the declared run belongs to another checkout". `duplicate-work`
 excludes only the receipted branch at that exact remote head; a moved branch or
-another branch for the same item remains a duplicate — `runner-resume-admission.test.ts`
-(absent in a generated rig) › "excludes only the receipt branch at its
-recorded remote head from duplicate-work" and › "keeps a receipted branch as
-duplicate-work after its remote head moves". Do not rename the branch, switch
+another branch for the same item remains a duplicate — same file › "excludes
+only the receipt branch at its recorded remote head from duplicate-work" and
+› "keeps a receipted branch as duplicate-work after its remote head moves".
+Do not rename the branch, switch
 checkouts to evade admission, or create a replacement claim to make a refusal
 disappear.
 

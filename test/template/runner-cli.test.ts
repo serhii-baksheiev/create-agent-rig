@@ -562,6 +562,97 @@ describe('RP-619 — runner.mjs CLI configuration gate', () => {
     }
   });
 
+  // RP-619 R5 K1(b) (c25792): env-only decision D1 drops `credential.helper=`
+  // and `core.sshCommand=ssh` from SESSION_SAFE_GIT_FLAGS — no config
+  // snapshot/diff, so post-session git must still honour a GLOBAL
+  // `credential.helper` rather than the session-safe reset silently
+  // replacing it with an empty value.
+  it('RP-619 r5 K1(b) — post-session git still honours a GLOBAL credential.helper', async (ctx) => {
+    skipUnless(ctx, onlyOnPosix().ok, onlyOnPosix().reason);
+    const rig = await fixture(JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }), {
+      attempt: true,
+      plan: '## Agent queue\n- ship runner fixture [runner-owned]\n\n## Operator queue\n',
+    });
+
+    // An isolated HOME — the same one `rig.env.HOME` already points at —
+    // carrying a GLOBAL `credential.helper` the real session never touches.
+    const homeDir = rig.env.HOME;
+    await mkdir(homeDir, { recursive: true });
+    await writeFile(
+      path.join(homeDir, '.gitconfig'),
+      '[credential]\n\thelper = fixture-global-credential-helper\n',
+      'utf8',
+    );
+
+    // The same spy wrapper the minimal-env test above uses: a real `git` on
+    // PATH that records every invocation's argv (including the runner's own
+    // SESSION_SAFE_GIT_FLAGS prefix) before passing through to the real
+    // binary.
+    const realGit = (await run('which', ['git'])).stdout.trim();
+    const gitCallsFile = path.join(rig.root, 'git-calls.jsonl');
+    const gitBinDir = path.join(rig.root, 'git-bin');
+    await mkdir(gitBinDir);
+    await writeFile(
+      path.join(gitBinDir, 'git'),
+      `#!${process.execPath}\n` +
+        `import { appendFileSync } from 'node:fs';\n` +
+        `import { spawnSync } from 'node:child_process';\n` +
+        `const argv = process.argv.slice(2);\n` +
+        `appendFileSync(${JSON.stringify(gitCallsFile)}, JSON.stringify({ argv, env: process.env }) + '\\n');\n` +
+        `const result = spawnSync(${JSON.stringify(realGit)}, argv, { stdio: 'inherit' });\n` +
+        `process.exit(result.status ?? 1);\n`,
+      'utf8',
+    );
+    await chmod(path.join(gitBinDir, 'git'), 0o755);
+
+    const gh = await stubCommand(
+      'gh',
+      "process.stderr.write('none of the git remotes configured for this repository point to a known GitHub host\\n'); return { exitCode: 1 };",
+    );
+    let result: Result;
+    try {
+      result = await invoke(rig.root, {
+        ...rig.env,
+        ...gh.env,
+        PATH: `${gitBinDir}${path.delimiter}${rig.bin}${path.delimiter}${gh.bin}${path.delimiter}${process.env.PATH ?? ''}`,
+      });
+    } finally {
+      gh.restore();
+    }
+
+    expect(result!.code, `${result!.stdout}\n${result!.stderr}`).toBe(0);
+    const callsText = await fileText(gitCallsFile);
+    expect(callsText).not.toBeNull();
+    const calls = (callsText ?? '')
+      .trim()
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as { argv: string[]; env: Record<string, string> });
+    // `git status --porcelain` is unique to the post-session dirty check —
+    // isolating it from the session's own add/commit/push the same way the
+    // test above does.
+    const postSessionStatusCall = calls.find(
+      (call) =>
+        call.argv.length >= 2 &&
+        call.argv[call.argv.length - 2] === 'status' &&
+        call.argv[call.argv.length - 1] === '--porcelain',
+    );
+    expect(postSessionStatusCall).toBeDefined();
+
+    // Replay the runner's OWN flags and env (captured above) with the
+    // trailing subcommand swapped for a config read, from the same cwd.
+    const sessionSafeFlags = postSessionStatusCall!.argv.slice(0, -2);
+    const replay = await run(
+      realGit,
+      [...sessionSafeFlags, 'config', '--get', 'credential.helper'],
+      { cwd: rig.root, env: postSessionStatusCall!.env },
+    ).catch((error: NodeJS.ErrnoException & { stdout?: string }) => ({
+      stdout: error.stdout ?? '',
+    }));
+
+    expect(replay.stdout.trim()).toBe('fixture-global-credential-helper');
+  });
+
   it('counts removal of the selected first plan line as completed while preserving an unselected runner-owned line', async () => {
     const rig = await fixture(JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }), {
       attempt: true,
@@ -868,6 +959,84 @@ process.exit(0);
         `writeFileSync('runner-change.txt', 'completed\\n');\n` +
         `execFileSync('git', ['add', '-A']);\n` +
         `execFileSync('git', ['commit', '-m', 'runner fixture deletes PLAN.md']);\n` +
+        `execFileSync('git', ['push', 'origin', 'HEAD']);\n`,
+      'utf8',
+    );
+    await chmod(path.join(rig.bin, 'claude'), 0o755);
+
+    const gh = await stubCommand(
+      'gh',
+      "process.stderr.write('none of the git remotes configured for this repository point to a known GitHub host\\n'); return { exitCode: 1 };",
+    );
+    let result: Result;
+    try {
+      result = await invoke(rig.root, {
+        ...rig.env,
+        ...gh.env,
+        PATH: `${rig.bin}${path.delimiter}${gh.bin}${path.delimiter}${process.env.PATH ?? ''}`,
+      });
+    } finally {
+      gh.restore();
+    }
+
+    expect(result!.code, `${result!.stdout}\n${result!.stderr}`).toBe(0);
+    expect(await fileText(rig.marker)).toBe('called');
+
+    const allEvents = await journalEventsBelow(rig.runDir);
+    const mainJournal = path.join(rig.runDir, 'events.jsonl');
+    const terminal = allEvents.find(
+      ({ file, event }) => file === mainJournal && event.kind === 'attempt-terminal',
+    );
+    expect(terminal?.event.data).toMatchObject({ outcome: 'hold' });
+  });
+
+  // RP-619 R5 K3 (code "configured planPath unpinned"): a plan-md item whose
+  // CONFIGURED plan is not `PLAN.md`. At the pushed head the configured plan
+  // still lists the item, while an unrelated `PLAN.md` exists and lacks it.
+  // The outcome must be `hold` — the runner must read the configured path,
+  // never fall back to (or be fooled by) a hardcoded `PLAN.md`.
+  it('RP-619 r5 K3 — a configured non-PLAN.md plan that still lists the item holds, even when a PLAN.md lacking it exists', async (ctx) => {
+    skipUnless(ctx, onlyOnPosix().ok, onlyOnPosix().reason);
+    const rig = await fixture(JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }), {
+      attempt: true,
+      // The unrelated fallback file: exists, but lacks the item entirely.
+      plan: '## Agent queue\n\n## Operator queue\n',
+    });
+
+    await writeFile(
+      path.join(rig.root, '.claude', 'queue.json'),
+      JSON.stringify({ adapter: 'plan-md', options: { planPath: 'docs/QUEUE.md' } }),
+      'utf8',
+    );
+    await mkdir(path.join(rig.root, 'docs'));
+    await writeFile(
+      path.join(rig.root, 'docs', 'QUEUE.md'),
+      '## Agent queue\n- ship fixture [runner-owned]\n\n## Operator queue\n',
+      'utf8',
+    );
+    await run('git', ['-C', rig.root, 'add', '.claude/queue.json', 'docs/QUEUE.md'], {
+      env: gitEnv(),
+    });
+    await run('git', ['-C', rig.root, 'commit', '-qm', 'configure a non-default plan path'], {
+      env: gitEnv(),
+    });
+    await run('git', ['-C', rig.root, 'push', 'origin', 'HEAD'], { env: gitEnv() });
+
+    // The fake session leaves the configured plan (docs/QUEUE.md) untouched
+    // — the item is still listed there at the pushed head — and pushes an
+    // unrelated change, unlike the default fixture's `claude` binary, which
+    // always edits the literal `PLAN.md` file.
+    await writeFile(
+      path.join(rig.bin, 'claude'),
+      `#!${process.execPath}\n` +
+        `import { execFileSync } from 'node:child_process';\n` +
+        `import { writeFileSync } from 'node:fs';\n` +
+        `const stream = ${JSON.stringify(FAKE_CLAUDE_STREAM)};\n` +
+        `writeFileSync(${JSON.stringify(rig.marker)}, 'called');\n` +
+        `process.stdout.write(stream);\n` +
+        `writeFileSync('runner-change.txt', 'completed\\n');\n` +
+        `execFileSync('git', ['add', 'runner-change.txt']);\n` +
+        `execFileSync('git', ['commit', '-m', 'runner fixture leaves the configured plan untouched']);\n` +
         `execFileSync('git', ['push', 'origin', 'HEAD']);\n`,
       'utf8',
     );

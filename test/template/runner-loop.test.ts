@@ -185,6 +185,75 @@ describe('RP-619 G14a — runAttempt', () => {
     ]);
   });
 
+  // RP-619 R5 K1(a) (c25792): the duplicate-work child must get the same
+  // minimal allowlist the session itself gets — never the runner's own full
+  // ambient environment, which carries JIRA_*, GH_TOKEN, GITHUB_TOKEN,
+  // CLAUDE* and foreign RIG_* secrets `ports.env` stands in for here.
+  it("spawns duplicate-work with the minimal allowlisted env, never the runner's full ambient env", async () => {
+    const { runAttempt } = await loadRunner();
+    let observedEnv: Record<string, string | undefined> | null = null;
+
+    const result = await runAttempt(
+      {
+        commonDir: '/fake/common',
+        item: 'RP-619-env-only',
+        token: 'e1',
+        baseSha: 'base-sha',
+        branch: 'runner/RP-619-env-only-e1',
+        worktree: '/fake/worktree',
+        runDir: '/fake/run',
+        attemptDir: '/fake/attempt',
+        config: { timeoutS: 30, graceS: 5, maxTurns: 4, maxBudgetUsd: null, allow: [] },
+      },
+      {
+        child: {
+          run: (
+            _command: string,
+            args: string[],
+            options: { env: Record<string, string | undefined> },
+          ) => {
+            expect(args).toContain('duplicate-work.mjs');
+            observedEnv = options.env;
+            // Status 2 (duplicate) short-circuits before any further port is
+            // needed, so this fixture stays minimal like the exit-2 test above.
+            return { status: 2 };
+          },
+        },
+        attempts: {
+          acquire: () => ({ ok: true, record: {} }),
+          recordTerminal: () => {},
+          reconcileTerminal: async () => {},
+        },
+        journal: { hasTerminal: () => false, appendTerminal: () => {}, recordEvent: () => {} },
+        // Stands in for the runner's own ambient process.env: a real PATH/HOME
+        // the child legitimately needs, alongside the secret-shaped variables
+        // S1 names, which the child must never see. Runtime-assembled rather
+        // than written out, per `autonomy.md`'s fixture convention.
+        env: {
+          PATH: '/usr/bin:/bin',
+          HOME: '/home/fixture',
+          RIG_RUN_DIR: '/caller-owned-run',
+          JIRA_API_TOKEN: ['fixture', 'jira', 'token'].join('-'),
+          GH_TOKEN: ['fixture', 'gh', 'token'].join('-'),
+          GITHUB_TOKEN: ['fixture', 'github', 'token'].join('-'),
+          CLAUDE_API_KEY: ['fixture', 'claude', 'key'].join('-'),
+          RIG_FOREIGN_SECRET: ['fixture', 'foreign', 'rig', 'value'].join('-'),
+        },
+        now: () => '2026-12-10T00:00:00.000Z',
+      },
+    );
+
+    expect(result).toEqual({ outcome: 'hold', reason: 'duplicate', stop: false });
+    expect(observedEnv).not.toBeNull();
+    expect(observedEnv!.PATH).toBe('/usr/bin:/bin');
+    expect(observedEnv!.HOME).toBe('/home/fixture');
+    expect(observedEnv!.JIRA_API_TOKEN).toBeUndefined();
+    expect(observedEnv!.GH_TOKEN).toBeUndefined();
+    expect(observedEnv!.GITHUB_TOKEN).toBeUndefined();
+    expect(observedEnv!.CLAUDE_API_KEY).toBeUndefined();
+    expect(observedEnv!.RIG_FOREIGN_SECRET).toBeUndefined();
+  });
+
   it('maps native duplicate-work exit 2 to a durable duplicate terminal without acquiring an attempt', async () => {
     const { runAttempt } = await loadRunner();
     let acquired = 0;

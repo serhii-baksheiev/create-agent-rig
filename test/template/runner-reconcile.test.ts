@@ -624,4 +624,96 @@ describe('RP-619 G16 — startup reconciliation', () => {
       await removeFixture(commonDir);
     }
   });
+
+  // RP-619 R5 K2 (code "retained terminal cancels recovery stop"):
+  // `reconcileRunner` must set the recovered flag for EVERY record it
+  // reconciles or projects THIS pass — including a terminal record whose
+  // `trackerProjection` was pending and gets projected now — not only for a
+  // freshly recovered interrupted attempt. A retained, already-journaled
+  // completed record sets `retainedTerminal: true` on its own and must never
+  // by itself cancel the stop a projected-this-pass record requires.
+  it('RP-619 R5 K2 — a terminal record with a pending projection, projected this pass, stops the runner alongside a retained completed record', async () => {
+    const [{ reconcileRunner }, attempts] = await Promise.all([loadRunner(), loadAttempts()]);
+    const commonDir = await realpath(
+      await mkdtemp(path.join(tmpdir(), 'runner-reconcile-pending-projection-')),
+    );
+    const retainedItem = 'RP-619-retained-completed';
+    const pendingItem = 'RP-619-pending-projection';
+    try {
+      // One retained, journaled COMPLETED record — on its own this sets
+      // `retainedTerminal: true` and must never, by itself, cancel the stop
+      // that projecting the OTHER record this pass requires.
+      attempts.acquire({
+        commonDir,
+        item: retainedItem,
+        token: 'rt1',
+        baseSha: 'base',
+        branch: 'runner/rt1',
+        worktree: '/fake/worktree',
+        now: '2026-12-10T00:00:00.000Z',
+      });
+      attempts.recordTerminal({
+        commonDir,
+        item: retainedItem,
+        token: 'rt1',
+        outcome: { outcome: 'completed', reason: 'pushed-ahead-checks-green' },
+        now: '2026-12-10T00:00:01.000Z',
+      });
+      await attempts.reconcileTerminal({
+        commonDir,
+        item: retainedItem,
+        journal: { hasTerminal: () => false, appendTerminal: async () => {} },
+        afterStep: () => {},
+      });
+
+      // A separate terminal record whose tracker projection was left
+      // pending, and gets projected successfully THIS pass.
+      attempts.acquire({
+        commonDir,
+        item: pendingItem,
+        token: 'pp1',
+        baseSha: 'base',
+        branch: 'runner/pp1',
+        worktree: '/fake/worktree',
+        now: '2026-12-10T00:01:00.000Z',
+      });
+      attempts.recordTerminal({
+        commonDir,
+        item: pendingItem,
+        token: 'pp1',
+        outcome: {
+          outcome: 'hold',
+          reason: 'tracker-projection-failed',
+          trackerProjection: 'pending',
+        },
+        now: '2026-12-10T00:01:01.000Z',
+      });
+
+      let projected = 0;
+      const result = await reconcileRunner(
+        { commonDir },
+        {
+          attempts,
+          journal: { hasTerminal: () => false, appendTerminal: async () => {} },
+          reconcileUnattended: async () => ({ verdict: 'absent' }),
+          projectTerminal: async () => {
+            projected += 1;
+          },
+          isAlive: () => false,
+          now: () => '2026-12-10T00:02:00.000Z',
+        },
+      );
+
+      expect(projected).toBe(1);
+      // The projected record is resolved (outcome is `hold`, not
+      // `completed`, so `reconcileTerminal` releases it) and must not be
+      // re-dispatched on a later selection.
+      expect(
+        attempts.listRecords({ commonDir }).map((record: Record<string, unknown>) => record.item),
+      ).toEqual([retainedItem]);
+      expect(result).toEqual(expect.objectContaining({ stop: true }));
+    } finally {
+      await removeFixture(commonDir);
+    }
+  });
 });

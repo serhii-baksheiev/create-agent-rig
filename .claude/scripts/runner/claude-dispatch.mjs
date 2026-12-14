@@ -339,13 +339,20 @@ export const MINIMAL_CHILD_ENV_ALLOWLIST = ['PATH', 'HOME', 'TMPDIR', 'LANG', 'U
  * @param {Record<string, string>} extra merged in after the allowlisted
  *   ambient variables, so a caller-supplied value (e.g. `RIG_RUN_DIR`) always
  *   wins over an ambient one of the same name.
+ * @param {Record<string, string | undefined>} source the environment to read
+ *   the allowlisted names from — defaults to `process.env`, but a caller
+ *   that already carries its own env source (e.g. `runAttempt`'s injected
+ *   `ports.env`, RP-619 r5 K1(a)) passes it here rather than this module
+ *   reading `process.env` regardless of what the caller was handed. One
+ *   allowlist, reused with a different source, not a second list.
  * @returns {Record<string, string>}
  */
-export function minimalChildEnv(extra = {}) {
+export function minimalChildEnv(extra = {}, source = process.env) {
   const env = Object.fromEntries(
-    MINIMAL_CHILD_ENV_ALLOWLIST.filter((name) => typeof process.env[name] === 'string').map(
-      (name) => [name, process.env[name]],
-    ),
+    MINIMAL_CHILD_ENV_ALLOWLIST.filter((name) => typeof source[name] === 'string').map((name) => [
+      name,
+      source[name],
+    ]),
   );
   return { ...env, ...extra };
 }

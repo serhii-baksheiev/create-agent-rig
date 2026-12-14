@@ -546,7 +546,12 @@ describe('RP-619 — runner CLI respects the configured queue adapter', () => {
 
     const gh = await stubCommand(
       'gh',
-      `require('node:fs').appendFileSync(process.env.RUNNER_GH_CALLS, JSON.stringify(args) + '\\n');
+      // RP-619 D1: the duplicate-work child gets a minimal env allowlist
+      // (PATH, HOME, TMPDIR, LANG, USER) — RUNNER_GH_CALLS never reaches a
+      // \`gh\` invoked from inside it. Bake the log path into the generated
+      // stub script itself, as a literal, so the stub does not depend on any
+      // harness-carried environment variable reaching the process it runs in.
+      `require('node:fs').appendFileSync(${JSON.stringify(ghCalls)}, JSON.stringify(args) + '\\n');
        const issue = ${JSON.stringify(issue)};
        if (args[0] === 'issue' && args[1] === 'list') {
          const state = args[args.indexOf('--state') + 1];
@@ -573,7 +578,6 @@ describe('RP-619 — runner CLI respects the configured queue adapter', () => {
         USERPROFILE: path.join(root, 'home'),
         PATH: `${bin}${path.delimiter}${gh.bin}${path.delimiter}${process.env.PATH ?? ''}`,
         RIG_RUN_DIR: runDir,
-        RUNNER_GH_CALLS: ghCalls,
       });
     } finally {
       gh.restore();

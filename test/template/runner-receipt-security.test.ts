@@ -105,6 +105,74 @@ describe('RP-619 receipt security', () => {
     }
   });
 
+  // RP-619 R5 K4(a) (decision D2, c25792): one hand-back per item. A second
+  // hand-back for a DIFFERENT branch (not merely a different head on the
+  // same branch) must be refused, and the refusal must name the existing
+  // receipt's path and tell the owner to remove it after confirming the
+  // earlier branch is resolved — never a bare "already exists" with no
+  // actionable path.
+  it('RP-619 r5 K4(a) — refuses a second hand-back for a different branch, naming the existing receipt path', async () => {
+    const parent = await mkdtemp(path.join(tmpdir(), 'runner-receipt-writer-rekey-'));
+    const commonDir = path.join(parent, 'common');
+    const item = 'RP-619';
+    const receiptPath = path.join(commonDir, 'rig-runner', 'handed-back', `${item}.json`);
+    const { writeHandedBackReceipt } = await import(
+      `${checkoutUrl}?${Date.now()}-${Math.random()}`
+    );
+    const receipt = { branch: 'runner/RP-619-owned-first', headSha: 'a'.repeat(40) };
+    const laterCycle = { branch: 'runner/RP-619-owned-second', headSha: 'b'.repeat(40) };
+
+    try {
+      writeHandedBackReceipt({ commonDir, item, receipt });
+
+      let caught: Error | null = null;
+      try {
+        writeHandedBackReceipt({ commonDir, item, receipt: laterCycle });
+      } catch (error) {
+        caught = error as Error;
+      }
+
+      expect(caught).not.toBeNull();
+      expect(caught!.message).toContain(receiptPath);
+      expect(caught!.message).toMatch(/remove/i);
+      expect(caught!.message).toMatch(/resolved/i);
+      // The refused write must never replace the existing receipt.
+      await expect(readFile(receiptPath, 'utf8')).resolves.toBe(`${JSON.stringify(receipt)}\n`);
+    } finally {
+      await removeFixture(parent);
+    }
+  });
+
+  // RP-619 R5 K4(b): the stated manual recovery for the refusal above — once
+  // the owner removes the stale receipt file, the hand-back for the new
+  // cycle succeeds normally. No re-keying: this is a fresh write into an
+  // absent path, the same case the "never overwrites" and "resumed write"
+  // tests already cover for a single cycle.
+  it('RP-619 r5 K4(b) — after the existing receipt is removed, the hand-back for a new branch succeeds', async () => {
+    const parent = await mkdtemp(path.join(tmpdir(), 'runner-receipt-writer-rekey-recovery-'));
+    const commonDir = path.join(parent, 'common');
+    const item = 'RP-619';
+    const receiptPath = path.join(commonDir, 'rig-runner', 'handed-back', `${item}.json`);
+    const { writeHandedBackReceipt } = await import(
+      `${checkoutUrl}?${Date.now()}-${Math.random()}`
+    );
+    const receipt = { branch: 'runner/RP-619-owned-first', headSha: 'a'.repeat(40) };
+    const laterCycle = { branch: 'runner/RP-619-owned-second', headSha: 'b'.repeat(40) };
+
+    try {
+      writeHandedBackReceipt({ commonDir, item, receipt });
+      expect(() => writeHandedBackReceipt({ commonDir, item, receipt: laterCycle })).toThrow();
+
+      // The owner's manual recovery: remove the stale receipt file.
+      await rm(receiptPath);
+
+      expect(() => writeHandedBackReceipt({ commonDir, item, receipt: laterCycle })).not.toThrow();
+      await expect(readFile(receiptPath, 'utf8')).resolves.toBe(`${JSON.stringify(laterCycle)}\n`);
+    } finally {
+      await removeFixture(parent);
+    }
+  });
+
   it('never overwrites an existing malformed receipt while writing', async () => {
     const parent = await mkdtemp(path.join(tmpdir(), 'runner-receipt-writer-security-'));
     const commonDir = path.join(parent, 'common');

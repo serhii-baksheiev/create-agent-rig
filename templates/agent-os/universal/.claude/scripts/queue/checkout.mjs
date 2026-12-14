@@ -221,7 +221,14 @@ export const writeHandedBackReceipt = ({ commonDir, item, receipt }, io = receip
     if (existing !== null && existing.branch === receipt.branch && existing.headSha === receipt.headSha) {
       return;
     }
-    throw new Error(`hand-back receipt already exists for ${item}`);
+    // RP-619 r5 K4 (decision D2, Jira c25792): one hand-back receipt per
+    // item, never re-keyed to a different branch/head automatically — the
+    // message names the existing file and the manual recovery, so the
+    // owner can act on it directly rather than guessing a path.
+    throw new Error(
+      `hand-back receipt already exists for ${item} at ${file} for a different branch/head; ` +
+        `remove it once you have confirmed the earlier branch is resolved`,
+    );
   } catch (error) {
     if (error?.code !== 'ENOENT') throw error;
   }

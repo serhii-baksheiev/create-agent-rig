@@ -199,8 +199,21 @@ const hasCompleteCleanSurvivorReceipt = (checkResult) => {
 };
 
 export const runAttempt = async (ctx, ports) => {
-  const duplicateEnv = { ...(ports.env ?? process.env) };
-  delete duplicateEnv.RIG_RUN_DIR;
+  // The caller's own env, minus the journal-owning `RIG_RUN_DIR` — this
+  // runner is the sole journal writer for its attempt, but a tracker
+  // comment (`projectComment` below) is otherwise allowed to keep the
+  // caller's other environment values (see `runner-comment-env.test.ts`).
+  const commentEnv = { ...(ports.env ?? process.env) };
+  delete commentEnv.RIG_RUN_DIR;
+  // RP-619 r5 K1(a): the duplicate-work CHILD specifically gets the same
+  // minimal allowlisted env the session itself gets, never the runner's
+  // full ambient environment (`JIRA_*`, `GH_TOKEN`, `GITHUB_TOKEN`,
+  // `CLAUDE*`, any other `RIG_*`) `commentEnv` still carries — derived from
+  // the SAME allowlist `minimalChildEnv` exports, applied to the runner's
+  // own env source, rather than a second list. Scoped to this one spawn
+  // only: `projectComment`'s tracker-comment calls keep `commentEnv` above.
+  const duplicateWorkChildEnv = minimalChildEnv({}, ports.env ?? process.env);
+  delete duplicateWorkChildEnv.RIG_RUN_DIR;
   const retainTerminal = async (outcome) => {
     await ports.attempts.recordTerminal({
       commonDir: ctx.commonDir,
@@ -218,7 +231,7 @@ export const runAttempt = async (ctx, ports) => {
     }
     return true;
   };
-  const duplicate = await ports.child.run('node', ['duplicate-work.mjs', ctx.item], { env: duplicateEnv });
+  const duplicate = await ports.child.run('node', ['duplicate-work.mjs', ctx.item], { env: duplicateWorkChildEnv });
   if (duplicate.status !== 0) {
     const reason = duplicate.status === 2 ? 'duplicate' : 'unverifiable';
     const result = { outcome: 'hold', reason, stop: duplicate.status !== 2 };
@@ -262,7 +275,7 @@ export const runAttempt = async (ctx, ports) => {
   }
   const before = await ports.observer.snapshot();
   const projectComment = async (body) => {
-    const projection = await ports.adapter.comment({ id: ctx.item }, body, { env: duplicateEnv });
+    const projection = await ports.adapter.comment({ id: ctx.item }, body, { env: commentEnv });
     if (projection?.journalInstead) {
       await ports.journal.recordEvent?.({
         kind: 'attempt-comment',
@@ -502,11 +515,18 @@ export const reconcileRunner = async (
   { attempts, journal, isAlive, reconcileUnattended, projectTerminal, now = () => new Date().toISOString() },
 ) => {
   let retainedTerminal = false;
-  // RP-619 r4 C3: no automatic retry. A freshly recovered `interrupted`
-  // attempt must stop the runner on its own — a retained COMPLETED record
-  // elsewhere in the same store must never cancel that, which is what
-  // `stop: !retainedTerminal` alone used to let happen.
-  let recoveredInterrupted = false;
+  // RP-619 r4 C3, widened by r5 K2: no automatic retry, and no record this
+  // pass actually reconciled or projected may be cancelled by a DIFFERENT,
+  // merely-retained record elsewhere in the same store. `acted` is set for
+  // every record this pass genuinely reconciles — a freshly recovered
+  // `interrupted` attempt, and a terminal record (e.g. one whose
+  // `trackerProjection` was pending) that reaches `reconcileTerminal` below
+  // — never for a record that was already fully settled before this pass
+  // (`found-reaped`, or `completed` and already journaled), which is what
+  // `retainedTerminal` tracks instead. `stop: acted || !retainedTerminal`
+  // is what keeps one acted-on record's stop from being cancelled by
+  // another record that only happened to be retained.
+  let acted = false;
   const clearRecordedUnattended = async (record) => {
     if (typeof reconcileUnattended !== 'function') return { verdict: 'hold' };
     try {
@@ -544,6 +564,7 @@ export const reconcileRunner = async (
           return { stop: true };
         }
       }
+      acted = true;
       await attempts.reconcileTerminal({ commonDir, item: record.item, journal, afterStep: () => {} });
       continue;
     }
@@ -553,7 +574,7 @@ export const reconcileRunner = async (
 
     if ((await clearRecordedUnattended(record)).verdict === 'hold') return { stop: true };
 
-    recoveredInterrupted = true;
+    acted = true;
     attempts.recordTerminal({
       commonDir,
       item: record.item,
@@ -567,7 +588,7 @@ export const reconcileRunner = async (
     });
     await attempts.reconcileTerminal({ commonDir, item: record.item, journal, afterStep: () => {} });
   }
-  return { stop: recoveredInterrupted || !retainedTerminal };
+  return { stop: acted || !retainedTerminal };
 };
 
 // `access('/dev/null/<hook-name>')` answers ENOTDIR, so git treats every
@@ -576,23 +597,31 @@ export const reconcileRunner = async (
 const NO_SESSION_HOOKS_DIR = '/dev/null';
 
 /**
- * Minimal decision (RP-619 r4 S2): every `gitResult` call below disables a
- * session-planted `core.fsmonitor` and hooks outright (`-c
- * core.fsmonitor=false -c core.hooksPath=/dev/null`), and resets
- * `credential.helper`/`core.sshCommand` to the safe default rather than
- * trusting whatever the shared `.git/config` says. Limit: this covers only
- * `gitResult`'s own calls — `queue/checkout.mjs`'s `commonDirOf` and its
- * `check-ref-format` call run their own git invocations outside this list.
+ * Minimal decision (RP-619 r4 S2, narrowed by r5 K1/decision D1, Jira
+ * c25792): every `gitResult` call below disables a session-planted
+ * `core.fsmonitor` and hooks outright (`-c core.fsmonitor=false -c
+ * core.hooksPath=/dev/null`) — env-only, no config snapshot/diff needed,
+ * since a hook is a path a session could plant and this runner never needs
+ * to run.
+ *
+ * It does NOT reset `credential.helper`/`core.sshCommand`: those stay
+ * whatever the shared git config (repository, global, or system) says,
+ * because `ls-remote` to a real `origin` legitimately needs them (K1(b) —
+ * a GLOBAL `credential.helper` is honoured through this same flag/env
+ * path), and this runner has no way to tell a legitimate one from a
+ * session-planted one without the config snapshot/diff decision D1
+ * explicitly deferred. The secret exposure that mattered (S1) is closed by
+ * the minimal env below, not by resetting these two.
+ *
+ * Limit: this covers only `gitResult`'s own calls — `queue/checkout.mjs`'s
+ * `commonDirOf` and its `check-ref-format` call run their own git
+ * invocations outside this list.
  */
 const SESSION_SAFE_GIT_FLAGS = [
   '-c',
   'core.fsmonitor=false',
   '-c',
   `core.hooksPath=${NO_SESSION_HOOKS_DIR}`,
-  '-c',
-  'credential.helper=',
-  '-c',
-  'core.sshCommand=ssh',
 ];
 
 const gitResult = (args, cwd) => {
