@@ -16,9 +16,10 @@
  * test/template/runner-interrupt.test.ts.
  */
 import { execFileSync, spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { chmodSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { chmod, mkdir, realpath } from 'node:fs/promises';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { withoutGitLocation } from '../git-env.mjs';
 import { recordEvent, readRun, endRun } from '../run-journal.mjs';
@@ -178,10 +179,71 @@ export const preAttemptStop = async ({ candidates }, { brakeIsOn, readRunState, 
   });
 };
 
+/**
+ * The realpath of `target`'s nearest existing ancestor, plus the path
+ * segments below it that do not exist yet — so a caller can rebuild the
+ * resolved path `target` will occupy once created, even though `target`
+ * itself may not exist yet (a plain `realpath(target)` throws ENOENT in
+ * that case).
+ */
+const realpathOfNearestExistingAncestor = async (target) => {
+  let current = resolve(target);
+  const remainder = [];
+  for (;;) {
+    try {
+      const real = await realpath(current);
+      return { real, remainder };
+    } catch (err) {
+      if (err?.code !== 'ENOENT') throw err;
+      const parent = dirname(current);
+      if (parent === current) throw err;
+      remainder.unshift(basename(current));
+      current = parent;
+    }
+  }
+};
+
+/**
+ * The runner-owned `<state>` directory for one checkout: keyed by the
+ * sha256 of the checkout's REALPATH (never its raw, possibly-symlinked
+ * argument), mode 0700, under `base`. `base` has no default here. Pinned by
+ * `test/template/runner-state-dir.test.ts` (absent in a generated rig) ›
+ * "returns a 0700 directory under the injected base, named by
+ * sha256(realpath(checkout)) rather than the raw symlinked path, and never
+ * inside the checkout" and › "refuses a base whose REALPATH lies inside the
+ * checkout, even though the raw base path is lexically outside it" —
+ * `base` itself may not exist yet, so the inside-checkout check resolves
+ * the realpath of its nearest existing ancestor (via
+ * `realpathOfNearestExistingAncestor`) and rebuilds the full candidate path
+ * from it, rather than comparing the raw, unresolved `base` argument.
+ */
+export const ensureRunnerStateDir = async ({ checkoutRoot, base }) => {
+  const realCheckout = resolve(await realpath(checkoutRoot));
+  const hash = createHash('sha256').update(realCheckout).digest('hex');
+
+  const { real: baseAncestorReal, remainder } = await realpathOfNearestExistingAncestor(base);
+  const resolvedStateDir = join(baseAncestorReal, ...remainder, hash);
+  if (resolvedStateDir === realCheckout || resolvedStateDir.startsWith(`${realCheckout}${sep}`)) {
+    throw new Error('runner state directory must not be inside the checkout');
+  }
+
+  const stateDir = resolve(base, hash);
+  await mkdir(stateDir, { recursive: true, mode: 0o700 });
+  await chmod(stateDir, 0o700);
+  return stateDir;
+};
+
+/**
+ * The runner layer is macOS-only (design note v8 §1.2, §15.4 "Platform").
+ * Pinned by `test/template/runner-selection.test.ts` (absent in a generated
+ * rig) › "refuses win32 with an explicit macOS-only reason before any
+ * attempt can start" and › "refuses linux the same way win32 is refused,
+ * naming macOS as the only supported platform (RP-619 S7)".
+ */
 export const main = async (_argv, { platform = process.platform, print } = {}) => {
-  if (platform === 'win32') {
-    const result = { ok: false, reason: 'win32-unsupported' };
-    print?.('runner is supported on macOS, not win32\n');
+  if (platform !== 'darwin') {
+    const result = { ok: false, reason: platform === 'win32' ? 'win32-unsupported' : 'unsupported-platform' };
+    print?.(`runner is supported on macOS only, not ${platform}\n`);
     return result;
   }
   return { ok: true };
@@ -1106,6 +1168,29 @@ const runCli = async () => {
     process.stderr.write(`invalid runner config at ${configPath}: ${loaded.reason}\n`);
     process.exitCode = 2;
     return;
+  }
+
+  // RP-619 S7: compared against the RAW `remote.origin.url` only — never
+  // `git remote get-url`, which resolves a session-planted
+  // `url.<x>.insteadOf` rewrite before returning it. Before any selection,
+  // claim or dispatch. Pinned by `test/template/runner-cli.test.ts` (absent
+  // in a generated rig) › "refuses an originUrl that does not match the
+  // checkout's raw remote.origin.url, before any dispatch (RP-619 S7)" and
+  // › "refuses an originUrl that matches only an insteadOf-rewritten
+  // origin, never the raw remote.origin.url (RP-619 S7)".
+  if (typeof loaded.config.originUrl === 'string') {
+    const originCheck = gitResult(['config', '--get', 'remote.origin.url'], root);
+    // Strip exactly the one trailing newline `git config` prints, never a
+    // full `.trim()` — a byte-for-byte comparison must not treat a raw
+    // value with incidental surrounding whitespace as a match.
+    const rawOriginUrl = originCheck.status === 0 ? originCheck.stdout.replace(/\r?\n$/, '') : null;
+    if (rawOriginUrl !== loaded.config.originUrl) {
+      process.stderr.write(
+        "configured originUrl does not match this checkout's raw remote.origin.url\n",
+      );
+      process.exitCode = 2;
+      return;
+    }
   }
 
   const queueConfigPath = join(root, '.claude', 'queue.json');

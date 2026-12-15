@@ -214,9 +214,9 @@ describe('RP-619 G16 — runner CLI interrupt', () => {
         runnerExit = observeExit(runner);
         runner.stderr?.on('data', (chunk: Buffer) => runnerStderr.push(chunk.toString('utf8')));
 
-        if (process.platform === 'win32') {
+        if (process.platform !== 'darwin') {
           const exit = await runnerExit.wait();
-          expect(exit, 'the unsupported Windows CLI did not exit within its bound').not.toBeNull();
+          expect(exit, 'the unsupported-platform CLI did not exit within its bound').not.toBeNull();
           expect(await fileText(rig.claudePidMarker)).toBeNull();
           expect(await readAttempt(rig.attemptRecord)).toBeNull();
           return;

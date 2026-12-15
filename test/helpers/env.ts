@@ -174,3 +174,24 @@ export const hardLinksAvailable = (): { ok: boolean; reason: string } => {
       'account lacks; the fixture cannot be built',
   };
 };
+
+/**
+ * Can a test drive the runner's real CLI/session end-to-end here? RP-619 S7
+ * narrowed `runner.mjs`'s own platform gate from "refuses win32" to "accepts
+ * darwin only" (design note v8 §15.4) — a test that spawns the real CLI (or
+ * calls its exported `main` without injecting a `platform`) only exercises
+ * its intended behaviour on darwin; everywhere else the CLI refuses before
+ * reaching that behaviour at all. Shared here because five
+ * `runner-*.test.ts` files need the identical reason (`runner-cli`,
+ * `runner-cli-reconcile`, `runner-round2-recovery`, `runner-handback-native`,
+ * `runner-recovery`'s own hand-back-CLI tests) — past the "nothing else here
+ * needs it yet" line the per-file copies named in `check-run.test.ts`'s own
+ * `onlyOnPosix` stayed under.
+ */
+export const onlyOnDarwin = (): { ok: boolean; reason: string } => ({
+  ok: process.platform === 'darwin',
+  reason:
+    'the runner refuses to run on any platform but darwin (macOS-only by design, v8 §15.4 — ' +
+    "runner.mjs's own configuration gate rejects it before dispatch), and these tests drive a " +
+    'real runner session end-to-end rather than exercising the unsupported-platform refusal itself',
+});

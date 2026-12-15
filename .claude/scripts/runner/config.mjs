@@ -14,6 +14,22 @@
  *     with its empty default"
  *   › "refuses invalid JSON and every valid-JSON shape that is not a plain
  *     object"
+ *
+ * RP-619 S7 adds five OPTIONAL keys — `originUrl`, `items`,
+ * `isolation.{cli,image,proxyImage,claudeTokenFile}`,
+ * `ci.{workflows,requiredJobs}`, `committer` — each validated for shape only
+ * when present; this module never reads the checkout or runs git, and never
+ * defaults or requires any of the five. Pinned by the same test file ›
+ * "refuses an invalid value for originUrl, items, isolation.*, ci.* and
+ * committer with a named reason, while FULL (every new key valid) is
+ * accepted" and › "refuses an unexpected key nested inside isolation or
+ * inside one items entry, while the unmodified FULL still passes".
+ *
+ * `isolation.cli` pins an absolute path to the container CLI binary
+ * directly, rather than an enum naming a vendor: `test/template/composition.test.ts`
+ * (absent in a generated rig) › "mentions no provider, no infrastructure
+ * vendor, no cloud SDK" refuses a vendor name as a standalone word anywhere
+ * under the generated surface.
  */
 
 export const ALLOWED_PERMISSION_MODES = Object.freeze(['acceptEdits', 'auto']);
@@ -41,7 +57,18 @@ const CLOSED_KEYS = Object.freeze([
   'maxAttemptsPerRun',
   'allowedMcpServers',
   'allow',
+  'originUrl',
+  'items',
+  'isolation',
+  'ci',
+  'committer',
 ]);
+
+const ISOLATION_KEYS = Object.freeze(['cli', 'image', 'proxyImage', 'claudeTokenFile']);
+const ITEM_KEYS = Object.freeze(['scope', 'allowRulebook']);
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+/** `name@sha256:<64 lowercase hex>` — a digest-pinned image reference. */
+const DIGEST_IMAGE_RE = /^.+@sha256:[0-9a-f]{64}$/;
 
 const isPlainObject = (value) =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -53,6 +80,38 @@ const isNonNegativeInteger = (value) =>
   typeof value === 'number' && Number.isInteger(value) && value >= 0;
 
 const isStringList = (value) => Array.isArray(value) && value.every((entry) => typeof entry === 'string');
+
+const isNonEmptyString = (value) => typeof value === 'string' && value.length > 0;
+
+const hasOnlyKeys = (value, allowed) => Object.keys(value).every((key) => allowed.includes(key));
+
+const isValidDigestImage = (value) => typeof value === 'string' && DIGEST_IMAGE_RE.test(value);
+
+const isValidWorkflowName = (value) =>
+  typeof value === 'string' &&
+  value.length > 0 &&
+  !value.includes('/') &&
+  !value.includes('\\') &&
+  value.endsWith('.yml');
+
+/** `undefined` passes every one of these (the key stays optional at this
+ * layer); a present value is validated for shape only. */
+const isValidItems = (value) => {
+  if (value === undefined) return true;
+  if (!isPlainObject(value)) return false;
+  return Object.values(value).every((entry) => {
+    if (!isPlainObject(entry) || !hasOnlyKeys(entry, ITEM_KEYS)) return false;
+    if (!isStringList(entry.scope) || entry.scope.length === 0) return false;
+    if (entry.allowRulebook !== undefined && !isStringList(entry.allowRulebook)) return false;
+    return true;
+  });
+};
+
+const isValidCommitter = (value) => {
+  if (value === undefined) return true;
+  if (!isPlainObject(value) || !hasOnlyKeys(value, ['name', 'email'])) return false;
+  return isNonEmptyString(value.name) && isNonEmptyString(value.email) && EMAIL_RE.test(value.email);
+};
 
 /**
  * @param {string} text
@@ -82,6 +141,53 @@ export function loadRunnerConfig(text) {
 
   if (!isPositiveInteger(parsed.maxTurns)) {
     return { ok: false, reason: 'invalid-max-turns' };
+  }
+
+  if (parsed.originUrl !== undefined && !isNonEmptyString(parsed.originUrl)) {
+    return { ok: false, reason: 'invalid-origin-url' };
+  }
+
+  if (!isValidItems(parsed.items)) {
+    return { ok: false, reason: 'invalid-items' };
+  }
+
+  if (parsed.isolation !== undefined) {
+    if (!isPlainObject(parsed.isolation)) {
+      return { ok: false, reason: 'invalid-isolation' };
+    }
+    if (!hasOnlyKeys(parsed.isolation, ISOLATION_KEYS)) {
+      return { ok: false, reason: 'unknown-key' };
+    }
+    if (!(isNonEmptyString(parsed.isolation.cli) && parsed.isolation.cli.startsWith('/'))) {
+      return { ok: false, reason: 'invalid-isolation-cli' };
+    }
+    if (!isValidDigestImage(parsed.isolation.image)) {
+      return { ok: false, reason: 'invalid-isolation-image' };
+    }
+    if (!isValidDigestImage(parsed.isolation.proxyImage)) {
+      return { ok: false, reason: 'invalid-isolation-proxy-image' };
+    }
+    if (
+      !(typeof parsed.isolation.claudeTokenFile === 'string' && parsed.isolation.claudeTokenFile.startsWith('/'))
+    ) {
+      return { ok: false, reason: 'invalid-isolation-claude-token-file' };
+    }
+  }
+
+  if (parsed.ci !== undefined) {
+    if (!isPlainObject(parsed.ci)) {
+      return { ok: false, reason: 'invalid-ci-workflows' };
+    }
+    if (!(Array.isArray(parsed.ci.workflows) && parsed.ci.workflows.every(isValidWorkflowName))) {
+      return { ok: false, reason: 'invalid-ci-workflows' };
+    }
+    if (!(Array.isArray(parsed.ci.requiredJobs) && parsed.ci.requiredJobs.every(isNonEmptyString))) {
+      return { ok: false, reason: 'invalid-ci-required-jobs' };
+    }
+  }
+
+  if (!isValidCommitter(parsed.committer)) {
+    return { ok: false, reason: 'invalid-committer' };
   }
 
   const config = { ...RUNNER_CONFIG_DEFAULTS, ...parsed };

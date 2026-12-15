@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
-import { skipUnless } from '../helpers/env.js';
+import { onlyOnDarwin, skipUnless } from '../helpers/env.js';
 import { removeFixture } from '../helpers/remove-fixture.js';
 import { gitEnv } from '../../packages/cli/src/lib/git-env.js';
 
@@ -589,9 +589,19 @@ const invokeHandBack = (fixture: HandBackFixture) =>
     );
   });
 
+/**
+ * Unlike every other test in this file, the two tests below spawn the real
+ * `runner.mjs hand-back <item>` CLI rather than importing `recovery.mjs` /
+ * `attempts.mjs` directly — so they also go through `runner.mjs`'s own
+ * darwin-only platform gate (RP-619 S7, v8 §15.4), which `WIN32_REASON`
+ * above does not describe (that one is the attempt store's own POSIX-only
+ * design, unaffected by which non-darwin platform is refused) — the shared
+ * `onlyOnDarwin()` from `test/helpers/env.ts` names it instead.
+ */
+
 describe('hand-back of a retained-with-bundle attempt', () => {
   it('unchanged: a pushed, completed, journaled attempt still hands back through the real CLI with its exact {branch, headSha} receipt', async (ctx) => {
-    skipUnless(ctx, process.platform !== 'win32', WIN32_REASON);
+    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
     const fixture = await buildHandBackFixture();
     const record = JSON.parse(await readFile(fixture.attemptPath, 'utf8'));
     record.terminal = {
@@ -615,7 +625,7 @@ describe('hand-back of a retained-with-bundle attempt', () => {
   });
 
   it('refuses a retained-with-bundle attempt by naming the receipt-kind owner decision, never with the generic ownership-proof message', async (ctx) => {
-    skipUnless(ctx, process.platform !== 'win32', WIN32_REASON);
+    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
     const fixture = await buildHandBackFixture();
     const record = JSON.parse(await readFile(fixture.attemptPath, 'utf8'));
     // Same fixture as the pin above, with ONLY the terminal outcome

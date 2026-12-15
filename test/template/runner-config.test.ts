@@ -233,3 +233,180 @@ describe('RP-619 G1 — loadRunnerConfig refuses text that is not a JSON object'
     }
   });
 });
+
+/**
+ * RP-619 S7 (plan section "S7. Config, state directory, platform"; design
+ * note v8 §1.2, §1.3, §4, §14.3) — five new keys: `originUrl`, `items`,
+ * `isolation.{cli,image,proxyImage,claudeTokenFile}`, `ci.{workflows,
+ * requiredJobs}`, and `committer`. `isolation.cli` (rather than a
+ * `runtime` enum naming a vendor) pins an absolute path to the container
+ * CLI binary directly — no PATH lookup, and no vendor name anywhere in
+ * `templates/` (`test/template/composition.test.ts`, absent in a generated
+ * rig, › "mentions no provider, no infrastructure vendor, no cloud SDK").
+ * `MINIMAL` above, and every test that
+ * uses it, is left untouched: these five keys stay OPTIONAL at this layer
+ * (the exact-equality default-filling test two blocks up already forbids
+ * making any of them required or defaulted here) — `loadRunnerConfig`
+ * validates each one's SHAPE when present, and leaves presence/absence to
+ * the runner's own start-time gate (out of this module's scope; it never
+ * reads the checkout or runs git, per this file's own header).
+ *
+ * `FULL` is the one fully-valid superset every row below mutates by exactly
+ * one field (or exactly one nested field), so a refusal can only come from
+ * the rule under test. The sample `isolation.claudeTokenFile` path below is
+ * deliberately short: a path value there of 16+ chars trips this
+ * repository's own `guard-secret-file` "keyword next to a long value"
+ * heuristic (the field name itself contains the word "token"), which is a
+ * property of the hook, not of this field.
+ */
+const FULL = {
+  ...MINIMAL,
+  originUrl: 'https://example.invalid/acme/rig.git',
+  items: {
+    'RP-1': { scope: ['src/**', 'test/**'] },
+    'plan-md: ship the thing': { scope: ['src/thing.mjs'], allowRulebook: ['.claude/queue.board'] },
+  },
+  isolation: {
+    cli: '/opt/bin/ctr',
+    image: `ghcr.io/acme/rig-phase@sha256:${'a'.repeat(64)}`,
+    proxyImage: `ghcr.io/acme/rig-proxy@sha256:${'b'.repeat(64)}`,
+    claudeTokenFile: '/opt/cf',
+  },
+  ci: {
+    workflows: ['ci.yml', 'e2e.yml'],
+    requiredJobs: ['ci', 'e2e'],
+  },
+  committer: { name: 'Rig Runner', email: 'runner@example.invalid' },
+};
+
+/** Deep-clones `base` and overwrites one dotted path with `value`, leaving
+ * every other field — including every other nested field — untouched. */
+const withPatch = (base: unknown, dottedPath: string, value: unknown): unknown => {
+  const clone = JSON.parse(JSON.stringify(base));
+  const segments = dottedPath.split('.');
+  let cursor: Record<string, unknown> = clone;
+  for (const segment of segments.slice(0, -1)) {
+    cursor = cursor[segment] as Record<string, unknown>;
+  }
+  cursor[segments.at(-1) as string] = value;
+  return clone;
+};
+
+describe("RP-619 S7 — loadRunnerConfig validates each new key's shape when present", () => {
+  it('refuses an invalid value for originUrl, items, isolation.*, ci.* and committer with a named reason, while FULL (every new key valid) is accepted', async () => {
+    const { loadRunnerConfig } = await load();
+
+    const cases: Array<[string, unknown, string]> = [
+      // originUrl: non-string or empty.
+      ['originUrl', 123, 'invalid-origin-url'],
+      ['originUrl', '', 'invalid-origin-url'],
+
+      // items: a map of item key -> { scope: string[], allowRulebook?: string[] }.
+      ['items', [], 'invalid-items'],
+      ['items', { 'RP-1': 'not-an-object' }, 'invalid-items'],
+      ['items', { 'RP-1': { scope: 'not-an-array' } }, 'invalid-items'],
+      ['items', { 'RP-1': { scope: [] } }, 'invalid-items'],
+      ['items', { 'RP-1': { scope: ['ok', 1] } }, 'invalid-items'],
+      ['items', { 'RP-1': { scope: ['ok'], allowRulebook: 'not-an-array' } }, 'invalid-items'],
+
+      // isolation.cli: an absolute path to the container CLI binary (pins
+      // the binary; no PATH lookup). `undefined` here — not a present empty
+      // string twice — is how this row simulates the key being ABSENT: the
+      // shared `withPatch` clones through `JSON.stringify`/`JSON.parse`
+      // first, and `JSON.stringify` drops an `undefined`-valued property,
+      // so the isolation object this row sends has no `cli` key at all,
+      // while every other isolation field (image, proxyImage,
+      // claudeTokenFile) stays present and valid.
+      ['isolation.cli', undefined, 'invalid-isolation-cli'],
+      ['isolation.cli', '', 'invalid-isolation-cli'],
+      ['isolation.cli', 'rel/ctr', 'invalid-isolation-cli'],
+      ['isolation.cli', 123, 'invalid-isolation-cli'],
+
+      // isolation.image / proxyImage: digest-pinned `name@sha256:<64 hex>`.
+      ['isolation.image', 'ghcr.io/acme/rig-phase:latest', 'invalid-isolation-image'],
+      [
+        'isolation.image',
+        `ghcr.io/acme/rig-phase@sha256:${'a'.repeat(63)}`,
+        'invalid-isolation-image',
+      ],
+      [
+        'isolation.image',
+        `ghcr.io/acme/rig-phase@sha256:${'g'.repeat(64)}`,
+        'invalid-isolation-image',
+      ],
+      ['isolation.proxyImage', 'ghcr.io/acme/rig-proxy:latest', 'invalid-isolation-proxy-image'],
+
+      // isolation.claudeTokenFile: an absolute path.
+      ['isolation.claudeTokenFile', 'rel/cf', 'invalid-isolation-claude-token-file'],
+      ['isolation.claudeTokenFile', '', 'invalid-isolation-claude-token-file'],
+
+      // ci.workflows: basenames of `.github/workflows/*.yml` only.
+      ['ci.workflows', ['../escape.yml'], 'invalid-ci-workflows'],
+      ['ci.workflows', ['sub/ci.yml'], 'invalid-ci-workflows'],
+      ['ci.workflows', ['ci.yaml'], 'invalid-ci-workflows'],
+      ['ci.workflows', ['ci.yml', 1], 'invalid-ci-workflows'],
+
+      // ci.requiredJobs: non-empty strings.
+      ['ci.requiredJobs', [''], 'invalid-ci-required-jobs'],
+      ['ci.requiredJobs', 'ci', 'invalid-ci-required-jobs'],
+
+      // committer: { name, email }, both non-empty strings.
+      ['committer', { name: '', email: 'runner@example.invalid' }, 'invalid-committer'],
+      ['committer', { name: 'Rig Runner' }, 'invalid-committer'],
+      ['committer', { name: 'Rig Runner', email: 'not-an-email' }, 'invalid-committer'],
+    ];
+
+    for (const [field, value, expectedReason] of cases) {
+      const config = withPatch(FULL, field, value);
+      const result = loadRunnerConfig(JSON.stringify(config));
+      expect(
+        result,
+        `${field} = ${JSON.stringify(value)} must be refused as ${expectedReason}`,
+      ).toEqual({ ok: false, reason: expectedReason });
+    }
+
+    // Contrast: the fully valid superset, with every new key present and
+    // valid, passes — proves every refusal above came from the mutated
+    // field, never from FULL's own shape.
+    const valid = loadRunnerConfig(JSON.stringify(FULL));
+    expect(valid.ok, JSON.stringify(valid)).toBe(true);
+  });
+});
+
+describe('RP-619 S7 — loadRunnerConfig closes isolation and each items entry to their own key sets', () => {
+  it('refuses an unexpected key nested inside isolation or inside one items entry, while the unmodified FULL still passes', async () => {
+    const { loadRunnerConfig } = await load();
+
+    // An "unknown key is still refused" claim is uninformative on its own:
+    // the top-level closed-key loop already refuses a top-level extra key
+    // today, before this slice adds anything. These two cases are refused
+    // only if `isolation` and an `items` entry ALSO close their own key
+    // sets — a rule this slice has to add, and one that a reader could
+    // otherwise believe is covered by the top-level loop alone.
+    const extraIsolationKey = JSON.parse(JSON.stringify(FULL));
+    extraIsolationKey.isolation.extraKnob = true;
+    const isolationResult = loadRunnerConfig(JSON.stringify(extraIsolationKey));
+    expect(isolationResult.ok, JSON.stringify(isolationResult)).toBe(false);
+
+    const extraItemKey = JSON.parse(JSON.stringify(FULL));
+    extraItemKey.items['RP-1'].extraKnob = true;
+    const itemResult = loadRunnerConfig(JSON.stringify(extraItemKey));
+    expect(itemResult.ok, JSON.stringify(itemResult)).toBe(false);
+
+    // `runtime` itself must be refused, not merely some arbitrary unknown
+    // key: an implementation that forgot to retire `runtime` from
+    // `isolation`'s closed key set (decision A — replaced by `cli`) would
+    // still correctly refuse the generic `extraKnob` case above, passing
+    // for a reason that has nothing to do with `runtime`. This case is
+    // refused only if `runtime` specifically is gone from that set.
+    const isolationWithRuntime = JSON.parse(JSON.stringify(FULL));
+    isolationWithRuntime.isolation.runtime = 'docker';
+    const runtimeResult = loadRunnerConfig(JSON.stringify(isolationWithRuntime));
+    expect(runtimeResult.ok, JSON.stringify(runtimeResult)).toBe(false);
+
+    // Contrast: FULL itself, unmodified, still passes — the three refusals
+    // above come from the added/mutated key, not from FULL's own shape.
+    const valid = loadRunnerConfig(JSON.stringify(FULL));
+    expect(valid.ok, JSON.stringify(valid)).toBe(true);
+  });
+});
