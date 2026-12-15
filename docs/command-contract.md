@@ -2486,7 +2486,22 @@ provider ownership`); the only delivery path this contract covers is a
   `test/template/runner-checks.test.ts` › "dod-checks.json is read at the base
   sha, so the session's edit of it is ignored", › "a dirty attempt worktree
   is not checked and never reads as green", and › "a worktree HEAD different
-  from the pushed head is not checked".
+  from the pushed head is not checked". RP-619 P5 (owner decision c25903): the
+  operator may set `runner.json`'s `claudeTokenFile` to an absolute path
+  holding a `claude setup-token` token, read at spawn time and passed to the
+  `claude` child alone — `test/template/runner-exec.test.ts` › "only the
+  claude child receives the token from claudeTokenFile; an ambient
+  CLAUDE_CODE_OAUTH_TOKEN never passes". Whatever account that token
+  authenticates for, the runner's own init-event check holds with reason
+  `unexpected-mcp-servers` on any MCP server outside `allowedMcpServers`, in
+  every case — `test/template/runner-loop.test.ts` › "an init event with an
+  unexpected MCP server holds with reason unexpected-mcp-servers, names the
+  server, and stops" and `test/template/runner-dispatch.test.ts` › "an init
+  event with an unexpected MCP server is untrusted and names it". When no
+  init event was ever read at all — not a server found and rejected, nothing
+  found — the hold reason is the distinct `session-init-missing` instead —
+  `test/template/runner-loop.test.ts` › "an absent init event holds with
+  reason session-init-missing, not unexpected-mcp-servers, and stops".
 - **Basic Memory.** A wiring-only preview (`## setup integrations
 (RP-22)`); outside the guarantee until it graduates.
 

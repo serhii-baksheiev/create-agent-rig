@@ -395,6 +395,260 @@ describe('RP-619 G14a — runAttempt', () => {
       }),
     );
   });
+
+  // RP-619 P5 (owner decision c25903): an operator-account connector loaded
+  // into an unattended session is in scope for the threat model — the
+  // allowlist is `config.allowedMcpServers` (empty here), and `inspectInit`
+  // already marks an init event untrusted when it carries anything outside
+  // it. This test pins what the LOOP does with that untrusted digest: hold
+  // with a named reason, never the outside checks or observer, and the
+  // server name is findable in the recorded terminal.
+  it('an init event with an unexpected MCP server holds with reason unexpected-mcp-servers, names the server, and stops', async () => {
+    const { runAttempt } = await loadRunner();
+    const calls: string[] = [];
+    const ctx = {
+      commonDir: '/fake/common',
+      item: 'RP-619-mcp',
+      token: 'm1',
+      baseSha: 'base-sha',
+      branch: 'runner/RP-619-mcp-m1',
+      worktree: '/fake/worktree',
+      runDir: '/fake/run',
+      attemptDir: '/fake/attempt',
+      config: {
+        timeoutS: 30,
+        graceS: 5,
+        maxTurns: 4,
+        maxBudgetUsd: null,
+        allow: [],
+        allowedMcpServers: [],
+      },
+    };
+
+    const recordedOutcomes: Array<Record<string, unknown>> = [];
+    const result = await runAttempt(ctx, {
+      child: {
+        run: (command: string, args: string[]) => {
+          if (command === 'node' && args.includes('duplicate-work.mjs')) {
+            calls.push('duplicate');
+            return { status: 0 };
+          }
+          calls.push('spawn');
+          return { status: 0, pid: 42 };
+        },
+        wait: () => {
+          calls.push('wait');
+          return {
+            status: 0,
+            survivors: {
+              status: 'unknown',
+              remaining: [],
+              processGroupEmpty: true,
+              outputFileScan: 'complete',
+            },
+          };
+        },
+      },
+      git: (args: string[]) => {
+        if (args[0] === 'worktree') calls.push('worktree');
+        return { status: 0, stdout: '' };
+      },
+      adapter: {
+        comment: (_ticket: { id: string }, body: string) => {
+          calls.push(body.includes('acquired') ? 'comment-acquired' : 'comment-terminal');
+          return { ok: true, journalInstead: null };
+        },
+      },
+      attempts: {
+        acquire: () => {
+          calls.push('acquire');
+          return { ok: true, record: {} };
+        },
+        recordFlagIntent: () => calls.push('intent'),
+        recordEffectStarted: () => calls.push('effect-started'),
+        register: () => calls.push('register'),
+        recordTerminal: ({ outcome }: { outcome: Record<string, unknown> }) => {
+          calls.push('record-terminal');
+          recordedOutcomes.push(outcome);
+        },
+        reconcileTerminal: ({ journal }: { journal: { appendTerminal: () => void } }) => {
+          journal.appendTerminal();
+          calls.push('terminal-reconcile');
+        },
+      },
+      unattended: {
+        read: () =>
+          calls.includes('arm') ? { on: true, item: ctx.item, runDir: ctx.runDir } : { on: false },
+        write: () => calls.push('arm'),
+        clear: () => calls.push('clear'),
+      },
+      realpath: async (candidate: string) => candidate,
+      observer: {
+        snapshot: () => {
+          calls.push('snapshot');
+          return { refs: {}, defaultBranch: 'master', defaultSha: ctx.baseSha };
+        },
+        outcomeOf: () => {
+          calls.push('observe');
+          throw new Error('observer.outcomeOf must not run on an untrusted init');
+        },
+      },
+      checks: {
+        runOutsideChecks: () => {
+          calls.push('outside-checks');
+          throw new Error('runOutsideChecks must not run on an untrusted init');
+        },
+      },
+      readDigest: () => {
+        calls.push('digest');
+        return {
+          init: { trusted: false, servers: ['mystery-mcp'], count: 1 },
+          usage: { source: 'result', numTurns: 1 },
+        };
+      },
+      journal: {
+        hasTerminal: () => false,
+        appendTerminal: () => calls.push('journal'),
+      },
+      now: () => '2026-12-10T00:00:00.000Z',
+      env: { RIG_RUN_DIR: '/caller-owned-run' },
+    });
+
+    expect(result).toEqual({ outcome: 'hold', reason: 'unexpected-mcp-servers', stop: true });
+    expect(calls).not.toContain('outside-checks');
+    expect(calls).not.toContain('observe');
+    const finalOutcome = recordedOutcomes.at(-1);
+    expect(finalOutcome).toMatchObject({ outcome: 'hold', reason: 'unexpected-mcp-servers' });
+    expect(JSON.stringify(finalOutcome)).toContain('mystery-mcp');
+  });
+
+  // RP-619 P5 follow-up: `inspectInit`'s untrusted sentinel (no init event
+  // was ever seen, e.g. Claude crashed before emitting one) carries the same
+  // `servers: [], count: 0` shape as a clean init with zero MCP servers
+  // configured would carry if it were trusted. `trusted` still tells them
+  // apart, but reporting both as 'unexpected-mcp-servers' misleads: there
+  // were no unexpected servers here, there was no init event at all. This
+  // pins the loop's own reason for that distinct case.
+  it('an absent init event holds with reason session-init-missing, not unexpected-mcp-servers, and stops', async () => {
+    const { runAttempt } = await loadRunner();
+    const calls: string[] = [];
+    const ctx = {
+      commonDir: '/fake/common',
+      item: 'RP-619-no-init',
+      token: 'n1',
+      baseSha: 'base-sha',
+      branch: 'runner/RP-619-no-init-n1',
+      worktree: '/fake/worktree',
+      runDir: '/fake/run',
+      attemptDir: '/fake/attempt',
+      config: {
+        timeoutS: 30,
+        graceS: 5,
+        maxTurns: 4,
+        maxBudgetUsd: null,
+        allow: [],
+        allowedMcpServers: [],
+      },
+    };
+
+    const recordedOutcomes: Array<Record<string, unknown>> = [];
+    const result = await runAttempt(ctx, {
+      child: {
+        run: (command: string, args: string[]) => {
+          if (command === 'node' && args.includes('duplicate-work.mjs')) {
+            calls.push('duplicate');
+            return { status: 0 };
+          }
+          calls.push('spawn');
+          return { status: 0, pid: 42 };
+        },
+        wait: () => {
+          calls.push('wait');
+          return {
+            status: 0,
+            survivors: {
+              status: 'unknown',
+              remaining: [],
+              processGroupEmpty: true,
+              outputFileScan: 'complete',
+            },
+          };
+        },
+      },
+      git: (args: string[]) => {
+        if (args[0] === 'worktree') calls.push('worktree');
+        return { status: 0, stdout: '' };
+      },
+      adapter: {
+        comment: (_ticket: { id: string }, body: string) => {
+          calls.push(body.includes('acquired') ? 'comment-acquired' : 'comment-terminal');
+          return { ok: true, journalInstead: null };
+        },
+      },
+      attempts: {
+        acquire: () => {
+          calls.push('acquire');
+          return { ok: true, record: {} };
+        },
+        recordFlagIntent: () => calls.push('intent'),
+        recordEffectStarted: () => calls.push('effect-started'),
+        register: () => calls.push('register'),
+        recordTerminal: ({ outcome }: { outcome: Record<string, unknown> }) => {
+          calls.push('record-terminal');
+          recordedOutcomes.push(outcome);
+        },
+        reconcileTerminal: ({ journal }: { journal: { appendTerminal: () => void } }) => {
+          journal.appendTerminal();
+          calls.push('terminal-reconcile');
+        },
+      },
+      unattended: {
+        read: () =>
+          calls.includes('arm') ? { on: true, item: ctx.item, runDir: ctx.runDir } : { on: false },
+        write: () => calls.push('arm'),
+        clear: () => calls.push('clear'),
+      },
+      realpath: async (candidate: string) => candidate,
+      observer: {
+        snapshot: () => {
+          calls.push('snapshot');
+          return { refs: {}, defaultBranch: 'master', defaultSha: ctx.baseSha };
+        },
+        outcomeOf: () => {
+          calls.push('observe');
+          throw new Error('observer.outcomeOf must not run on an untrusted init');
+        },
+      },
+      checks: {
+        runOutsideChecks: () => {
+          calls.push('outside-checks');
+          throw new Error('runOutsideChecks must not run on an untrusted init');
+        },
+      },
+      readDigest: () => {
+        calls.push('digest');
+        // The exact untrusted sentinel `claude-dispatch.mjs`'s `UNTRUSTED_INIT`
+        // writes when no init event was ever read — not a server name found
+        // and rejected, nothing found at all.
+        return {
+          init: { trusted: false, servers: [], count: 0 },
+          usage: { source: 'result', numTurns: 1 },
+        };
+      },
+      journal: {
+        hasTerminal: () => false,
+        appendTerminal: () => calls.push('journal'),
+      },
+      now: () => '2026-12-10T00:00:00.000Z',
+      env: { RIG_RUN_DIR: '/caller-owned-run' },
+    });
+
+    expect(result).toEqual({ outcome: 'hold', reason: 'session-init-missing', stop: true });
+    expect(calls).not.toContain('outside-checks');
+    expect(calls).not.toContain('observe');
+    const finalOutcome = recordedOutcomes.at(-1);
+    expect(finalOutcome).toMatchObject({ outcome: 'hold', reason: 'session-init-missing' });
+  });
 });
 
 describe('RP-619 G14a — runLoop', () => {

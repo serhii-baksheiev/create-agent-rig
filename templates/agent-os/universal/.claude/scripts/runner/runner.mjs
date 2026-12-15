@@ -390,7 +390,18 @@ export const runAttempt = async (ctx, ports) => {
     }
     if (!terminalOutcome) {
       if (digest.init?.trusted !== true) {
-        terminalOutcome = { outcome: 'hold', init: digest.init };
+        // Among untrusted digests, one that names at least one MCP server
+        // (`inspectInit` counted it, whether or not it was allowed) holds as
+        // `unexpected-mcp-servers`; one that names none at all — `init`
+        // missing entirely, or carrying the `servers: [], count: 0` sentinel
+        // — holds as `session-init-missing` instead.
+        const init = digest.init;
+        const sawServers = (Array.isArray(init?.servers) && init.servers.length > 0) || (init?.count ?? 0) > 0;
+        terminalOutcome = {
+          outcome: 'hold',
+          reason: sawServers ? 'unexpected-mcp-servers' : 'session-init-missing',
+          init,
+        };
       } else {
         const ceiling = exceedsCeiling(digest.usage, ctx.config);
         if (ceiling.exceeded) terminalOutcome = { outcome: 'hold', reason: ceiling.reason };

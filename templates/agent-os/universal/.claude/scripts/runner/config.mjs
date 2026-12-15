@@ -14,7 +14,16 @@
  *     with its empty default"
  *   › "refuses invalid JSON and every valid-JSON shape that is not a plain
  *     object"
+ *   › "refuses a relative or empty claudeTokenFile"
+ *
+ * `claudeTokenFile`, RP-619 P5 (owner decision c25903): an optional absolute
+ * path to a `claude setup-token` token file. This module only validates the
+ * path shape above; `claude-dispatch.mjs` is where it is read and used —
+ * see that file's header for what happens with its content. It has no
+ * default — an absent key means no token file is configured.
  */
+
+import { isAbsolute } from 'node:path';
 
 export const ALLOWED_PERMISSION_MODES = Object.freeze(['acceptEdits', 'auto']);
 
@@ -41,6 +50,7 @@ const CLOSED_KEYS = Object.freeze([
   'maxAttemptsPerRun',
   'allowedMcpServers',
   'allow',
+  'claudeTokenFile',
 ]);
 
 const isPlainObject = (value) =>
@@ -123,6 +133,15 @@ export function loadRunnerConfig(text) {
 
   if (!isStringList(config.allow)) {
     return { ok: false, reason: 'invalid-allow' };
+  }
+
+  if (
+    Object.hasOwn(parsed, 'claudeTokenFile') &&
+    (typeof config.claudeTokenFile !== 'string' ||
+      config.claudeTokenFile === '' ||
+      !isAbsolute(config.claudeTokenFile))
+  ) {
+    return { ok: false, reason: 'invalid-claude-token-file' };
   }
 
   return { ok: true, config };

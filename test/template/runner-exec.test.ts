@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, symlink, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { chmod, mkdir, mkdtemp, readFile, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -102,7 +103,12 @@ const fixture = async (
   await writeFile(eventsPath, events, 'utf8');
   await writeFile(
     fixtureScript,
-    `import { readFileSync, writeFileSync } from 'node:fs';\nif (process.env.RUNNER_EXEC_MARKER) writeFileSync(process.env.RUNNER_EXEC_MARKER, 'spawned');\nif (process.env.RUNNER_EXEC_PID_MARKER) writeFileSync(process.env.RUNNER_EXEC_PID_MARKER, String(process.pid));\nif (process.env.RUNNER_EXEC_ARGV) writeFileSync(process.env.RUNNER_EXEC_ARGV, JSON.stringify(process.argv.slice(2)));\nif (process.env.RUNNER_EXEC_STDIN) writeFileSync(process.env.RUNNER_EXEC_STDIN, readFileSync(0, 'utf8'));\nif (process.env.RUNNER_EXEC_USER) writeFileSync(process.env.RUNNER_EXEC_USER, process.env.USER ?? '');\nif (process.env.RUNNER_EXEC_ENV) writeFileSync(process.env.RUNNER_EXEC_ENV, JSON.stringify({ CLAUDECODE: process.env.CLAUDECODE ?? null, CLAUDE_TEST_SENTINEL: process.env.CLAUDE_TEST_SENTINEL ?? null, RIG_FOREIGN_SENTINEL: process.env.RIG_FOREIGN_SENTINEL ?? null, RIG_RUN_DIR: process.env.RIG_RUN_DIR ?? null, PATH: process.env.PATH ?? null, HOME: process.env.HOME ?? null, TMPDIR: process.env.TMPDIR ?? null, LANG: process.env.LANG ?? null, GITHUB_TOKEN: process.env.GITHUB_TOKEN ?? null, JIRA_API_TOKEN: process.env.JIRA_API_TOKEN ?? null, AWS_SECRET_ACCESS_KEY: process.env.AWS_SECRET_ACCESS_KEY ?? null }));\nprocess.stdout.write(readFileSync(process.env.RUNNER_EXEC_EVENTS_FILE, 'utf8'));${hold ? 'setInterval(() => {}, 1000);' : ''}`,
+    // `RUNNER_EXEC_OAUTH_PROBE` records only whether `CLAUDE_CODE_OAUTH_TOKEN`
+    // is set and a sha256 of its value — never the raw value itself, inside
+    // this fixture or in any test that reads the probe file. This keeps the
+    // probe compliant with the same "never logged/printed" rule the
+    // production dispatcher is held to.
+    `import { createHash } from 'node:crypto';\nimport { readFileSync, writeFileSync } from 'node:fs';\nif (process.env.RUNNER_EXEC_MARKER) writeFileSync(process.env.RUNNER_EXEC_MARKER, 'spawned');\nif (process.env.RUNNER_EXEC_PID_MARKER) writeFileSync(process.env.RUNNER_EXEC_PID_MARKER, String(process.pid));\nif (process.env.RUNNER_EXEC_ARGV) writeFileSync(process.env.RUNNER_EXEC_ARGV, JSON.stringify(process.argv.slice(2)));\nif (process.env.RUNNER_EXEC_STDIN) writeFileSync(process.env.RUNNER_EXEC_STDIN, readFileSync(0, 'utf8'));\nif (process.env.RUNNER_EXEC_USER) writeFileSync(process.env.RUNNER_EXEC_USER, process.env.USER ?? '');\nif (process.env.RUNNER_EXEC_ENV) writeFileSync(process.env.RUNNER_EXEC_ENV, JSON.stringify({ CLAUDECODE: process.env.CLAUDECODE ?? null, CLAUDE_TEST_SENTINEL: process.env.CLAUDE_TEST_SENTINEL ?? null, RIG_FOREIGN_SENTINEL: process.env.RIG_FOREIGN_SENTINEL ?? null, RIG_RUN_DIR: process.env.RIG_RUN_DIR ?? null, PATH: process.env.PATH ?? null, HOME: process.env.HOME ?? null, TMPDIR: process.env.TMPDIR ?? null, LANG: process.env.LANG ?? null, GITHUB_TOKEN: process.env.GITHUB_TOKEN ?? null, JIRA_API_TOKEN: process.env.JIRA_API_TOKEN ?? null, AWS_SECRET_ACCESS_KEY: process.env.AWS_SECRET_ACCESS_KEY ?? null }));\nif (process.env.RUNNER_EXEC_OAUTH_PROBE) { const value = process.env.CLAUDE_CODE_OAUTH_TOKEN; writeFileSync(process.env.RUNNER_EXEC_OAUTH_PROBE, JSON.stringify({ set: typeof value === 'string', sha256: typeof value === 'string' ? createHash('sha256').update(value).digest('hex') : null })); }\nprocess.stdout.write(readFileSync(process.env.RUNNER_EXEC_EVENTS_FILE, 'utf8'));${hold ? 'setInterval(() => {}, 1000);' : ''}`,
     'utf8',
   );
   await writeFile(
@@ -604,6 +610,288 @@ describe('RP-619 G15 — exec mode gives Claude an isolated runner environment',
 
     expect(result.code).toBe(0);
     await expect(readFile(userPath, 'utf8')).resolves.toBe(nativeAuthLocator);
+  });
+});
+
+describe('RP-619 P5 — exec mode reads claudeTokenFile at spawn time', () => {
+  it('only the claude child receives the token from claudeTokenFile; an ambient CLAUDE_CODE_OAUTH_TOKEN never passes', async (ctx) => {
+    skipUnless(ctx, onlyOnPosix().ok, onlyOnPosix().reason);
+    const tokenRoot = await mkdtemp(path.join(tmpdir(), 'runner-exec-token-'));
+    roots.push(tokenRoot);
+    const tokenFile = path.join(tokenRoot, 'claude-oauth');
+    // Assembled at runtime, and deliberately not a credential shape the
+    // scanner recognises: a synthetic value the fake claude never prints,
+    // only hashes (RUNNER_EXEC_OAUTH_PROBE above), and this test compares
+    // by hash rather than asserting on the raw value anywhere.
+    const fileToken = ['rp619', 'fake', 'claude', 'token', 'value'].join('-');
+    const ambientToken = ['rp619', 'fake', 'ambient', 'token', 'value'].join('-');
+    const fileTokenHash = createHash('sha256').update(fileToken).digest('hex');
+    await writeFile(tokenFile, fileToken, { encoding: 'utf8', mode: 0o600 });
+    const events = `${JSON.stringify({ type: 'system', subtype: 'init', mcp_servers: [] })}\n`;
+
+    // Control, run first: no claudeTokenFile configured at all. An ambient
+    // CLAUDE_CODE_OAUTH_TOKEN must never reach the child. This half already
+    // passes today (`minimalChildEnv`'s allowlist has no such entry yet) —
+    // it proves the probe mechanism itself works before the token-file half
+    // below, which is the one this test is red for.
+    const withoutTokenFile = await fixture(events, { config: SUCCESS_CONFIG });
+    const ambientOnlyProbePath = path.join(withoutTokenFile.root, 'claude-oauth-probe.json');
+    const ambientOnlyResult = await invoke(
+      [
+        'exec',
+        '--attempt-dir',
+        withoutTokenFile.attemptDir,
+        '--config',
+        withoutTokenFile.configPath,
+        '--prompt',
+        'x',
+      ],
+      {
+        ...withoutTokenFile.env,
+        CLAUDE_CODE_OAUTH_TOKEN: ambientToken,
+        RUNNER_EXEC_OAUTH_PROBE: ambientOnlyProbePath,
+      },
+    );
+    expect(ambientOnlyResult.code).toBe(0);
+    expect(JSON.parse(await readFile(ambientOnlyProbePath, 'utf8'))).toEqual({
+      set: false,
+      sha256: null,
+    });
+
+    // A configured claudeTokenFile. Its content, and only its content, must
+    // reach the claude child — never the ambient value.
+    const withTokenFile = await fixture(events, {
+      config: { ...SUCCESS_CONFIG, claudeTokenFile: tokenFile },
+    });
+    const probePath = path.join(withTokenFile.root, 'claude-oauth-probe.json');
+    const result = await invoke(
+      [
+        'exec',
+        '--attempt-dir',
+        withTokenFile.attemptDir,
+        '--config',
+        withTokenFile.configPath,
+        '--prompt',
+        'x',
+      ],
+      {
+        ...withTokenFile.env,
+        CLAUDE_CODE_OAUTH_TOKEN: ambientToken,
+        RUNNER_EXEC_OAUTH_PROBE: probePath,
+      },
+    );
+    expect(result.code).toBe(0);
+    const probe = JSON.parse(await readFile(probePath, 'utf8'));
+    expect(probe).toEqual({ set: true, sha256: fileTokenHash });
+    // Never logged or printed, in either direction: neither value appears
+    // anywhere the dispatcher or the fixture wrote.
+    expect(result.stdout.includes(fileToken) || result.stdout.includes(ambientToken)).toBe(false);
+    expect(result.stderr.includes(fileToken) || result.stderr.includes(ambientToken)).toBe(false);
+    const digest = await readFile(
+      path.join(withTokenFile.attemptDir, 'session-digest.json'),
+      'utf8',
+    );
+    expect(digest.includes(fileToken) || digest.includes(ambientToken)).toBe(false);
+  });
+
+  it('refuses a group-readable or symlinked token file before spawning claude', async (ctx) => {
+    skipUnless(ctx, onlyOnPosix().ok, onlyOnPosix().reason);
+    const events = `${JSON.stringify({ type: 'system', subtype: 'init', mcp_servers: [] })}\n`;
+    const tokenValue = ['rp619', 'fake', 'claude', 'token', 'value'].join('-');
+
+    const groupReadableRoot = await mkdtemp(path.join(tmpdir(), 'runner-exec-token-'));
+    roots.push(groupReadableRoot);
+    const groupReadableFile = path.join(groupReadableRoot, 'claude-oauth');
+    await writeFile(groupReadableFile, tokenValue, { encoding: 'utf8', mode: 0o600 });
+    await chmod(groupReadableFile, 0o640);
+    const groupReadableMarker = path.join(groupReadableRoot, 'claude-spawned');
+    const groupReadableFixture = await fixture(events, {
+      config: { ...SUCCESS_CONFIG, claudeTokenFile: groupReadableFile },
+    });
+    const groupReadableResult = await invoke(
+      [
+        'exec',
+        '--attempt-dir',
+        groupReadableFixture.attemptDir,
+        '--config',
+        groupReadableFixture.configPath,
+        '--prompt',
+        'x',
+      ],
+      { ...groupReadableFixture.env, RUNNER_EXEC_MARKER: groupReadableMarker },
+    );
+    expect.soft(groupReadableResult.code).toBe(2);
+    // Scoped to the permission rule itself, not merely "exit 2" — an exit 2
+    // from an unrelated cause (e.g. the config being otherwise rejected)
+    // must not satisfy this test. `expect.soft` so this half's failure
+    // never hides the symlink half's own failure below.
+    expect.soft(groupReadableResult.stderr).toMatch(/mode|permission|0600/i);
+    expect.soft(groupReadableResult.stdout.includes(tokenValue)).toBe(false);
+    expect.soft(groupReadableResult.stderr.includes(tokenValue)).toBe(false);
+    await expect(readFile(groupReadableMarker, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+
+    const symlinkRoot = await mkdtemp(path.join(tmpdir(), 'runner-exec-token-'));
+    roots.push(symlinkRoot);
+    const realTokenFile = path.join(symlinkRoot, 'claude-oauth-real');
+    const linkedTokenFile = path.join(symlinkRoot, 'claude-oauth-link');
+    await writeFile(realTokenFile, tokenValue, { encoding: 'utf8', mode: 0o600 });
+    await symlink(realTokenFile, linkedTokenFile);
+    const symlinkMarker = path.join(symlinkRoot, 'claude-spawned');
+    const symlinkFixture = await fixture(events, {
+      config: { ...SUCCESS_CONFIG, claudeTokenFile: linkedTokenFile },
+    });
+    const symlinkResult = await invoke(
+      [
+        'exec',
+        '--attempt-dir',
+        symlinkFixture.attemptDir,
+        '--config',
+        symlinkFixture.configPath,
+        '--prompt',
+        'x',
+      ],
+      { ...symlinkFixture.env, RUNNER_EXEC_MARKER: symlinkMarker },
+    );
+    expect.soft(symlinkResult.code).toBe(2);
+    // Scoped to the symlink rule itself, for the same reason as the
+    // group-readable case above.
+    expect.soft(symlinkResult.stderr).toMatch(/symlink|regular/i);
+    expect.soft(symlinkResult.stdout.includes(tokenValue)).toBe(false);
+    expect.soft(symlinkResult.stderr.includes(tokenValue)).toBe(false);
+    await expect(readFile(symlinkMarker, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('refuses a zero-byte or multi-line claudeTokenFile before spawning claude', async (ctx) => {
+    skipUnless(ctx, onlyOnPosix().ok, onlyOnPosix().reason);
+    const events = `${JSON.stringify({ type: 'system', subtype: 'init', mcp_servers: [] })}\n`;
+    const tokenValue = ['rp619', 'fake', 'claude', 'token', 'value'].join('-');
+
+    const emptyRoot = await mkdtemp(path.join(tmpdir(), 'runner-exec-token-'));
+    roots.push(emptyRoot);
+    const emptyFile = path.join(emptyRoot, 'claude-oauth');
+    await writeFile(emptyFile, '', { encoding: 'utf8', mode: 0o600 });
+    const emptyMarker = path.join(emptyRoot, 'claude-spawned');
+    const emptyFixture = await fixture(events, {
+      config: { ...SUCCESS_CONFIG, claudeTokenFile: emptyFile },
+    });
+    const emptyResult = await invoke(
+      [
+        'exec',
+        '--attempt-dir',
+        emptyFixture.attemptDir,
+        '--config',
+        emptyFixture.configPath,
+        '--prompt',
+        'x',
+      ],
+      { ...emptyFixture.env, RUNNER_EXEC_MARKER: emptyMarker },
+    );
+    expect.soft(emptyResult.code).toBe(2);
+    expect.soft(emptyResult.stderr).toMatch(/empty|non-empty|line/i);
+    await expect(readFile(emptyMarker, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+
+    const multiLineRoot = await mkdtemp(path.join(tmpdir(), 'runner-exec-token-'));
+    roots.push(multiLineRoot);
+    const multiLineFile = path.join(multiLineRoot, 'claude-oauth');
+    await writeFile(multiLineFile, `${tokenValue}\n${tokenValue}`, {
+      encoding: 'utf8',
+      mode: 0o600,
+    });
+    const multiLineMarker = path.join(multiLineRoot, 'claude-spawned');
+    const multiLineFixture = await fixture(events, {
+      config: { ...SUCCESS_CONFIG, claudeTokenFile: multiLineFile },
+    });
+    const multiLineResult = await invoke(
+      [
+        'exec',
+        '--attempt-dir',
+        multiLineFixture.attemptDir,
+        '--config',
+        multiLineFixture.configPath,
+        '--prompt',
+        'x',
+      ],
+      { ...multiLineFixture.env, RUNNER_EXEC_MARKER: multiLineMarker },
+    );
+    expect.soft(multiLineResult.code).toBe(2);
+    expect.soft(multiLineResult.stderr).toMatch(/single|line/i);
+    expect.soft(multiLineResult.stdout.includes(tokenValue)).toBe(false);
+    expect.soft(multiLineResult.stderr.includes(tokenValue)).toBe(false);
+    await expect(readFile(multiLineMarker, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('refuses a claudeTokenFile containing a NUL byte before spawning claude, without echoing it', async (ctx) => {
+    skipUnless(ctx, onlyOnPosix().ok, onlyOnPosix().reason);
+    const events = `${JSON.stringify({ type: 'system', subtype: 'init', mcp_servers: [] })}\n`;
+    const nulRoot = await mkdtemp(path.join(tmpdir(), 'runner-exec-token-'));
+    roots.push(nulRoot);
+    const nulTokenFile = path.join(nulRoot, 'claude-oauth');
+    // Assembled at runtime, harmless synthetic text with an embedded NUL byte
+    // in the middle — never logged, only checked for absence below.
+    const base = ['rp619', 'fake', 'claude', 'nul', 'token', 'value'].join('-');
+    const tokenValue = `${base.slice(0, 10)}\u0000${base.slice(10)}`;
+    await writeFile(nulTokenFile, tokenValue, { encoding: 'utf8', mode: 0o600 });
+    const nulFixture = await fixture(events, {
+      config: { ...SUCCESS_CONFIG, claudeTokenFile: nulTokenFile },
+    });
+    const nulMarker = path.join(nulRoot, 'claude-spawned');
+
+    const nulResult = await invoke(
+      [
+        'exec',
+        '--attempt-dir',
+        nulFixture.attemptDir,
+        '--config',
+        nulFixture.configPath,
+        '--prompt',
+        'x',
+      ],
+      { ...nulFixture.env, RUNNER_EXEC_MARKER: nulMarker },
+    );
+
+    expect(nulResult.code).toBe(2);
+    await expect(readFile(nulMarker, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+    // No substring of the synthetic value longer than 3 characters may reach
+    // stderr — a fragment that straddles the embedded NUL is skipped: a raw
+    // NUL never appears verbatim in printed text, so it could never match
+    // anyway and would only produce a false pass.
+    for (let i = 0; i + 4 <= tokenValue.length; i += 1) {
+      const fragment = tokenValue.slice(i, i + 4);
+      if (fragment.includes('\u0000')) continue;
+      expect(nulResult.stderr).not.toContain(fragment);
+    }
+  });
+
+  it('passes a CRLF-terminated token without the carriage return', async (ctx) => {
+    skipUnless(ctx, onlyOnPosix().ok, onlyOnPosix().reason);
+    const events = `${JSON.stringify({ type: 'system', subtype: 'init', mcp_servers: [] })}\n`;
+    const crlfRoot = await mkdtemp(path.join(tmpdir(), 'runner-exec-token-'));
+    roots.push(crlfRoot);
+    const crlfTokenFile = path.join(crlfRoot, 'claude-oauth');
+    const fileToken = ['rp619', 'fake', 'claude', 'crlf', 'token'].join('-');
+    const expectedHash = createHash('sha256').update(fileToken).digest('hex');
+    await writeFile(crlfTokenFile, `${fileToken}\r\n`, { encoding: 'utf8', mode: 0o600 });
+    const crlfFixture = await fixture(events, {
+      config: { ...SUCCESS_CONFIG, claudeTokenFile: crlfTokenFile },
+    });
+    const probePath = path.join(crlfRoot, 'claude-oauth-probe.json');
+
+    const result = await invoke(
+      [
+        'exec',
+        '--attempt-dir',
+        crlfFixture.attemptDir,
+        '--config',
+        crlfFixture.configPath,
+        '--prompt',
+        'x',
+      ],
+      { ...crlfFixture.env, RUNNER_EXEC_OAUTH_PROBE: probePath },
+    );
+
+    expect(result.code).toBe(0);
+    const probe = JSON.parse(await readFile(probePath, 'utf8'));
+    expect(probe).toEqual({ set: true, sha256: expectedHash });
   });
 });
 
