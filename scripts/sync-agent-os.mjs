@@ -196,11 +196,9 @@ function compose() {
   out.set('AGENTS.md', canonicalRulebook);
   out.set('CLAUDE.md', substitute(readFileSync(path.join(universal, 'CLAUDE.md'), 'utf8')));
 
-  // Repo-specific override: this repo's `pnpm test` is the full e2e (minutes),
-  // and even `pnpm test:unit` takes about ten minutes and overruns the stop
-  // gate's budget whenever the machine is loaded. The suite already runs in
-  // pre-commit and in CI, so the stop gate keeps only the cheap checks (owner
-  // decision, 2026-12-15).
+  // Repo-specific override: the unit suite already runs in pre-commit and in
+  // CI, so this repo's stop gate keeps only the cheap checks (owner decision,
+  // 2026-12-15).
   out.set('.claude/hooks/dod-checks.json', JSON.stringify(['pnpm lint', 'pnpm typecheck']) + '\n');
   // Repo-specific override, same class as the one above: this repo's queue lives
   // on a Jira board, while a generated project must stay on the zero-setup
