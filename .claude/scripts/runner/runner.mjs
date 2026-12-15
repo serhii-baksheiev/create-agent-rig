@@ -262,7 +262,12 @@ export const runAttempt = async (ctx, ports) => {
   }
   const worktreeAdded = await ports.git(['worktree', 'add', ctx.worktree, ctx.branch]);
   if (worktreeAdded.status !== 0) {
-    const outcome = { outcome: 'hold', reason: 'worktree-add-failed' };
+    // `ports.git` itself may have refused the add before even trying it (an
+    // origin fetch or origin-head check that runs just before the real
+    // `worktree add` — see `runCliAttempt`'s `git` wrapper below), and names
+    // the reason on the result it returns. Only a bare git failure with no
+    // such reason falls back to the generic one.
+    const outcome = { outcome: 'hold', reason: worktreeAdded.reason ?? 'worktree-add-failed' };
     await ports.attempts.recordTerminal({
       commonDir: ctx.commonDir,
       item: ctx.item,
@@ -917,13 +922,35 @@ const runCliAttempt = async ({ root, configPath, config, runDir, ticket, journal
   };
   const git = (args, options = {}) => {
     if (args[0] === 'worktree' && args[1] === 'add') {
+      // `ctx.baseSha` came from the `ls-remote` snapshot above, which reads
+      // origin's advertised refs without fetching any object, so the main
+      // checkout's own store may not have it yet. Fetch that branch and
+      // confirm the fetched head still matches the snapshot before adding
+      // the worktree — an origin that moved between the snapshot and here
+      // (a host-side merge landing in that window) must hold, never silently
+      // add the worktree from a base that is no longer origin's head.
+      const fetched = gitResult(['fetch', '--no-tags', 'origin', `refs/heads/${defaultBranch}`], root);
+      if (fetched.status !== 0) return { ...fetched, reason: 'origin-fetch-failed' };
+      const fetchedHead = gitResult(['rev-parse', 'FETCH_HEAD'], root);
+      if (fetchedHead.status !== 0 || fetchedHead.stdout.trim() !== ctx.baseSha) {
+        return { status: 1, stdout: fetchedHead.stdout, reason: 'origin-base-missing' };
+      }
       return gitResult(['worktree', 'add', '-b', branch, worktree, ctx.baseSha], root);
     }
     return gitResult(args, options.cwd ?? root);
   };
-  const flagEnvBase = { ...withoutGitLocation() };
-  delete flagEnvBase.RIG_RUN_DIR;
-  const flagEnv = { ...flagEnvBase, CLAUDE_PROJECT_DIR: worktree, RIG_RUN_DIR: attemptDir };
+  // The check-run wrapper (spawned below) and the claude-dispatch `exec`
+  // wrapper it in turn spawns (inheriting this same environment — neither
+  // process passes its own `env` option to that child) get ONLY the
+  // allowlisted environment `minimalChildEnv` exports, never the runner's
+  // own ambient `process.env` (`JIRA_*`, `GITHUB_TOKEN`, `GH_TOKEN`,
+  // `CLAUDE*`, any other `RIG_*`) — same allowlist the `claude` child itself
+  // already used, via the one list `minimalChildEnv` exports (per
+  // `invariants.md`'s "one mechanism, one implementation") —
+  // `test/template/runner-cli.test.ts` (absent in a generated rig) › "the
+  // check-run wrapper and the claude-dispatch wrapper receive only the
+  // allowlisted environment".
+  const flagEnv = minimalChildEnv({ CLAUDE_PROJECT_DIR: worktree, RIG_RUN_DIR: attemptDir });
   const child = {
     run: (command, args, options = {}) => {
       if (command === 'node' && args.includes('duplicate-work.mjs')) {
