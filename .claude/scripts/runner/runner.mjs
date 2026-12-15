@@ -17,8 +17,16 @@
  * test/template/runner-interrupt.test.ts.
  */
 import { execFileSync, spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
-import { chmodSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import {
+  chmodSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { withoutGitLocation } from '../git-env.mjs';
@@ -444,6 +452,26 @@ export const runAttempt = async (ctx, ports) => {
     };
   }
 
+  // RP-619 P4 (owner ruling c25930 (a); rationale: `snapshotRunnerScripts`'s
+  // own header comment, below `handBackNativeAttempt`). Re-checking HERE,
+  // before `ports.checks.runOutsideChecks()` spawns anything, means a
+  // mismatch holds the attempt and runs not even ONE configured DoD check
+  // (`test/template/runner-cli.test.ts`, absent in a generated rig, ›
+  // "holds runner-scripts-changed and spawns no DoD check when the session
+  // edits the main checkout's check-run.mjs", › "holds runner-scripts-changed
+  // when the session writes to the shared git config from its worktree",
+  // and › "holds runner-scripts-changed when the session edits the main
+  // checkout's .claude/runner.json"). `stop: true` also ends the whole
+  // runner loop, so a later plan item is never attempted either. The
+  // control, › "does not hold runner-scripts-changed for a session that
+  // changes only files inside its own attempt worktree", pins that an
+  // ordinary worktree-only change never trips this.
+  if (typeof ports.verifyScripts === 'function' && (await ports.verifyScripts())?.ok !== true) {
+    const outcome = { outcome: 'hold', reason: 'runner-scripts-changed' };
+    await retainTerminal(outcome);
+    return { ...outcome, stop: true };
+  }
+
   const checks = await ports.checks.runOutsideChecks();
   const outcome = await ports.observer.outcomeOf({
     before,
@@ -863,7 +891,197 @@ const handBackNativeAttempt = async ({ root, commonDir, item, journal, queueAdap
   );
 };
 
-const runCliAttempt = async ({ root, configPath, config, runDir, ticket, journal, queueAdapter, queueOptions }) => {
+// RP-619 P4 (owner ruling c25930 (a)): a session working in its attempt
+// worktree shares the main checkout's git common dir, so it can write files
+// the runner itself will respawn for a LATER step of the SAME run without
+// ever leaving its own worktree — `git config` with no `--local`/
+// `--worktree` flag resolves to the shared `<commonDir>/config` unless
+// `extensions.worktreeConfig` is on, which this runner never turns on. That
+// is "a session-made change to what the runner later runs or reads", in
+// scope per the threat model (c25903); the runner is not a sandbox and
+// deliberate credential reading/network stays out of scope.
+//
+// `snapshotRunnerScripts(root)` hashes every regular file under
+// `<root>/.claude/scripts/**` and `<root>/.claude/runner.json` by content,
+// plus the shared `<git-common-dir>/config`'s own entries (read through
+// `git config --file <path> --list --null`, never the raw file bytes — see
+// `sharedGitConfigEntries`, below) into one sha256 digest, taken once at
+// CLI start (`runCli`, below, right after the runner config is confirmed
+// valid). `scriptsUnchanged(root, snapshot)` recomputes the same digest and
+// compares — wired through the `verifyScripts` port `runCliAttempt`
+// constructs below, and called again in `runAttempt` right before the
+// outside-checks phase (which is what spawns each configured DoD command —
+// see `runAttempt`'s own call site). A mismatch holds the attempt as
+// `runner-scripts-changed` and stops the run; nothing further is spawned
+// for ANY item (`test/template/runner-cli.test.ts`, absent in a generated
+// rig, › "holds runner-scripts-changed and spawns no DoD check when the
+// session edits the main checkout's check-run.mjs", › "holds
+// runner-scripts-changed when the session writes to the shared git config
+// from its worktree", and › "holds runner-scripts-changed when the session
+// edits the main checkout's .claude/runner.json"; the control, › "does not
+// hold runner-scripts-changed for a session that changes only files inside
+// its own attempt worktree", pins that an ordinary worktree-only change is
+// never held on this ground).
+//
+// Controller ruling (b) (RP-619 P4 false positive): `git push -u origin
+// <branch>` from inside the attempt worktree is ordinary plumbing, not
+// tampering, and it writes `branch.<branch>.remote`/`branch.<branch>.merge`
+// into this same shared config (worktrees here share one config because
+// this runner never turns on `extensions.worktreeConfig`). Every
+// `branch.*` entry is therefore excluded from the hash — `core.*`,
+// `credential.*`, `url.*`, `include*`, `remote.*` and everything else
+// stay watched (`test/template/runner-cli.test.ts`, absent in a generated
+// rig, › "does not hold runner-scripts-changed when the session's push
+// sets upstream tracking for its attempt branch").
+//
+// Bounded, so a crafted or merely huge `.claude/scripts/` tree cannot turn
+// this into unbounded work: `MAX_RUNNER_SCRIPT_FILES` (20,000) and
+// `MAX_RUNNER_SCRIPT_BYTES` (200 MiB) are fixed ceilings. Crossing either
+// one makes `snapshotRunnerScripts` throw rather than hash a truncated,
+// silently partial view — undriven by any test as of this change, so read
+// this as the limit it is, not as a proven refusal. This code lives in
+// `runner.mjs` rather than its own module so that adding it never changes
+// this layer's declared file count in `layers.json`
+// (`test/template/layers-split.test.ts`, absent in a generated rig,
+// enumerates the runner layer's files exactly, and a second test there
+// requires every payload file on disk to be listed under some layer).
+//
+// Limit: this watches exactly the three paths named above. A session that
+// tampers a file OUTSIDE them — a hook script elsewhere in `.claude/`, an
+// environment variable, a binary on `PATH` — is out of scope for this
+// check, same as the threat model's own boundary.
+const MAX_RUNNER_SCRIPT_FILES = 20_000;
+const MAX_RUNNER_SCRIPT_BYTES = 200 * 1024 * 1024;
+
+const collectRunnerScriptFiles = (dir, out) => {
+  let entries;
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch (error) {
+    if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return;
+    throw error;
+  }
+  for (const entry of entries) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      collectRunnerScriptFiles(full, out);
+    } else if (entry.isFile()) {
+      out.push(full);
+    }
+    // Symlinks and other non-regular entries are deliberately skipped: this
+    // check reads file CONTENT, and following a symlink out of the watched
+    // tree would hash something this function never named.
+    if (out.length > MAX_RUNNER_SCRIPT_FILES) {
+      throw new Error(`refusing to hash more than ${MAX_RUNNER_SCRIPT_FILES} runner script files under ${dir}`);
+    }
+  }
+};
+
+// Controller ruling (b): the shared config is read as PARSED entries
+// (`git config --file <path> --list --null`, via the SAME safe git
+// flags/env every other call in this module uses — `gitResult`, above),
+// never as raw file bytes, specifically so `branch.<name>.remote`/
+// `branch.<name>.merge` — ordinary upstream-tracking plumbing a session's
+// own `git push -u` writes for its OWN attempt branch — can be excluded by
+// key while every other key (`core.*`, `credential.*`, `url.*`,
+// `include*`, `remote.*`, …) stays watched. `--list --null` separates
+// whole entries with `\0` and each entry's name/value with the first
+// `\n` — never `=`, so a value containing `=` or embedded newlines is
+// still split correctly.
+const BRANCH_CONFIG_KEY_PREFIX = 'branch.';
+
+const sharedGitConfigEntries = (root) => {
+  const gitConfigPath = join(commonDirOf(root), 'config');
+  try {
+    if (!statSync(gitConfigPath).isFile()) return [];
+  } catch (error) {
+    if (error?.code === 'ENOENT') return [];
+    throw error;
+  }
+  const listed = gitResult(['config', '--file', gitConfigPath, '--list', '--null'], root);
+  if (listed.status !== 0) {
+    throw new Error(`could not list the shared git config at ${gitConfigPath}`);
+  }
+  return listed.stdout
+    .split('\u0000')
+    .filter((entry) => entry !== '')
+    .map((entry) => {
+      const newline = entry.indexOf('\n');
+      return newline === -1 ? [entry, ''] : [entry.slice(0, newline), entry.slice(newline + 1)];
+    })
+    .filter(([name]) => !name.startsWith(BRANCH_CONFIG_KEY_PREFIX))
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+};
+
+const snapshotRunnerScripts = (root) => {
+  const scriptsDir = join(root, '.claude', 'scripts');
+  const runnerConfigPath = join(root, '.claude', 'runner.json');
+
+  const files = [];
+  collectRunnerScriptFiles(scriptsDir, files);
+  try {
+    if (statSync(runnerConfigPath).isFile()) files.push(runnerConfigPath);
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw error;
+  }
+  if (files.length > MAX_RUNNER_SCRIPT_FILES) {
+    throw new Error(`refusing to hash more than ${MAX_RUNNER_SCRIPT_FILES} runner script files under ${root}`);
+  }
+
+  const hash = createHash('sha256');
+  let totalBytes = 0;
+  for (const file of files.sort()) {
+    const label = relative(root, file).replaceAll('\\', '/');
+    const content = readFileSync(file);
+    totalBytes += content.length;
+    if (totalBytes > MAX_RUNNER_SCRIPT_BYTES) {
+      throw new Error(`refusing to hash more than ${MAX_RUNNER_SCRIPT_BYTES} bytes of runner scripts under ${root}`);
+    }
+    hash.update(label);
+    hash.update('\u0000');
+    hash.update(content);
+    hash.update('\u0000');
+  }
+
+  hash.update('shared-git-config');
+  hash.update('\u0000');
+  for (const [name, value] of sharedGitConfigEntries(root)) {
+    totalBytes += name.length + value.length;
+    if (totalBytes > MAX_RUNNER_SCRIPT_BYTES) {
+      throw new Error(`refusing to hash more than ${MAX_RUNNER_SCRIPT_BYTES} bytes of runner scripts under ${root}`);
+    }
+    hash.update(name);
+    hash.update('\u0000');
+    hash.update(value);
+    hash.update('\u0000');
+  }
+
+  return { digest: hash.digest('hex') };
+};
+
+// `true` only when a fresh snapshot matches `baseline` exactly. Any failure
+// to recompute (a file now unreadable, the tree now over budget) is
+// `false` — the same fail-closed reading as a changed digest, never a
+// reason to assume nothing moved.
+const scriptsUnchanged = (root, baseline) => {
+  try {
+    return snapshotRunnerScripts(root).digest === baseline.digest;
+  } catch {
+    return false;
+  }
+};
+
+const runCliAttempt = async ({
+  root,
+  configPath,
+  config,
+  runDir,
+  ticket,
+  journal,
+  queueAdapter,
+  queueOptions,
+  scriptsSnapshot,
+}) => {
   const commonDir = commonDirOf(root);
   attemptRecordPathOf(commonDir, ticket.id);
   const token = randomUUID();
@@ -1089,6 +1307,11 @@ const runCliAttempt = async ({ root, configPath, config, runDir, ticket, journal
     realpath: realpathSync,
     observer,
     checks,
+    // RP-619 P4: re-derived fresh on every call (never cached), and
+    // compared against the ONE snapshot `runCli` took at CLI start — see
+    // the block above `runCliAttempt` for the full rationale and the tests
+    // it drives.
+    verifyScripts: () => ({ ok: scriptsUnchanged(root, scriptsSnapshot) }),
     readDigest: () => JSON.parse(readFileSync(join(attemptDir, 'session-digest.json'), 'utf8')),
     effectStarted,
     journal,
@@ -1122,6 +1345,15 @@ const runCli = async () => {
     process.exitCode = 2;
     return;
   }
+
+  // RP-619 P4: the one baseline for this whole CLI invocation, taken before
+  // any dispatch — the `verifyScripts` port `runCliAttempt` builds per
+  // attempt (above) always compares against THIS snapshot, never a fresh
+  // one. In practice this run never reaches a second attempt after a
+  // `runner-scripts-changed` hold: that hold also returns `stop: true`
+  // (`runAttempt`'s own check site, above `runCliAttempt`), which ends the
+  // loop before any later item is even selected.
+  const scriptsSnapshot = snapshotRunnerScripts(root);
 
   const queueConfigPath = join(root, '.claude', 'queue.json');
   const queueConfig = loadConfig(queueConfigPath);
@@ -1235,6 +1467,7 @@ const runCli = async () => {
         journal,
         queueAdapter,
         queueOptions,
+        scriptsSnapshot,
       }),
     journal: { endRun: () => endRun({ runDir, stop: 'runner-complete', now: new Date().toISOString() }) },
     preAttemptStop: ({ candidates }) =>

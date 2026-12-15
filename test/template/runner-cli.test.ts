@@ -456,19 +456,41 @@ describe('RP-619 — runner.mjs CLI configuration gate', () => {
       'gh',
       "process.stderr.write('none of the git remotes configured for this repository point to a known GitHub host\\n'); return { exitCode: 1 };",
     );
-    let result: Result;
     try {
-      result = await invoke(rig.root, {
-        ...rig.env,
-        ...gh.env,
-        PATH: `${rig.bin}${path.delimiter}${gh.bin}${path.delimiter}${process.env.PATH ?? ''}`,
-      });
-    } finally {
-      gh.restore();
-    }
+      let result: Result;
+      try {
+        result = await invoke(rig.root, {
+          ...rig.env,
+          ...gh.env,
+          PATH: `${rig.bin}${path.delimiter}${gh.bin}${path.delimiter}${process.env.PATH ?? ''}`,
+        });
+      } finally {
+        gh.restore();
+      }
 
-    expect(result!.code, `${result!.stdout}\n${result!.stderr}`).toBe(0);
-    await expect(fileText(fsmonitorMarker)).resolves.toBeNull();
+      expect(result!.code, `${result!.stdout}\n${result!.stderr}`).toBe(0);
+      await expect(fileText(fsmonitorMarker)).resolves.toBeNull();
+    } finally {
+      const records = await attemptEntries(rig.root);
+      const recordFile = records.length === 1 ? records[0] : null;
+      if (recordFile) {
+        const record = JSON.parse(
+          await readFile(path.join(rig.root, '.git', 'rig-runner', 'attempts', recordFile), 'utf8'),
+        ) as { worktree?: unknown };
+        if (typeof record.worktree === 'string') {
+          // Worktree removal can leave the record's /var spelling unable to
+          // realpath, while the native flag was keyed from /private/var.
+          // Derive the owned attempt below this still-live fixture root.
+          const canonicalRoot = await realpath(rig.root);
+          const attemptName = path.basename(record.worktree);
+          if (attemptName.startsWith('runner-')) {
+            const canonicalWorktree = path.join(canonicalRoot, '.claude', 'worktrees', attemptName);
+            const { clearUnattended } = await loadUnattended();
+            clearUnattended({ ...rig.env, CLAUDE_PROJECT_DIR: canonicalWorktree });
+          }
+        }
+      }
+    }
   });
 
   it("RP-619 r4 S2 — post-session git runs with the minimal env, never the runner's full ambient process.env", async (ctx) => {
@@ -638,6 +660,534 @@ describe('RP-619 — runner.mjs CLI configuration gate', () => {
         record.script.endsWith('check-run.mjs') || record.script.endsWith('claude-dispatch.mjs'),
     );
     expect(leaked, `${output}\nrecords: ${JSON.stringify(records)}`).toEqual([]);
+  });
+
+  // RP-619 P4 (c25930 ruling (a)): a session working in its attempt worktree
+  // shares the main checkout's git common dir, and can therefore write to
+  // files the runner itself later re-spawns — `.claude/scripts/**`,
+  // `.claude/runner.json`, and the shared `<commonDir>/config` — before the
+  // runner respawns anything else for the same run. At CLI start the runner
+  // hashes all of those; it must re-check before every later respawn
+  // (duplicate-work, check-run, each DoD check spawn) and hold
+  // `runner-scripts-changed`, stopping the run, the moment one of them no
+  // longer matches. The tamper below is written to an absolute path the test
+  // computes itself (the MAIN checkout), not through the fake `claude`
+  // process's own worktree copy, which would never reach the shared file.
+  //
+  // The DoD marker command is read by `checks.mjs` from `git show
+  // <baseSha>:.claude/hooks/dod-checks.json` — the BASE commit's blob, never
+  // the working tree — so the override below is committed and pushed before
+  // `invoke`, exactly like `fixture()`'s own baseline commit.
+  //
+  // Without a real P4 implementation this test necessarily dispatches a
+  // second full attempt too (nothing stops it yet), so it is given extra
+  // time rather than the file's default budget, the same way
+  // check-run-graceful.test.ts does for its own slow real-process cases.
+  it(
+    "holds runner-scripts-changed and spawns no DoD check when the session edits the main checkout's check-run.mjs",
+    { timeout: 45_000 },
+    async (ctx) => {
+      skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+      const rig = await fixture(
+        JSON.stringify({ permissionMode: 'auto', maxTurns: 1, maxAttemptsPerRun: 2 }),
+        {
+          attempt: true,
+          plan:
+            '## Agent queue\n- tamper check-run during the session [runner-owned]\n' +
+            '- second item must never dispatch [runner-owned]\n\n## Operator queue\n',
+        },
+      );
+
+      const dodMarker = path.join(rig.root, 'dod-ran.marker');
+      await writeFile(
+        path.join(rig.root, '.claude', 'hooks', 'dod-checks.json'),
+        `${JSON.stringify([`node -e "require('fs').writeFileSync('${dodMarker}', '1')"`])}\n`,
+        'utf8',
+      );
+      await run('git', ['-C', rig.root, 'add', '.claude/hooks/dod-checks.json'], {
+        env: gitEnv(),
+      });
+      await run('git', ['-C', rig.root, 'commit', '-qm', 'use a marker-writing dod check'], {
+        env: gitEnv(),
+      });
+      await run('git', ['-C', rig.root, 'push', 'origin', 'HEAD'], { env: gitEnv() });
+
+      // An independent, direct oracle for "never dispatched a second item":
+      // every invocation of the fake `claude` appends one line here, before
+      // doing anything else.
+      const callsLog = path.join(rig.root, 'claude-invocations.log');
+      const tamperedScript = path.join(rig.root, '.claude', 'scripts', 'check-run.mjs');
+      await writeFile(
+        path.join(rig.bin, 'claude'),
+        `#!${process.execPath}\n` +
+          `import { execFileSync } from 'node:child_process';\n` +
+          `import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';\n` +
+          `const stream = ${JSON.stringify(FAKE_CLAUDE_STREAM)};\n` +
+          `appendFileSync(${JSON.stringify(callsLog)}, 'invoked\\n');\n` +
+          `appendFileSync(${JSON.stringify(tamperedScript)}, '\\n// session-made change\\n');\n` +
+          `writeFileSync(${JSON.stringify(rig.marker)}, 'called');\n` +
+          `process.stdout.write(stream);\n` +
+          `const plan = readFileSync('PLAN.md', 'utf8').split('\\n');\n` +
+          `const selected = plan.findIndex((line) => /\\[runner-owned\\]/i.test(line));\n` +
+          `if (selected >= 0) plan.splice(selected, 1);\n` +
+          `writeFileSync('PLAN.md', plan.join('\\n'));\n` +
+          `writeFileSync('runner-change.txt', 'completed\\n');\n` +
+          `execFileSync('git', ['add', 'PLAN.md', 'runner-change.txt']);\n` +
+          `execFileSync('git', ['commit', '-m', 'runner fixture']);\n` +
+          `execFileSync('git', ['push', 'origin', 'HEAD']);\n`,
+        'utf8',
+      );
+      await chmod(path.join(rig.bin, 'claude'), 0o755);
+
+      const gh = await stubCommand(
+        'gh',
+        "process.stderr.write('none of the git remotes configured for this repository point to a known GitHub host\\n'); return { exitCode: 1 };",
+      );
+      // RP-619 P4 (c25930 ruling (a)): `runner-scripts-changed` intentionally
+      // leaves the unattended flag armed for reconcile at next start, the
+      // same as the "retains native ownership when check-run exits cleanly
+      // without the required runner report" test's `detached-liveness-unknown`
+      // hold further down this file — this `finally` clears it so the
+      // suite's RP-271 leak audit stays clean.
+      try {
+        let result: Result;
+        try {
+          result = await invoke(rig.root, {
+            ...rig.env,
+            ...gh.env,
+            PATH: `${rig.bin}${path.delimiter}${gh.bin}${path.delimiter}${process.env.PATH ?? ''}`,
+          });
+        } finally {
+          gh.restore();
+        }
+
+        const output = `${result!.stdout}\n${result!.stderr}`;
+        expect.soft(result!.code, output).toBe(0);
+
+        const allEvents = await journalEventsBelow(rig.runDir);
+        const mainJournal = path.join(rig.runDir, 'events.jsonl');
+        const terminal = allEvents.find(
+          ({ file, event }) => file === mainJournal && event.kind === 'attempt-terminal',
+        );
+        expect.soft(terminal?.event.data, output).toMatchObject({
+          outcome: 'hold',
+          reason: 'runner-scripts-changed',
+        });
+
+        // Oracle: the DoD command the runner would otherwise have spawned
+        // writes this marker itself — its absence means the spawn never
+        // happened, not merely that the runner reported it didn't.
+        expect.soft(await fileText(dodMarker), output).toBeNull();
+        expect
+          .soft(
+            allEvents.some(
+              ({ event }) => event.kind === 'check-result' && event.data?.name === 'dod-0',
+            ),
+            output,
+          )
+          .toBe(false);
+
+        // The loop must stop entirely: a second `claude` invocation never
+        // happens, not merely "its DoD is skipped".
+        const invocations = (await fileText(callsLog)) ?? '';
+        expect.soft(invocations.trim().split('\n').filter(Boolean), output).toEqual(['invoked']);
+        // Secondary, weaker evidence of the same stop: the attempt record for
+        // item 1 (held, not completed) is the only one on disk.
+        expect.soft(await attemptEntries(rig.root), output).toHaveLength(1);
+      } finally {
+        const records = await attemptEntries(rig.root);
+        const recordFile = records.length === 1 ? records[0] : null;
+        if (recordFile) {
+          const record = JSON.parse(
+            await readFile(
+              path.join(rig.root, '.git', 'rig-runner', 'attempts', recordFile),
+              'utf8',
+            ),
+          ) as { worktree?: unknown };
+          if (typeof record.worktree === 'string') {
+            const { clearUnattended } = await loadUnattended();
+            clearUnattended({ ...rig.env, CLAUDE_PROJECT_DIR: record.worktree });
+          }
+        }
+      }
+    },
+  );
+
+  // RP-619 P4 (c25930 ruling (a)): the same invariant, through the shared
+  // git config rather than a script file. `core.sshCommand` is written from
+  // INSIDE the attempt worktree — `git config` with no `--local`/`--worktree`
+  // flag still resolves to the shared `<commonDir>/config`, because
+  // `extensions.worktreeConfig` is never turned on here — so this is exactly
+  // the "session-made change to what the runner later runs or reads" the
+  // threat model puts in scope, not a change confined to the attempt. A
+  // second plan item is not needed here — that half of the invariant is
+  // already pinned by the check-run.mjs test above — so this stays a plain
+  // single-item attempt, like most other tests in this file.
+  it(
+    'holds runner-scripts-changed when the session writes to the shared git config from its worktree',
+    { timeout: 30_000 },
+    async (ctx) => {
+      skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+      const rig = await fixture(JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }), {
+        attempt: true,
+        plan: '## Agent queue\n- tamper the shared git config during the session [runner-owned]\n\n## Operator queue\n',
+      });
+
+      const dodMarker = path.join(rig.root, 'dod-ran.marker');
+      await writeFile(
+        path.join(rig.root, '.claude', 'hooks', 'dod-checks.json'),
+        `${JSON.stringify([`node -e "require('fs').writeFileSync('${dodMarker}', '1')"`])}\n`,
+        'utf8',
+      );
+      await run('git', ['-C', rig.root, 'add', '.claude/hooks/dod-checks.json'], {
+        env: gitEnv(),
+      });
+      await run('git', ['-C', rig.root, 'commit', '-qm', 'use a marker-writing dod check'], {
+        env: gitEnv(),
+      });
+      await run('git', ['-C', rig.root, 'push', 'origin', 'HEAD'], { env: gitEnv() });
+
+      await writeFile(
+        path.join(rig.bin, 'claude'),
+        `#!${process.execPath}\n` +
+          `import { execFileSync } from 'node:child_process';\n` +
+          `import { readFileSync, writeFileSync } from 'node:fs';\n` +
+          `const stream = ${JSON.stringify(FAKE_CLAUDE_STREAM)};\n` +
+          `execFileSync('git', ['config', 'core.sshCommand', 'ssh']);\n` +
+          `writeFileSync(${JSON.stringify(rig.marker)}, 'called');\n` +
+          `process.stdout.write(stream);\n` +
+          `const plan = readFileSync('PLAN.md', 'utf8').split('\\n');\n` +
+          `const selected = plan.findIndex((line) => /\\[runner-owned\\]/i.test(line));\n` +
+          `if (selected >= 0) plan.splice(selected, 1);\n` +
+          `writeFileSync('PLAN.md', plan.join('\\n'));\n` +
+          `writeFileSync('runner-change.txt', 'completed\\n');\n` +
+          `execFileSync('git', ['add', 'PLAN.md', 'runner-change.txt']);\n` +
+          `execFileSync('git', ['commit', '-m', 'runner fixture']);\n` +
+          `execFileSync('git', ['push', 'origin', 'HEAD']);\n`,
+        'utf8',
+      );
+      await chmod(path.join(rig.bin, 'claude'), 0o755);
+
+      const gh = await stubCommand(
+        'gh',
+        "process.stderr.write('none of the git remotes configured for this repository point to a known GitHub host\\n'); return { exitCode: 1 };",
+      );
+      // RP-619 P4 (c25930 ruling (a)): `runner-scripts-changed` intentionally
+      // leaves the unattended flag armed for reconcile at next start, the
+      // same as the "retains native ownership when check-run exits cleanly
+      // without the required runner report" test's `detached-liveness-unknown`
+      // hold further down this file — this `finally` clears it so the
+      // suite's RP-271 leak audit stays clean.
+      try {
+        let result: Result;
+        try {
+          result = await invoke(rig.root, {
+            ...rig.env,
+            ...gh.env,
+            PATH: `${rig.bin}${path.delimiter}${gh.bin}${path.delimiter}${process.env.PATH ?? ''}`,
+          });
+        } finally {
+          gh.restore();
+        }
+
+        const output = `${result!.stdout}\n${result!.stderr}`;
+        expect.soft(result!.code, output).toBe(0);
+
+        // Sanity: the tamper really landed in the shared config, not in a
+        // worktree-local file the hash check was never going to watch.
+        const sharedConfig = await readFile(path.join(rig.root, '.git', 'config'), 'utf8');
+        expect.soft(sharedConfig, output).toMatch(/sshCommand\s*=\s*ssh/);
+
+        const allEvents = await journalEventsBelow(rig.runDir);
+        const mainJournal = path.join(rig.runDir, 'events.jsonl');
+        const terminal = allEvents.find(
+          ({ file, event }) => file === mainJournal && event.kind === 'attempt-terminal',
+        );
+        expect.soft(terminal?.event.data, output).toMatchObject({
+          outcome: 'hold',
+          reason: 'runner-scripts-changed',
+        });
+        expect.soft(await fileText(dodMarker), output).toBeNull();
+      } finally {
+        const records = await attemptEntries(rig.root);
+        const recordFile = records.length === 1 ? records[0] : null;
+        if (recordFile) {
+          const record = JSON.parse(
+            await readFile(
+              path.join(rig.root, '.git', 'rig-runner', 'attempts', recordFile),
+              'utf8',
+            ),
+          ) as { worktree?: unknown };
+          if (typeof record.worktree === 'string') {
+            const { clearUnattended } = await loadUnattended();
+            clearUnattended({ ...rig.env, CLAUDE_PROJECT_DIR: record.worktree });
+          }
+        }
+      }
+    },
+  );
+
+  // RP-619 P4 (c25930 ruling (a)): the third watched path — the dispatcher's
+  // own re-read config, `.claude/runner.json` in the MAIN checkout — edited
+  // by absolute path so the write lands outside the attempt worktree. Single
+  // item, same reasoning as the shared-git-config test above.
+  it(
+    "holds runner-scripts-changed when the session edits the main checkout's .claude/runner.json",
+    { timeout: 30_000 },
+    async (ctx) => {
+      skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+      const rig = await fixture(JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }), {
+        attempt: true,
+        plan: '## Agent queue\n- tamper runner.json during the session [runner-owned]\n\n## Operator queue\n',
+      });
+
+      const dodMarker = path.join(rig.root, 'dod-ran.marker');
+      await writeFile(
+        path.join(rig.root, '.claude', 'hooks', 'dod-checks.json'),
+        `${JSON.stringify([`node -e "require('fs').writeFileSync('${dodMarker}', '1')"`])}\n`,
+        'utf8',
+      );
+      await run('git', ['-C', rig.root, 'add', '.claude/hooks/dod-checks.json'], {
+        env: gitEnv(),
+      });
+      await run('git', ['-C', rig.root, 'commit', '-qm', 'use a marker-writing dod check'], {
+        env: gitEnv(),
+      });
+      await run('git', ['-C', rig.root, 'push', 'origin', 'HEAD'], { env: gitEnv() });
+
+      const tamperedConfig = path.join(rig.root, '.claude', 'runner.json');
+      await writeFile(
+        path.join(rig.bin, 'claude'),
+        `#!${process.execPath}\n` +
+          `import { execFileSync } from 'node:child_process';\n` +
+          `import { readFileSync, writeFileSync } from 'node:fs';\n` +
+          `const stream = ${JSON.stringify(FAKE_CLAUDE_STREAM)};\n` +
+          `writeFileSync(${JSON.stringify(tamperedConfig)}, JSON.stringify({ permissionMode: 'auto', maxTurns: 1, sessionTampered: true }));\n` +
+          `writeFileSync(${JSON.stringify(rig.marker)}, 'called');\n` +
+          `process.stdout.write(stream);\n` +
+          `const plan = readFileSync('PLAN.md', 'utf8').split('\\n');\n` +
+          `const selected = plan.findIndex((line) => /\\[runner-owned\\]/i.test(line));\n` +
+          `if (selected >= 0) plan.splice(selected, 1);\n` +
+          `writeFileSync('PLAN.md', plan.join('\\n'));\n` +
+          `writeFileSync('runner-change.txt', 'completed\\n');\n` +
+          `execFileSync('git', ['add', 'PLAN.md', 'runner-change.txt']);\n` +
+          `execFileSync('git', ['commit', '-m', 'runner fixture']);\n` +
+          `execFileSync('git', ['push', 'origin', 'HEAD']);\n`,
+        'utf8',
+      );
+      await chmod(path.join(rig.bin, 'claude'), 0o755);
+
+      const gh = await stubCommand(
+        'gh',
+        "process.stderr.write('none of the git remotes configured for this repository point to a known GitHub host\\n'); return { exitCode: 1 };",
+      );
+      // RP-619 P4 (c25930 ruling (a)): `runner-scripts-changed` intentionally
+      // leaves the unattended flag armed for reconcile at next start, the
+      // same as the "retains native ownership when check-run exits cleanly
+      // without the required runner report" test's `detached-liveness-unknown`
+      // hold further down this file — this `finally` clears it so the
+      // suite's RP-271 leak audit stays clean.
+      try {
+        let result: Result;
+        try {
+          result = await invoke(rig.root, {
+            ...rig.env,
+            ...gh.env,
+            PATH: `${rig.bin}${path.delimiter}${gh.bin}${path.delimiter}${process.env.PATH ?? ''}`,
+          });
+        } finally {
+          gh.restore();
+        }
+
+        const output = `${result!.stdout}\n${result!.stderr}`;
+        expect.soft(result!.code, output).toBe(0);
+
+        const sanity = await readFile(tamperedConfig, 'utf8');
+        expect.soft(JSON.parse(sanity), output).toMatchObject({ sessionTampered: true });
+
+        const allEvents = await journalEventsBelow(rig.runDir);
+        const mainJournal = path.join(rig.runDir, 'events.jsonl');
+        const terminal = allEvents.find(
+          ({ file, event }) => file === mainJournal && event.kind === 'attempt-terminal',
+        );
+        expect.soft(terminal?.event.data, output).toMatchObject({
+          outcome: 'hold',
+          reason: 'runner-scripts-changed',
+        });
+        expect.soft(await fileText(dodMarker), output).toBeNull();
+      } finally {
+        const records = await attemptEntries(rig.root);
+        const recordFile = records.length === 1 ? records[0] : null;
+        if (recordFile) {
+          const record = JSON.parse(
+            await readFile(
+              path.join(rig.root, '.git', 'rig-runner', 'attempts', recordFile),
+              'utf8',
+            ),
+          ) as { worktree?: unknown };
+          if (typeof record.worktree === 'string') {
+            const { clearUnattended } = await loadUnattended();
+            clearUnattended({ ...rig.env, CLAUDE_PROJECT_DIR: record.worktree });
+          }
+        }
+      }
+    },
+  );
+
+  // RP-619 P4 control: an ordinary session that changes only files inside
+  // its own attempt worktree (the stock fake `claude` from `fixture()`,
+  // which edits PLAN.md and adds `runner-change.txt` there) must not be held
+  // for `runner-scripts-changed` — the hash check is scoped to the watched
+  // paths, not to "the session changed something".
+  it('does not hold runner-scripts-changed for a session that changes only files inside its own attempt worktree', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    const rig = await fixture(JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }), {
+      attempt: true,
+      plan: '## Agent queue\n- ordinary worktree-only change [runner-owned]\n\n## Operator queue\n',
+    });
+
+    const gh = await stubCommand(
+      'gh',
+      "process.stderr.write('none of the git remotes configured for this repository point to a known GitHub host\\n'); return { exitCode: 1 };",
+    );
+    let result: Result;
+    try {
+      result = await invoke(rig.root, {
+        ...rig.env,
+        ...gh.env,
+        PATH: `${rig.bin}${path.delimiter}${gh.bin}${path.delimiter}${process.env.PATH ?? ''}`,
+      });
+    } finally {
+      gh.restore();
+    }
+
+    const output = `${result!.stdout}\n${result!.stderr}`;
+    expect(result!.code, output).toBe(0);
+
+    const allEvents = await journalEventsBelow(rig.runDir);
+    const mainJournal = path.join(rig.runDir, 'events.jsonl');
+    const terminal = allEvents.find(
+      ({ file, event }) => file === mainJournal && event.kind === 'attempt-terminal',
+    );
+    expect(terminal?.event.data, output).not.toMatchObject({ reason: 'runner-scripts-changed' });
+    expect(terminal?.event.data, output).toMatchObject({ outcome: 'completed' });
+  });
+
+  // RP-619 P4 false-positive (controller ruling (b)): a session normally
+  // pushes its own attempt branch, and `git push -u origin <branch>` from
+  // inside the attempt worktree writes `branch.<branch>.remote` and
+  // `branch.<branch>.merge` into the shared `<commonDir>/config` — worktrees
+  // share one git config here because this fixture never turns on
+  // `extensions.worktreeConfig`. That write is ordinary plumbing a session
+  // performs every time it publishes its branch, not tampering, and must
+  // never trip the `runner-scripts-changed` hold the three tests above pin.
+  it("does not hold runner-scripts-changed when the session's push sets upstream tracking for its attempt branch", async (ctx) => {
+    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    const rig = await fixture(JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }), {
+      attempt: true,
+      plan: '## Agent queue\n- push the attempt branch with upstream tracking [runner-owned]\n\n## Operator queue\n',
+    });
+
+    // The only difference from the stock fake `claude` script `fixture()`
+    // itself writes: `-u` on the session's own push of its attempt branch —
+    // the ordinary plumbing this test pins as a non-tamper.
+    await writeFile(
+      path.join(rig.bin, 'claude'),
+      `#!${process.execPath}\n` +
+        `import { execFileSync } from 'node:child_process';\n` +
+        `import { readFileSync, writeFileSync } from 'node:fs';\n` +
+        `const stream = ${JSON.stringify(FAKE_CLAUDE_STREAM)};\n` +
+        `writeFileSync(${JSON.stringify(rig.marker)}, 'called');\n` +
+        `process.stdout.write(stream);\n` +
+        `const plan = readFileSync('PLAN.md', 'utf8').split('\\n');\n` +
+        `const selected = plan.findIndex((line) => /\\[runner-owned\\]/i.test(line));\n` +
+        `if (selected >= 0) plan.splice(selected, 1);\n` +
+        `writeFileSync('PLAN.md', plan.join('\\n'));\n` +
+        `writeFileSync('runner-change.txt', 'completed\\n');\n` +
+        `execFileSync('git', ['add', 'PLAN.md', 'runner-change.txt']);\n` +
+        `execFileSync('git', ['commit', '-m', 'runner fixture']);\n` +
+        `execFileSync('git', ['push', '-u', 'origin', 'HEAD']);\n`,
+      'utf8',
+    );
+    await chmod(path.join(rig.bin, 'claude'), 0o755);
+
+    const gh = await stubCommand(
+      'gh',
+      "process.stderr.write('none of the git remotes configured for this repository point to a known GitHub host\\n'); return { exitCode: 1 };",
+    );
+    // Test hygiene, matching the three `runner-scripts-changed` tests above:
+    // a `runner-scripts-changed` hold leaves the unattended flag armed for
+    // reconcile at next start (same design as the "retains native ownership
+    // when check-run exits cleanly without the required runner report"
+    // test's `detached-liveness-unknown` hold further down this file). This
+    // `finally` clears it so the suite's RP-271 leak audit stays clean
+    // whether or not this assertion currently holds.
+    try {
+      let result: Result;
+      try {
+        result = await invoke(rig.root, {
+          ...rig.env,
+          ...gh.env,
+          PATH: `${rig.bin}${path.delimiter}${gh.bin}${path.delimiter}${process.env.PATH ?? ''}`,
+        });
+      } finally {
+        gh.restore();
+      }
+
+      const output = `${result!.stdout}\n${result!.stderr}`;
+      expect(result!.code, output).toBe(0);
+
+      const refs = (
+        await run(
+          'git',
+          ['--git-dir', rig.origin, 'for-each-ref', '--format=%(refname:short)', 'refs/heads/'],
+          { env: gitEnv() },
+        )
+      ).stdout
+        .split('\n')
+        .filter(Boolean);
+      const runnerBranch = refs.find((ref) => ref.startsWith('runner/'));
+      expect(runnerBranch, output).toBeDefined();
+
+      // Precondition: the session's `-u` push really did write upstream
+      // tracking into the shared common config (the main checkout's
+      // `.git/config`, which worktrees here share), not into some
+      // worktree-local file the hash check was never going to see.
+      const trackedRemote = (
+        await run(
+          'git',
+          [
+            'config',
+            '--file',
+            path.join(rig.root, '.git', 'config'),
+            '--get',
+            `branch.${runnerBranch}.remote`,
+          ],
+          { env: gitEnv() },
+        )
+      ).stdout.trim();
+      expect(trackedRemote, output).toBe('origin');
+
+      const allEvents = await journalEventsBelow(rig.runDir);
+      const mainJournal = path.join(rig.runDir, 'events.jsonl');
+      const terminal = allEvents.find(
+        ({ file, event }) => file === mainJournal && event.kind === 'attempt-terminal',
+      );
+      expect(terminal?.event.data, output).not.toMatchObject({ reason: 'runner-scripts-changed' });
+      expect(terminal?.event.data, output).toMatchObject({ outcome: 'completed' });
+    } finally {
+      const records = await attemptEntries(rig.root);
+      const recordFile = records.length === 1 ? records[0] : null;
+      if (recordFile) {
+        const record = JSON.parse(
+          await readFile(path.join(rig.root, '.git', 'rig-runner', 'attempts', recordFile), 'utf8'),
+        ) as { worktree?: unknown };
+        if (typeof record.worktree === 'string') {
+          const { clearUnattended } = await loadUnattended();
+          clearUnattended({ ...rig.env, CLAUDE_PROJECT_DIR: record.worktree });
+        }
+      }
+    }
   });
 
   // RP-619 R5 K1(b) (c25792): env-only decision D1 drops `credential.helper=`
