@@ -2746,6 +2746,306 @@ describe('RP-619 S2 — verifyAttempt', () => {
       });
     });
   });
+
+  // security-scanner round 3 (report rp619-local-r3-security-scanner.md,
+  // blocker "ZERO_SHA test on abbreviated diff --raw id skips size bound
+  // and secret sweep"): `git diff --raw` (import.mjs:416) is read WITHOUT
+  // `--no-abbrev`, so `entry.newSha` is an ABBREVIATED object id, and
+  // `ZERO_SHA = /^0+$/` (import.mjs:360,482) then treats any all-zero
+  // ABBREVIATION as "no blob, nothing to sweep" and `continue`s — even when
+  // the blob's FULL id merely happens to start with zeros. The fixtures
+  // below lower the mirror's `core.abbrev` to 4 (cheap to mine: ~65,536
+  // tries on average for a 4-hex-zero prefix) and mine a blob whose full id
+  // starts with zeros; the blob's own CONTENT, never its id, is what each
+  // test is actually about.
+
+  /**
+   * git's own blob object id: sha1("blob " + byteLength + "\0" + content).
+   * An INDEPENDENT oracle of git's `hash-object`/`rev-parse <sha>:<path>` —
+   * computed here with `node:crypto`, never by shelling out to git and never
+   * by asking `import.mjs` anything — so mining a nonce that makes the FULL
+   * id start with a chosen hex prefix cannot agree with production merely by
+   * construction. Confirmed by hand against real git before writing this
+   * fixture: the content "hello world\n" hashes here to
+   * `3b18e512dba79e4c8300dd08aeb37f8e728b8dad`, matching `git hash-object
+   * --stdin` on the same bytes.
+   */
+  const gitBlobId = async (content: string): Promise<string> => {
+    const { createHash } = await import('node:crypto');
+    const body = Buffer.from(content, 'utf8');
+    const header = Buffer.from(`blob ${body.length}\0`, 'utf8');
+    return createHash('sha1')
+      .update(Buffer.concat([header, body]))
+      .digest('hex');
+  };
+
+  /**
+   * Mines a nonce so the blob's FULL git object id starts with `prefix`
+   * (hex). `buildContent(nonce)` must vary the blob per nonce. Bounded: a
+   * 4-hex-digit prefix needs ~65,536 tries on average (measured by hand: one
+   * such mine took 33 ms); this throws well short of a hang if
+   * `buildContent` is somehow degenerate.
+   */
+  const mineBlobWithIdPrefix = async (
+    prefix: string,
+    buildContent: (nonce: number) => string,
+  ): Promise<{ content: string; id: string }> => {
+    const MAX_TRIES = 1 << 20;
+    for (let nonce = 0; nonce < MAX_TRIES; nonce += 1) {
+      const content = buildContent(nonce);
+      const id = await gitBlobId(content);
+      if (id.startsWith(prefix)) return { content, id };
+    }
+    throw new Error(`could not mine a blob id starting with "${prefix}" within ${MAX_TRIES} tries`);
+  };
+
+  it('refuses a blob carrying a credential shape even when its abbreviated diff id is all zeros, not only when the blob is truly absent', async (ctx) => {
+    skipUnless(ctx, process.platform !== 'win32', WIN32_REASON);
+    await withRoot(async (root) => {
+      const token = 'e2f3a4b5';
+      const { mirror, stateDir, base } = await setupMirror(root, token);
+      // Lower the MIRROR's abbreviation length so `git diff --raw` (which
+      // import.mjs runs against `mirror`, without `--no-abbrev`) prints a
+      // short, cheap-to-mine abbreviation for the fixture blob below.
+      gitOk(['config', 'core.abbrev', '4'], mirror);
+
+      const clone = path.join(stateDir, token, 'clone');
+      await cloneAt({
+        mirror,
+        ref: `refs/rig/base/${token}`,
+        dest: clone,
+        branch: `runner/RP-619-${token}`,
+      });
+      await mkdir(path.join(clone, 'src'), { recursive: true });
+
+      // A `github-pat` shape (secrets.mjs), assembled at runtime from two
+      // literals, exactly as the other credential-shape fixtures in this
+      // file do — so no single literal in this source is itself a
+      // 16+-character credential-shaped value.
+      const ghpPrefix = 'ghp_';
+      const ghpTail = 'B3nM8qY1tW5zR7vK0eLj';
+      const shapedValue = `${ghpPrefix}${ghpTail}`;
+      const { content, id } = await mineBlobWithIdPrefix(
+        '0000',
+        (nonce) => `${shapedValue}\nnonce-${nonce}\n`,
+      );
+      expect(id.startsWith('0000'), 'the mined blob id itself, before it ever reaches git').toBe(
+        true,
+      );
+
+      await writeFile(path.join(clone, 'src', 'leak.txt'), content, 'utf8');
+      gitOk(['add', '-A'], clone);
+      gitOk(['commit', '-q', '-m', 'leak a mined zero-abbrev blob'], clone);
+      const head = pushHead(clone, mirror, `refs/heads/attempt-${token}`);
+
+      // Independent-oracle confirmation, via git's OWN `rev-parse` against
+      // the real committed tree entry (never this file's own crypto
+      // computation alone), that the blob git actually holds at this path
+      // carries the mined full id.
+      const actualId = gitOk(['rev-parse', 'HEAD:src/leak.txt'], clone);
+      expect(actualId).toBe(id);
+      expect(actualId.startsWith('0000'), 'full id, confirmed by git itself').toBe(true);
+
+      const compiled = compileScope(['src/**']);
+      if (!compiled.ok) throw new Error(`fixture scope failed to compile: ${compiled.reason}`);
+
+      const { verifyAttempt } = await load();
+      const result = await verifyAttempt({
+        mirror,
+        base,
+        head,
+        scope: compiled.scope,
+        allowRulebook: [],
+        tokenValues: [token],
+      });
+
+      expect(result).toEqual({ refused: 'secret-in-diff', reason: expect.any(String) });
+      expect(JSON.stringify(result)).not.toContain(shapedValue);
+    });
+  });
+
+  it('refuses a blob past maxBlobBytes even when its abbreviated diff id is all zeros, not only when the blob is truly absent', async (ctx) => {
+    skipUnless(ctx, process.platform !== 'win32', WIN32_REASON);
+    await withRoot(async (root) => {
+      const token = 'f3a4b5c6';
+      const { mirror, stateDir, base } = await setupMirror(root, token);
+      gitOk(['config', 'core.abbrev', '4'], mirror);
+
+      const clone = path.join(stateDir, token, 'clone');
+      await cloneAt({
+        mirror,
+        ref: `refs/rig/base/${token}`,
+        dest: clone,
+        branch: `runner/RP-619-${token}`,
+      });
+      await mkdir(path.join(clone, 'src'), { recursive: true });
+
+      // Plain filler, no credential shape at all — this test isolates the
+      // SIZE bound alone; the previous test already isolates the secret
+      // sweep. Reusing the suite's own "calm meadow…" filler keeps this
+      // content from ever accidentally matching a credential pattern.
+      const filler =
+        'calm meadow quiet pine lake soft breeze slow river old stone wall sheep graze\n';
+      const { content, id } = await mineBlobWithIdPrefix(
+        '0000',
+        (nonce) => `${filler.repeat(20)}nonce-${nonce}\n`,
+      );
+      expect(id.startsWith('0000'), 'the mined blob id itself, before it ever reaches git').toBe(
+        true,
+      );
+      expect(Buffer.byteLength(content, 'utf8')).toBeGreaterThan(1024);
+      expect(Buffer.byteLength(content, 'utf8')).toBeLessThan(4096);
+
+      await writeFile(path.join(clone, 'src', 'large.txt'), content, 'utf8');
+      gitOk(['add', '-A'], clone);
+      gitOk(['commit', '-q', '-m', 'add an oversize mined zero-abbrev blob'], clone);
+      const head = pushHead(clone, mirror, `refs/heads/attempt-${token}`);
+
+      const actualId = gitOk(['rev-parse', 'HEAD:src/large.txt'], clone);
+      expect(actualId).toBe(id);
+      expect(actualId.startsWith('0000'), 'full id, confirmed by git itself').toBe(true);
+
+      const compiled = compileScope(['src/**']);
+      if (!compiled.ok) throw new Error(`fixture scope failed to compile: ${compiled.reason}`);
+
+      const { verifyAttempt } = await load();
+      const result = await verifyAttempt({
+        mirror,
+        base,
+        head,
+        scope: compiled.scope,
+        allowRulebook: [],
+        tokenValues: [token],
+        maxBlobBytes: 1024,
+      });
+
+      expect(result).toEqual({ refused: 'blob-too-large', reason: expect.stringMatching(/\S/) });
+    });
+  });
+
+  // Advisory in rp619-local-r3-security-scanner.md: "maxBlobBytes is not
+  // validated. NaN and Infinity disable the bound … null and negative
+  // values refuse every non-empty blob." DECISION: only a finite integer
+  // >= 1 is valid — 0 is refused too ("no non-empty blob" is not a usable
+  // bound, and it is cheaper to refuse than to special-case). A single
+  // fixed refusal code, `invalid-max-blob-bytes`, for every invalid shape.
+  //
+  // The mirror path here is NEVER CREATED and base/head are synthetic
+  // 40-hex-character shas that name no real commit — proving validation
+  // happens "before the mirror is ever touched" needs no real git fixture
+  // at all: today, with no validation in place, every value below instead
+  // reaches the history check's `git -C mirror rev-list …`, which fails on
+  // the nonexistent mirror and is mapped (import.mjs:401-404) to
+  // `history-not-linear` — not `invalid-max-blob-bytes` — so this is Red on
+  // the refusal code for every row.
+  it('refuses an invalid maxBlobBytes before ever touching the mirror', async (ctx) => {
+    skipUnless(ctx, process.platform !== 'win32', WIN32_REASON);
+    await withRoot(async (root) => {
+      const mirror = path.join(root, 'never-created-mirror.git');
+      const base = 'a'.repeat(40);
+      const head = 'b'.repeat(40);
+
+      const compiled = compileScope(['**']);
+      if (!compiled.ok) throw new Error(`fixture scope failed to compile: ${compiled.reason}`);
+
+      const { verifyAttempt } = await load();
+      const invalidValues: Array<[string, unknown]> = [
+        ['NaN', Number.NaN],
+        ['Infinity', Number.POSITIVE_INFINITY],
+        ['negative', -1],
+        ['zero', 0],
+        ['non-integer', 1.5],
+        ['numeric string', '1024'],
+        ['null', null],
+      ];
+
+      for (const [label, value] of invalidValues) {
+        const result = await verifyAttempt({
+          mirror,
+          base,
+          head,
+          scope: compiled.scope,
+          allowRulebook: [],
+          tokenValues: [],
+          maxBlobBytes: value as unknown as number,
+        });
+        expect(result, `maxBlobBytes = ${label}`).toEqual({
+          refused: 'invalid-max-blob-bytes',
+          reason: expect.stringMatching(/\S/),
+        });
+      }
+    });
+  });
+
+  // Advisory in rp619-local-r3-security-scanner.md: "the bound is per blob,
+  // not per attempt … sweep each distinct newSha once, and add a
+  // per-attempt total-bytes or entry budget." DECISION: `maxChangedEntries`
+  // (default 2000, the advisory's own suggested figure) caps the number of
+  // changed diff entries one attempt may carry; past it the whole attempt
+  // is refused `too-many-changes` — before the size/secret sweep ever runs
+  // over any of the entries.
+  it('refuses an attempt whose changed-entry count exceeds maxChangedEntries, and accepts it at or under the bound', async (ctx) => {
+    skipUnless(ctx, process.platform !== 'win32', WIN32_REASON);
+    await withRoot(async (root) => {
+      const token = 'a4b5c6d7';
+      const { mirror, stateDir, base } = await setupMirror(root, token);
+      const clone = path.join(stateDir, token, 'clone');
+      await cloneAt({
+        mirror,
+        ref: `refs/rig/base/${token}`,
+        dest: clone,
+        branch: `runner/RP-619-${token}`,
+      });
+      await mkdir(path.join(clone, 'src'), { recursive: true });
+      for (let i = 0; i < 6; i += 1) {
+        await writeFile(path.join(clone, 'src', `file-${i}.txt`), `content ${i}\n`, 'utf8');
+      }
+      gitOk(['add', '-A'], clone);
+      gitOk(['commit', '-q', '-m', 'add six in-scope files'], clone);
+      const head = pushHead(clone, mirror, `refs/heads/attempt-${token}`);
+
+      const compiled = compileScope(['src/**']);
+      if (!compiled.ok) throw new Error(`fixture scope failed to compile: ${compiled.reason}`);
+
+      const { verifyAttempt } = await load();
+
+      const tooFew = await verifyAttempt({
+        mirror,
+        base,
+        head,
+        scope: compiled.scope,
+        allowRulebook: [],
+        tokenValues: [token],
+        maxChangedEntries: 5,
+      });
+      expect(tooFew, 'bound (5) below the 6 changed entries').toEqual({
+        refused: 'too-many-changes',
+        reason: expect.stringMatching(/\S/),
+      });
+
+      const exactBound = await verifyAttempt({
+        mirror,
+        base,
+        head,
+        scope: compiled.scope,
+        allowRulebook: [],
+        tokenValues: [token],
+        maxChangedEntries: 6,
+      });
+      expect(exactBound, 'bound (6) exactly equal to the 6 changed entries').toEqual({ ok: true });
+
+      const roomyBound = await verifyAttempt({
+        mirror,
+        base,
+        head,
+        scope: compiled.scope,
+        allowRulebook: [],
+        tokenValues: [token],
+        maxChangedEntries: 10,
+      });
+      expect(roomyBound, 'bound (10) above the 6 changed entries').toEqual({ ok: true });
+    });
+  });
 });
 
 describe('RP-619 S2 — buildCommit', () => {

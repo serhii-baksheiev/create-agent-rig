@@ -32,10 +32,21 @@
  * name.
  *
  * `verifyAttempt({ mirror, base, head, scope, allowRulebook, tokenValues,
- * maxBlobBytes })` checks, in order: history shape (two codes this file names itself, since
+ * maxBlobBytes, maxChangedEntries })` first validates `maxBlobBytes` — it
+ * must be a finite integer of at least 1, or the call is refused
+ * `invalid-max-blob-bytes` before `mirror` is ever touched, not even to walk
+ * history — see `test/template/runner-import.test.ts` (absent in a
+ * generated rig) › "refuses an invalid maxBlobBytes before ever touching the
+ * mirror". It then checks,
+ * in order: history shape (two codes this file names itself, since
  * neither the plan nor the design note does — `no-change` for `head ===
  * base`, `history-not-linear` for a merge commit or a base that is not an
- * ancestor); the six hard-refused paths (`.github/`, `.husky/`,
+ * ancestor); the changed-entry count against `maxChangedEntries` — refused
+ * `too-many-changes` above the bound, and accepted at or under it — see
+ * `test/template/runner-import.test.ts` (absent in a generated rig) ›
+ * "refuses an attempt whose changed-entry count exceeds maxChangedEntries,
+ * and accepts it at or under the bound"; the six
+ * hard-refused paths (`.github/`, `.husky/`,
  * `.claude/hooks/dod-checks.json`, `.rig-session-run/`, `package.json`,
  * `scripts/`), refused whatever the scope or the rulebook allow-list say —
  * matched against the path
@@ -76,6 +87,16 @@
  *     plain add for is not specially handled;
  *   - the diff is read with `-z`, so a path is never C-quoted
  *     (`core.quotepath`) and every check sees the raw path bytes;
+ *   - the diff is read with `--no-abbrev`, so `entry.newSha` is always a
+ *     FULL object id — "no new blob to sweep" is decided from the entry's
+ *     own `status`/`newMode` (a delete, or a new mode of `000000`), never
+ *     from whether that id happens to look like all zeros, which an
+ *     ABBREVIATED id could do on an ordinary, non-empty blob — see
+ *     `test/template/runner-import.test.ts` (absent in a generated rig) ›
+ *     "refuses a blob carrying a credential shape even when its abbreviated
+ *     diff id is all zeros, not only when the blob is truly absent" and ›
+ *     "refuses a blob past maxBlobBytes even when its abbreviated diff id is
+ *     all zeros, not only when the blob is truly absent";
  *   - the secret sweep is exactly `findSecretValues` (`lib/secrets.mjs`),
  *     called on both the path text and the blob content, plus a literal
  *     match on each `tokenValues` entry and its base64, hex and reversed
@@ -93,6 +114,12 @@
  *     exactly 1 MiB", and › "refuses a blob past maxBlobBytes before the
  *     secret sweep ever runs, and still catches the same credential shape
  *     once the bound allows it";
+ *   - `maxBlobBytes` is validated — only a finite integer of at least 1 is
+ *     accepted, so `NaN`, `Infinity`, a negative value, `0`, a non-integer, a
+ *     numeric string and `null` are all refused alike, before `mirror` is
+ *     ever read — see `test/template/runner-import.test.ts` (absent in a
+ *     generated rig) › "refuses an invalid maxBlobBytes before ever touching
+ *     the mirror";
  *   - only once a blob is within `maxBlobBytes` is it read, with a
  *     `maxBuffer` sized from its own `cat-file -s`, not a fixed cap — so a
  *     blob the sweep cannot read for any other reason (a corrupted loose
@@ -135,8 +162,14 @@
  * "refuses a changed path containing a zero-width joiner, as a
  * portable-filename-grammar violation", › "refuses a path name carrying a
  * secrets.mjs credential shape, not just a swept tokenValues entry, and
- * never echoes it", and › "refuses a blob carrying a secrets.mjs credential
- * shape placed past the 2 MiB default scan limit".
+ * never echoes it", › "refuses a blob carrying a secrets.mjs credential
+ * shape placed past the 2 MiB default scan limit", › "refuses a blob
+ * carrying a credential shape even when its abbreviated diff id is all
+ * zeros, not only when the blob is truly absent", › "refuses a blob past
+ * maxBlobBytes even when its abbreviated diff id is all zeros, not only when
+ * the blob is truly absent", › "refuses an invalid maxBlobBytes before ever
+ * touching the mirror", and › "refuses an attempt whose changed-entry count
+ * exceeds maxChangedEntries, and accepts it at or under the bound".
  */
 import { execFileSync } from 'node:child_process';
 import { constants as fsConstants } from 'node:fs';
@@ -357,7 +390,15 @@ function parseRawDiffZ(output) {
   return entries;
 }
 
-const ZERO_SHA = /^0+$/;
+/**
+ * Whether `value` is NOT a finite integer of at least 1. `Number.isInteger`
+ * is false for `NaN`, `Infinity`, a non-integer, and any non-number (a
+ * string, `null`), so this one check rejects every invalid shape without a
+ * separate `typeof` test — see `test/template/runner-import.test.ts`
+ * (absent in a generated rig) › "refuses an invalid maxBlobBytes before
+ * ever touching the mirror".
+ */
+const isInvalidPositiveInteger = (value) => !(Number.isInteger(value) && value >= 1);
 
 /** Every literal form a swept secret value is checked against. */
 function sweepVariants(tokenValues) {
@@ -374,7 +415,8 @@ function sweepVariants(tokenValues) {
 
 /**
  * @param {{ mirror: string, base: string, head: string, scope: unknown,
- *   allowRulebook: string[], tokenValues: string[], maxBlobBytes?: number }} args
+ *   allowRulebook: string[], tokenValues: string[], maxBlobBytes?: number,
+ *   maxChangedEntries?: number }} args
  * @returns {Promise<{ ok: true } | { refused: string, reason: string }>}
  */
 export async function verifyAttempt({
@@ -385,7 +427,25 @@ export async function verifyAttempt({
   allowRulebook,
   tokenValues,
   maxBlobBytes = 1024 * 1024,
+  maxChangedEntries = 2000,
 }) {
+  // Validated before any git call, including the mirror-touching history
+  // checks below — see `test/template/runner-import.test.ts` (absent in a
+  // generated rig) › "refuses an invalid maxBlobBytes before ever touching
+  // the mirror".
+  if (isInvalidPositiveInteger(maxBlobBytes)) {
+    return {
+      refused: 'invalid-max-blob-bytes',
+      reason: 'maxBlobBytes must be a finite integer of at least 1',
+    };
+  }
+  if (isInvalidPositiveInteger(maxChangedEntries)) {
+    return {
+      refused: 'invalid-max-changed-entries',
+      reason: 'maxChangedEntries must be a finite integer of at least 1',
+    };
+  }
+
   const env = gitEnv();
   const git = (args) => execFileSync('git', ['-C', mirror, ...args], { encoding: 'utf8', env });
 
@@ -413,11 +473,22 @@ export async function verifyAttempt({
 
   let rawDiff;
   try {
-    rawDiff = git(['diff', '--raw', '--no-renames', '-z', base, head]);
+    rawDiff = git(['diff', '--raw', '--no-renames', '--no-abbrev', '-z', base, head]);
   } catch {
     return { refused: 'history-not-linear', reason: 'could not diff base and head' };
   }
   const entries = rawDiff === '' ? [] : parseRawDiffZ(rawDiff);
+
+  // Refused above the configured bound, accepted at or under it — see
+  // `test/template/runner-import.test.ts` (absent in a generated rig) ›
+  // "refuses an attempt whose changed-entry count exceeds maxChangedEntries,
+  // and accepts it at or under the bound".
+  if (entries.length > maxChangedEntries) {
+    return {
+      refused: 'too-many-changes',
+      reason: 'the attempt changes more entries than the configured bound',
+    };
+  }
 
   for (const entry of entries) {
     if (isHardRefusedPath(entry.path)) {
@@ -478,8 +549,18 @@ export async function verifyAttempt({
     }
   }
 
+  const sweptClean = new Set();
   for (const entry of entries) {
-    if (ZERO_SHA.test(entry.newSha)) continue;
+    // "No new blob" is decided from the entry's own status/mode, never from
+    // `entry.newSha`'s characters — see `test/template/runner-import.test.ts`
+    // (absent in a generated rig) › "refuses a blob carrying a credential
+    // shape even when its abbreviated diff id is all zeros, not only when
+    // the blob is truly absent" and › "refuses a blob past maxBlobBytes even
+    // when its abbreviated diff id is all zeros, not only when the blob is
+    // truly absent".
+    if (entry.status === 'D' || entry.newMode === '000000') continue;
+    if (sweptClean.has(entry.newSha)) continue;
+
     let size;
     try {
       const sizeOutput = git(['cat-file', '-s', entry.newSha]).trim();
@@ -534,6 +615,7 @@ export async function verifyAttempt({
     if (variants.some((value) => blob.includes(value))) {
       return { refused: 'secret-in-diff', reason: 'a changed blob carries a swept secret value' };
     }
+    sweptClean.add(entry.newSha);
   }
 
   return { ok: true };
