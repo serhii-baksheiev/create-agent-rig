@@ -126,6 +126,23 @@ describe('root CI keeps ordinary pull requests fast and least-privileged', () =>
     expect(commandText(windowsJobs[0] ?? '')).not.toMatch(/\bpnpm test:unit\b|\bpnpm test\b(?!:)/);
   });
 
+  it('carries a no-input workflow_dispatch trigger, alongside push and pull_request, with no pull_request_target', async () => {
+    // RP-619 (c25888, CI option a): the runner needs to dispatch CI on its own
+    // attempt branch. `workflow_dispatch` carries no inputs.
+    const yaml = await workflow('ci.yml');
+    const onBlock = yaml.match(/^on:\n([\s\S]*?)(?=^permissions:)/m)?.[1] ?? '';
+    expect(onBlock).toMatch(/^ {2}push:\n {4}branches:\s*\[master\]\s*$/m);
+    expect(onBlock).toMatch(/^ {2}pull_request:\s*$/m);
+    expect(onBlock).toMatch(/^ {2}workflow_dispatch:\s*$/m);
+    expect(onBlock).not.toMatch(/pull_request_target/);
+
+    const dispatch = onBlock.match(
+      /^ {2}workflow_dispatch:\n([\s\S]*?)(?=^ {2}[\w-]+:|(?![\s\S]))/m,
+    );
+    expect(dispatch, 'ci.yml has no workflow_dispatch block').not.toBeNull();
+    expect(dispatch?.[1] ?? '').not.toMatch(/^\s*inputs:/m);
+  });
+
   it('runs every job on a GitHub-hosted image, named literally', async () => {
     // Owner ruling 2026-09-22 (docs/runners.md): only GitHub-hosted images
     // serve this repository, and no workflow keeps a switch to anything else.
