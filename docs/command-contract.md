@@ -2503,7 +2503,10 @@ attempt record refuses the same way — same file › "refuses an item whose
 attempt record was already released without entering the ordinary runner
 loop". Ownership or cleanup uncertainty also refuses hand-back — same file ›
 "refuses unsafe native ownership evidence and preserves the owned label,
-attempt record, and any foreign flag".
+attempt record, and any foreign flag — a worktree on a different branch from
+the recorded branch" and › "refuses unsafe native ownership evidence and
+preserves the owned label, attempt record, and any foreign flag — a missing
+owned cleanup receipt" (one test per scenario).
 
 Successful hand-back proves the existing attempt's worktree/branch and owned
 check-run cleanup, comments its branch/head, durably writes the exact local
