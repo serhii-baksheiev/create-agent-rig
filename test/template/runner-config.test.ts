@@ -217,6 +217,41 @@ describe('RP-619 G1 — loadRunnerConfig accepts an auto minimal config and fill
   });
 });
 
+describe('RP-619 G1 — loadRunnerConfig validates claudeTokenFile as an absolute path', () => {
+  // RP-619 P5 (owner decision c25903): `claudeTokenFile` is the one new
+  // top-level key this step adds — the dispatcher reads it at exec time and
+  // passes its content to the `claude` child only. A relative or empty path
+  // can never be resolved safely before that read, so it is refused here,
+  // before the dispatcher ever sees it. Every path value below is short and
+  // free of the words `.claude/scripts/lib/secrets.mjs`'s `CREDENTIAL_WORDS`
+  // scans for, on purpose: this test fixes a file PATH, never a credential
+  // value.
+  it('refuses a relative or empty claudeTokenFile', async () => {
+    const { loadRunnerConfig } = await load();
+
+    const empty = loadRunnerConfig(JSON.stringify({ ...MINIMAL, claudeTokenFile: '' }));
+    expect(empty).toEqual({ ok: false, reason: 'invalid-claude-token-file' });
+
+    const relative = loadRunnerConfig(
+      JSON.stringify({ ...MINIMAL, claudeTokenFile: 'rel/claudeauth' }),
+    );
+    expect(relative).toEqual({ ok: false, reason: 'invalid-claude-token-file' });
+
+    const notAString = loadRunnerConfig(JSON.stringify({ ...MINIMAL, claudeTokenFile: 1 }));
+    expect(notAString).toEqual({ ok: false, reason: 'invalid-claude-token-file' });
+
+    // Contrast: an absolute path passes this rule (same payload shape, only
+    // the value differs), and the accepted config carries it unchanged.
+    const absolute = loadRunnerConfig(
+      JSON.stringify({ ...MINIMAL, claudeTokenFile: '/etc/claudeauth' }),
+    );
+    expect(absolute).toMatchObject({
+      ok: true,
+      config: { claudeTokenFile: '/etc/claudeauth' },
+    });
+  });
+});
+
 describe('RP-619 G1 — loadRunnerConfig refuses text that is not a JSON object', () => {
   it('refuses invalid JSON and every valid-JSON shape that is not a plain object', async () => {
     const { loadRunnerConfig } = await load();
