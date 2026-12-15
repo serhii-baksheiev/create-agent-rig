@@ -14,7 +14,26 @@
  *     with its empty default"
  *   › "refuses invalid JSON and every valid-JSON shape that is not a plain
  *     object"
+ *   › "refuses a relative or empty claudeTokenFile"
+ *
+ * `claudeTokenFile`, RP-619 P5 (owner decision c25903): an optional absolute
+ * path to a `claude setup-token` token file. This module only validates the
+ * path shape above; `claude-dispatch.mjs` is where it is read and used —
+ * see that file's header for what happens with its content. It has no
+ * default — an absent key means no token file is configured.
+ *
+ * RP-619 P6 adds the OPTIONAL `items` key: a map of item key -> { scope:
+ * string[] } that `runner/scope.mjs` later compiles per item. This module
+ * validates only the shape — a non-empty, all-string `scope` array under a
+ * closed per-entry key set (`scope` only) — never the globs themselves;
+ * compiling and checking a glob is `compileScope`'s job (`runner/scope.mjs`),
+ * pinned separately in `runner-scope.test.ts`. Every shape violation is the
+ * one fixed reason `invalid-items`, pinned by
+ * `test/template/runner-config.test.ts` (absent in a generated rig) ›
+ * "refuses an items entry with an empty scope or an unknown key".
  */
+
+import { isAbsolute } from 'node:path';
 
 export const ALLOWED_PERMISSION_MODES = Object.freeze(['acceptEdits', 'auto']);
 
@@ -41,7 +60,11 @@ const CLOSED_KEYS = Object.freeze([
   'maxAttemptsPerRun',
   'allowedMcpServers',
   'allow',
+  'claudeTokenFile',
+  'items',
 ]);
+
+const ITEM_ENTRY_KEYS = Object.freeze(['scope']);
 
 const isPlainObject = (value) =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -53,6 +76,18 @@ const isNonNegativeInteger = (value) =>
   typeof value === 'number' && Number.isInteger(value) && value >= 0;
 
 const isStringList = (value) => Array.isArray(value) && value.every((entry) => typeof entry === 'string');
+
+/** Shape-only check for the optional `items` map — see this file's header. */
+const isValidItems = (value) => {
+  if (value === undefined) return true;
+  if (!isPlainObject(value)) return false;
+  for (const entry of Object.values(value)) {
+    if (!isPlainObject(entry)) return false;
+    if (Object.keys(entry).some((key) => !ITEM_ENTRY_KEYS.includes(key))) return false;
+    if (!isStringList(entry.scope) || entry.scope.length === 0) return false;
+  }
+  return true;
+};
 
 /**
  * @param {string} text
@@ -82,6 +117,10 @@ export function loadRunnerConfig(text) {
 
   if (!isPositiveInteger(parsed.maxTurns)) {
     return { ok: false, reason: 'invalid-max-turns' };
+  }
+
+  if (!isValidItems(parsed.items)) {
+    return { ok: false, reason: 'invalid-items' };
   }
 
   const config = { ...RUNNER_CONFIG_DEFAULTS, ...parsed };
@@ -123,6 +162,15 @@ export function loadRunnerConfig(text) {
 
   if (!isStringList(config.allow)) {
     return { ok: false, reason: 'invalid-allow' };
+  }
+
+  if (
+    Object.hasOwn(parsed, 'claudeTokenFile') &&
+    (typeof config.claudeTokenFile !== 'string' ||
+      config.claudeTokenFile === '' ||
+      !isAbsolute(config.claudeTokenFile))
+  ) {
+    return { ok: false, reason: 'invalid-claude-token-file' };
   }
 
   return { ok: true, config };

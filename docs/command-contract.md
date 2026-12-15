@@ -2470,9 +2470,9 @@ provider ownership`); the only delivery path this contract covers is a
   "the workflow layer is exactly the named set RP-180 decided on".
 - **The runner layer.** `--layer runner` and the `runner` value of the
   manifest's `layers` are experimental and outside the 1.x guarantee; the
-  layer ships only its own ten files, none shared with
+  layer ships only its own twelve files, none shared with
   `process` or `workflow` — `test/template/layers-split.test.ts` › "ships
-  `runner` as exactly its own ten files, overlapping neither other
+  `runner` as exactly its own twelve files, overlapping neither other
   layer".
   Its payload includes `.claude/runner.json`, the outside-check helper
   `.claude/scripts/runner/checks.mjs`, and its decision record
@@ -2486,7 +2486,30 @@ provider ownership`); the only delivery path this contract covers is a
   `test/template/runner-checks.test.ts` › "dod-checks.json is read at the base
   sha, so the session's edit of it is ignored", › "a dirty attempt worktree
   is not checked and never reads as green", and › "a worktree HEAD different
-  from the pushed head is not checked".
+  from the pushed head is not checked". RP-619 P5 (owner decision c25903): the
+  operator may set `runner.json`'s `claudeTokenFile` to an absolute path
+  holding a `claude setup-token` token, read at spawn time and passed to the
+  `claude` child alone — `test/template/runner-exec.test.ts` › "only the
+  claude child receives the token from claudeTokenFile; an ambient
+  CLAUDE_CODE_OAUTH_TOKEN never passes". Whatever account that token
+  authenticates for, the runner's own init-event check holds with reason
+  `unexpected-mcp-servers` on any MCP server outside `allowedMcpServers`, in
+  every case — `test/template/runner-loop.test.ts` › "an init event with an
+  unexpected MCP server holds with reason unexpected-mcp-servers, names the
+  server, and stops" and `test/template/runner-dispatch.test.ts` › "an init
+  event with an unexpected MCP server is untrusted and names it". When no
+  init event was ever read at all — not a server found and rejected, nothing
+  found — the hold reason is the distinct `session-init-missing` instead —
+  `test/template/runner-loop.test.ts` › "an absent init event holds with
+  reason session-init-missing, not unexpected-mcp-servers, and stops". That
+  base-sha read also ignores a
+  session-planted `refs/replace` for the base blob's own object id —
+  `test/template/runner-cli.test.ts` › "a refs/replace planted for the base
+  dod-checks.json blob does not change the commands the outside checks run".
+  The CLI prints the owner's threat-model limits for this layer (RP-619 owner
+  decision c25903) once at start, exported as `RUNNER_LIMITS_LINE` (`.claude/scripts/runner/runner.mjs`): rig runner: not a sandbox — sessions run with the operator's privileges and can reach what the operator's user can reach; use it only for runner-owned items the operator chose, never for items from an untrusted source.
+  Rationale: `docs/decisions/runner-layer.md`,
+  "Threat model and limits".
 - **Basic Memory.** A wiring-only preview (`## setup integrations
 (RP-22)`); outside the guarantee until it graduates.
 

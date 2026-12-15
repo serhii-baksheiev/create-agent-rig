@@ -136,7 +136,9 @@
     ".claude/scripts/runner/config.mjs",
     ".claude/scripts/runner/observer.mjs",
     ".claude/scripts/runner/runner.mjs",
+    ".claude/scripts/runner/scope.mjs",
     ".claude/scripts/runner/stop-class.mjs",
+    ".claude/scripts/runner/verify.mjs",
     ".claude/runner.json",
     "docs/decisions/runner-layer.md"
   ]

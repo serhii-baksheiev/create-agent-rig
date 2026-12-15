@@ -880,12 +880,12 @@ describe('`--help` no longer claims the runner layer carries no files (RP-618 D8
 
 // RP-537: `--layer runner` now also installs its own decision record
 // (`docs/decisions/runner-layer.md`) alongside the layer's scripts and
-// configuration — ten files of its own, not two. Scoped to the `--layer
+// configuration — twelve files of its own, not two. Scoped to the `--layer
 // runner` paragraph, up to the next option, because `--help` is hard-wrapped
 // across several lines and the count this test pins belongs to that one
 // option, not to the page as a whole.
 describe("`--help` counts the runner layer's own files correctly (RP-537)", () => {
-  it("top-level --help names the runner layer's own files as ten, not two", async () => {
+  it("top-level --help names the runner layer's own files as twelve, not two", async () => {
     const run = await runCli(repo, ['--help']);
 
     expect(run.code, run.stderr).toBe(0);
@@ -896,7 +896,7 @@ describe("`--help` counts the runner layer's own files correctly (RP-537)", () =
     const runnerParagraph = run.stdout.slice(start, end).replace(/\s+/g, ' ');
 
     expect(runnerParagraph).not.toMatch(/its own two files/i);
-    expect(runnerParagraph).toMatch(/ten files/i);
+    expect(runnerParagraph).toMatch(/twelve files/i);
   });
 });
 

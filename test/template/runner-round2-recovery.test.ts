@@ -364,7 +364,12 @@ describe('RP-619 round 2 — native startup recovery ownership', () => {
     );
     await writeFile(
       path.join(root, '.claude', 'runner.json'),
-      JSON.stringify({ permissionMode: 'auto', maxTurns: 1, maxAttemptsPerRun: 1 }),
+      JSON.stringify({
+        permissionMode: 'auto',
+        maxTurns: 1,
+        maxAttemptsPerRun: 1,
+        items: { 'second eligible item': { scope: ['**'] } },
+      }),
       'utf8',
     );
     await writeFile(path.join(root, 'baseline.txt'), 'baseline\n', 'utf8');
@@ -482,7 +487,12 @@ describe('RP-619 round 2 — native startup recovery ownership', () => {
     );
     await writeFile(
       path.join(root, '.claude', 'runner.json'),
-      JSON.stringify({ permissionMode: 'auto', maxTurns: 1, maxAttemptsPerRun: 1 }),
+      JSON.stringify({
+        permissionMode: 'auto',
+        maxTurns: 1,
+        maxAttemptsPerRun: 1,
+        items: { 'second eligible item': { scope: ['**'] } },
+      }),
       'utf8',
     );
     await writeFile(path.join(root, 'baseline.txt'), 'baseline\n', 'utf8');

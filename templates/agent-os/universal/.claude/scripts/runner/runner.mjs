@@ -44,16 +44,36 @@ import { loadConfig, loadState, optionsWithPlanPath, resolveAdapter } from '../q
 import { parsePlan } from '../queue/plan-md.mjs';
 import * as attempts from './attempts.mjs';
 import { attributeDefaultMove } from './attribution.mjs';
-import { argvDigest, buildClaudeArgv, buildPrompt, exceedsCeiling, minimalChildEnv } from './claude-dispatch.mjs';
+import { argvDigest, buildClaudeArgv, buildPrompt, exceedsCeiling, minimalChildEnv, readClaudeToken } from './claude-dispatch.mjs';
 import { runOutsideChecks } from './checks.mjs';
 import { loadRunnerConfig } from './config.mjs';
 import { outcomeOf } from './observer.mjs';
+import { compileScope } from './scope.mjs';
 import { release } from './attempts.mjs';
 import { clearUnattended, readUnattended, writeUnattended } from '../unattended-flag.mjs';
 import { stopClassOf } from './stop-class.mjs';
+import { verifyAttemptDiff } from './verify.mjs';
 
 /** Explicit opt-in to runner mode (design note v2, item c). */
 export const RUNNER_OWNED_LABEL = 'runner-owned';
+
+/**
+ * The runner's own threat-model limits (RP-619 owner decision c25903), in
+ * the one wording every document that quotes it shares: not a sandbox, run
+ * with the operator's own privileges, items chosen by the operator
+ * (`runner-owned`) — never from an untrusted source, which the owner's
+ * decision states as a limit, not a mechanism this module enforces. Printed
+ * once at CLI start (`runCli`) and quoted verbatim by the ADR, the template
+ * `AGENTS.md` runner section and `docs/command-contract.md`'s runner-layer
+ * entry; see test/template/runner-limits.test.ts (absent in a generated
+ * rig) › "the ADR, the template AGENTS.md runner section, and
+ * docs/command-contract.md's runner-layer entry all carry
+ * RUNNER_LIMITS_LINE verbatim" and test/template/runner-cli.test.ts
+ * (absent in a generated rig) › "prints the limits line once at start,
+ * before any dispatch".
+ */
+export const RUNNER_LIMITS_LINE =
+  "rig runner: not a sandbox — sessions run with the operator's privileges and can reach what the operator's user can reach; use it only for runner-owned items the operator chose, never for items from an untrusted source.";
 
 /** Is this ticket the runner's to work? The bare topic label `runner` is not. */
 export const runnerEligible = (ticket) => (ticket?.labels ?? []).includes(RUNNER_OWNED_LABEL);
@@ -398,7 +418,18 @@ export const runAttempt = async (ctx, ports) => {
     }
     if (!terminalOutcome) {
       if (digest.init?.trusted !== true) {
-        terminalOutcome = { outcome: 'hold', init: digest.init };
+        // Among untrusted digests, one that names at least one MCP server
+        // (`inspectInit` counted it, whether or not it was allowed) holds as
+        // `unexpected-mcp-servers`; one that names none at all — `init`
+        // missing entirely, or carrying the `servers: [], count: 0` sentinel
+        // — holds as `session-init-missing` instead.
+        const init = digest.init;
+        const sawServers = (Array.isArray(init?.servers) && init.servers.length > 0) || (init?.count ?? 0) > 0;
+        terminalOutcome = {
+          outcome: 'hold',
+          reason: sawServers ? 'unexpected-mcp-servers' : 'session-init-missing',
+          init,
+        };
       } else {
         const ceiling = exceedsCeiling(digest.usage, ctx.config);
         if (ceiling.exceeded) terminalOutcome = { outcome: 'hold', reason: ceiling.reason };
@@ -472,13 +503,61 @@ export const runAttempt = async (ctx, ports) => {
     return { ...outcome, stop: true };
   }
 
-  const checks = await ports.checks.runOutsideChecks();
+  // RP-619 P8 — a native attempt's pushed diff is verified against the
+  // item's configured scope and swept for a credential shape BEFORE any
+  // outside check runs, never after (`verifyAttemptDiff`, `runner/verify.mjs`).
+  // `ports.verifyAttemptDiff` is optional: only the native CLI wiring
+  // (`runCliAttempt`) supplies it, so every other caller of this generic
+  // `runAttempt` (the ports-driven unit tests) keeps its unchanged behaviour.
+  // A refusal here is a HOLD with the refusal's own fixed reason — never
+  // routed through `outcomeOf`, whose own hold vocabulary is a different,
+  // closed set — and `stop` is `true` only for `secret-in-diff` and
+  // `diff-unverifiable`; every other refusal (`item-scope-missing`,
+  // `diff-out-of-scope`) lets the next queue item be attempted.
+  let verifiedHead = null;
+  if (typeof ports.verifyAttemptDiff === 'function') {
+    const verification = await ports.verifyAttemptDiff();
+    if (verification?.refused) {
+      const refusalOutcome = { outcome: 'hold', reason: verification.refused, stopClass: stopClass.class };
+      const cleared = await clearUnattendedAttempt(ctx, {
+        unattended: ports.unattended,
+        realpath: ports.realpath,
+      });
+      if (cleared.verdict !== 'cleared') {
+        const outcome = { outcome: 'hold', reason: 'unattended-flag-not-owned', stopClass: stopClass.class };
+        await retainTerminal(outcome);
+        return { ...outcome, stop: true };
+      }
+      if (!(await projectTerminal(refusalOutcome))) {
+        return { outcome: refusalOutcome.outcome, reason: refusalOutcome.reason, stop: true };
+      }
+      try {
+        await ports.attempts.reconcileTerminal({
+          commonDir: ctx.commonDir,
+          item: ctx.item,
+          journal: ports.journal,
+          afterStep: () => {},
+        });
+        return {
+          outcome: refusalOutcome.outcome,
+          reason: refusalOutcome.reason,
+          stop: verification.stop === true || verification.refused === 'diff-unverifiable',
+        };
+      } catch {
+        return { outcome: refusalOutcome.outcome, reason: refusalOutcome.reason, stop: true };
+      }
+    }
+    verifiedHead = verification?.head ?? null;
+  }
+
+  const checks = await ports.checks.runOutsideChecks(verifiedHead);
   const outcome = await ports.observer.outcomeOf({
     before,
     baseSha: ctx.baseSha,
     attemptBranch: ctx.branch,
     checks,
     digest,
+    verifiedHead,
   });
   const outsideCheckRequiresOwnership = checks.results.some((check) =>
     [
@@ -655,6 +734,15 @@ const NO_SESSION_HOOKS_DIR = '/dev/null';
  * explicitly deferred. The secret exposure that mattered (S1) is closed by
  * the minimal env below, not by resetting these two.
  *
+ * `GIT_NO_REPLACE_OBJECTS=1` (c25903) closes the matching read-substitution
+ * path: without it, a session-planted `refs/replace/<object-id>` swaps the
+ * content any `gitResult` call sees for that object — including the base
+ * `dod-checks.json` blob the outside check reads via `git show
+ * <baseSha>:...` — for one the session chose, even though the ref/commit it
+ * names is never touched. `test/template/runner-cli.test.ts` › "a
+ * refs/replace planted for the base dod-checks.json blob does not change
+ * the commands the outside checks run" (absent in a generated rig).
+ *
  * Limit: this covers only `gitResult`'s own calls — `queue/checkout.mjs`'s
  * `commonDirOf` and its `check-ref-format` call run their own git
  * invocations outside this list.
@@ -678,7 +766,8 @@ const gitResult = (args, cwd) => {
         // check (reused, not re-spelled), never the runner's full ambient
         // `process.env` — `withoutGitLocation` still strips `GIT_DIR` et al.
         // on top, though the allowlist never carries one of those names.
-        env: withoutGitLocation(minimalChildEnv()),
+        // `GIT_NO_REPLACE_OBJECTS` — see the doc comment above this function.
+        env: withoutGitLocation(minimalChildEnv({ GIT_NO_REPLACE_OBJECTS: '1' })),
       }),
     };
   } catch (error) {
@@ -1082,6 +1171,8 @@ const runCliAttempt = async ({
   queueOptions,
   scriptsSnapshot,
 }) => {
+  const claudeToken =
+    typeof config.claudeTokenFile === 'string' ? await readClaudeToken(config.claudeTokenFile) : undefined;
   const commonDir = commonDirOf(root);
   attemptRecordPathOf(commonDir, ticket.id);
   const token = randomUUID();
@@ -1193,6 +1284,7 @@ const runCliAttempt = async ({
           process.execPath,
           fileURLToPath(new URL('./claude-dispatch.mjs', import.meta.url)),
           'exec',
+          ...(typeof claudeToken === 'string' ? ['--token-stdin'] : []),
           '--attempt-dir',
           attemptDir,
           '--config',
@@ -1200,8 +1292,16 @@ const runCliAttempt = async ({
           '--prompt-file',
           promptFile,
         ],
-        { cwd: worktree, env: flagEnv, stdio: 'inherit' },
+        {
+          cwd: worktree,
+          env: flagEnv,
+          stdio: typeof claudeToken === 'string' ? ['pipe', 'inherit', 'inherit'] : 'inherit',
+        },
       );
+      if (typeof claudeToken === 'string' && spawned.stdin) {
+        spawned.stdin.on('error', () => {});
+        spawned.stdin.end(claudeToken);
+      }
       return Promise.resolve(spawned);
     },
     wait: async (spawned) => {
@@ -1223,8 +1323,16 @@ const runCliAttempt = async ({
   };
   const observer = {
     snapshot: () => originSnapshot(root, defaultBranch),
-    outcomeOf: ({ before, baseSha, attemptBranch, checks }) => {
+    outcomeOf: ({ before, baseSha, attemptBranch, checks, verifiedHead }) => {
       const after = originSnapshot(root, defaultBranch);
+      // RP-619 P8: the attempt branch's own ref in `after` is pinned to the
+      // SAME head the diff check already verified, never a second fresh
+      // read of origin — origin can move again between the diff check's own
+      // fetch and this call (a race on the shared branch), and a second
+      // read here would silently observe that later, unverified state.
+      if (typeof verifiedHead === 'string' && verifiedHead !== '') {
+        after.refs[attemptBranch] = verifiedHead;
+      }
       const pushedHead = after.refs[attemptBranch];
       const ancestry = pushedHead ? gitResult(['merge-base', '--is-ancestor', baseSha, pushedHead], worktree) : null;
       const branchAhead = ancestry === null ? false : ancestry.status === 0 ? true : ancestry.status === 1 ? false : 'unknown';
@@ -1268,11 +1376,19 @@ const runCliAttempt = async ({
     },
   };
   const checks = {
-    runOutsideChecks: () => {
+    runOutsideChecks: (verifiedHead) => {
       const journalEvents = () => {
         const run = readRun({ runDir: attemptDir });
         return [...run.decisions, ...run.events];
       };
+      // RP-619 P8: the worktree-HEAD match below compares against the SAME
+      // head the diff check already verified, never a second fresh read of
+      // origin that a race on the shared branch could move out from under
+      // this call.
+      const pushedHead =
+        typeof verifiedHead === 'string' && verifiedHead !== ''
+          ? verifiedHead
+          : (originSnapshot(root, defaultBranch).refs[branch] ?? '');
       return runOutsideChecks({
         git,
         spawn: (argv, options) => runChild(argv[0], argv.slice(1), options),
@@ -1283,7 +1399,7 @@ const runCliAttempt = async ({
           ) ?? null,
         worktree,
         baseSha: ctx.baseSha,
-        pushedHead: originSnapshot(root, defaultBranch).refs[branch] ?? '',
+        pushedHead,
         checkRun: fileURLToPath(new URL('../check-run.mjs', import.meta.url)),
         attemptDir,
         timeoutS: config.checkTimeoutS,
@@ -1291,6 +1407,59 @@ const runCliAttempt = async ({
       });
     },
   };
+  // RP-619 P8 — the pushed attempt diff, verified against the item's
+  // configured scope and swept for a credential shape before any outside
+  // check runs (`runAttempt`'s own `ports.verifyAttemptDiff` seam, above).
+  // The scope key is the tracker ticket id for every adapter except
+  // `plan-md`, which has none — there the key is the item's own TITLE
+  // (owner ruling RP-619 c25930 (c)), the same title `parsePlan` already
+  // computed for `ticket.title`.
+  const verifyAttemptDiffPort = async () => {
+    const scopeKey = queueAdapter.name === 'plan-md' ? ticket.title : ticket.id;
+    const entry = config.items?.[scopeKey];
+    if (!entry) return { refused: 'item-scope-missing', stop: false };
+
+    const compiled = compileScope(entry.scope);
+    if (!compiled.ok) return { refused: compiled.reason, stop: true };
+
+    // The expected head is read from a fresh `ls-remote` snapshot (the same
+    // mechanism `originSnapshot` already is) BEFORE the fetch below — never
+    // derived from a PRIOR fetch's `FETCH_HEAD`, which could be stale by the
+    // time this attempt reaches here.
+    const snapshot = originSnapshot(root, defaultBranch);
+    const expectedHead = snapshot.refs[branch];
+    if (!expectedHead) return { refused: 'diff-unverifiable', stop: true };
+
+    // The attempt branch's OWN fetch, distinct from the base-branch fetch
+    // `git`'s `worktree add` wrapper already does above — origin can move
+    // the attempt branch again right after this returns (a race on the
+    // shared branch); `FETCH_HEAD` must still equal the snapshot taken just
+    // before it, or the verification below would read a diff this runner
+    // never actually confirmed was pushed.
+    const fetched = gitResult(['fetch', '--no-tags', 'origin', `refs/heads/${branch}`], root);
+    if (fetched.status !== 0) return { refused: 'diff-unverifiable', stop: true };
+    const fetchedHead = gitResult(['rev-parse', 'FETCH_HEAD'], root);
+    if (fetchedHead.status !== 0 || fetchedHead.stdout.trim() !== expectedHead) {
+      return { refused: 'diff-unverifiable', stop: true };
+    }
+
+    // `gitDir: commonDir` — the main checkout's OWN git directory, never a
+    // mirror: the fetch above landed the attempt branch's objects into this
+    // same store (`verify.mjs`'s own header: "Run it against the main
+    // checkout's git dir instead of the mirror").
+    const verification = await verifyAttemptDiff({
+      gitDir: commonDir,
+      base: ctx.baseSha,
+      head: expectedHead,
+      scope: compiled.scope,
+      tokenValues: typeof claudeToken === 'string' ? [claudeToken] : [],
+    });
+    if (verification.refused) {
+      return { refused: verification.refused, stop: verification.refused === 'secret-in-diff' };
+    }
+    return { ok: true, head: expectedHead };
+  };
+
   const result = await runAttempt(ctx, {
     child,
     git,
@@ -1312,6 +1481,7 @@ const runCliAttempt = async ({
     // the block above `runCliAttempt` for the full rationale and the tests
     // it drives.
     verifyScripts: () => ({ ok: scriptsUnchanged(root, scriptsSnapshot) }),
+    verifyAttemptDiff: verifyAttemptDiffPort,
     readDigest: () => JSON.parse(readFileSync(join(attemptDir, 'session-digest.json'), 'utf8')),
     effectStarted,
     journal,
@@ -1336,6 +1506,7 @@ const runCli = async () => {
     process.exitCode = 1;
     return;
   }
+  process.stderr.write(`${RUNNER_LIMITS_LINE}\n`);
 
   const root = mainCheckoutRoot(process.cwd());
   const configPath = join(root, '.claude', 'runner.json');

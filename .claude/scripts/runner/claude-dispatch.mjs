@@ -5,6 +5,20 @@
  * child only after validating its small CLI surface. Its live-stream behavior
  * is pinned by `test/template/runner-exec.test.ts` (G15).
  *
+ * RP-619 P5 (owner decision c25903): when `config.claudeTokenFile` is set,
+ * `exec` reads it (regular file, mode 0600 or stricter, exactly one
+ * non-empty line) and passes its content as `CLAUDE_CODE_OAUTH_TOKEN` to the
+ * `claude` child only — never via `MINIMAL_CHILD_ENV_ALLOWLIST`, so an
+ * ambient value on the runner's own process never reaches that child either.
+ * A refusal prints an error naming the violated rule, without the token
+ * value, and exits 2 before `claude` is spawned. Pinned by
+ * `test/template/runner-exec.test.ts` (absent in a generated rig) ›
+ * "only the claude child receives the token from claudeTokenFile; an
+ * ambient CLAUDE_CODE_OAUTH_TOKEN never passes", ›
+ * "refuses a group-readable or symlinked token file before spawning claude",
+ * and › "refuses a zero-byte or multi-line claudeTokenFile before spawning
+ * claude".
+ *
  * Pinned by `test/template/runner-dispatch.test.ts` (absent in a generated
  * rig):
  *   › "argv carries print-mode -p without raw prompt text, stream-json
@@ -49,6 +63,9 @@ const MAX_EVENTS_READ = 10000;
 const MAX_STREAM_LINE_BYTES = 64 * 1024;
 const MAX_PROMPT_BYTES = 64 * 1024;
 const UNTRUSTED_INIT = { trusted: false, servers: [], count: 0 };
+// Matches any Unicode control character (including NUL and DEL) in a
+// claudeTokenFile's content, to refuse them.
+const CONTROL_CHARACTER = /\p{Cc}/u;
 
 /**
  * @param {{ permissionMode: string, maxTurns: number, allowedTools: string[], maxBudgetUsd: number | null }} config
@@ -357,7 +374,69 @@ export function minimalChildEnv(extra = {}, source = process.env) {
   return { ...env, ...extra };
 }
 
-const runExec = async (attemptDir, configPath, promptFile) => {
+const MAX_CLAUDE_TOKEN_FILE_BYTES = 8 * 1024;
+
+const parseClaudeToken = (text, { invalid, control }) => {
+  const lines = text.split('\n');
+  if (lines.length === 2 && lines[1] === '') lines.pop();
+  if (lines.length !== 1) throw new Error(invalid);
+  const token = lines[0].endsWith('\r') ? lines[0].slice(0, -1) : lines[0];
+  if (token === '') throw new Error(invalid);
+  if (CONTROL_CHARACTER.test(token)) throw new Error(control);
+  return token;
+};
+
+/**
+ * Reads `config.claudeTokenFile` (RP-619 P5, owner decision c25903): a
+ * regular file, not a symlink (lstat, never a followed `stat`), mode
+ * `& 0o077 === 0` (no group/other access), containing exactly one
+ * non-empty line (a single trailing newline is tolerated). The caller
+ * (`runExec` below) is the only place the returned value is used.
+ *
+ * @param {string} tokenFilePath
+ * @returns {Promise<string>}
+ */
+export const readClaudeToken = async (tokenFilePath) => {
+  const tokenStat = await lstat(tokenFilePath);
+  if (!tokenStat.isFile() || tokenStat.isSymbolicLink()) {
+    throw new Error('claudeTokenFile must be a regular file, not a symlink');
+  }
+  if ((tokenStat.mode & 0o077) !== 0) {
+    throw new Error('claudeTokenFile must be readable by its owner only (mode 0600 or stricter)');
+  }
+  if (!Number.isSafeInteger(tokenStat.size) || tokenStat.size < 0 || tokenStat.size > MAX_CLAUDE_TOKEN_FILE_BYTES) {
+    throw new Error('claudeTokenFile exceeds its size bound');
+  }
+  const handle = await open(tokenFilePath, 'r');
+  let text;
+  try {
+    const bytes = Buffer.alloc(tokenStat.size);
+    await handle.read(bytes, 0, bytes.length, 0);
+    text = bytes.toString('utf8');
+  } finally {
+    await handle.close();
+  }
+  return parseClaudeToken(text, {
+    invalid: 'claudeTokenFile must contain exactly one non-empty line',
+    control: 'refusing a credential file containing a disallowed control byte',
+  });
+};
+
+const readClaudeTokenFromStdin = async () => {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of process.stdin) {
+    size += chunk.length;
+    if (size > MAX_CLAUDE_TOKEN_FILE_BYTES) throw new Error('refusing invalid Claude token input');
+    chunks.push(chunk);
+  }
+  return parseClaudeToken(Buffer.concat(chunks).toString('utf8'), {
+    invalid: 'refusing invalid Claude token input',
+    control: 'refusing invalid Claude token input',
+  });
+};
+
+const runExec = async (attemptDir, configPath, promptFile, tokenFromStdin = false) => {
   const loaded = loadRunnerConfig(await readFile(configPath, 'utf8'));
   if (!loaded.ok) return 2;
   const { config } = loaded;
@@ -369,13 +448,46 @@ const runExec = async (attemptDir, configPath, promptFile) => {
     process.stderr.write(`${error.message}\n`);
     return 2;
   }
+  let claudeToken;
+  if (tokenFromStdin) {
+    if (typeof config.claudeTokenFile !== 'string') {
+      process.stderr.write('refusing invalid Claude token input\n');
+      return 2;
+    }
+    try {
+      claudeToken = await readClaudeTokenFromStdin();
+    } catch (error) {
+      process.stderr.write(`${error.message}\n`);
+      return 2;
+    }
+  } else if (typeof config.claudeTokenFile === 'string') {
+    try {
+      claudeToken = await readClaudeToken(config.claudeTokenFile);
+    } catch (error) {
+      process.stderr.write(`${error.message}\n`);
+      return 2;
+    }
+  }
   const mcpConfigPath = `${attemptDir}/empty-mcp.json`;
   await writeFile(mcpConfigPath, JSON.stringify({ mcpServers: {} }), 'utf8');
-  const childEnv = minimalChildEnv({ RIG_RUN_DIR: attemptDir });
-  const child = spawn('claude', buildClaudeArgv(config, { mcpConfigPath }), {
-    stdio: ['pipe', 'pipe', 'ignore'],
-    env: childEnv,
+  // `CLAUDE_CODE_OAUTH_TOKEN` is merged in here, never added to
+  // `MINIMAL_CHILD_ENV_ALLOWLIST`, so an ambient value on the runner's own
+  // process never reaches this child either — see this file's header for
+  // the pinning test.
+  const childEnv = minimalChildEnv({
+    RIG_RUN_DIR: attemptDir,
+    ...(typeof claudeToken === 'string' ? { CLAUDE_CODE_OAUTH_TOKEN: claudeToken } : {}),
   });
+  let child;
+  try {
+    child = spawn('claude', buildClaudeArgv(config, { mcpConfigPath }), {
+      stdio: ['pipe', 'pipe', 'ignore'],
+      env: childEnv,
+    });
+  } catch {
+    process.stderr.write('failed to spawn the claude child process\n');
+    return 2;
+  }
   child.stdin.end(prompt);
   const events = [];
   let init = null;
@@ -465,10 +577,12 @@ const runExec = async (attemptDir, configPath, promptFile) => {
 
 if (process.argv[1] === fileURLToPath(import.meta.url) && process.argv[2] === 'exec') {
   const args = process.argv.slice(3);
+  const tokenFromStdin = args[0] === '--token-stdin';
+  const execArgs = tokenFromStdin ? args.slice(1) : args;
   const validArgs =
-    args.length === 6 &&
-    args[0] === '--attempt-dir' &&
-    args[2] === '--config' &&
-    args[4] === '--prompt-file';
-  process.exitCode = validArgs ? await runExec(args[1], args[3], args[5]) : 2;
+    execArgs.length === 6 &&
+    execArgs[0] === '--attempt-dir' &&
+    execArgs[2] === '--config' &&
+    execArgs[4] === '--prompt-file';
+  process.exitCode = validArgs ? await runExec(execArgs[1], execArgs[3], execArgs[5], tokenFromStdin) : 2;
 }

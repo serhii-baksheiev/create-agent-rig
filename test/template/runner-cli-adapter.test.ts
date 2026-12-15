@@ -318,7 +318,7 @@ describe('RP-619 — runner CLI respects the configured queue adapter', () => {
     await writeFile(path.join(root, 'PLAN.md'), '## Agent queue\n\n## Operator queue\n', 'utf8');
     await writeFile(
       path.join(root, '.claude', 'runner.json'),
-      JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }),
+      JSON.stringify({ permissionMode: 'auto', maxTurns: 1, items: { '12': { scope: ['**'] } } }),
       'utf8',
     );
     await writeFile(
@@ -503,7 +503,7 @@ describe('RP-619 — runner CLI respects the configured queue adapter', () => {
     await writeFile(path.join(root, 'PLAN.md'), plan, 'utf8');
     await writeFile(
       path.join(root, '.claude', 'runner.json'),
-      JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }),
+      JSON.stringify({ permissionMode: 'auto', maxTurns: 1, items: { '7': { scope: ['**'] } } }),
       'utf8',
     );
     await writeFile(

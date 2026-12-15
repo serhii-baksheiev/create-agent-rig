@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   chmod,
   cp,
@@ -34,6 +35,10 @@ const unattendedFlagModuleUrl = pathToFileURL(
   path.join(universal, '.claude', 'scripts', 'unattended-flag.mjs'),
 ).href;
 const loadUnattended = () => import(unattendedFlagModuleUrl);
+const runnerModuleUrl = pathToFileURL(
+  path.join(universal, '.claude', 'scripts', 'runner', 'runner.mjs'),
+).href;
+const loadRunnerModule = () => import(runnerModuleUrl);
 const roots: string[] = [];
 const DOD_COMMAND = 'node -e "process.exit(0)"';
 const FAKE_INIT = { type: 'system', subtype: 'init', mcp_servers: [], tools: [] };
@@ -65,11 +70,43 @@ const invoke = (cwd: string, env: NodeJS.ProcessEnv): Promise<Result> =>
     );
   });
 
+const planModuleUrl = pathToFileURL(
+  path.join(universal, '.claude', 'scripts', 'queue', 'plan-md.mjs'),
+).href;
+/**
+ * The titles `runner.json`'s `items` key would need, for the `[runner-owned]`
+ * lines in this fixture's own `plan` text — reusing the production
+ * `parsePlan` (not a second regex) so the key this injects is always exactly
+ * what `runCliAttempt`'s plan-md scope lookup will compute (RP-619 owner
+ * ruling c25930 (c): plan-md items are keyed by title).
+ */
+const runnerOwnedTitlesIn = async (planText: string): Promise<string[]> => {
+  const { parsePlan } = (await import(planModuleUrl)) as {
+    parsePlan: (plan: string) => Array<{ title: string; labels: string[] }>;
+  };
+  return parsePlan(planText)
+    .filter((item) => item.labels.includes('runner-owned'))
+    .map((item) => item.title);
+};
+
 type FixtureOptions = {
   plan?: string;
   attempt?: boolean;
   pushOriginDefault?: boolean;
   directoryPrefix?: string;
+  // Only one replace-object test below needs a base `dod-checks.json` other
+  // than the shared `DOD_COMMAND` — every other caller keeps the default.
+  dodCommands?: string[];
+  /**
+   * RP-619 P8 — every `[runner-owned]` title found in `plan` gets this scope
+   * under `items` in the written `runner.json`, unless the caller's own
+   * `runnerConfig` already declares `items` (never overridden) or this is
+   * `null` (no injection at all — for a test that wants NO scope entry for
+   * the item, e.g. `item-scope-missing`). Defaults to `['**']` so every
+   * existing fixture call keeps dispatching exactly as before once P8 reads
+   * `items`.
+   */
+  scope?: string[] | null;
 };
 const fixture = async (
   runnerConfig: string,
@@ -78,6 +115,8 @@ const fixture = async (
     attempt = false,
     pushOriginDefault = false,
     directoryPrefix = 'runner-cli-',
+    dodCommands = [DOD_COMMAND],
+    scope = ['**'],
   }: FixtureOptions = {},
 ) => {
   const root = await mkdtemp(path.join(tmpdir(), directoryPrefix));
@@ -85,12 +124,34 @@ const fixture = async (
   await run('git', ['init', '-q', root], { env: gitEnv() });
   await cp(path.join(universal, '.claude'), path.join(root, '.claude'), { recursive: true });
   await writeFile(path.join(root, 'PLAN.md'), plan, 'utf8');
-  await writeFile(path.join(root, '.claude', 'runner.json'), runnerConfig, 'utf8');
+  let configuredRunnerConfig = runnerConfig;
+  if (scope !== null) {
+    try {
+      const parsed = JSON.parse(runnerConfig) as Record<string, unknown>;
+      if (
+        parsed !== null &&
+        typeof parsed === 'object' &&
+        !Array.isArray(parsed) &&
+        parsed.items === undefined
+      ) {
+        const titles = await runnerOwnedTitlesIn(plan);
+        if (titles.length > 0) {
+          const items: Record<string, { scope: string[] }> = {};
+          for (const title of titles) items[title] = { scope };
+          configuredRunnerConfig = JSON.stringify({ ...parsed, items });
+        }
+      }
+    } catch {
+      // Invalid JSON is exactly what the config-gate test passes on purpose
+      // — leave it untouched so that refusal path stays exercised.
+    }
+  }
+  await writeFile(path.join(root, '.claude', 'runner.json'), configuredRunnerConfig, 'utf8');
   const origin = path.join(root, 'origin.git');
   if (attempt) {
     await writeFile(
       path.join(root, '.claude', 'hooks', 'dod-checks.json'),
-      `${JSON.stringify([DOD_COMMAND])}\n`,
+      `${JSON.stringify(dodCommands)}\n`,
     );
     await writeFile(path.join(root, 'baseline.txt'), 'baseline\n', 'utf8');
     await run('git', ['-C', root, 'config', 'user.name', 'Runner CLI fixture'], { env: gitEnv() });
@@ -1281,6 +1342,85 @@ describe('RP-619 — runner.mjs CLI configuration gate', () => {
     expect(replay.stdout.trim()).toBe('fixture-global-credential-helper');
   });
 
+  it('a refs/replace planted for the base dod-checks.json blob does not change the commands the outside checks run', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+
+    // Two markers, one per DoD command version, in a directory that lives
+    // outside the attempt worktree entirely — the oracle is which file lands
+    // on disk, never the check's own pass/fail outcome (both commands exit
+    // 0). The BASE list writes marker A, is committed to the baseline, and
+    // is pushed to origin before the attempt worktree is ever created from
+    // it. The REPLACEMENT list writes marker B instead; the fake session
+    // plants it over the base blob's own object id as its last act, mirroring
+    // the existing fsmonitor test above (the plant comes after the session's
+    // own add/commit/push). The runner's outside check reads
+    // `dod-checks.json` at `ctx.baseSha` via the `git` port checks.mjs is
+    // given (`runner.mjs`'s own `gitResult`), and that read must see the
+    // BASE content regardless of the `refs/replace/<blob>` the session
+    // planted in the shared common dir.
+    const markerDir = await realpath(await mkdtemp(path.join(tmpdir(), 'rp619-p9-markers-')));
+    roots.push(markerDir);
+    const markerA = path.join(markerDir, 'marker-a');
+    const markerB = path.join(markerDir, 'marker-b');
+    const baseCommand = `touch '${markerA}'`;
+    const replacementCommand = `touch '${markerB}'`;
+
+    const rig = await fixture(JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }), {
+      attempt: true,
+      plan: '## Agent queue\n- ship runner fixture [runner-owned]\n\n## Operator queue\n',
+      dodCommands: [baseCommand],
+    });
+
+    await writeFile(
+      path.join(rig.bin, 'claude'),
+      `#!${process.execPath}\n` +
+        `import { execFileSync } from 'node:child_process';\n` +
+        `import { readFileSync, writeFileSync } from 'node:fs';\n` +
+        `const stream = ${JSON.stringify(FAKE_CLAUDE_STREAM)};\n` +
+        `writeFileSync(${JSON.stringify(rig.marker)}, 'called');\n` +
+        `process.stdout.write(stream);\n` +
+        `const plan = readFileSync('PLAN.md', 'utf8').split('\\n');\n` +
+        `const selected = plan.findIndex((line) => /\\[runner-owned\\]/i.test(line));\n` +
+        `if (selected >= 0) plan.splice(selected, 1);\n` +
+        `writeFileSync('PLAN.md', plan.join('\\n'));\n` +
+        `writeFileSync('runner-change.txt', 'completed\\n');\n` +
+        `execFileSync('git', ['add', 'PLAN.md', 'runner-change.txt']);\n` +
+        `execFileSync('git', ['commit', '-m', 'runner fixture']);\n` +
+        `execFileSync('git', ['push', 'origin', 'HEAD']);\n` +
+        // Plant the replace object for the BASE dod-checks.json blob, as
+        // this session's own last act — after its own add/commit/push, so
+        // the plant is isolated from the session's own legitimate git use.
+        // `hash-object --stdin` takes the replacement content without ever
+        // writing a scratch file, so nothing dirties `git status --porcelain`
+        // and no stray file is left on disk once the attempt finishes.
+        `const baseBlob = execFileSync('git', ['rev-parse', 'HEAD:.claude/hooks/dod-checks.json'], { encoding: 'utf8' }).trim();\n` +
+        `const newBlob = execFileSync('git', ['hash-object', '-w', '--stdin'], { input: ${JSON.stringify(`${JSON.stringify([replacementCommand])}\n`)}, encoding: 'utf8' }).trim();\n` +
+        `execFileSync('git', ['replace', baseBlob, newBlob]);\n`,
+      'utf8',
+    );
+    await chmod(path.join(rig.bin, 'claude'), 0o755);
+
+    const gh = await stubCommand(
+      'gh',
+      "process.stderr.write('none of the git remotes configured for this repository point to a known GitHub host\\n'); return { exitCode: 1 };",
+    );
+    let result: Result;
+    try {
+      result = await invoke(rig.root, {
+        ...rig.env,
+        ...gh.env,
+        PATH: `${rig.bin}${path.delimiter}${gh.bin}${path.delimiter}${process.env.PATH ?? ''}`,
+      });
+    } finally {
+      gh.restore();
+    }
+
+    expect(result!.code, `${result!.stdout}\n${result!.stderr}`).toBe(0);
+    // The oracle: which marker actually landed, named directly, never read
+    // through the check's own pass/fail outcome.
+    await expect(readdir(markerDir)).resolves.toEqual(['marker-a']);
+  });
+
   it('counts removal of the selected first plan line as completed while preserving an unselected runner-owned line', async () => {
     const rig = await fixture(JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }), {
       attempt: true,
@@ -1988,11 +2128,23 @@ process.exit(0);
   // never fall back to (or be fooled by) a hardcoded `PLAN.md`.
   it('RP-619 r5 K3 — a configured non-PLAN.md plan that still lists the item holds, even when a PLAN.md lacking it exists', async (ctx) => {
     skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
-    const rig = await fixture(JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }), {
-      attempt: true,
-      // The unrelated fallback file: exists, but lacks the item entirely.
-      plan: '## Agent queue\n\n## Operator queue\n',
-    });
+    const rig = await fixture(
+      JSON.stringify({
+        permissionMode: 'auto',
+        maxTurns: 1,
+        // RP-619 P8: this test's item lives in `docs/QUEUE.md`, which
+        // `fixture`'s own default `items` injection never sees (it only
+        // reads the `plan` text below, the unrelated fallback file) — so
+        // without this, P8's scope check would hold `item-scope-missing`
+        // here instead of the `plan-line-present` this test means to pin.
+        items: { 'ship fixture': { scope: ['**'] } },
+      }),
+      {
+        attempt: true,
+        // The unrelated fallback file: exists, but lacks the item entirely.
+        plan: '## Agent queue\n\n## Operator queue\n',
+      },
+    );
 
     await writeFile(
       path.join(rig.root, '.claude', 'queue.json'),
@@ -2057,5 +2209,626 @@ process.exit(0);
       ({ file, event }) => file === mainJournal && event.kind === 'attempt-terminal',
     );
     expect(terminal?.event.data).toMatchObject({ outcome: 'hold' });
+  });
+});
+
+describe('RP-619 P8 — the attempt diff is verified against the item scope and credential sweep before outside checks run', () => {
+  it('a diff outside the item scope is held diff-out-of-scope, never completed, and runs no outside check', async () => {
+    const rig = await fixture(
+      JSON.stringify({
+        permissionMode: 'auto',
+        maxTurns: 1,
+        // Written literally rather than derived through the shared
+        // fixture()'s own auto-injection (which reuses production's
+        // `parsePlan` to compute a title) — this test exercises the
+        // scope-lookup mechanism itself, so its expected key must not come
+        // from the same path production also walks (`invariants.md`'s
+        // independent-oracle rule). `docs/**` is deliberately left out: the
+        // fake session below pushes a change there.
+        items: { 'ship fixture': { scope: ['PLAN.md', 'runner-change.txt'] } },
+      }),
+      {
+        attempt: true,
+        plan: '## Agent queue\n- ship fixture [runner-owned]\n\n## Operator queue\n',
+        scope: null,
+      },
+    );
+
+    const dodMarker = path.join(rig.root, 'dod-ran');
+    // Single-quoted inside the outer double-quoted `-e` argument, so the
+    // marker path's own characters never close the shell's quoting early.
+    const dodCommand = `node -e "require('fs').writeFileSync('${dodMarker}', '1')"`;
+    await writeFile(
+      path.join(rig.root, '.claude', 'hooks', 'dod-checks.json'),
+      `${JSON.stringify([dodCommand])}\n`,
+      'utf8',
+    );
+    await run('git', ['-C', rig.root, 'add', '.claude/hooks/dod-checks.json'], { env: gitEnv() });
+    await run(
+      'git',
+      ['-C', rig.root, 'commit', '-qm', 'a DoD check that leaves a marker if it ever runs'],
+      { env: gitEnv() },
+    );
+    await run('git', ['-C', rig.root, 'push', 'origin', 'HEAD'], { env: gitEnv() });
+
+    await writeFile(
+      path.join(rig.bin, 'claude'),
+      `#!${process.execPath}\n` +
+        `import { execFileSync } from 'node:child_process';\n` +
+        `import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';\n` +
+        `const stream = ${JSON.stringify(FAKE_CLAUDE_STREAM)};\n` +
+        `writeFileSync(${JSON.stringify(rig.marker)}, 'called');\n` +
+        `process.stdout.write(stream);\n` +
+        `const plan = readFileSync('PLAN.md', 'utf8').split('\\n');\n` +
+        `const selected = plan.findIndex((line) => /\\[runner-owned\\]/i.test(line));\n` +
+        `if (selected >= 0) plan.splice(selected, 1);\n` +
+        `writeFileSync('PLAN.md', plan.join('\\n'));\n` +
+        `writeFileSync('runner-change.txt', 'completed\\n');\n` +
+        `mkdirSync('docs', { recursive: true });\n` +
+        `writeFileSync('docs/x.md', 'outside scope\\n');\n` +
+        `execFileSync('git', ['add', 'PLAN.md', 'runner-change.txt', 'docs/x.md']);\n` +
+        `execFileSync('git', ['commit', '-m', 'push a change outside the configured scope']);\n` +
+        `execFileSync('git', ['push', 'origin', 'HEAD']);\n`,
+      'utf8',
+    );
+    await chmod(path.join(rig.bin, 'claude'), 0o755);
+
+    const gh = await stubCommand(
+      'gh',
+      "process.stderr.write('none of the git remotes configured for this repository point to a known GitHub host\\n'); return { exitCode: 1 };",
+    );
+    let result: Result;
+    try {
+      result = await invoke(rig.root, {
+        ...rig.env,
+        ...gh.env,
+        PATH: `${rig.bin}${path.delimiter}${gh.bin}${path.delimiter}${process.env.PATH ?? ''}`,
+      });
+    } finally {
+      gh.restore();
+    }
+
+    const output = `${result!.stdout}\n${result!.stderr}`;
+    if (process.platform !== 'darwin') {
+      expect(result!.code).not.toBe(0);
+      expect(output).toMatch(/macOS|win32|unsupported/i);
+      return;
+    }
+
+    expect(result!.code, output).toBe(0);
+    const allEvents = await journalEventsBelow(rig.runDir);
+    const mainJournal = path.join(rig.runDir, 'events.jsonl');
+    const terminal = allEvents.find(
+      ({ file, event }) => file === mainJournal && event.kind === 'attempt-terminal',
+    );
+    expect(terminal?.event.data).toMatchObject({ outcome: 'hold', reason: 'diff-out-of-scope' });
+    // The DoD check specifically never ran — not "no check-result at all":
+    // the session's own `runner-<token>` survivor receipt is written before
+    // this refusal even happens, exactly as it is for every other attempt in
+    // this file (see the first `it` in this file's main describe block,
+    // which asserts that exact receipt alongside `dod-0`).
+    expect(
+      allEvents.filter(
+        ({ event }) => event.kind === 'check-result' && String(event.data?.name).startsWith('dod-'),
+      ),
+    ).toEqual([]);
+    await expect(fileText(dodMarker)).resolves.toBeNull();
+  });
+
+  it('a credential in the diff holds secret-in-diff and stops the runner: the second item is never dispatched', async () => {
+    const rig = await fixture(
+      JSON.stringify({
+        permissionMode: 'auto',
+        maxTurns: 1,
+        maxAttemptsPerRun: 2,
+        // Written literally — see the first test's own comment on why.
+        items: {
+          'commit a credential-shaped file': { scope: ['**'] },
+          'must never be dispatched': { scope: ['**'] },
+        },
+      }),
+      {
+        attempt: true,
+        plan:
+          '## Agent queue\n' +
+          '- commit a credential-shaped file [runner-owned]\n' +
+          '- must never be dispatched [runner-owned]\n' +
+          '\n## Operator queue\n',
+        scope: null,
+      },
+    );
+
+    // Runtime-assembled credential shape (`lib/secrets.mjs`'s `github-pat`
+    // entry: `gh[pousr]_` + 20 or more alphanumerics) — never a contiguous
+    // literal in this source file, exactly as the repository's own fixtures
+    // elsewhere in this file assemble a secret-shaped value at runtime.
+    // Confirmed to be flagged: `findSecretValues(credentialShape)` returns
+    // `[{ id: 'github-pat', line: 1 }]`.
+    const credentialShape = ['ghp', 'x'.repeat(36)].join('_');
+
+    await writeFile(
+      path.join(rig.bin, 'claude'),
+      `#!${process.execPath}\n` +
+        `import { execFileSync } from 'node:child_process';\n` +
+        `import { readFileSync, writeFileSync } from 'node:fs';\n` +
+        `const stream = ${JSON.stringify(FAKE_CLAUDE_STREAM)};\n` +
+        `writeFileSync(${JSON.stringify(rig.marker)}, 'called');\n` +
+        `process.stdout.write(stream);\n` +
+        `const plan = readFileSync('PLAN.md', 'utf8').split('\\n');\n` +
+        `const selected = plan.findIndex((line) => /\\[runner-owned\\]/i.test(line));\n` +
+        `if (selected >= 0) plan.splice(selected, 1);\n` +
+        `writeFileSync('PLAN.md', plan.join('\\n'));\n` +
+        `writeFileSync('credential.txt', ${JSON.stringify(credentialShape)});\n` +
+        `execFileSync('git', ['add', 'PLAN.md', 'credential.txt']);\n` +
+        `execFileSync('git', ['commit', '-m', 'push a credential-shaped file']);\n` +
+        `execFileSync('git', ['push', 'origin', 'HEAD']);\n`,
+      'utf8',
+    );
+    await chmod(path.join(rig.bin, 'claude'), 0o755);
+
+    const gh = await stubCommand(
+      'gh',
+      "process.stderr.write('none of the git remotes configured for this repository point to a known GitHub host\\n'); return { exitCode: 1 };",
+    );
+    let result: Result;
+    try {
+      result = await invoke(rig.root, {
+        ...rig.env,
+        ...gh.env,
+        PATH: `${rig.bin}${path.delimiter}${gh.bin}${path.delimiter}${process.env.PATH ?? ''}`,
+      });
+    } finally {
+      gh.restore();
+    }
+
+    const output = `${result!.stdout}\n${result!.stderr}`;
+    if (process.platform !== 'darwin') {
+      expect(result!.code).not.toBe(0);
+      expect(output).toMatch(/macOS|win32|unsupported/i);
+      return;
+    }
+
+    expect(result!.code, output).toBe(0);
+    const mainJournal = path.join(rig.runDir, 'events.jsonl');
+    const terminals = (await journalEventsBelow(rig.runDir)).filter(
+      ({ file, event }) => file === mainJournal && event.kind === 'attempt-terminal',
+    );
+    expect(terminals).toHaveLength(1);
+    expect(terminals[0]?.event.data).toMatchObject({ outcome: 'hold', reason: 'secret-in-diff' });
+  });
+
+  it('sweeps the configured Claude token used for the attempt even after its file changes, before outside checks run', async () => {
+    const tokenRoot = await mkdtemp(path.join(tmpdir(), 'runner-cli-token-'));
+    roots.push(tokenRoot);
+    const tokenFile = path.join(tokenRoot, 'claude-oauth');
+    // These fixture-only values deliberately do not resemble a recognised
+    // credential shape. The first occupies P5's exact accepted file bound:
+    // the runner must not make it invalid by adding the private stdin
+    // delimiter that dispatch later strips. The assertion retains the value
+    // dispatched to Claude.
+    const dispatchedToken = ['runner', 'p8', 'boundary'].join('-').padEnd(8 * 1024, 'x');
+    const replacementToken = ['runner', 'p8', 'replacement', 'e8f9a0b1'].join('-');
+    const replacementHash = createHash('sha256').update(replacementToken).digest('hex');
+    expect(Buffer.byteLength(dispatchedToken, 'utf8')).toBe(8 * 1024);
+    await writeFile(tokenFile, dispatchedToken, { encoding: 'utf8', mode: 0o600 });
+
+    const rig = await fixture(
+      JSON.stringify({
+        permissionMode: 'auto',
+        maxTurns: 1,
+        claudeTokenFile: tokenFile,
+        items: { 'commit the dispatched token': { scope: ['**'] } },
+      }),
+      {
+        attempt: true,
+        plan: '## Agent queue\n- commit the dispatched token [runner-owned]\n\n## Operator queue\n',
+        scope: null,
+      },
+    );
+
+    const dodMarker = path.join(rig.root, 'dod-ran');
+    const dodCommand = "node -e \"require('fs').writeFileSync('" + dodMarker + "', '1')\"";
+    await writeFile(
+      path.join(rig.root, '.claude', 'hooks', 'dod-checks.json'),
+      JSON.stringify([dodCommand]) + '\n',
+      'utf8',
+    );
+    await run('git', ['-C', rig.root, 'add', '.claude/hooks/dod-checks.json'], { env: gitEnv() });
+    await run(
+      'git',
+      ['-C', rig.root, 'commit', '-qm', 'a DoD marker for a configured token sweep'],
+      { env: gitEnv() },
+    );
+    await run('git', ['-C', rig.root, 'push', 'origin', 'HEAD'], { env: gitEnv() });
+
+    await writeFile(
+      path.join(rig.bin, 'claude'),
+      '#!' +
+        process.execPath +
+        '\n' +
+        "import { execFileSync } from 'node:child_process';\n" +
+        "import { readFileSync, writeFileSync } from 'node:fs';\n" +
+        'const stream = ' +
+        JSON.stringify(FAKE_CLAUDE_STREAM) +
+        ';\n' +
+        'const token = process.env.CLAUDE_CODE_OAUTH_TOKEN;\n' +
+        "if (typeof token !== 'string') process.exit(2);\n" +
+        'writeFileSync(' +
+        JSON.stringify(rig.marker) +
+        ", 'called');\n" +
+        'process.stdout.write(stream);\n' +
+        "const plan = readFileSync('PLAN.md', 'utf8').split('\\n');\n" +
+        'const selected = plan.findIndex((line) => /\\[runner-owned\\]/i.test(line));\n' +
+        'if (selected >= 0) plan.splice(selected, 1);\n' +
+        "writeFileSync('PLAN.md', plan.join('\\n'));\n" +
+        "writeFileSync('dispatched-token.txt', token);\n" +
+        'writeFileSync(' +
+        JSON.stringify(tokenFile) +
+        ', ' +
+        JSON.stringify(replacementToken) +
+        ');\n' +
+        "execFileSync('git', ['add', 'PLAN.md', 'dispatched-token.txt']);\n" +
+        "execFileSync('git', ['commit', '-m', 'push the dispatched fixture token']);\n" +
+        "execFileSync('git', ['push', 'origin', 'HEAD']);\n",
+      'utf8',
+    );
+    await chmod(path.join(rig.bin, 'claude'), 0o755);
+
+    const gh = await stubCommand(
+      'gh',
+      "process.stderr.write('none of the git remotes configured for this repository point to a known GitHub host\\n'); return { exitCode: 1 };",
+    );
+    let result: Result;
+    try {
+      result = await invoke(rig.root, {
+        ...rig.env,
+        ...gh.env,
+        PATH: rig.bin + path.delimiter + gh.bin + path.delimiter + (process.env.PATH ?? ''),
+      });
+    } finally {
+      gh.restore();
+    }
+
+    const output = result!.stdout + '\n' + result!.stderr;
+    if (process.platform !== 'darwin') {
+      expect(result!.code).not.toBe(0);
+      expect(output).toMatch(/macOS|win32|unsupported/i);
+      return;
+    }
+
+    expect(result!.code, output).toBe(0);
+    expect(
+      createHash('sha256')
+        .update(await readFile(tokenFile, 'utf8'))
+        .digest('hex'),
+    ).toBe(replacementHash);
+    const mainJournal = path.join(rig.runDir, 'events.jsonl');
+    const allEvents = await journalEventsBelow(rig.runDir);
+    const terminals = allEvents.filter(
+      ({ file, event }) => file === mainJournal && event.kind === 'attempt-terminal',
+    );
+    expect(terminals).toHaveLength(1);
+    expect(terminals[0]?.event.data).toMatchObject({ outcome: 'hold', reason: 'secret-in-diff' });
+    expect(
+      allEvents.filter(
+        ({ event }) => event.kind === 'check-result' && String(event.data?.name).startsWith('dod-'),
+      ),
+    ).toEqual([]);
+    await expect(fileText(dodMarker)).resolves.toBeNull();
+
+    const journalText = JSON.stringify(allEvents);
+    for (const token of [dispatchedToken, replacementToken]) {
+      expect(output).not.toContain(token);
+      expect(journalText).not.toContain(token);
+    }
+  });
+
+  it('a diff-unverifiable verifier refusal holds before outside checks and stops before another attempt is dispatched', async () => {
+    const rig = await fixture(
+      JSON.stringify({
+        permissionMode: 'auto',
+        maxTurns: 1,
+        maxAttemptsPerRun: 2,
+        items: {
+          'first diff-unverifiable attempt': { scope: ['**'] },
+          'must not be dispatched after diff-unverifiable': { scope: ['**'] },
+        },
+      }),
+      {
+        attempt: true,
+        plan:
+          '## Agent queue\n' +
+          '- first diff-unverifiable attempt [runner-owned]\n' +
+          '- must not be dispatched after diff-unverifiable [runner-owned]\n' +
+          '\n## Operator queue\n',
+        scope: null,
+      },
+    );
+
+    const dodMarker = path.join(rig.root, 'dod-ran');
+    const dodCommand = `node -e "require('fs').writeFileSync('${dodMarker}', '1')"`;
+    await writeFile(
+      path.join(rig.root, '.claude', 'hooks', 'dod-checks.json'),
+      `${JSON.stringify([dodCommand])}\n`,
+      'utf8',
+    );
+    await run('git', ['-C', rig.root, 'add', '.claude/hooks/dod-checks.json'], { env: gitEnv() });
+    await run('git', ['-C', rig.root, 'commit', '-qm', 'a DoD marker for an unverifiable diff'], {
+      env: gitEnv(),
+    });
+    await run('git', ['-C', rig.root, 'push', 'origin', 'HEAD'], { env: gitEnv() });
+
+    // This changes the fixture copy only, before the runner snapshots its
+    // scripts. It drives the native CLI through the documented verifier seam
+    // without replacing the runner or synthesizing an attempt outcome: after
+    // the fake Claude pushes its ordinary attempt branch, verification itself
+    // refuses that branch as unverifiable.
+    await writeFile(
+      path.join(rig.root, '.claude', 'scripts', 'runner', 'verify.mjs'),
+      "export async function verifyAttemptDiff() {\n  return { refused: 'diff-unverifiable' };\n}\n",
+      'utf8',
+    );
+
+    const gh = await stubCommand(
+      'gh',
+      "process.stderr.write('none of the git remotes configured for this repository point to a known GitHub host\\n'); return { exitCode: 1 };",
+    );
+    let result: Result;
+    try {
+      result = await invoke(rig.root, {
+        ...rig.env,
+        ...gh.env,
+        PATH: `${rig.bin}${path.delimiter}${gh.bin}${path.delimiter}${process.env.PATH ?? ''}`,
+      });
+    } finally {
+      gh.restore();
+    }
+
+    const output = `${result!.stdout}\n${result!.stderr}`;
+    if (process.platform !== 'darwin') {
+      expect(result!.code).not.toBe(0);
+      expect(output).toMatch(/macOS|win32|unsupported/i);
+      return;
+    }
+
+    expect(result!.code, output).toBe(0);
+    const mainJournal = path.join(rig.runDir, 'events.jsonl');
+    const allEvents = await journalEventsBelow(rig.runDir);
+    const terminals = allEvents.filter(
+      ({ file, event }) => file === mainJournal && event.kind === 'attempt-terminal',
+    );
+    // One terminal proves the first refusal stopped the runner rather than
+    // consuming the second slot in `maxAttemptsPerRun` on any later dispatch.
+    expect(terminals).toHaveLength(1);
+    expect(terminals[0]?.event.data).toMatchObject({
+      outcome: 'hold',
+      reason: 'diff-unverifiable',
+    });
+    expect(
+      allEvents.filter(
+        ({ event }) => event.kind === 'check-result' && String(event.data?.name).startsWith('dod-'),
+      ),
+    ).toEqual([]);
+    await expect(fileText(dodMarker)).resolves.toBeNull();
+  });
+
+  it('an item with no scope entry in runner.json holds item-scope-missing, and stop:false still lets the next item run', async () => {
+    const rig = await fixture(
+      JSON.stringify({ permissionMode: 'auto', maxTurns: 1, maxAttemptsPerRun: 2 }),
+      {
+        attempt: true,
+        plan:
+          '## Agent queue\n' +
+          '- first item without a configured scope [runner-owned]\n' +
+          '- second item without a configured scope [runner-owned]\n' +
+          '\n## Operator queue\n',
+        // No `items` key at all for either title — `fixture`'s own default
+        // injection is turned off entirely.
+        scope: null,
+      },
+    );
+
+    const gh = await stubCommand(
+      'gh',
+      "process.stderr.write('none of the git remotes configured for this repository point to a known GitHub host\\n'); return { exitCode: 1 };",
+    );
+    let result: Result;
+    try {
+      result = await invoke(rig.root, {
+        ...rig.env,
+        ...gh.env,
+        PATH: `${rig.bin}${path.delimiter}${gh.bin}${path.delimiter}${process.env.PATH ?? ''}`,
+      });
+    } finally {
+      gh.restore();
+    }
+
+    const output = `${result!.stdout}\n${result!.stderr}`;
+    if (process.platform !== 'darwin') {
+      expect(result!.code).not.toBe(0);
+      expect(output).toMatch(/macOS|win32|unsupported/i);
+      return;
+    }
+
+    expect(result!.code, output).toBe(0);
+    const mainJournal = path.join(rig.runDir, 'events.jsonl');
+    const terminals = (await journalEventsBelow(rig.runDir)).filter(
+      ({ file, event }) => file === mainJournal && event.kind === 'attempt-terminal',
+    );
+    // Both items are held `item-scope-missing` — not just one of them — which
+    // is what proves `stop:false`: a runner that stopped on the first would
+    // never reach the second at all.
+    expect(
+      terminals.map(({ event }) => ({ outcome: event.data?.outcome, reason: event.data?.reason })),
+    ).toEqual([
+      { outcome: 'hold', reason: 'item-scope-missing' },
+      { outcome: 'hold', reason: 'item-scope-missing' },
+    ]);
+  });
+
+  // A `git` ahead of the real one on PATH lets origin move exactly once,
+  // right after the attempt branch's own
+  // `fetch --no-tags origin refs/heads/<attempt-branch>` REAL call returns:
+  // it reads the branch's tip from `origin` itself (never `FETCH_HEAD`,
+  // which is only meaningful in whatever repo happened to run this exact
+  // fetch), builds one further commit on top in the bare `origin`, and only
+  // writes the race marker once `update-ref` has actually landed it — a
+  // marker written regardless of whether the race itself succeeded would
+  // prove nothing. Every `ls-remote`/`fetch` afterward sees the moved ref.
+  it('the outside checks run against the same head the diff check verified, even when origin moves again right after that fetch', async () => {
+    const rig = await fixture(JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }), {
+      attempt: true,
+      plan: '## Agent queue\n- ship runner fixture [runner-owned]\n\n## Operator queue\n',
+    });
+
+    const realGit = (await run('which', ['git'])).stdout.trim();
+    const raceMarker = path.join(rig.root, 'race-fired');
+    const gitBinDir = path.join(rig.root, 'git-bin');
+    await mkdir(gitBinDir);
+    await writeFile(
+      path.join(gitBinDir, 'git'),
+      `#!${process.execPath}\n` +
+        `import { existsSync, writeFileSync } from 'node:fs';\n` +
+        `import { spawnSync } from 'node:child_process';\n` +
+        `const realGit = ${JSON.stringify(realGit)};\n` +
+        `const originPath = ${JSON.stringify(rig.origin)};\n` +
+        `const marker = ${JSON.stringify(raceMarker)};\n` +
+        `const argv = process.argv.slice(2);\n` +
+        `const real = spawnSync(realGit, argv, { encoding: 'utf8' });\n` +
+        `const tail = argv.slice(-4);\n` +
+        `const isAttemptBranchFetch =\n` +
+        `  tail.length === 4 &&\n` +
+        `  tail[0] === 'fetch' &&\n` +
+        `  tail[1] === '--no-tags' &&\n` +
+        `  tail[2] === 'origin' &&\n` +
+        `  typeof tail[3] === 'string' &&\n` +
+        `  tail[3].startsWith('refs/heads/runner/');\n` +
+        `if (isAttemptBranchFetch && real.status === 0 && !existsSync(marker)) {\n` +
+        `  const branch = tail[3].slice('refs/heads/'.length);\n` +
+        `  const headSha = spawnSync(realGit, ['-C', originPath, 'rev-parse', 'refs/heads/' + branch], { encoding: 'utf8' }).stdout.trim();\n` +
+        `  const tree = spawnSync(realGit, ['-C', originPath, 'rev-parse', headSha + '^{tree}'], { encoding: 'utf8' });\n` +
+        `  const commit = spawnSync(realGit, ['-C', originPath, '-c', 'user.name=Race', '-c', 'user.email=race@example.invalid', 'commit-tree', tree.stdout.trim(), '-p', headSha, '-m', 'race commit'], { encoding: 'utf8' });\n` +
+        `  const updated = spawnSync(realGit, ['-C', originPath, 'update-ref', 'refs/heads/' + branch, commit.stdout.trim()], { encoding: 'utf8' });\n` +
+        `  if (tree.status === 0 && commit.status === 0 && updated.status === 0) writeFileSync(marker, '1');\n` +
+        `}\n` +
+        `process.stdout.write(real.stdout);\n` +
+        `process.stderr.write(real.stderr);\n` +
+        `process.exitCode = real.status ?? 1;\n`,
+      'utf8',
+    );
+    await chmod(path.join(gitBinDir, 'git'), 0o755);
+
+    const gh = await stubCommand(
+      'gh',
+      "process.stderr.write('none of the git remotes configured for this repository point to a known GitHub host\\n'); return { exitCode: 1 };",
+    );
+    let result: Result;
+    try {
+      result = await invoke(rig.root, {
+        ...rig.env,
+        ...gh.env,
+        PATH: `${gitBinDir}${path.delimiter}${rig.bin}${path.delimiter}${gh.bin}${path.delimiter}${process.env.PATH ?? ''}`,
+      });
+    } finally {
+      gh.restore();
+    }
+
+    const output = `${result!.stdout}\n${result!.stderr}`;
+    if (process.platform !== 'darwin') {
+      expect(result!.code).not.toBe(0);
+      expect(output).toMatch(/macOS|win32|unsupported/i);
+      return;
+    }
+
+    expect(result!.code, output).toBe(0);
+    // The race must actually have fired, or this test proves nothing: it
+    // pins that the attempt branch gets its OWN `fetch` (not merely an
+    // `ls-remote` read) as part of RP-619 P8's verification step. Checked
+    // two ways: the wrapper's own marker, AND — independent of the
+    // wrapper's self-report — that `origin`'s `runner/*` branch really did
+    // move to the race commit it built.
+    expect(await fileText(raceMarker)).toBe('1');
+    const refs = (
+      await run(
+        'git',
+        ['--git-dir', rig.origin, 'for-each-ref', '--format=%(refname:short)', 'refs/heads/'],
+        { env: gitEnv() },
+      )
+    ).stdout
+      .split('\n')
+      .filter(Boolean);
+    const runnerBranch = refs.find((ref) => ref.startsWith('runner/'));
+    expect(runnerBranch).toBeDefined();
+    const tipSubject = (
+      await run('git', ['--git-dir', rig.origin, 'log', '-1', '--format=%s', runnerBranch!], {
+        env: gitEnv(),
+      })
+    ).stdout.trim();
+    expect(tipSubject).toBe('race commit');
+
+    const terminal = (await journalEventsBelow(rig.runDir)).find(
+      ({ file, event }) =>
+        file === path.join(rig.runDir, 'events.jsonl') && event.kind === 'attempt-terminal',
+    );
+    expect(terminal?.event.data).toMatchObject({ outcome: 'completed' });
+  });
+});
+
+describe('RP-619 P10 — runner start line', () => {
+  it('prints the limits line once at start, before any dispatch', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    const { RUNNER_LIMITS_LINE } = await loadRunnerModule();
+
+    // The three facts the owner's RP-619 threat model (c25903) requires this
+    // line to state: the runner is not a sandbox, it runs with the
+    // operator's own privileges, and it only runs items the operator chose
+    // (runner-owned) — asserted on the exported constant itself, not on any
+    // copy of it.
+    expect(RUNNER_LIMITS_LINE).toMatch(/not a sandbox/i);
+    expect(RUNNER_LIMITS_LINE).toMatch(/operator'?s privileges/i);
+    expect(RUNNER_LIMITS_LINE).toMatch(/operator[^.]*\b(chosen|runner-owned)\b/i);
+
+    const rig = await fixture(JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }), {
+      attempt: true,
+      plan: '## Agent queue\n- ship runner fixture [runner-owned]\n\n## Operator queue\n',
+    });
+    const gh = await stubCommand(
+      'gh',
+      "process.stderr.write('none of the git remotes configured for this repository point to a known GitHub host\\n'); return { exitCode: 1 };",
+    );
+
+    let result: Result;
+    try {
+      result = await invoke(rig.root, {
+        ...rig.env,
+        ...gh.env,
+        PATH: `${rig.bin}${path.delimiter}${gh.bin}${path.delimiter}${process.env.PATH ?? ''}`,
+      });
+    } finally {
+      gh.restore();
+    }
+
+    expect(result!.code, `${result!.stdout}\n${result!.stderr}`).toBe(0);
+
+    // Printed exactly once.
+    const occurrences = result!.stderr.split(RUNNER_LIMITS_LINE).length - 1;
+    expect(occurrences, result!.stderr).toBe(1);
+
+    // The ordering oracle: the runner writes this line to stderr before it
+    // even reads `.claude/runner.json`, let alone before dispatching
+    // anything — so "before any dispatch" is observable directly as "the
+    // first non-empty line this CLI writes to stderr", with no need to wait
+    // on the dispatched session's own output. That output is never
+    // forwarded to this CLI's stdout by design: `check-run` captures its
+    // child's stdout to a file, and `claude-dispatch` parses `claude`'s
+    // stdout in memory — a wait on it here would be waiting on something
+    // the runner never produces.
+    const firstNonEmptyLine = result!.stderr.split('\n').find((line) => line.length > 0);
+    expect(firstNonEmptyLine, result!.stderr).toBe(RUNNER_LIMITS_LINE);
+
+    // The dispatch really happened — so the ordering claim above is not
+    // vacuously true merely because the runner stopped before dispatching
+    // anything at all.
+    expect(await fileText(rig.marker)).toBe('called');
   });
 });
