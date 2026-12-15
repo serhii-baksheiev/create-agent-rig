@@ -14,6 +14,16 @@
  *     with its empty default"
  *   › "refuses invalid JSON and every valid-JSON shape that is not a plain
  *     object"
+ *
+ * RP-619 P6 adds the OPTIONAL `items` key: a map of item key -> { scope:
+ * string[] } that `runner/scope.mjs` later compiles per item. This module
+ * validates only the shape — a non-empty, all-string `scope` array under a
+ * closed per-entry key set (`scope` only) — never the globs themselves;
+ * compiling and checking a glob is `compileScope`'s job (`runner/scope.mjs`),
+ * pinned separately in `runner-scope.test.ts`. Every shape violation is the
+ * one fixed reason `invalid-items`, pinned by
+ * `test/template/runner-config.test.ts` (absent in a generated rig) ›
+ * "refuses an items entry with an empty scope or an unknown key".
  */
 
 export const ALLOWED_PERMISSION_MODES = Object.freeze(['acceptEdits', 'auto']);
@@ -41,7 +51,10 @@ const CLOSED_KEYS = Object.freeze([
   'maxAttemptsPerRun',
   'allowedMcpServers',
   'allow',
+  'items',
 ]);
+
+const ITEM_ENTRY_KEYS = Object.freeze(['scope']);
 
 const isPlainObject = (value) =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -53,6 +66,18 @@ const isNonNegativeInteger = (value) =>
   typeof value === 'number' && Number.isInteger(value) && value >= 0;
 
 const isStringList = (value) => Array.isArray(value) && value.every((entry) => typeof entry === 'string');
+
+/** Shape-only check for the optional `items` map — see this file's header. */
+const isValidItems = (value) => {
+  if (value === undefined) return true;
+  if (!isPlainObject(value)) return false;
+  for (const entry of Object.values(value)) {
+    if (!isPlainObject(entry)) return false;
+    if (Object.keys(entry).some((key) => !ITEM_ENTRY_KEYS.includes(key))) return false;
+    if (!isStringList(entry.scope) || entry.scope.length === 0) return false;
+  }
+  return true;
+};
 
 /**
  * @param {string} text
@@ -82,6 +107,10 @@ export function loadRunnerConfig(text) {
 
   if (!isPositiveInteger(parsed.maxTurns)) {
     return { ok: false, reason: 'invalid-max-turns' };
+  }
+
+  if (!isValidItems(parsed.items)) {
+    return { ok: false, reason: 'invalid-items' };
   }
 
   const config = { ...RUNNER_CONFIG_DEFAULTS, ...parsed };

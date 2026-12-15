@@ -158,7 +158,10 @@ describe('layers.json — the core/workflow split (RP-180)', () => {
   // installs must not receive a file that enables runner execution. RP-537:
   // the runner layer's own decision record joins the set too — installed
   // only with `runner`, so base (process-only) installs stay unchanged, per
-  // the controller's decision for RP-537.
+  // the controller's decision for RP-537. RP-619 P6 adds `scope.mjs` (the
+  // operator scope glob grammar `runner.json`'s `items[].scope` compiles
+  // against). RP-619 P7 adds `verify.mjs` (the scope/credential/bound check
+  // over an attempt's pushed diff).
   it('ships `runner` as exactly its own ten files, overlapping neither other layer', async () => {
     const manifest = await layers();
     expect(manifest.runner).toEqual([
@@ -169,7 +172,9 @@ describe('layers.json — the core/workflow split (RP-180)', () => {
       '.claude/scripts/runner/config.mjs',
       '.claude/scripts/runner/observer.mjs',
       '.claude/scripts/runner/runner.mjs',
+      '.claude/scripts/runner/scope.mjs',
       '.claude/scripts/runner/stop-class.mjs',
+      '.claude/scripts/runner/verify.mjs',
       '.claude/runner.json',
       'docs/decisions/runner-layer.md',
     ]);

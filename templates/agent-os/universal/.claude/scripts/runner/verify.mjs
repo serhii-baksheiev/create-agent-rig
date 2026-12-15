@@ -1,0 +1,279 @@
+/**
+ * RP-619 P7 — the host-side check between an attempt's pushed branch and the
+ * item it was dispatched for: is the `base..head` diff inside the item's
+ * declared scope, free of anything `lib/secrets.mjs` or the dispatch token
+ * recognise as a credential, and within the two configured bounds. Ported
+ * from `verifyAttempt` (research commit d9e7f585, `runner/import.mjs`), with
+ * the owner's RP-619 c25930 ruling (b) dropping the six hard-refused paths,
+ * the POSIX-portable filename grammar, `allowRulebook`/rulebook-path
+ * legitimisation, and both history refusals (`no-change`,
+ * `history-not-linear`). `importBundle` and `buildCommit` are a different
+ * module entirely and are not ported here either.
+ *
+ * `gitDir` is the directory `git -C <gitDir>` reads the diff and every blob
+ * from — a PLAIN repository (the main checkout's own git dir, per the plan's
+ * own line: "Run it against the main checkout's git dir instead of the
+ * mirror"), never a mirror or a bundle.
+ *
+ * `verifyAttemptDiff({ gitDir, base, head, scope, tokenValues, maxBlobBytes,
+ * maxChangedEntries })` first validates `maxBlobBytes` — it must be a finite
+ * integer of at least 1, or the call is refused `invalid-max-blob-bytes`
+ * before `gitDir` is ever touched. It then reads the raw diff between `base`
+ * and `head` (`--no-renames --no-abbrev -z`, see `parseRawDiffZ` below for
+ * why), checks the changed-entry count against `maxChangedEntries` (refused
+ * `too-many-changes` above the bound, accepted at or under it), then for
+ * every changed entry: `pathInScope` (`runner/scope.mjs`, RP-619 P6) against
+ * `scope` — refused `diff-out-of-scope` — and a `findSecretValues` /
+ * swept-`tokenValues` check against the path name itself, refused
+ * `secret-in-diff`. Only once every entry's path has cleared scope does it
+ * sweep each changed blob's content: a changed blob's own `cat-file -s` size
+ * is checked against `maxBlobBytes` (default 1 MiB, `1024 * 1024`) BEFORE
+ * the blob is ever read — a blob past the bound is refused `blob-too-large`
+ * without reading or sweeping its content at all — and only once a blob is
+ * within bound is it read, with a `maxBuffer` sized from its own
+ * `cat-file -s`, never a fixed cap, so a blob the sweep cannot read for any
+ * other reason (a corrupted loose object) is refused rather than silently
+ * skipped. `findSecretValues` is called with `limit` set to the blob's own
+ * read length, never its 2 MiB `DEFAULT_SCAN_LIMIT` default, so a credential
+ * shape placed past that default is still found. Every refusal `reason` in
+ * this function is a fixed phrase — never the path or the blob content — so
+ * no refusal can echo what it refused.
+ *
+ * OPEN QUESTION, not decided here: `verifyAttempt`'s new-symlink/new-gitlink
+ * mode refusal (`entry.newMode === '120000' || '160000'` →
+ * `diff-out-of-scope`) is not named in the P7 plan bullet list or ruling (b),
+ * so it is not ported, and no test exercises a symlink or gitlink entry —
+ * see `test/template/runner-verify.test.ts` (absent in a generated rig) for
+ * the gap as that file states it.
+ *
+ * Limits, ported from `verifyAttempt` and still true here:
+ *   - the diff is read with `--no-renames`, so a moved file is seen as a
+ *     delete and an add;
+ *   - the diff is read with `-z`, so a path is never C-quoted
+ *     (`core.quotepath`);
+ *   - the diff is read with `--no-abbrev`, so "no new blob to sweep" is
+ *     decided from the entry's own `status`/`newMode` alone, never from
+ *     whether `entry.newSha` happens to look like all zeros — see
+ *     `test/template/runner-verify.test.ts` (absent in a generated rig) ›
+ *     "refuses a blob carrying a credential shape even when its abbreviated
+ *     diff id is all zeros, not only when the blob is truly absent" and ›
+ *     "refuses a blob past maxBlobBytes even when its abbreviated diff id is
+ *     all zeros, not only when the blob is truly absent";
+ *   - the secret sweep is exactly `findSecretValues` (`lib/secrets.mjs`),
+ *     called on both the path text and the blob content, plus a literal
+ *     match on each `tokenValues` entry and its base64, hex and reversed
+ *     forms — not every encoding, and not an entropy analyser;
+ *     `lib/secrets.mjs`'s own header states what shapes it knows;
+ *   - `maxBlobBytes` is validated — only a finite integer of at least 1 is
+ *     accepted, so `NaN`, `Infinity`, a negative value, `0`, a non-integer, a
+ *     numeric string and `null` are all refused alike, before `gitDir` is
+ *     ever read — see `test/template/runner-verify.test.ts` (absent in a
+ *     generated rig) › "refuses an invalid maxBlobBytes before ever touching
+ *     the git directory";
+ *   - every git spawn runs with `GIT_NO_REPLACE_OBJECTS=1` on top of the
+ *     sanitised environment (`withoutGitLocation`, `git-env.mjs`), so a
+ *     `refs/replace` object planted for a changed blob's sha cannot mask a
+ *     credential from the sweep.
+ */
+import { execFileSync } from 'node:child_process';
+import { withoutGitLocation } from '../git-env.mjs';
+import { findSecretValues } from '../lib/secrets.mjs';
+import { pathInScope } from './scope.mjs';
+
+const gitEnv = () => ({
+  ...withoutGitLocation(process.env),
+  GIT_NO_REPLACE_OBJECTS: '1',
+});
+
+/**
+ * `git diff --raw --no-renames --no-abbrev -z` output, NUL-split rather than
+ * parsed from the default tab/newline form. Without `-z`, git C-quotes a
+ * path carrying a non-ASCII byte (`core.quotepath`), and a quoted string
+ * never matches a plain path comparison — `-z` never quotes, so every check
+ * below sees the raw path.
+ *
+ * With `--no-renames`, each record is exactly two NUL-terminated fields: the
+ * `:oldmode newmode oldsha newsha status` line (no score, since a
+ * rename/copy status never appears without `-M`/`-C`), then the path.
+ */
+function parseRawDiffZ(output) {
+  const tokens = output.split('\0');
+  if (tokens.length > 0 && tokens[tokens.length - 1] === '') tokens.pop();
+  const entries = [];
+  for (let i = 0; i + 1 < tokens.length; i += 2) {
+    const meta = tokens[i].slice(1).trim().split(/\s+/);
+    const [oldMode, newMode, oldSha, newSha, status] = meta;
+    entries.push({ oldMode, newMode, oldSha, newSha, status, path: tokens[i + 1] });
+  }
+  return entries;
+}
+
+/**
+ * Whether `value` is NOT a finite integer of at least 1. `Number.isInteger`
+ * is false for `NaN`, `Infinity`, a non-integer, and any non-number (a
+ * string, `null`), so this one check rejects every invalid shape without a
+ * separate `typeof` test.
+ */
+const isInvalidPositiveInteger = (value) => !(Number.isInteger(value) && value >= 1);
+
+/** Every literal form a swept secret value is checked against. */
+function sweepVariants(tokenValues) {
+  const variants = [];
+  for (const raw of Array.isArray(tokenValues) ? tokenValues : []) {
+    if (typeof raw !== 'string' || raw === '') continue;
+    variants.push(raw);
+    variants.push(Buffer.from(raw, 'utf8').toString('base64'));
+    variants.push(Buffer.from(raw, 'utf8').toString('hex'));
+    variants.push(raw.split('').reverse().join(''));
+  }
+  return variants;
+}
+
+/**
+ * @param {{ gitDir: string, base: string, head: string, scope: unknown,
+ *   tokenValues: string[], maxBlobBytes?: number, maxChangedEntries?: number }} args
+ * @returns {Promise<{ ok: true } | { refused: string, reason: string }>}
+ */
+export async function verifyAttemptDiff({
+  gitDir,
+  base,
+  head,
+  scope,
+  tokenValues,
+  maxBlobBytes = 1024 * 1024,
+  maxChangedEntries = 2000,
+}) {
+  // Validated before any git call — see
+  // `test/template/runner-verify.test.ts` (absent in a generated rig) ›
+  // "refuses an invalid maxBlobBytes before ever touching the git directory".
+  if (isInvalidPositiveInteger(maxBlobBytes)) {
+    return {
+      refused: 'invalid-max-blob-bytes',
+      reason: 'maxBlobBytes must be a finite integer of at least 1',
+    };
+  }
+  if (isInvalidPositiveInteger(maxChangedEntries)) {
+    return {
+      refused: 'invalid-max-changed-entries',
+      reason: 'maxChangedEntries must be a finite integer of at least 1',
+    };
+  }
+
+  const env = gitEnv();
+  const git = (args) => execFileSync('git', ['-C', gitDir, ...args], { encoding: 'utf8', env });
+
+  let rawDiff;
+  try {
+    rawDiff = git(['diff', '--raw', '--no-renames', '--no-abbrev', '-z', base, head]);
+  } catch {
+    // Fixed phrase only, per this file's own header: never the git argv or
+    // stderr, either of which could carry session-influenced text.
+    return { refused: 'diff-out-of-scope', reason: 'could not diff base and head' };
+  }
+  const entries = rawDiff === '' ? [] : parseRawDiffZ(rawDiff);
+
+  // Refused above the configured bound, accepted at or under it — see
+  // `test/template/runner-verify.test.ts` (absent in a generated rig) ›
+  // "refuses an attempt whose changed-entry count exceeds maxChangedEntries,
+  // and accepts it at or under the bound".
+  if (entries.length > maxChangedEntries) {
+    return {
+      refused: 'too-many-changes',
+      reason: 'the attempt changes more entries than the configured bound',
+    };
+  }
+
+  // Scope is checked for every entry before the secret sweep below runs on
+  // any of them — see `test/template/runner-verify.test.ts` (absent in a
+  // generated rig) › "refuses a path outside the item scope without echoing
+  // the path name": an out-of-scope path named after a secret is refused
+  // `diff-out-of-scope`, not `secret-in-diff`, so the refusal never has to
+  // weigh which check "wins" on the same path.
+  for (const entry of entries) {
+    if (!pathInScope(scope, entry.path)) {
+      return { refused: 'diff-out-of-scope', reason: 'a changed path is outside the item scope' };
+    }
+  }
+
+  const variants = sweepVariants(tokenValues);
+  for (const entry of entries) {
+    if (findSecretValues(entry.path).length > 0) {
+      return {
+        refused: 'secret-in-diff',
+        reason: 'a changed path name carries a recognised credential shape',
+      };
+    }
+    if (variants.some((value) => entry.path.includes(value))) {
+      return { refused: 'secret-in-diff', reason: 'a changed path name carries a swept secret value' };
+    }
+  }
+
+  const sweptClean = new Set();
+  for (const entry of entries) {
+    // "No new blob" is decided from the entry's own status/mode, never from
+    // `entry.newSha`'s characters — see
+    // `test/template/runner-verify.test.ts` (absent in a generated rig) ›
+    // "refuses a blob carrying a credential shape even when its abbreviated
+    // diff id is all zeros, not only when the blob is truly absent" and ›
+    // "refuses a blob past maxBlobBytes even when its abbreviated diff id is
+    // all zeros, not only when the blob is truly absent".
+    if (entry.status === 'D' || entry.newMode === '000000') continue;
+    if (sweptClean.has(entry.newSha)) continue;
+
+    let size;
+    try {
+      const sizeOutput = git(['cat-file', '-s', entry.newSha]).trim();
+      size = Number.parseInt(sizeOutput, 10);
+      if (!Number.isInteger(size) || size < 0) {
+        throw new Error('cat-file -s did not report a usable size');
+      }
+    } catch {
+      return {
+        refused: 'secret-in-diff',
+        reason: 'a changed blob could not be read for the secret sweep',
+      };
+    }
+    // The size bound is enforced from the blob's own declared size, BEFORE
+    // the blob is ever read — a changed blob past `maxBlobBytes` (default
+    // 1 MiB) is refused `blob-too-large` without reading or sweeping its
+    // content, so a whole-blob sweep never does unbounded work on an
+    // oversize blob.
+    if (size > maxBlobBytes) {
+      return {
+        refused: 'blob-too-large',
+        reason: 'a changed blob exceeds the configured size bound',
+      };
+    }
+    let blob;
+    try {
+      // Sized from the blob's own declared size, never Node's 1 MiB default
+      // `maxBuffer` — a blob this sweep cannot read, for any other reason (a
+      // corrupted loose object), must be refused, never silently skipped.
+      blob = execFileSync('git', ['-C', gitDir, 'cat-file', '-p', entry.newSha], {
+        encoding: 'utf8',
+        env: env,
+        maxBuffer: size + 1024,
+      });
+    } catch {
+      return {
+        refused: 'secret-in-diff',
+        reason: 'a changed blob could not be read for the secret sweep',
+      };
+    }
+    // `limit` is the blob's own length, never `findSecretValues`'s 2 MiB
+    // `DEFAULT_SCAN_LIMIT` default — a shape placed past that default must
+    // still be found, not silently left unswept.
+    if (findSecretValues(blob, { limit: blob.length }).length > 0) {
+      return {
+        refused: 'secret-in-diff',
+        reason: 'a changed blob carries a recognised credential shape',
+      };
+    }
+    if (variants.some((value) => blob.includes(value))) {
+      return { refused: 'secret-in-diff', reason: 'a changed blob carries a swept secret value' };
+    }
+    sweptClean.add(entry.newSha);
+  }
+
+  return { ok: true };
+}

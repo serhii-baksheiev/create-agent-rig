@@ -233,3 +233,50 @@ describe('RP-619 G1 — loadRunnerConfig refuses text that is not a JSON object'
     }
   });
 });
+
+// RP-619 P6 (plan "P6 — scope config") adds the OPTIONAL `items` key: a map
+// of item key -> { scope: string[] } that `runner/scope.mjs` later compiles
+// per item. `isValidItems` validates shape only here — it never compiles or
+// checks the globs themselves (that is `compileScope`'s job, pinned
+// separately in `runner-scope.test.ts`). Each case below changes exactly one
+// thing from a minimal, otherwise-valid `items` map, so a refusal can only
+// come from the rule under test.
+//
+// `allowRulebook` is deliberately exercised here as an UNKNOWN key: an items
+// entry is `{ scope }` only, per the brief's own shape for this key.
+describe('RP-619 P6 — loadRunnerConfig validates the optional items map', () => {
+  it('refuses an items entry with an empty scope or an unknown key', async () => {
+    const { loadRunnerConfig } = await load();
+
+    const emptyScope = loadRunnerConfig(
+      JSON.stringify({ ...MINIMAL, items: { 'RP-1': { scope: [] } } }),
+    );
+    expect(emptyScope).toEqual({ ok: false, reason: 'invalid-items' });
+
+    const unknownKey = loadRunnerConfig(
+      JSON.stringify({ ...MINIMAL, items: { 'RP-1': { scope: ['a/b.ts'], allowRulebook: [] } } }),
+    );
+    expect(unknownKey).toEqual({ ok: false, reason: 'invalid-items' });
+
+    const nonStringScope = loadRunnerConfig(
+      JSON.stringify({ ...MINIMAL, items: { 'RP-1': { scope: ['a/b.ts', 1] } } }),
+    );
+    expect(nonStringScope).toEqual({ ok: false, reason: 'invalid-items' });
+
+    const itemsNotAnObject = loadRunnerConfig(JSON.stringify({ ...MINIMAL, items: ['RP-1'] }));
+    expect(itemsNotAnObject).toEqual({ ok: false, reason: 'invalid-items' });
+
+    const entryNotAnObject = loadRunnerConfig(
+      JSON.stringify({ ...MINIMAL, items: { 'RP-1': ['a/b.ts'] } }),
+    );
+    expect(entryNotAnObject).toEqual({ ok: false, reason: 'invalid-items' });
+
+    // Contrast: the same shape, minus the violation, passes this rule — and
+    // `items` is absent from every other test's config, so this also proves
+    // the key stays genuinely optional.
+    const valid = loadRunnerConfig(
+      JSON.stringify({ ...MINIMAL, items: { 'RP-1': { scope: ['a/b.ts'] } } }),
+    );
+    expect(valid).toMatchObject({ ok: true, config: { items: { 'RP-1': { scope: ['a/b.ts'] } } } });
+  });
+});
