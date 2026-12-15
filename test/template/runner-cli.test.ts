@@ -15,19 +15,9 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
 import { gitEnv } from '../../packages/cli/src/lib/git-env.js';
-import { skipUnless } from '../helpers/env.js';
+import { onlyOnDarwin, skipUnless } from '../helpers/env.js';
 import { removeFixture } from '../helpers/remove-fixture.js';
 import { stubCommand } from '../helpers/stub-command.js';
-
-/** The opposite of `onlyOnWindows()` — see check-run-graceful.test.ts's own
- * copy of this helper for why it stays local rather than moving to env.ts. */
-const onlyOnPosix = (): { ok: boolean; reason: string } => ({
-  ok: process.platform !== 'win32',
-  reason:
-    "the runner refuses to run on win32 (macOS/POSIX only — runner.mjs's own configuration " +
-    'gate rejects it before dispatch), and these two tests drive a real runner session ' +
-    'end-to-end rather than exercising the unsupported-platform refusal itself',
-});
 
 /**
  * RP-619 — the actual runner entry point, not injected loop ports.
@@ -198,7 +188,7 @@ describe('RP-619 — runner.mjs CLI configuration gate', () => {
     const result = await invoke(rig.root, rig.env);
     const output = `${result.stdout}\n${result.stderr}`;
 
-    if (process.platform === 'win32') {
+    if (process.platform !== 'darwin') {
       expect(result.code).not.toBe(0);
       expect(output).toMatch(/macOS|win32|unsupported/i);
     } else {
@@ -245,7 +235,7 @@ describe('RP-619 — runner.mjs CLI configuration gate', () => {
     const result = await invoke(rig.root, rig.env);
     const output = `${result.stdout}\n${result.stderr}`;
 
-    if (process.platform === 'win32') {
+    if (process.platform !== 'darwin') {
       expect(result.code).not.toBe(0);
       expect(output).toMatch(/macOS|win32|unsupported/i);
       return;
@@ -268,7 +258,7 @@ describe('RP-619 — runner.mjs CLI configuration gate', () => {
     const result = await invoke(rig.root, rig.env);
     const output = `${result.stdout}\n${result.stderr}`;
 
-    if (process.platform === 'win32') {
+    if (process.platform !== 'darwin') {
       expect(result.code).not.toBe(0);
       expect(output).toMatch(/macOS|win32|unsupported/i);
       expect(await fileText(path.join(rig.runDir, 'events.jsonl'))).toBeNull();
@@ -325,7 +315,7 @@ describe('RP-619 — runner.mjs CLI configuration gate', () => {
     }
     const output = `${result!.stdout}\n${result!.stderr}`;
 
-    if (process.platform === 'win32') {
+    if (process.platform !== 'darwin') {
       expect(result!.code).not.toBe(0);
       expect(output).toMatch(/macOS|win32|unsupported/i);
       expect(await fileText(rig.marker)).toBeNull();
@@ -417,7 +407,7 @@ describe('RP-619 — runner.mjs CLI configuration gate', () => {
   });
 
   it('RP-619 r4 S2 — never runs a session-planted fsmonitor during post-session git', async (ctx) => {
-    skipUnless(ctx, onlyOnPosix().ok, onlyOnPosix().reason);
+    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
     const rig = await fixture(JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }), {
       attempt: true,
       plan: '## Agent queue\n- ship runner fixture [runner-owned]\n\n## Operator queue\n',
@@ -482,7 +472,7 @@ describe('RP-619 — runner.mjs CLI configuration gate', () => {
   });
 
   it("RP-619 r4 S2 — post-session git runs with the minimal env, never the runner's full ambient process.env", async (ctx) => {
-    skipUnless(ctx, onlyOnPosix().ok, onlyOnPosix().reason);
+    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
     const rig = await fixture(JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }), {
       attempt: true,
       plan: '## Agent queue\n- ship runner fixture [runner-owned]\n\n## Operator queue\n',
@@ -568,7 +558,7 @@ describe('RP-619 — runner.mjs CLI configuration gate', () => {
   // `credential.helper` rather than the session-safe reset silently
   // replacing it with an empty value.
   it('RP-619 r5 K1(b) — post-session git still honours a GLOBAL credential.helper', async (ctx) => {
-    skipUnless(ctx, onlyOnPosix().ok, onlyOnPosix().reason);
+    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
     const rig = await fixture(JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }), {
       attempt: true,
       plan: '## Agent queue\n- ship runner fixture [runner-owned]\n\n## Operator queue\n',
@@ -674,7 +664,7 @@ describe('RP-619 — runner.mjs CLI configuration gate', () => {
     }
 
     const output = `${result!.stdout}\n${result!.stderr}`;
-    if (process.platform === 'win32') {
+    if (process.platform !== 'darwin') {
       expect(result!.code).not.toBe(0);
       expect(output).toMatch(/macOS|win32|unsupported/i);
       return;
@@ -745,7 +735,7 @@ process.exit(0);
       } finally {
         gh.restore();
       }
-      if (process.platform === 'win32') {
+      if (process.platform !== 'darwin') {
         expect(result!.code).not.toBe(0);
         return;
       }
@@ -821,7 +811,7 @@ process.exit(0);
     }
 
     const output = `${result!.stdout}\n${result!.stderr}`;
-    if (process.platform === 'win32') {
+    if (process.platform !== 'darwin') {
       expect(result!.code).not.toBe(0);
       expect(output).toMatch(/macOS|win32|unsupported/i);
       expect(await fileText(rig.marker)).toBeNull();
@@ -921,7 +911,7 @@ process.exit(0);
     }
 
     const output = `${result!.stdout}\n${result!.stderr}`;
-    if (process.platform === 'win32') {
+    if (process.platform !== 'darwin') {
       expect(result!.code).not.toBe(0);
       expect(output).toMatch(/macOS|win32|unsupported/i);
       expect(await fileText(rig.marker)).toBeNull();
@@ -983,7 +973,7 @@ process.exit(0);
     }
 
     const output = `${result!.stdout}\n${result!.stderr}`;
-    if (process.platform === 'win32') {
+    if (process.platform !== 'darwin') {
       expect(result!.code).not.toBe(0);
       expect(output).toMatch(/macOS|win32|unsupported/i);
       expect(await fileText(rig.marker)).toBeNull();
@@ -1020,7 +1010,7 @@ process.exit(0);
   });
 
   it('RP-619 r4 C1 (runner level) — an unreadable plan at the pushed head ends as hold, never completed', async (ctx) => {
-    skipUnless(ctx, onlyOnPosix().ok, onlyOnPosix().reason);
+    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
     const rig = await fixture(JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }), {
       attempt: true,
       plan: '## Agent queue\n- ship fixture [runner-owned]\n\n## Operator queue\n',
@@ -1080,7 +1070,7 @@ process.exit(0);
   // The outcome must be `hold` — the runner must read the configured path,
   // never fall back to (or be fooled by) a hardcoded `PLAN.md`.
   it('RP-619 r5 K3 — a configured non-PLAN.md plan that still lists the item holds, even when a PLAN.md lacking it exists', async (ctx) => {
-    skipUnless(ctx, onlyOnPosix().ok, onlyOnPosix().reason);
+    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
     const rig = await fixture(JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }), {
       attempt: true,
       // The unrelated fallback file: exists, but lacks the item entirely.

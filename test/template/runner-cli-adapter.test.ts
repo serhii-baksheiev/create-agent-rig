@@ -145,7 +145,7 @@ describe('RP-619 — runner CLI respects the configured queue adapter', () => {
     }
 
     const output = `${result!.stdout}\n${result!.stderr}`;
-    if (process.platform === 'win32') {
+    if (process.platform !== 'darwin') {
       expect(result!.code).not.toBe(0);
       expect(output).toMatch(/macOS|win32|unsupported/i);
       expect(await fileText(claudeMarker)).toBeNull();
@@ -275,7 +275,7 @@ describe('RP-619 — runner CLI respects the configured queue adapter', () => {
     }
 
     const output = `${result!.stdout}\n${result!.stderr}`;
-    if (process.platform === 'win32') {
+    if (process.platform !== 'darwin') {
       expect(result!.code).not.toBe(0);
       expect(output).toMatch(/macOS|win32|unsupported/i);
       return;
@@ -383,7 +383,7 @@ describe('RP-619 — runner CLI respects the configured queue adapter', () => {
       gh.restore();
     }
 
-    if (process.platform === 'win32') {
+    if (process.platform !== 'darwin') {
       expect(result!.code).not.toBe(0);
       return;
     }
@@ -443,7 +443,7 @@ describe('RP-619 — runner CLI respects the configured queue adapter', () => {
     });
     const output = `${result.stdout}\n${result.stderr}`;
 
-    if (process.platform === 'win32') {
+    if (process.platform !== 'darwin') {
       expect(result.code).not.toBe(0);
       expect(output).toMatch(/macOS|win32|unsupported/i);
       expect(await fileText(claudeMarker)).toBeNull();
@@ -584,7 +584,7 @@ describe('RP-619 — runner CLI respects the configured queue adapter', () => {
     }
 
     const output = `${result!.stdout}\n${result!.stderr}`;
-    if (process.platform === 'win32') {
+    if (process.platform !== 'darwin') {
       expect(result!.code).not.toBe(0);
       expect(output).toMatch(/macOS|win32|unsupported/i);
       expect(await fileText(claudeMarker)).toBeNull();

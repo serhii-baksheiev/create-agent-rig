@@ -58,7 +58,7 @@ describe('RP-619 runner CLI native run directory', () => {
       );
     });
 
-    if (process.platform === 'win32') {
+    if (process.platform !== 'darwin') {
       expect(result.code).not.toBe(0);
       expect(result.stderr).toMatch(/macOS|win32|unsupported/i);
       return;

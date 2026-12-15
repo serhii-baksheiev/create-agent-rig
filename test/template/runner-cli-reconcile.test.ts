@@ -6,7 +6,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
 import { gitEnv } from '../../packages/cli/src/lib/git-env.js';
-import { skipUnless } from '../helpers/env.js';
+import { onlyOnDarwin, skipUnless } from '../helpers/env.js';
 import { removeFixture } from '../helpers/remove-fixture.js';
 import { stubCommand } from '../helpers/stub-command.js';
 
@@ -28,15 +28,6 @@ const unattendedFlagUrl = pathToFileURL(
 ).href;
 const loadAttempts = () => import(attemptsUrl);
 const run = promisify(execFile);
-/** The opposite of `onlyOnWindows()` — see check-run-graceful.test.ts's own
- * copy of this helper for why it stays local rather than moving to env.ts. */
-const onlyOnPosix = (): { ok: boolean; reason: string } => ({
-  ok: process.platform !== 'win32',
-  reason:
-    "the runner refuses to run on win32 (macOS/POSIX only — runner.mjs's own configuration " +
-    'gate rejects it before dispatch), and these two tests drive a real runner session ' +
-    'end-to-end rather than exercising the unsupported-platform refusal itself',
-});
 
 const roots: string[] = [];
 
@@ -132,7 +123,7 @@ describe('RP-619 G16 — native runner CLI startup reconciliation', () => {
       );
     });
 
-    if (process.platform === 'win32') {
+    if (process.platform !== 'darwin') {
       expect(result.code).not.toBe(0);
       expect(result.stderr).toMatch(/macOS|win32|unsupported/i);
       expect(attempts.listRecords({ commonDir })).toEqual([
@@ -266,7 +257,7 @@ describe('RP-619 G16 — native runner CLI startup reconciliation', () => {
 
     try {
       const failed = await invoke(true);
-      if (process.platform === 'win32') {
+      if (process.platform !== 'darwin') {
         expect(failed.code).not.toBe(0);
         expect(failed.stderr).toMatch(/macOS|win32|unsupported/i);
         return;
@@ -356,7 +347,7 @@ describe('RP-619 G16 — native runner CLI startup reconciliation', () => {
           resolve({ code: error ? ((error as { code?: number }).code ?? 1) : 0, stderr }),
       );
     });
-    if (process.platform === 'win32') {
+    if (process.platform !== 'darwin') {
       expect(result.code).not.toBe(0);
       return;
     }
@@ -373,7 +364,7 @@ describe('RP-619 G16 — native runner CLI startup reconciliation', () => {
   });
 
   it('records a confirmed-dead registered check-run as interrupted, clears its owned flag, and stops before a new runner-owned item dispatches', async (ctx) => {
-    skipUnless(ctx, onlyOnPosix().ok, onlyOnPosix().reason);
+    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
     const root = await mkdtemp(path.join(tmpdir(), 'runner-cli-reconcile-dead-'));
     roots.push(root);
     const runDir = path.join(root, 'fresh-run');
@@ -565,7 +556,7 @@ describe('RP-619 G16 — native runner CLI startup reconciliation', () => {
     const flagAfterStartup = await nativeUnattended('read', { env: flagEnv });
     await nativeUnattended('clear', { env: flagEnv });
 
-    if (process.platform === 'win32') {
+    if (process.platform !== 'darwin') {
       expect(result.code).not.toBe(0);
       expect(result.stderr).toMatch(/macOS|win32|unsupported/i);
       expect(attempts.listRecords({ commonDir })).toEqual([
@@ -609,7 +600,7 @@ describe('RP-619 G16 — native runner CLI startup reconciliation', () => {
   });
 
   it('holds a confirmed-dead record when its scoped unattended flag names another item, retaining it before any next dispatch', async (ctx) => {
-    skipUnless(ctx, onlyOnPosix().ok, onlyOnPosix().reason);
+    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
     const root = await mkdtemp(path.join(tmpdir(), 'runner-cli-reconcile-foreign-flag-'));
     roots.push(root);
     const runDir = path.join(root, 'fresh-run');
@@ -769,7 +760,7 @@ describe('RP-619 G16 — native runner CLI startup reconciliation', () => {
     const flagAfterStartup = await nativeUnattended('read', { env: flagEnv });
     await nativeUnattended('clear', { env: flagEnv });
 
-    if (process.platform === 'win32') {
+    if (process.platform !== 'darwin') {
       expect(result!.code).not.toBe(0);
       expect(result!.stderr).toMatch(/macOS|win32|unsupported/i);
       expect(attempts.listRecords({ commonDir })).toEqual([
@@ -925,7 +916,7 @@ describe('RP-619 G16 — native runner CLI startup reconciliation', () => {
       gh.restore();
     }
 
-    if (process.platform === 'win32') {
+    if (process.platform !== 'darwin') {
       expect(result!.code).not.toBe(0);
       expect(result!.stderr).toMatch(/macOS|win32|unsupported/i);
       expect(attempts.listRecords({ commonDir })).toEqual([
@@ -1038,7 +1029,7 @@ describe('RP-619 G16 — native runner CLI startup reconciliation', () => {
       gh.restore();
     }
 
-    if (process.platform === 'win32') {
+    if (process.platform !== 'darwin') {
       expect(result!.code).not.toBe(0);
       expect(result!.stderr).toMatch(/macOS|win32|unsupported/i);
       expect(attempts.listRecords({ commonDir })).toEqual([

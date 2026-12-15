@@ -179,9 +179,17 @@ export const preAttemptStop = async ({ candidates }, { brakeIsOn, readRunState, 
 };
 
 export const main = async (_argv, { platform = process.platform, print } = {}) => {
+  // RP-619 S7 (owner decision c25903): the runner supports macOS only. See
+  // test/template/runner-selection.test.ts › "refuses linux the same way
+  // win32 is refused, naming macOS as the only supported platform (RP-619 S7)".
   if (platform === 'win32') {
     const result = { ok: false, reason: 'win32-unsupported' };
     print?.('runner is supported on macOS, not win32\n');
+    return result;
+  }
+  if (platform !== 'darwin') {
+    const result = { ok: false, reason: 'platform-unsupported' };
+    print?.(`runner is supported on macOS only, not ${platform}\n`);
     return result;
   }
   return { ok: true };

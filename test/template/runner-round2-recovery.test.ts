@@ -6,7 +6,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
 import { gitEnv } from '../../packages/cli/src/lib/git-env.js';
-import { skipUnless } from '../helpers/env.js';
+import { onlyOnDarwin, skipUnless } from '../helpers/env.js';
 import { removeFixture } from '../helpers/remove-fixture.js';
 import { stubCommand } from '../helpers/stub-command.js';
 
@@ -14,16 +14,6 @@ import { stubCommand } from '../helpers/stub-command.js';
  * RP-619 round 2 recovery is native: a dead check-run parent alone does not
  * prove that a detached checked child left no survivor.
  */
-
-/** The opposite of `onlyOnWindows()` — see check-run-graceful.test.ts's own
- * copy of this helper for why it stays local rather than moving to env.ts. */
-const onlyOnPosix = (): { ok: boolean; reason: string } => ({
-  ok: process.platform !== 'win32',
-  reason:
-    "the runner refuses to run on win32 (macOS/POSIX only — runner.mjs's own configuration " +
-    'gate rejects it before dispatch), and these two tests drive a real runner session ' +
-    'end-to-end rather than exercising the unsupported-platform refusal itself',
-});
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const universal = path.join(repoRoot, 'templates', 'agent-os', 'universal');
@@ -190,7 +180,7 @@ describe('RP-619 round 2 — native startup recovery ownership', () => {
         );
       });
 
-      if (process.platform === 'win32') {
+      if (process.platform !== 'darwin') {
         expect(result.code).not.toBe(0);
         return;
       }
@@ -216,7 +206,7 @@ describe('RP-619 round 2 — native startup recovery ownership', () => {
   });
 
   it('reconciles a dead check-run after its owned attempt journal records a complete clean receipt', async (ctx) => {
-    skipUnless(ctx, onlyOnPosix().ok, onlyOnPosix().reason);
+    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
     const root = await mkdtemp(path.join(tmpdir(), 'runner-round2-recovery-clean-receipt-'));
     roots.push(root);
     const runDir = path.join(root, 'fresh-run');
@@ -331,7 +321,7 @@ describe('RP-619 round 2 — native startup recovery ownership', () => {
         );
       });
 
-      if (process.platform === 'win32') {
+      if (process.platform !== 'darwin') {
         expect(result.code).not.toBe(0);
         return;
       }
@@ -445,7 +435,7 @@ describe('RP-619 round 2 — native startup recovery ownership', () => {
       gh.restore();
     }
 
-    if (process.platform === 'win32') {
+    if (process.platform !== 'darwin') {
       expect(result!.code).not.toBe(0);
       return;
     }
@@ -570,7 +560,7 @@ describe('RP-619 round 2 — native startup recovery ownership', () => {
       gh.restore();
     }
 
-    if (process.platform === 'win32') {
+    if (process.platform !== 'darwin') {
       expect(result!.code).not.toBe(0);
       return;
     }

@@ -186,4 +186,30 @@ describe('RP-619 G13 — runner selection', () => {
     expect(printed).toMatch(/macOS|win32/i);
     expect(attempts).toBe(0);
   });
+
+  it('refuses linux the same way win32 is refused, naming macOS as the only supported platform (RP-619 S7)', async () => {
+    const { main } = await loadRunner();
+    let attempts = 0;
+    let printed = '';
+
+    const linuxResult = await main([], {
+      platform: 'linux',
+      print: (line: string) => {
+        printed += line;
+      },
+      runLoop: () => {
+        attempts += 1;
+      },
+    });
+
+    expect(linuxResult.ok).toBe(false);
+    expect(printed).toMatch(/macOS/i);
+    expect(attempts).toBe(0);
+
+    // Contrast: darwin is the one platform this gate lets through — proves
+    // the refusal above is "not darwin", not "not win32" repeated under a
+    // new name.
+    const darwinResult = await main([], { platform: 'darwin' });
+    expect(darwinResult.ok).toBe(true);
+  });
 });
