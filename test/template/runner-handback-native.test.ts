@@ -52,6 +52,44 @@ type OwnedFixture = {
   env: NodeJS.ProcessEnv;
 };
 
+// RP-619 PR3b round N: `hasCompleteCleanSurvivorReceipt`/`nativeHandBackProof`
+// (runner.mjs:252-261, 774-778, 833-835) read only a receipt's `name` and
+// `survivors` fields — never a timestamp or pid — so one real, clean
+// `check-run.mjs --grace` receipt, generated once and copied byte-for-byte
+// into every fixture, proves exactly what a freshly spawned one would,
+// without paying a fresh child-process spawn per fixture.
+let ownedCheckReceiptPromise: Promise<string> | undefined;
+const ownedCheckReceipt = (): Promise<string> => {
+  if (!ownedCheckReceiptPromise) {
+    ownedCheckReceiptPromise = (async () => {
+      const receiptRoot = await mkdtemp(path.join(tmpdir(), 'runner-handback-native-receipt-'));
+      try {
+        await run(
+          process.execPath,
+          [
+            path.join(scripts, 'check-run.mjs'),
+            '--name',
+            'runner-owned-token',
+            '--timeout',
+            '30',
+            '--grace',
+            '5',
+            '--',
+            process.execPath,
+            '-e',
+            'process.exit(0)',
+          ],
+          { cwd: receiptRoot, env: { ...gitEnv(), RIG_RUN_DIR: receiptRoot } },
+        );
+        return await readFile(path.join(receiptRoot, 'events.jsonl'), 'utf8');
+      } finally {
+        await removeFixture(receiptRoot);
+      }
+    })();
+  }
+  return ownedCheckReceiptPromise;
+};
+
 const ownedFixture = async (): Promise<OwnedFixture> => {
   const root = await mkdtemp(path.join(tmpdir(), 'runner-handback-native-owned-'));
   roots.push(root);
@@ -106,23 +144,7 @@ const ownedFixture = async (): Promise<OwnedFixture> => {
   const attemptPath = path.join(root, '.git', 'rig-runner', 'attempts', '1.json');
   await mkdir(path.dirname(attemptPath), { recursive: true });
   await mkdir(attemptRunDir, { recursive: true });
-  await run(
-    process.execPath,
-    [
-      path.join(root, '.claude', 'scripts', 'check-run.mjs'),
-      '--name',
-      'runner-owned-token',
-      '--timeout',
-      '30',
-      '--grace',
-      '5',
-      '--',
-      process.execPath,
-      '-e',
-      'process.exit(0)',
-    ],
-    { cwd: root, env: { ...gitEnv(), RIG_RUN_DIR: attemptRunDir } },
-  );
+  await writeFile(path.join(attemptRunDir, 'events.jsonl'), await ownedCheckReceipt(), 'utf8');
   await writeFile(
     attemptPath,
     JSON.stringify({
@@ -506,187 +528,189 @@ describe('RP-619 PR3b — native hand-back command contract', () => {
     ).resolves.toBe(`${JSON.stringify({ branch: 'runner/1-owned', headSha: fixture.headSha })}\n`);
   });
 
-  it('refuses a completed attempt without its journal acknowledgement or exact existing liveness and origin proof', async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
-    const scenarios: Array<{
-      name: string;
-      terminalJournaled: boolean | undefined;
-      mutate: (fixture: OwnedFixture) => Promise<void>;
-    }> = [
-      {
-        name: 'no terminal journal acknowledgement',
-        terminalJournaled: undefined,
-        mutate: async () => {},
+  // RP-619 PR3b round N: one `it` per scenario, not a loop inside a single
+  // `it` — each fixture build (`ownedFixture`) is real git-repo setup and
+  // was pushing this single test's combined cost to the suite's 15s budget.
+  // `it.each`'s row callback never receives a `TestContext` in this
+  // project's vitest (see check-run.test.ts's own note by the same name),
+  // so `ctx.skip` via `skipUnless` is unavailable there — hence the explicit
+  // `it(...)` per scenario below, exactly as that file's own convention.
+  const refusesCompletedAttemptScenarios: Array<{
+    name: string;
+    terminalJournaled: boolean | undefined;
+    mutate: (fixture: OwnedFixture) => Promise<void>;
+  }> = [
+    {
+      name: 'no terminal journal acknowledgement',
+      terminalJournaled: undefined,
+      mutate: async () => {},
+    },
+    {
+      name: 'an explicit false terminal journal acknowledgement',
+      terminalJournaled: false,
+      mutate: async () => {},
+    },
+    {
+      name: 'a live registered check-run PID',
+      terminalJournaled: true,
+      mutate: async (fixture) => {
+        const record = JSON.parse(await readFile(fixture.attemptPath, 'utf8'));
+        record.registration.checkRunPid = process.pid;
+        await writeFile(fixture.attemptPath, JSON.stringify(record), 'utf8');
       },
-      {
-        name: 'an explicit false terminal journal acknowledgement',
-        terminalJournaled: false,
-        mutate: async () => {},
+    },
+    {
+      name: 'an origin head moved beyond the owned local branch',
+      terminalJournaled: true,
+      mutate: async (fixture) => {
+        await run(
+          'git',
+          ['-C', fixture.ownedWorktree, 'commit', '--allow-empty', '-qm', 'origin moved'],
+          { env: gitEnv() },
+        );
+        await run('git', ['-C', fixture.ownedWorktree, 'push', '-q'], { env: gitEnv() });
+        await run('git', ['-C', fixture.ownedWorktree, 'reset', '--hard', '-q', fixture.headSha], {
+          env: gitEnv(),
+        });
       },
-      {
-        name: 'a live registered check-run PID',
-        terminalJournaled: true,
-        mutate: async (fixture) => {
-          const record = JSON.parse(await readFile(fixture.attemptPath, 'utf8'));
-          record.registration.checkRunPid = process.pid;
-          await writeFile(fixture.attemptPath, JSON.stringify(record), 'utf8');
-        },
-      },
-      {
-        name: 'an origin head moved beyond the owned local branch',
-        terminalJournaled: true,
-        mutate: async (fixture) => {
-          await run(
-            'git',
-            ['-C', fixture.ownedWorktree, 'commit', '--allow-empty', '-qm', 'origin moved'],
-            { env: gitEnv() },
-          );
-          await run('git', ['-C', fixture.ownedWorktree, 'push', '-q'], { env: gitEnv() });
-          await run(
-            'git',
-            ['-C', fixture.ownedWorktree, 'reset', '--hard', '-q', fixture.headSha],
-            {
-              env: gitEnv(),
-            },
-          );
-        },
-      },
-    ];
+    },
+  ];
 
-    for (const scenario of scenarios) {
+  for (const scenario of refusesCompletedAttemptScenarios) {
+    it(`refuses a completed attempt without its journal acknowledgement or exact existing liveness and origin proof — ${scenario.name}`, async (ctx) => {
+      skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
       const fixture = await ownedFixture();
       await markCompletedAwaitingHandBack(fixture, scenario.terminalJournaled);
       await scenario.mutate(fixture);
 
       await expectRemoteProofRefusal(fixture);
-    }
-  });
+    });
+  }
 
-  it('refuses unsafe native ownership evidence and preserves the owned label, attempt record, and any foreign flag', async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
-    const scenarios: Array<{
-      name: string;
-      mutate: (
-        fixture: OwnedFixture,
-      ) => Promise<{ foreignFlag?: { item: string; runDir: string } }>;
-    }> = [
-      {
-        name: 'a live registered check-run PID',
-        mutate: async (fixture) => {
-          const record = JSON.parse(await readFile(fixture.attemptPath, 'utf8'));
-          record.registration.checkRunPid = process.pid;
-          await writeFile(fixture.attemptPath, JSON.stringify(record), 'utf8');
-          return {};
-        },
+  // RP-619 PR3b round N: one `it` per scenario, same reason and convention
+  // as `refusesCompletedAttemptScenarios` above — ten full fixture builds
+  // inside one `it` sat at the suite's 15s budget alone.
+  const refusesUnsafeOwnershipEvidenceScenarios: Array<{
+    name: string;
+    mutate: (fixture: OwnedFixture) => Promise<{ foreignFlag?: { item: string; runDir: string } }>;
+  }> = [
+    {
+      name: 'a live registered check-run PID',
+      mutate: async (fixture) => {
+        const record = JSON.parse(await readFile(fixture.attemptPath, 'utf8'));
+        record.registration.checkRunPid = process.pid;
+        await writeFile(fixture.attemptPath, JSON.stringify(record), 'utf8');
+        return {};
       },
-      {
-        name: 'a missing owned cleanup receipt',
-        mutate: async (fixture) => {
-          await rm(path.join(fixture.attemptRunDir, 'events.jsonl'));
-          return {};
-        },
+    },
+    {
+      name: 'a missing owned cleanup receipt',
+      mutate: async (fixture) => {
+        await rm(path.join(fixture.attemptRunDir, 'events.jsonl'));
+        return {};
       },
-      {
-        name: 'an unsafe owned cleanup receipt',
-        mutate: async (fixture) => {
-          await writeFile(
-            path.join(fixture.attemptRunDir, 'events.jsonl'),
-            `${JSON.stringify({ seq: 1, kind: 'check-result', data: { name: 'runner-owned-token', survivors: { status: 'found', remaining: [1], processGroupEmpty: false, outputFileScan: 'complete' } } })}\n`,
-            'utf8',
-          );
-          return {};
-        },
+    },
+    {
+      name: 'an unsafe owned cleanup receipt',
+      mutate: async (fixture) => {
+        await writeFile(
+          path.join(fixture.attemptRunDir, 'events.jsonl'),
+          `${JSON.stringify({ seq: 1, kind: 'check-result', data: { name: 'runner-owned-token', survivors: { status: 'found', remaining: [1], processGroupEmpty: false, outputFileScan: 'complete' } } })}\n`,
+          'utf8',
+        );
+        return {};
       },
-      {
-        name: 'a worktree on a different branch from the recorded branch',
-        mutate: async (fixture) => {
-          await run(
-            'git',
-            ['-C', fixture.ownedWorktree, 'checkout', '-q', '-b', 'runner/1-moved'],
-            { env: gitEnv() },
-          );
-          return {};
-        },
+    },
+    {
+      name: 'a worktree on a different branch from the recorded branch',
+      mutate: async (fixture) => {
+        await run('git', ['-C', fixture.ownedWorktree, 'checkout', '-q', '-b', 'runner/1-moved'], {
+          env: gitEnv(),
+        });
+        return {};
       },
-      {
-        name: 'a record that points at the main checkout instead of its owned worktree',
-        mutate: async (fixture) => {
-          const record = JSON.parse(await readFile(fixture.attemptPath, 'utf8'));
-          record.worktree = fixture.root;
-          await writeFile(fixture.attemptPath, JSON.stringify(record), 'utf8');
-          return {};
-        },
+    },
+    {
+      name: 'a record that points at the main checkout instead of its owned worktree',
+      mutate: async (fixture) => {
+        const record = JSON.parse(await readFile(fixture.attemptPath, 'utf8'));
+        record.worktree = fixture.root;
+        await writeFile(fixture.attemptPath, JSON.stringify(record), 'utf8');
+        return {};
       },
-      {
-        name: 'a different PLAN item at the recorded ordinal after the attempt base',
-        mutate: async (fixture) => {
-          const planPath = path.join(fixture.root, 'PLAN.md');
-          const plan = await readFile(planPath, 'utf8');
-          await writeFile(
-            planPath,
-            plan.replace('- only this item [runner-owned]', '- a different task [runner-owned]'),
-            'utf8',
-          );
-          return {};
-        },
+    },
+    {
+      name: 'a different PLAN item at the recorded ordinal after the attempt base',
+      mutate: async (fixture) => {
+        const planPath = path.join(fixture.root, 'PLAN.md');
+        const plan = await readFile(planPath, 'utf8');
+        await writeFile(
+          planPath,
+          plan.replace('- only this item [runner-owned]', '- a different task [runner-owned]'),
+          'utf8',
+        );
+        return {};
       },
-      {
-        name: 'malformed durable ownership metadata',
-        mutate: async (fixture) => {
-          await writeFile(fixture.attemptPath, JSON.stringify({ item: '1', token: 7 }), 'utf8');
-          return {};
-        },
+    },
+    {
+      name: 'malformed durable ownership metadata',
+      mutate: async (fixture) => {
+        await writeFile(fixture.attemptPath, JSON.stringify({ item: '1', token: 7 }), 'utf8');
+        return {};
       },
-      {
-        name: 'malformed terminal provenance',
-        mutate: async (fixture) => {
-          const record = JSON.parse(await readFile(fixture.attemptPath, 'utf8'));
-          record.terminal = { outcome: null, trackerProjection: { runDir: 7 } };
-          await writeFile(fixture.attemptPath, JSON.stringify(record), 'utf8');
-          return {};
-        },
+    },
+    {
+      name: 'malformed terminal provenance',
+      mutate: async (fixture) => {
+        const record = JSON.parse(await readFile(fixture.attemptPath, 'utf8'));
+        record.terminal = { outcome: null, trackerProjection: { runDir: 7 } };
+        await writeFile(fixture.attemptPath, JSON.stringify(record), 'utf8');
+        return {};
       },
-      {
-        name: 'a foreign-item unattended flag',
-        mutate: async (fixture) => {
-          const moduleUrl = pathToFileURL(
-            path.join(fixture.root, '.claude', 'scripts', 'unattended-flag.mjs'),
-          ).href;
-          const flags = await import(`${moduleUrl}?${Date.now()}-${Math.random()}`);
-          const foreignFlag = { item: 'RP-foreign', runDir: fixture.attemptRunDir };
-          const flagEnv = { ...fixture.env, CLAUDE_PROJECT_DIR: fixture.ownedWorktree };
-          const flagPath = flags.unattendedFlags(flagEnv)[0];
-          await mkdir(path.dirname(flagPath), { recursive: true });
-          await writeFile(
-            flagPath,
-            `${JSON.stringify({ ...foreignFlag, allow: [], root: fixture.ownedWorktree })}\n`,
-            'utf8',
-          );
-          return { foreignFlag };
-        },
+    },
+    {
+      name: 'a foreign-item unattended flag',
+      mutate: async (fixture) => {
+        const moduleUrl = pathToFileURL(
+          path.join(fixture.root, '.claude', 'scripts', 'unattended-flag.mjs'),
+        ).href;
+        const flags = await import(`${moduleUrl}?${Date.now()}-${Math.random()}`);
+        const foreignFlag = { item: 'RP-foreign', runDir: fixture.attemptRunDir };
+        const flagEnv = { ...fixture.env, CLAUDE_PROJECT_DIR: fixture.ownedWorktree };
+        const flagPath = flags.unattendedFlags(flagEnv)[0];
+        await mkdir(path.dirname(flagPath), { recursive: true });
+        await writeFile(
+          flagPath,
+          `${JSON.stringify({ ...foreignFlag, allow: [], root: fixture.ownedWorktree })}\n`,
+          'utf8',
+        );
+        return { foreignFlag };
       },
-      {
-        name: 'an unattended flag bound to a different run',
-        mutate: async (fixture) => {
-          const moduleUrl = pathToFileURL(
-            path.join(fixture.root, '.claude', 'scripts', 'unattended-flag.mjs'),
-          ).href;
-          const flags = await import(`${moduleUrl}?${Date.now()}-${Math.random()}`);
-          const foreignFlag = { item: '1', runDir: path.join(fixture.root, 'foreign-run') };
-          const flagEnv = { ...fixture.env, CLAUDE_PROJECT_DIR: fixture.ownedWorktree };
-          const flagPath = flags.unattendedFlags(flagEnv)[0];
-          await mkdir(path.dirname(flagPath), { recursive: true });
-          await writeFile(
-            flagPath,
-            `${JSON.stringify({ ...foreignFlag, allow: [], root: fixture.ownedWorktree })}\n`,
-            'utf8',
-          );
-          return { foreignFlag };
-        },
+    },
+    {
+      name: 'an unattended flag bound to a different run',
+      mutate: async (fixture) => {
+        const moduleUrl = pathToFileURL(
+          path.join(fixture.root, '.claude', 'scripts', 'unattended-flag.mjs'),
+        ).href;
+        const flags = await import(`${moduleUrl}?${Date.now()}-${Math.random()}`);
+        const foreignFlag = { item: '1', runDir: path.join(fixture.root, 'foreign-run') };
+        const flagEnv = { ...fixture.env, CLAUDE_PROJECT_DIR: fixture.ownedWorktree };
+        const flagPath = flags.unattendedFlags(flagEnv)[0];
+        await mkdir(path.dirname(flagPath), { recursive: true });
+        await writeFile(
+          flagPath,
+          `${JSON.stringify({ ...foreignFlag, allow: [], root: fixture.ownedWorktree })}\n`,
+          'utf8',
+        );
+        return { foreignFlag };
       },
-    ];
+    },
+  ];
 
-    for (const scenario of scenarios) {
+  for (const scenario of refusesUnsafeOwnershipEvidenceScenarios) {
+    it(`refuses unsafe native ownership evidence and preserves the owned label, attempt record, and any foreign flag — ${scenario.name}`, async (ctx) => {
+      skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
       const fixture = await ownedFixture();
       const mutation = await scenario.mutate(fixture);
       const recordBefore = await readFile(fixture.attemptPath, 'utf8');
@@ -721,6 +745,6 @@ describe('RP-619 PR3b — native hand-back command contract', () => {
             runDir: mutation.foreignFlag.runDir,
           });
       }
-    }
-  });
+    });
+  }
 });
