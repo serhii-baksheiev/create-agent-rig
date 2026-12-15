@@ -147,11 +147,15 @@ describe('layers.json — the core/workflow split (RP-180)', () => {
     expect(Object.keys(await layers()).sort()).toEqual(['process', 'runner', 'workflow']);
   });
 
-  it('ships `runner` as exactly its own two attempt-store files, overlapping neither other layer', async () => {
+  // RP-537: the runner layer's own decision record joins the two runner
+  // scripts — installed only with `runner`, so base (process-only) installs
+  // stay unchanged, per the controller's decision for RP-537.
+  it('ships `runner` as exactly its two runner scripts plus its decision record, overlapping neither other layer', async () => {
     const manifest = await layers();
     expect(manifest.runner).toEqual([
       '.claude/scripts/runner/attempts.mjs',
       '.claude/scripts/runner/runner.mjs',
+      'docs/decisions/runner-layer.md',
     ]);
     const process_ = manifest.process ?? [];
     const workflow = manifest.workflow ?? [];
