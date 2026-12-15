@@ -31,8 +31,8 @@
  * stderr verbatim could echo a secret value the session wove into that ref
  * name.
  *
- * `verifyAttempt({ mirror, base, head, scope, allowRulebook, tokenValues })`
- * checks, in order: history shape (two codes this file names itself, since
+ * `verifyAttempt({ mirror, base, head, scope, allowRulebook, tokenValues,
+ * maxBlobBytes })` checks, in order: history shape (two codes this file names itself, since
  * neither the plan nor the design note does — `no-change` for `head ===
  * base`, `history-not-linear` for a merge commit or a base that is not an
  * ancestor); the six hard-refused paths (`.github/`, `.husky/`,
@@ -81,16 +81,28 @@
  *     match on each `tokenValues` entry and its base64, hex and reversed
  *     forms — not every encoding, and not an entropy analyser;
  *     `lib/secrets.mjs`'s own header states what shapes it knows;
- *   - a changed blob is read with a `maxBuffer` sized from its own
- *     `cat-file -s`, not a fixed cap — so a blob the sweep cannot read for
- *     any reason (oversize for a fixed cap, or corrupt) is refused rather
- *     than silently skipped, never truncated and swept short: a read past
- *     `maxBuffer` throws, and the throw is what the refusal is built from;
- *     this module does not independently re-verify the size `cat-file -s`
- *     reported. `findSecretValues` is called with `limit` set to the blob's
- *     own read length, never its 2 MiB `DEFAULT_SCAN_LIMIT` default, so a
- *     credential shape placed past that default is still found rather than
- *     silently left unswept.
+ *   - a changed blob's own `cat-file -s` size is read and checked against
+ *     `maxBlobBytes` (default 1 MiB, `1024 * 1024`) BEFORE the blob is ever
+ *     read: a blob past the bound is refused `blob-too-large` without
+ *     reading or sweeping its content at all, so a whole-blob sweep never
+ *     does unbounded work on an oversize blob — see
+ *     `test/template/runner-import.test.ts` (absent in a generated rig) ›
+ *     "refuses a changed blob past a maxBlobBytes bound, and accepts the
+ *     same blob under a larger bound", › "with maxBlobBytes omitted,
+ *     refuses a changed blob of exactly 1 MiB + 1 bytes and accepts one of
+ *     exactly 1 MiB", and › "refuses a blob past maxBlobBytes before the
+ *     secret sweep ever runs, and still catches the same credential shape
+ *     once the bound allows it";
+ *   - only once a blob is within `maxBlobBytes` is it read, with a
+ *     `maxBuffer` sized from its own `cat-file -s`, not a fixed cap — so a
+ *     blob the sweep cannot read for any other reason (a corrupted loose
+ *     object) is refused rather than silently skipped, never truncated and
+ *     swept short: a read past `maxBuffer` throws, and the throw is what the
+ *     refusal is built from; this module does not independently re-verify
+ *     the size `cat-file -s` reported. `findSecretValues` is called with
+ *     `limit` set to the blob's own read length, never its 2 MiB
+ *     `DEFAULT_SCAN_LIMIT` default, so a credential shape placed past that
+ *     default is still found rather than silently left unswept.
  *
  * Pinned by `test/template/runner-import.test.ts` (absent in a generated
  * rig) › "copies a plain regular file within the size bound", › "refuses a
@@ -362,10 +374,18 @@ function sweepVariants(tokenValues) {
 
 /**
  * @param {{ mirror: string, base: string, head: string, scope: unknown,
- *   allowRulebook: string[], tokenValues: string[] }} args
+ *   allowRulebook: string[], tokenValues: string[], maxBlobBytes?: number }} args
  * @returns {Promise<{ ok: true } | { refused: string, reason: string }>}
  */
-export async function verifyAttempt({ mirror, base, head, scope, allowRulebook, tokenValues }) {
+export async function verifyAttempt({
+  mirror,
+  base,
+  head,
+  scope,
+  allowRulebook,
+  tokenValues,
+  maxBlobBytes = 1024 * 1024,
+}) {
   const env = gitEnv();
   const git = (args) => execFileSync('git', ['-C', mirror, ...args], { encoding: 'utf8', env });
 
@@ -460,16 +480,35 @@ export async function verifyAttempt({ mirror, base, head, scope, allowRulebook, 
 
   for (const entry of entries) {
     if (ZERO_SHA.test(entry.newSha)) continue;
-    let blob;
+    let size;
     try {
       const sizeOutput = git(['cat-file', '-s', entry.newSha]).trim();
-      const size = Number.parseInt(sizeOutput, 10);
+      size = Number.parseInt(sizeOutput, 10);
       if (!Number.isInteger(size) || size < 0) {
         throw new Error('cat-file -s did not report a usable size');
       }
+    } catch {
+      return {
+        refused: 'secret-in-diff',
+        reason: 'a changed blob could not be read for the secret sweep',
+      };
+    }
+    // The size bound is enforced from the blob's own declared size, BEFORE
+    // the blob is ever read — a changed blob past `maxBlobBytes` (default
+    // 1 MiB) is refused `blob-too-large` without reading or sweeping its
+    // content, so a whole-blob sweep never does unbounded work on an
+    // oversize blob.
+    if (size > maxBlobBytes) {
+      return {
+        refused: 'blob-too-large',
+        reason: 'a changed blob exceeds the configured size bound',
+      };
+    }
+    let blob;
+    try {
       // Sized from the blob's own declared size, never Node's 1 MiB default
-      // `maxBuffer` — a blob this sweep cannot read, for any reason (too
-      // large for that default, or a corrupted loose object), must be
+      // `maxBuffer` — a blob this sweep cannot read, for any reason (a
+      // corrupted loose object; size is already bounded above), must be
       // refused, never silently skipped past both the credential-shape and
       // the swept-value check below.
       blob = execFileSync('git', ['-C', mirror, 'cat-file', '-p', entry.newSha], {

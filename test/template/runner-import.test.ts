@@ -1831,6 +1831,8 @@ describe('RP-619 S2 — verifyAttempt', () => {
       if (!compiled.ok) throw new Error(`fixture scope failed to compile: ${compiled.reason}`);
 
       const { verifyAttempt } = await load();
+      // An explicit bound above this fixture's own size keeps the sweep
+      // reachable at all under the RP-619 `maxBlobBytes` default (1 MiB).
       const result = await verifyAttempt({
         mirror,
         base,
@@ -1838,6 +1840,7 @@ describe('RP-619 S2 — verifyAttempt', () => {
         scope: compiled.scope,
         allowRulebook: [],
         tokenValues: [secret],
+        maxBlobBytes: 4 * 1024 * 1024,
       });
 
       expect(result, 'case 1: oversize blob carrying the swept secret').toEqual({
@@ -1958,6 +1961,8 @@ describe('RP-619 S2 — verifyAttempt', () => {
       if (!compiled.ok) throw new Error(`fixture scope failed to compile: ${compiled.reason}`);
 
       const { verifyAttempt } = await load();
+      // An explicit bound above this fixture's own size keeps the sweep
+      // reachable at all under the RP-619 `maxBlobBytes` default (1 MiB).
       const result = await verifyAttempt({
         mirror,
         base,
@@ -1965,10 +1970,80 @@ describe('RP-619 S2 — verifyAttempt', () => {
         scope: compiled.scope,
         allowRulebook: [],
         tokenValues: [token],
+        maxBlobBytes: 4 * 1024 * 1024,
       });
 
       expect(result).toEqual({ refused: 'secret-in-diff', reason: expect.any(String) });
       expect(JSON.stringify(result)).not.toContain(shapedValue);
+    });
+  });
+
+  // The bound runs AHEAD of the secret sweep, not merely alongside it: a
+  // ~200 KiB blob carrying a credential shape must be refused
+  // `blob-too-large` under a `maxBlobBytes` smaller than its own size, even
+  // though the same blob is well within `findSecretValues`'s 2 MiB
+  // `DEFAULT_SCAN_LIMIT` and would otherwise be swept and refused
+  // `secret-in-diff` — the twin assertion below, against the SAME head,
+  // under a bound the blob fits inside.
+  it('refuses a blob past maxBlobBytes before the secret sweep ever runs, and still catches the same credential shape once the bound allows it', async (ctx) => {
+    skipUnless(ctx, process.platform !== 'win32', WIN32_REASON);
+    await withRoot(async (root) => {
+      const token = 'c5d6e7f8';
+      const ghpPrefix = 'ghp_';
+      const ghpTail = 'T8kR2mW6qZ9nL4dH7yXc';
+      const shapedValue = `${ghpPrefix}${ghpTail}`;
+      const { mirror, stateDir, base } = await setupMirror(root, token);
+      const clone = path.join(stateDir, token, 'clone');
+      await cloneAt({
+        mirror,
+        ref: `refs/rig/base/${token}`,
+        dest: clone,
+        branch: `runner/RP-619-${token}`,
+      });
+      await mkdir(path.join(clone, 'src'), { recursive: true });
+      const padding = 'x'.repeat(200 * 1024);
+      await writeFile(
+        path.join(clone, 'src', 'small-leak.txt'),
+        `${padding}${shapedValue}\n`,
+        'utf8',
+      );
+      gitOk(['add', '-A'], clone);
+      gitOk(['commit', '-q', '-m', 'leak a credential shape in a ~200 KiB blob'], clone);
+      const head = pushHead(clone, mirror, `refs/heads/attempt-${token}`);
+
+      const compiled = compileScope(['src/**']);
+      if (!compiled.ok) throw new Error(`fixture scope failed to compile: ${compiled.reason}`);
+
+      const { verifyAttempt } = await load();
+      const tooSmallBound = await verifyAttempt({
+        mirror,
+        base,
+        head,
+        scope: compiled.scope,
+        allowRulebook: [],
+        tokenValues: [token],
+        maxBlobBytes: 64 * 1024,
+      });
+      expect(tooSmallBound, 'bound smaller than the blob: refused before any sweep').toEqual({
+        refused: 'blob-too-large',
+        reason: expect.stringMatching(/\S/),
+      });
+
+      const roomyBound = await verifyAttempt({
+        mirror,
+        base,
+        head,
+        scope: compiled.scope,
+        allowRulebook: [],
+        tokenValues: [token],
+        maxBlobBytes: 1024 * 1024,
+      });
+      expect(roomyBound, 'bound larger than the blob: the sweep still runs and catches it').toEqual(
+        {
+          refused: 'secret-in-diff',
+          reason: expect.any(String),
+        },
+      );
     });
   });
 
@@ -2553,6 +2628,122 @@ describe('RP-619 S2 — verifyAttempt', () => {
 
       expect(result).toEqual({ refused: 'secret-in-diff', reason: expect.any(String) });
       expect(JSON.stringify(result)).not.toContain(secret);
+    });
+  });
+
+  it('refuses a changed blob past a maxBlobBytes bound, and accepts the same blob under a larger bound', async (ctx) => {
+    skipUnless(ctx, process.platform !== 'win32', WIN32_REASON);
+    await withRoot(async (root) => {
+      const token = 'a1b2c3d4';
+      const { mirror, stateDir, base } = await setupMirror(root, token);
+      const clone = path.join(stateDir, token, 'clone');
+      await cloneAt({
+        mirror,
+        ref: `refs/rig/base/${token}`,
+        dest: clone,
+        branch: `runner/RP-619-${token}`,
+      });
+      await mkdir(path.join(clone, 'src'), { recursive: true });
+      const filler =
+        'calm meadow quiet pine lake soft breeze slow river old stone wall sheep graze\n';
+      const content = filler.repeat(Math.ceil((100 * 1024) / filler.length));
+      await writeFile(path.join(clone, 'src', 'large.txt'), content, 'utf8');
+      gitOk(['add', '-A'], clone);
+      gitOk(['commit', '-q', '-m', 'add a large in-scope file'], clone);
+      const head = pushHead(clone, mirror, `refs/heads/attempt-${token}`);
+      const compiled = compileScope(['src/**']);
+      if (!compiled.ok) throw new Error(`fixture scope failed to compile: ${compiled.reason}`);
+
+      const { verifyAttempt } = await load();
+      const accepted = await verifyAttempt({
+        mirror,
+        base,
+        head,
+        scope: compiled.scope,
+        allowRulebook: [],
+        tokenValues: [token],
+        maxBlobBytes: 1024 * 1024,
+      });
+      expect(accepted).toEqual({ ok: true });
+
+      const refused = await verifyAttempt({
+        mirror,
+        base,
+        head,
+        scope: compiled.scope,
+        allowRulebook: [],
+        tokenValues: [token],
+        maxBlobBytes: 64 * 1024,
+      });
+      expect(refused).toEqual({ refused: 'blob-too-large', reason: expect.stringMatching(/\S/) });
+    });
+  });
+
+  it('with maxBlobBytes omitted, refuses a changed blob of exactly 1 MiB + 1 bytes and accepts one of exactly 1 MiB', async (ctx) => {
+    skipUnless(ctx, process.platform !== 'win32', WIN32_REASON);
+    await withRoot(async (root) => {
+      const token = 'b2c3d4a1';
+      const { mirror, stateDir, base } = await setupMirror(root, token);
+      const clone = path.join(stateDir, token, 'clone');
+      await cloneAt({
+        mirror,
+        ref: `refs/rig/base/${token}`,
+        dest: clone,
+        branch: `runner/RP-619-${token}`,
+      });
+      await mkdir(path.join(clone, 'src'), { recursive: true });
+      const atBound = 'a'.repeat(1024 * 1024);
+      await writeFile(path.join(clone, 'src', 'at-bound.txt'), atBound, 'utf8');
+      gitOk(['add', '-A'], clone);
+      gitOk(['commit', '-q', '-m', 'add a blob of exactly the default bound'], clone);
+      const headAtBound = pushHead(clone, mirror, `refs/heads/attempt-${token}-at-bound`);
+
+      const overBound = `${atBound}a`;
+      await writeFile(path.join(clone, 'src', 'at-bound.txt'), overBound, 'utf8');
+      gitOk(['add', '-A'], clone);
+      gitOk(['commit', '-q', '-m', 'grow the blob one byte past the default bound'], clone);
+      const headOverBound = pushHead(clone, mirror, `refs/heads/attempt-${token}-over-bound`);
+
+      // Independent-oracle confirmation of the exact fixture byte counts,
+      // via git's own `cat-file -s`, never any length this file computed —
+      // a boundary test with an unverified fixture size proves nothing.
+      const atBoundSize = gitOk(
+        ['-C', mirror, 'cat-file', '-s', `${headAtBound}:src/at-bound.txt`],
+        root,
+      );
+      expect(atBoundSize).toBe('1048576');
+      const overBoundSize = gitOk(
+        ['-C', mirror, 'cat-file', '-s', `${headOverBound}:src/at-bound.txt`],
+        root,
+      );
+      expect(overBoundSize).toBe('1048577');
+
+      const compiled = compileScope(['src/**']);
+      if (!compiled.ok) throw new Error(`fixture scope failed to compile: ${compiled.reason}`);
+
+      const { verifyAttempt } = await load();
+      const atBoundResult = await verifyAttempt({
+        mirror,
+        base,
+        head: headAtBound,
+        scope: compiled.scope,
+        allowRulebook: [],
+        tokenValues: [token],
+      });
+      expect(atBoundResult, 'exactly 1 MiB, maxBlobBytes omitted').toEqual({ ok: true });
+
+      const overBoundResult = await verifyAttempt({
+        mirror,
+        base,
+        head: headOverBound,
+        scope: compiled.scope,
+        allowRulebook: [],
+        tokenValues: [token],
+      });
+      expect(overBoundResult, '1 MiB + 1 byte, maxBlobBytes omitted').toEqual({
+        refused: 'blob-too-large',
+        reason: expect.stringMatching(/\S/),
+      });
     });
   });
 });
