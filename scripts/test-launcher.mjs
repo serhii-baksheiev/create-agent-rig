@@ -15,38 +15,94 @@
 // command with `TMPDIR`/`TMP`/`TEMP` pointed at `<root>/tmp` → on exit,
 // write a bounded tail of the child's stderr to
 // `<base>/rig-test-diagnostics/<id>.log` (outside the root, so it survives
-// the root's removal) ONLY when the run failed (nonzero exit) or was
-// interrupted, then remove the root and preserve the child's exit code. A
+// the root's removal) ONLY when the run failed (nonzero exit, ›
+// "propagates the child exit code on failure, removes the root, and writes
+// bounded diagnostics outside it") or was interrupted (› "an interrupted
+// run writes diagnostics"), then on POSIX removes the root only after the
+// child's process group is confirmed gone and preserves the child's exit
+// code. A
 // missing-binary spawn failure is reported the same way — named on stderr,
-// root removed, nonzero exit — never an uncaught crash. SIGTERM/SIGINT to
-// the launcher stop the child's whole process tree, remove the root, and
-// exit 128+signal.
+// root removed, nonzero exit — never an uncaught crash. SIGTERM
+// (test/template/test-launcher.test.ts › "stops the child process tree and
+// removes the root when SIGTERM reaches the launcher, exiting 143"), SIGINT
+// (› "SIGINT stops the tree, removes the root and exits 130") and SIGHUP
+// (› "SIGHUP stops the tree, removes the root and exits 129") to the
+// launcher all stop the child's whole process tree and exit 128+signal.
+// A POSIX root is retained when cessation cannot be confirmed, including ›
+// "retains its root when POSIX tree stop is denied only for the live fixture
+// group" and › "retains its root when successful POSIX TERM and KILL leave
+// the fixture group observable". An ordinary FAILING exit also stops whatever
+// remains of the child's process group before the root is removed, on POSIX — ›
+// "after a failing child exits, a grandchild it left behind is stopped
+// before the root is removed"; the same path runs for an ordinary
+// successful exit too, but that half is not exercised by any test in this
+// repository.
 //
 // Env seams: `RIG_TEST_LAUNCHER_BASE` replaces `os.tmpdir()`,
-// `RIG_TEST_MIN_FREE_BYTES` sets the preflight threshold,
+// `RIG_TEST_MIN_FREE_BYTES` sets the preflight threshold, and
 // `RIG_TEST_FAKE_FREE_BYTES` fakes the measured free space (tests only).
+// `RIG_TEST_MIN_FREE_BYTES`, when set, must be a non-negative integer: empty
+// or negative is refused before anything else runs (reclaim, preflight,
+// spawn), rather than silently falling back to a passing default — see
+// test/template/test-launcher.test.ts › "an empty or negative
+// RIG_TEST_MIN_FREE_BYTES is refused, never disables the preflight".
+// Whitespace-only and non-integer values are refused the same way, and
+// `RIG_TEST_FAKE_FREE_BYTES` is validated identically; neither is exercised
+// by any test in this repository.
 //
 // Limits, stated rather than implied:
 //   - the startup reclaim sweep proves ownership from the marker file alone
 //     (this launcher's name, this host, a pid the OS now reports dead via
-//     `process.kill(pid, 0)` returning ESRCH) — see
-//     test/template/test-launcher.test.ts › "removes a stale rig-test-run-*
-//     root whose marker names this launcher, this host, and a now-dead
-//     pid" and the five "never reclaims …" cases beside it. No case in that
-//     file exercises a pid this process cannot signal for a reason OTHER
-//     than ESRCH (EPERM, a foreign pid namespace) — `isAlive` treats that as
-//     alive rather than proof of staleness, but this is not test-backed.
+//     `process.kill(pid, 0)` returning ESRCH, and — when the marker records
+//     a lifecycle record: `empty` before spawn, or POSIX `running` with a
+//     `childPgid` the OS also reports dead) — see
+//     test/template/test-launcher.test.ts ›
+//     "removes a stale rig-test-run-* root whose marker names this launcher,
+//     this host, and a now-dead pid" and, beside it, the cases that must NOT
+//     be reclaimed: › "never reclaims a root whose marker names a pid that is
+//     still alive", › "never reclaims a rig-test-run-* directory with no
+//     marker file at all", › "never reclaims a root whose marker names a
+//     different launcher", › "never reclaims a root whose marker names a
+//     different hostname", › "never reclaims a root whose marker file is not
+//     valid JSON", and › "a later start retains a root whose launcher is
+//     dead but whose child process group is still alive". A pid (launcher or
+//     recorded `childPgid`) in another pid namespace that happens to share
+//     this host's base directory and `hostname()` value — a container
+//     started with `--uts=host` and a bind-mounted `/tmp`, for example — is
+//     invisible to `process.kill` here and reads as ESRCH, i.e. dead, so such
+//     a still-live run could be reclaimed out from under it; not test-backed,
+//     and no namespace/container case exists in this repository's CI or test
+//     suite. A reclaim candidate owned by a different uid on a shared POSIX
+//     host is never removed — see the uid check in `reclaimStaleRoots`; not
+//     exercised by any test in this repository. Likewise, an EPERM or a
+//     malformed lifecycle or `childPgid` evidence reads as "retain", never
+//     "reclaim" — see `reclaimableAfterDeadLauncher`. On Windows the
+//     launcher never records a POSIX process group, so a dead marker is
+//     retained rather than reclaimed unless its pre-spawn `empty` state
+//     proves no child was created.
 //   - a `rig-test-run-*` entry that is itself a symlink is never followed and
 //     never removed, whatever its target looks like — see › "never follows a
 //     rig-test-run-* symlink, and leaves its target untouched".
 //   - stopping the child's process tree sends SIGTERM to the whole process
 //     group first (POSIX) or `taskkill /T` (Windows), then escalates to a
 //     hard kill after a short grace period — a child that ignores SIGTERM is
-//     exactly what › "stops the child process tree … when SIGTERM reaches the
-//     launcher" exercises. The grandchild-kill path is POSIX-only; the
-//     Windows branch (reached when `pnpm test` runs on the `windows-e2e` jobs
-//     in e2e.yml) has not run on Windows at all and is not exercised by any
-//     test in this repository.
+//     exactly what › "stops the child process tree and removes the root
+//     when SIGTERM reaches the launcher, exiting 143" and › "after a
+//     failing child exits, a grandchild it left behind is stopped before
+//     the root is removed" exercise. `stopTree`'s polling loop, which
+//     returns as soon as the group is confirmed gone rather than always
+//     sleeping out the full grace period, is not independently exercised by
+//     any test in this repository (every test above tolerates either
+//     timing). The ordinary (non-signaled) exit path only ever stops the
+//     tree on POSIX. Windows keeps its existing `taskkill /T /F` cleanup
+//     path, but this repository has no native Windows observation of its
+//     ordinary-exit or interrupt tree behavior.
+//   - a launcher killed by SIGKILL (or an OOM kill of the launcher itself)
+//     runs no handler at all: `finish()` never executes, so the root is not
+//     removed immediately. The next start's reclaim sweep is what eventually
+//     removes it — correctly retained, not reclaimed, for as long as the
+//     recorded `childPgid` (the child's own process group, which outlives
+//     the launcher because it is spawned `detached`) is still alive.
 //   - wiring this launcher into `test:unit`/`test` lengthens `TMPDIR` by one
 //     `rig-test-run-<id>/tmp` segment under the base. On this machine, that
 //     was enough to push `test/template/queue-claim-verified.test.ts`'s
@@ -64,10 +120,24 @@
 //     to the top-level `.catch`, which prints it and exits 1, but leaves the
 //     root for the next start's reclaim sweep rather than removing it
 //     immediately. Not exercised by any test in this repository.
+//   - the diagnostics directory itself is refused when it is a symlink
+//     (`lstat`, never followed), and the diagnostics file's own mode denies
+//     every group/other bit — see › "diagnostics are written with
+//     owner-only permissions and never through a symlinked diagnostics
+//     directory". Three related shapes the SAME code also produces are not
+//     exercised by any test in this repository: a pre-existing non-directory
+//     at the diagnostics path that is NOT a symlink (a plain file); the
+//     directory's own `0o700` mode when this launcher creates it fresh; and
+//     the file write's `flag: 'wx'` actually refusing an already-existing
+//     path (rather than merely landing on a fresh one). A failing
+//     `mkdir`/`writeFile` for any of these reasons is reported on stderr and
+//     otherwise ignored: it never changes the child's exit code and never
+//     blocks root removal.
 
 import { spawn } from 'node:child_process';
 import { lstat, mkdir, readdir, readFile, rm, statfs, writeFile } from 'node:fs/promises';
-import { hostname, tmpdir } from 'node:os';
+import { renameSync, writeFileSync } from 'node:fs';
+import { constants as osConstants, hostname, tmpdir } from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 
@@ -80,18 +150,16 @@ const DIAGNOSTICS_BOUND_BYTES = 64 * 1024;
  * in full. */
 const MARKER_MAX_BYTES = 4096;
 /**
- * Measured 2026-12-15 on macOS (Darwin 27.2.0, this machine, load average
- * 27–35 from unrelated concurrent sessions): `env -u RIG_RUN_DIR
- * RIG_TEST_LAUNCHER_BASE=<dedicated dir> RIG_TEST_MIN_FREE_BYTES=1 node
- * scripts/test-launcher.mjs -- pnpm exec vitest run --project unit --project
- * template`, sampled with `du -sk` on the base every 2s, peaked at
- * 213,057,536 bytes. That run did not finish green, so this is a floor, not
- * a verified maximum, and it covers `unit`+`template` only — not
- * the `e2e` project `pnpm test` also wraps. Default is that peak, doubled
- * and rounded up to 512 MiB.
+ * Measured 2026-12-15 on macOS: an ordinary `pnpm test:unit` completed
+ * with exit 0, 250 files and 7,652 passing tests. Thirty `du -sk` samples
+ * under its dedicated fixture base peaked at 227,584 KiB, and the base
+ * retained zero roots afterwards. The 512 MiB default is twice that sampled
+ * peak, rounded up. This covers the unit+template run only and says nothing
+ * about an E2E peak. The older incomplete sample remains in its journal.
  */
 const DEFAULT_MIN_FREE_BYTES = 512 * 1024 * 1024;
 const GRACE_PERIOD_MS = 1500;
+const GRACE_POLL_MS = 50;
 
 function parseCommand(argv) {
   if (argv[0] !== '--' || argv.length < 2) {
@@ -100,11 +168,27 @@ function parseCommand(argv) {
   return argv.slice(1);
 }
 
-function envInt(name) {
+/** A non-negative integer env var, required to be well-formed WHEN SET: an
+ * empty or whitespace-only string, anything that is not a plain integer, or
+ * a negative number, throws rather than being read as "unset" — so a
+ * misconfigured override refuses the run instead of silently falling back to
+ * a passing default. Returns `undefined` only when the variable is entirely
+ * absent, which IS the "use the default" case. */
+function requiredNonNegativeInt(name) {
   const raw = process.env[name];
   if (raw === undefined) return undefined;
-  const value = Number(raw);
-  return Number.isFinite(value) ? value : undefined;
+  const trimmed = raw.trim();
+  if (trimmed === '') {
+    throw new Error(`${name} is set but empty; refusing rather than disabling this check`);
+  }
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(`${name}=${JSON.stringify(raw)} must be a non-negative integer`);
+  }
+  const value = Number(trimmed);
+  if (!Number.isSafeInteger(value)) {
+    throw new Error(`${name}=${JSON.stringify(raw)} is not a safe integer`);
+  }
+  return value;
 }
 
 /** A pid safe to pass to `process.kill`: a positive integer greater than 1,
@@ -114,17 +198,44 @@ function isSafePid(pid) {
   return Number.isInteger(pid) && pid > 1;
 }
 
-/** True unless the OS can prove `pid` on this host is gone (ESRCH). Any other
- * outcome — alive, or a permission/namespace error that leaves it unknown —
- * is "not provably dead", so staleness is never claimed on a guess. */
-function isAlive(pid) {
-  if (!isSafePid(pid)) return true;
+/** True unless `process.kill(target, 0)` (`target` a pid, or a negative pgid
+ * to probe a whole process group) can PROVE `target` is gone: only an ESRCH
+ * error means that. A successful signal (alive) and any other error (e.g.
+ * EPERM — a live target this process cannot signal) both read as "not
+ * provably dead", so staleness is never claimed on a guess. */
+function canSignal(target) {
   try {
-    process.kill(pid, 0);
+    process.kill(target, 0);
     return true;
   } catch (err) {
     return err?.code !== 'ESRCH';
   }
+}
+
+/** True unless the OS can prove `pid` on this host is gone (ESRCH). A
+ * permission error (EPERM) — a live pid this process cannot signal — leaves
+ * it unknown, which counts as "not provably dead" too. */
+function isAlive(pid) {
+  if (!isSafePid(pid)) return true;
+  return canSignal(pid);
+}
+
+/** Whether the process GROUP `pgid` is dead: the only "yes" is
+ * `process.kill(-pgid, 0)` throwing ESRCH. A missing or malformed `pgid`
+ * (not itself a safe pid) is ambiguous, not proof of death, so it answers
+ * "not dead" — reclaim then falls back to the launcher pid alone only when
+ * the marker names no `childPgid` at all. */
+function isGroupDead(pgid) {
+  if (!isSafePid(pgid)) return false;
+  return !canSignal(-pgid);
+}
+
+/** Is `entryStat`'s owner this process's own uid? True on Windows and
+ * wherever `process.getuid` does not exist, where there is no uid to
+ * compare. Not exercised by any test in this repository. */
+function ownedByCurrentUser(entryStat) {
+  if (process.platform === 'win32' || typeof process.getuid !== 'function') return true;
+  return entryStat.uid === process.getuid();
 }
 
 /** Reads and validates one `rig-test-run-*` entry's marker. Returns the
@@ -163,12 +274,27 @@ async function readOwnedMarker(entryPath) {
   return null;
 }
 
+/** Whether a root whose owning launcher is confirmed dead may ALSO be
+ * reclaimed. Only a durable pre-spawn `empty` marker, or a POSIX `running`
+ * marker with a provably dead recorded child group, has enough lifecycle
+ * evidence. Every other marker remains ambiguous and is retained. */
+function reclaimableAfterDeadLauncher(marker) {
+  if (marker.lifecycle === 'empty' && marker.childPgid === undefined) return true;
+  return (
+    process.platform !== 'win32' &&
+    marker.lifecycle === 'running' &&
+    isSafePid(marker.childPgid) &&
+    isGroupDead(marker.childPgid)
+  );
+}
+
 /**
  * Removes every `rig-test-run-*` entry directly under `base` that this
  * launcher can PROVE is its own and stale: a real directory (never a
- * symlink — `lstat`, never followed), with a readable, well-formed marker
- * naming this launcher, this host, and a pid the OS now reports dead. Every
- * other shape is left untouched.
+ * symlink — `lstat`, never followed), owned by this process's own uid
+ * (POSIX), with a readable, well-formed marker naming this launcher, this
+ * host, a pid the OS now reports dead, and — when recorded — a `childPgid`
+ * the OS also reports dead. Every other shape is left untouched.
  */
 async function reclaimStaleRoots(base) {
   const names = await readdir(base).catch(() => []);
@@ -182,24 +308,25 @@ async function reclaimStaleRoots(base) {
       continue;
     }
     if (!entryStat.isDirectory()) continue; // a symlink (or anything else) is never followed
+    if (!ownedByCurrentUser(entryStat)) continue;
     const marker = await readOwnedMarker(entryPath);
     if (!marker) continue;
     if (marker.hostname !== hostname()) continue;
     if (isAlive(marker.pid)) continue;
+    if (!reclaimableAfterDeadLauncher(marker)) continue;
     await rm(entryPath, { recursive: true, force: true }).catch(() => {});
   }
 }
 
-async function measureFreeBytes(base) {
-  const fake = envInt('RIG_TEST_FAKE_FREE_BYTES');
-  if (fake !== undefined) return fake;
+async function measureFreeBytes(base, fakeFreeBytes) {
+  if (fakeFreeBytes !== undefined) return fakeFreeBytes;
   const info = await statfs(base);
   return info.bavail * info.bsize;
 }
 
-async function preflightFreeSpace(base) {
-  const required = envInt('RIG_TEST_MIN_FREE_BYTES') ?? DEFAULT_MIN_FREE_BYTES;
-  const free = await measureFreeBytes(base);
+async function preflightFreeSpace(base, minFreeBytesOverride, fakeFreeBytes) {
+  const required = minFreeBytesOverride ?? DEFAULT_MIN_FREE_BYTES;
+  const free = await measureFreeBytes(base, fakeFreeBytes);
   if (free >= required) return;
   process.stderr.write(
     `test-launcher: ENOSPC — refusing to start on ${base}: ` +
@@ -211,13 +338,16 @@ async function preflightFreeSpace(base) {
 
 class ENOSPCRefusal extends Error {}
 
-/** Stops `pid`'s whole process tree. POSIX: `pid` is the leader of its own
- * process group (the launcher spawns it `detached`), so a signal to `-pid`
- * reaches it and everything under it — test/template/test-launcher.test.ts
- * › "stops the child process tree and removes the root when SIGTERM
- * reaches the launcher, exiting 143". Windows: `taskkill /T` walks the tree
- * Windows itself records; this branch has not run on Windows and is not
- * exercised by any test in this repository. */
+/** Stops `pid`'s whole process tree, returning as soon as the tree is
+ * confirmed gone rather than always waiting out the full grace period.
+ * POSIX: `pid` is the leader of its own process group (the launcher spawns
+ * it `detached`), so a signal to `-pid` reaches it and everything under it —
+ * test/template/test-launcher.test.ts › "stops the child process tree and
+ * removes the root when SIGTERM reaches the launcher, exiting 143" and ›
+ * "after a failing child exits, a grandchild it left behind is stopped
+ * before the root is removed". Windows: `taskkill /T` walks the tree Windows
+ * itself records; this branch has not run on Windows and is not exercised by
+ * any test in this repository. */
 async function stopTree(pid) {
   if (!isSafePid(pid)) return;
   if (process.platform === 'win32') {
@@ -228,17 +358,29 @@ async function stopTree(pid) {
     });
     return;
   }
+  if (isGroupDead(pid)) return true;
   try {
     process.kill(-pid, 'SIGTERM');
   } catch {
-    // already gone
+    return isGroupDead(pid);
   }
-  await new Promise((resolve) => setTimeout(resolve, GRACE_PERIOD_MS));
+  const deadline = Date.now() + GRACE_PERIOD_MS;
+  while (Date.now() < deadline) {
+    if (isGroupDead(pid)) return true;
+    await new Promise((resolve) => setTimeout(resolve, GRACE_POLL_MS));
+  }
+  if (isGroupDead(pid)) return true;
   try {
     process.kill(-pid, 'SIGKILL');
   } catch {
-    // already gone
+    return isGroupDead(pid);
   }
+  const killDeadline = Date.now() + GRACE_PERIOD_MS;
+  while (Date.now() < killDeadline) {
+    if (isGroupDead(pid)) return true;
+    await new Promise((resolve) => setTimeout(resolve, GRACE_POLL_MS));
+  }
+  return isGroupDead(pid);
 }
 
 /** A bounded tail of stderr bytes: never holds more than
@@ -300,38 +442,117 @@ async function createRoot(base) {
   );
 }
 
+/** Writes `diagPath`'s bytes, but only through a real, non-symlinked
+ * diagnostics directory: `lstat` the directory (never followed) and refuse —
+ * with a stderr note, never touching the child's exit code or blocking root
+ * removal — when it is a symlink or any other non-directory. A directory
+ * that does not exist yet is created owner-only (`0o700`); the file itself
+ * is written owner-only (`0o600`) and only when it does not already exist
+ * (`flag: 'wx'`), so a planted file or symlink at the target path is never
+ * opened for writing either. */
+async function writeDiagnostics(diagDir, diagPath, bytes) {
+  try {
+    let dirStat = null;
+    try {
+      dirStat = await lstat(diagDir);
+    } catch {
+      dirStat = null;
+    }
+    if (dirStat === null) {
+      await mkdir(diagDir, { recursive: true, mode: 0o700 });
+    } else if (!dirStat.isDirectory()) {
+      process.stderr.write(
+        `test-launcher: refusing to write diagnostics through ${diagDir} (not a real directory)\n`,
+      );
+      return;
+    }
+    await writeFile(diagPath, bytes, { mode: 0o600, flag: 'wx' });
+  } catch (err) {
+    process.stderr.write(`test-launcher: failed to write diagnostics: ${err?.message || err}\n`);
+  }
+}
+
+/** 128 + the OS's own signal number for `signal`, falling back to SIGHUP's
+ * number (1) for a signal this platform's `os.constants.signals` does not
+ * know — never a hand-maintained table that could silently drift from the
+ * platform's own numbering. */
+function exitCodeForSignal(signal) {
+  return 128 + (osConstants.signals[signal] ?? 1);
+}
+
 async function main() {
   const command = parseCommand(process.argv.slice(2));
+  // Validated before any side effect (reclaim, preflight, spawn): a
+  // misconfigured override must refuse the run, never fall back to a
+  // passing default silently.
+  const minFreeBytesOverride = requiredNonNegativeInt('RIG_TEST_MIN_FREE_BYTES');
+  const fakeFreeBytes = requiredNonNegativeInt('RIG_TEST_FAKE_FREE_BYTES');
   const base = process.env.RIG_TEST_LAUNCHER_BASE || tmpdir();
 
   await mkdir(base, { recursive: true });
   await reclaimStaleRoots(base);
-  await preflightFreeSpace(base);
+  await preflightFreeSpace(base, minFreeBytesOverride, fakeFreeBytes);
 
   const { id, root } = await createRoot(base);
   const tmp = path.join(root, 'tmp');
   await mkdir(tmp, { recursive: true });
-  await writeFile(
-    path.join(root, MARKER_FILE),
-    JSON.stringify({
-      launcher: 'rig-test-launcher',
-      pid: process.pid,
-      hostname: hostname(),
-      startedAt: new Date().toISOString(),
-    }),
-  );
+
+  // Written before the child is spawned, so the fixture's own startup read
+  // of this file can never race it — see test-launcher.test.ts › "isolates
+  // the child under a fresh rig-test-run-* root under the base, and exits 0
+  // on success".
+  const markerPath = path.join(root, MARKER_FILE);
+  const baseMarker = {
+    launcher: 'rig-test-launcher',
+    pid: process.pid,
+    hostname: hostname(),
+    startedAt: new Date().toISOString(),
+    lifecycle: 'empty',
+  };
+  await writeFile(markerPath, JSON.stringify(baseMarker));
 
   const diagDir = path.join(base, DIAGNOSTICS_DIR);
-  await mkdir(diagDir, { recursive: true });
   const diagPath = path.join(diagDir, `${id}.log`);
 
   const [exe, ...args] = command;
+  const launchingMarkerPath = `${markerPath}.${process.pid}.tmp`;
+  writeFileSync(launchingMarkerPath, JSON.stringify({ ...baseMarker, lifecycle: 'launching' }));
+  renameSync(launchingMarkerPath, markerPath);
   const child = spawn(exe, args, {
     cwd: process.cwd(),
     env: { ...process.env, TMPDIR: tmp, TMP: tmp, TEMP: tmp },
     stdio: ['ignore', 'inherit', 'pipe'],
     detached: process.platform !== 'win32',
   });
+
+  // `childPgid` (POSIX only — the child is its own process-group leader
+  // because it is spawned `detached`) is added once the child's pid is
+  // known, by writing a sibling temp file and renaming it over the marker —
+  // atomic on the SAME directory/filesystem, so a concurrent reader of
+  // `markerPath` only ever sees a complete, valid marker, before or after.
+  // See test-launcher.test.ts › "a later start retains a root whose
+  // launcher is dead but whose child process group is still alive". A
+  // failure here (e.g. ENOSPC) is reported and otherwise ignored, never
+  // thrown out of `main()`: the child is already running, and a crash here
+  // must not leave it an orphan with no marker at all, which the next
+  // start's reclaim sweep could never prove dead-and-ownerless. The base
+  // marker (no `childPgid`) is left in place instead, and reclaim then
+  // falls back to the launcher pid alone for this root, same as any older
+  // marker shape. Not exercised by any test in this repository.
+  if (process.platform !== 'win32' && isSafePid(child.pid)) {
+    try {
+      const tmpMarkerPath = `${markerPath}.${process.pid}.tmp`;
+      writeFileSync(
+        tmpMarkerPath,
+        JSON.stringify({ ...baseMarker, lifecycle: 'running', childPgid: child.pid }),
+      );
+      renameSync(tmpMarkerPath, markerPath);
+    } catch (err) {
+      process.stderr.write(
+        `test-launcher: failed to record childPgid in the marker: ${err?.message || err}\n`,
+      );
+    }
+  }
 
   const tail = new TailBuffer(DIAGNOSTICS_BOUND_BYTES);
   child.stderr.on('data', (chunk) => {
@@ -341,33 +562,56 @@ async function main() {
 
   let handlingSignal = false;
   let finished = false;
+  // Memoised so the 'exit' listener below and every `finish` path share one
+  // in-flight `stopTree` call rather than starting a second one.
+  let stopTreePromise = null;
+  function ensureTreeStopped() {
+    stopTreePromise ??= stopTree(child.pid).then((treeStopped) => treeStopped !== false);
+    return stopTreePromise;
+  }
 
   // Diagnostics are a record of what went WRONG, so they are written only
   // when the run itself was not a plain success: a nonzero exit, including
-  // the 128+signal codes the SIGTERM/SIGINT path below produces. A
+  // the 128+signal codes the SIGTERM/SIGINT/SIGHUP path below produces. A
   // successful run leaves no new file in the diagnostics directory, however
   // much the child wrote to stderr — see
   // test-launcher.test.ts › "writes diagnostics only for a failing or
   // interrupted run: a successful child that writes to stderr leaves no new
   // file in the diagnostics directory".
-  async function finish(code) {
+  async function finish(code, treeStopped = true) {
     if (finished) return;
     finished = true;
     if (code !== 0 && tail.length > 0) {
-      await writeFile(diagPath, tail.bytes).catch(() => {});
+      await writeDiagnostics(diagDir, diagPath, tail.bytes);
     }
-    await rm(root, { recursive: true, force: true }).catch(() => {});
+    if (treeStopped || process.platform === 'win32') {
+      await rm(root, { recursive: true, force: true }).catch(() => {});
+    }
     process.exit(code);
   }
 
-  for (const sig of ['SIGTERM', 'SIGINT']) {
+  for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
     process.on(sig, () => {
       if (handlingSignal) return;
       handlingSignal = true;
-      const signalNumber = sig === 'SIGTERM' ? 15 : 2;
-      stopTree(child.pid)
-        .then(() => finish(128 + signalNumber))
-        .catch(() => finish(128 + signalNumber));
+      const exitCode = exitCodeForSignal(sig);
+      ensureTreeStopped()
+        .then((treeStopped) => finish(exitCode, treeStopped))
+        .catch(() => finish(exitCode));
+    });
+  }
+
+  // Starts stopping the rest of the child's process group as soon as the
+  // CHILD process itself exits — on POSIX only; see this file's Limits for
+  // why Windows does not — rather than only on 'close', which a grandchild
+  // still holding the inherited stderr pipe open can delay well past the
+  // child's own death; not independently exercised by any test in this
+  // repository. `handlingSignal`/`finished` are deliberately NOT checked
+  // here: an explicit-signal handler above may already be mid-flight, in
+  // which case `ensureTreeStopped` just returns its existing promise.
+  if (process.platform !== 'win32') {
+    child.on('exit', () => {
+      ensureTreeStopped();
     });
   }
 
@@ -385,13 +629,23 @@ async function main() {
     finish(1);
   });
 
+  // `ensureTreeStopped` here just awaits whatever the 'exit' listener (or an
+  // explicit-signal handler) already started. A child killed by a signal
+  // itself (not via this launcher's own handlers above — e.g. an OOM kill
+  // of the wrapped command) reports that through `signal`, mapped the same
+  // way the explicit-signal path above maps the launcher's own — see
+  // test-launcher.test.ts › "a child killed by a signal makes the launcher
+  // exit 128 plus that signal's number".
   child.on('close', (code, signal) => {
     if (handlingSignal || finished) return;
-    if (signal) {
-      finish(128 + (signal === 'SIGTERM' ? 15 : signal === 'SIGINT' ? 2 : 1));
+    const exitCode = signal ? exitCodeForSignal(signal) : (code ?? 1);
+    if (process.platform === 'win32') {
+      finish(exitCode);
       return;
     }
-    finish(code ?? 1);
+    ensureTreeStopped()
+      .then((treeStopped) => finish(exitCode, treeStopped))
+      .catch(() => finish(exitCode));
   });
 }
 

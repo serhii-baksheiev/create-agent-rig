@@ -1,11 +1,20 @@
 import { spawn } from 'node:child_process';
 import { existsSync, lstatSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, readdir, realpath, symlink, writeFile } from 'node:fs/promises';
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  realpath,
+  stat,
+  symlink,
+  writeFile,
+} from 'node:fs/promises';
 import { hostname, tmpdir } from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { symlinksAvailable, skipUnless } from '../helpers/env.js';
+import { modeBitsExist, symlinksAvailable, skipUnless } from '../helpers/env.js';
 import { removeFixture } from '../helpers/remove-fixture.js';
 
 // RP-666 — `scripts/test-launcher.mjs` gives every full-suite invocation an
@@ -184,6 +193,27 @@ async function rootEntries(dir: string): Promise<string[]> {
   return names.filter((name) => name.startsWith('rig-test-run-'));
 }
 
+/** A pid safe to signal: a file that failed to write, or was emptied by a
+ * race, reads as 0 or NaN — `kill(0, …)` signals the whole process GROUP,
+ * and `kill(NaN, …)` throws for an unrelated reason. Neither is "the
+ * fixture is dead". Module scope: every fixture-liveness check in this file
+ * uses the same definition. */
+function safePid(raw: string): number {
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n <= 1) throw new Error(`refusing to signal an unsafe pid: ${raw}`);
+  return n;
+}
+
+/** The test's own, independent liveness oracle — never the launcher's say-so. */
+function isAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 // --- the fixture child: one configurable script, written once -------------
 
 /**
@@ -218,7 +248,15 @@ if (config.grandchildPidFile) {
   // claims to cover.
   spawn(
     process.execPath,
-    [process.argv[1], JSON.stringify({ pidFile: config.grandchildPidFile, ignoreTerm: true, sleepMs: 120000 })],
+    [
+      process.argv[1],
+      JSON.stringify({
+        pidFile: config.grandchildPidFile,
+        ignoreTerm: true,
+        waitForFile: config.grandchildReleaseFile,
+        sleepMs: 120000,
+      }),
+    ],
     { stdio: 'ignore' },
   );
 }
@@ -360,6 +398,118 @@ afterEach(async () => {
 });
 
 describe('scripts/test-launcher.mjs: running the wrapped command', () => {
+  it('durably records lifecycle empty before atomically promoting the marker to launching', async () => {
+    const preloaderPath = path.join(workDir, 'observe-launcher-pre-launching.mjs');
+    const observationPath = path.join(workDir, 'pre-launching-marker.json');
+    // This launcher-only preloader observes the marker destination
+    // synchronously before its first atomic rename. That is the real
+    // transition from the pre-spawn record to `launching`, without a
+    // filesystem-watch scheduling race or a production-only test seam.
+    await writeFile(
+      preloaderPath,
+      `
+import fs from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+import path from 'node:path';
+
+if (process.argv[1] === process.env.RIG_TEST_LAUNCHER_ENTRY) {
+  const originalRenameSync = fs.renameSync;
+  let observed = false;
+  fs.renameSync = function observedRenameSync(from, to) {
+    if (!observed && path.basename(String(to)) === '.rig-test-root.json' && String(from).endsWith('.tmp')) {
+      const marker = JSON.parse(readFileSync(String(to), 'utf8'));
+      writeFileSync(process.env.RIG_TEST_PRELAUNCHING_OBSERVATION, JSON.stringify(marker), { flag: 'wx' });
+      observed = true;
+    }
+    return originalRenameSync.call(this, from, to);
+  };
+  syncBuiltinESMExports();
+}
+`,
+    );
+
+    const outcome = await runLauncher(
+      ['--', ...childCommand({ exitCode: 0 })],
+      launcherEnv({
+        RIG_TEST_LAUNCHER_BASE: base,
+        RIG_TEST_LAUNCHER_ENTRY: LAUNCHER,
+        RIG_TEST_PRELAUNCHING_OBSERVATION: observationPath,
+        NODE_OPTIONS: `--import=${pathToFileURL(preloaderPath).href}`,
+      }),
+    );
+
+    expect(outcome.code, outcome.stderr).toBe(0);
+    const preLaunchingMarker = JSON.parse(await readFile(observationPath, 'utf8')) as {
+      lifecycle?: string;
+      childPgid?: number;
+    };
+    expect(preLaunchingMarker.lifecycle).toBe('empty');
+    expect(
+      preLaunchingMarker.childPgid,
+      'no child identity may be claimed before the launch transition begins',
+    ).toBeUndefined();
+  });
+
+  it('durably records lifecycle launching before it spawns the wrapped child', async () => {
+    const preloaderPath = path.join(workDir, 'observe-launcher-pre-spawn.mjs');
+    const observationPath = path.join(workDir, 'pre-spawn-marker.json');
+    // This preloader runs only in the launcher process. It patches the
+    // built-in spawn binding before the launcher imports it, then snapshots
+    // the marker synchronously immediately before delegating the ONE exact
+    // fixture-child spawn. It is therefore an observation of the real
+    // launch boundary, not a timer-based race or a production test seam.
+    await writeFile(
+      preloaderPath,
+      `
+import childProcess from 'node:child_process';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+import path from 'node:path';
+
+if (process.argv[1] === process.env.RIG_TEST_LAUNCHER_ENTRY) {
+  const originalSpawn = childProcess.spawn;
+  childProcess.spawn = function observedSpawn(command, args, options) {
+    if (
+      command === process.execPath &&
+      Array.isArray(args) &&
+      args[0] === process.env.RIG_TEST_FIXTURE_CHILD_ENTRY &&
+      typeof options?.env?.TMPDIR === 'string'
+    ) {
+      const root = path.dirname(options.env.TMPDIR);
+      const marker = JSON.parse(readFileSync(path.join(root, '.rig-test-root.json'), 'utf8'));
+      writeFileSync(process.env.RIG_TEST_PRESPAWN_OBSERVATION, JSON.stringify(marker), { flag: 'wx' });
+    }
+    return originalSpawn.call(this, command, args, options);
+  };
+  syncBuiltinESMExports();
+}
+`,
+    );
+
+    const outcome = await runLauncher(
+      ['--', ...childCommand({ exitCode: 0 })],
+      launcherEnv({
+        RIG_TEST_LAUNCHER_BASE: base,
+        RIG_TEST_LAUNCHER_ENTRY: LAUNCHER,
+        RIG_TEST_FIXTURE_CHILD_ENTRY: childScript,
+        RIG_TEST_PRESPAWN_OBSERVATION: observationPath,
+        NODE_OPTIONS: `--import=${pathToFileURL(preloaderPath).href}`,
+      }),
+    );
+
+    expect(outcome.code, outcome.stderr).toBe(0);
+    const preSpawnMarker = JSON.parse(await readFile(observationPath, 'utf8')) as {
+      lifecycle?: string;
+      childPgid?: number;
+    };
+    expect(preSpawnMarker.lifecycle).toBe('launching');
+    expect(
+      preSpawnMarker.childPgid,
+      'no child identity may be claimed before the wrapped child is actually spawned',
+    ).toBeUndefined();
+  });
+
   it('isolates the child under a fresh rig-test-run-* root under the base, and exits 0 on success', async () => {
     const reportPath = path.join(workDir, 'report.json');
     const { child, done } = spawnLauncher(
@@ -377,7 +527,14 @@ describe('scripts/test-launcher.mjs: running the wrapped command', () => {
     const report = JSON.parse(await readFile(reportPath, 'utf8')) as {
       tmp: string;
       root: string;
-      marker: { launcher: string; pid: number; hostname: string; startedAt: unknown } | null;
+      marker: {
+        launcher: string;
+        pid: number;
+        hostname: string;
+        startedAt: unknown;
+        lifecycle?: string;
+        childPgid?: number;
+      } | null;
       pid: number;
     };
 
@@ -394,6 +551,18 @@ describe('scripts/test-launcher.mjs: running the wrapped command', () => {
       report.marker?.pid,
       'the marker names the LAUNCHER process, not the wrapped command',
     ).toBe(launcherPid);
+    // The fixture reads this marker before it writes its own report, while
+    // the wrapped command is still executing. POSIX can durably identify the
+    // detached child group and may therefore advance to `running`; Windows
+    // has no equivalent identity here, so it must remain fail-closed in
+    // `launching` rather than claim that recovery can prove the tree is gone.
+    expect(report.marker?.lifecycle).toBe(process.platform === 'win32' ? 'launching' : 'running');
+    if (process.platform !== 'win32') {
+      expect(
+        report.marker?.childPgid,
+        'a live POSIX child is its detached process-group leader, and recovery needs that identity',
+      ).toBe(report.pid);
+    }
 
     expect(await rootEntries(base)).toEqual([]);
   });
@@ -535,24 +704,8 @@ describe('scripts/test-launcher.mjs: running the wrapped command', () => {
       launcherEnv({ RIG_TEST_LAUNCHER_BASE: base }),
     );
 
-    // A safe pid to signal: a file that failed to write, or was emptied by a
-    // race, reads as 0 or NaN — `kill(0, …)` signals the whole process
-    // GROUP, and `kill(NaN, …)` throws for an unrelated reason. Neither is
-    // "the fixture is dead".
-    const safePid = (raw: string): number => {
-      const n = Number(raw);
-      if (!Number.isInteger(n) || n <= 1)
-        throw new Error(`refusing to signal an unsafe pid: ${raw}`);
-      return n;
-    };
-    const isAlive = (pid: number): boolean => {
-      try {
-        process.kill(pid, 0);
-        return true;
-      } catch {
-        return false;
-      }
-    };
+    let childProvenDead = false;
+    let grandchildProvenDead = false;
 
     try {
       await waitForOrExit(() => existsSync(pidFile) && existsSync(grandchildPidFile), done, 3000);
@@ -574,6 +727,8 @@ describe('scripts/test-launcher.mjs: running the wrapped command', () => {
       expect(outcome.signal).toBeNull();
 
       await waitUntil(() => !isAlive(childPid) && !isAlive(grandchildPid), 3000);
+      childProvenDead = true;
+      grandchildProvenDead = true;
       expect(isAlive(childPid), 'the direct child must be dead after the signal').toBe(false);
       expect(
         isAlive(grandchildPid),
@@ -582,8 +737,14 @@ describe('scripts/test-launcher.mjs: running the wrapped command', () => {
 
       expect(await rootEntries(base)).toEqual([]);
     } finally {
-      for (const file of [pidFile, grandchildPidFile]) {
-        if (!existsSync(file)) continue;
+      // Kill only a pid the assertions above did NOT already prove dead — a
+      // pid already proven dead gets SIGKILLed against a possibly-reused
+      // number otherwise.
+      for (const [file, provenDead] of [
+        [pidFile, childProvenDead],
+        [grandchildPidFile, grandchildProvenDead],
+      ] as const) {
+        if (provenDead || !existsSync(file)) continue;
         try {
           process.kill(safePid(await readFile(file, 'utf8')), 'SIGKILL');
         } catch {
@@ -592,12 +753,479 @@ describe('scripts/test-launcher.mjs: running the wrapped command', () => {
       }
     }
   });
+
+  it('retains its root when POSIX tree stop is denied only for the live fixture group', async (ctx) => {
+    skipUnless(ctx, process.platform !== 'win32', 'process-group denial is POSIX-only');
+
+    const preloaderPath = path.join(workDir, 'deny-fixture-tree-stop.mjs');
+    const releasePath = path.join(workDir, 'release-fixture-child');
+    const reportPath = path.join(workDir, 'denied-stop-report.json');
+    // This runs only in the launcher. It learns the exact fixture child's
+    // detached group at the real spawn boundary, then returns EPERM only for
+    // probes or TERM/KILL requests to that negative group id. All other
+    // process operations delegate unchanged.
+    await writeFile(
+      preloaderPath,
+      `
+import childProcess from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
+
+if (process.argv[1] === process.env.RIG_TEST_LAUNCHER_ENTRY) {
+  const originalSpawn = childProcess.spawn;
+  const originalKill = process.kill;
+  let fixtureGroup;
+  childProcess.spawn = function observedSpawn(command, args, options) {
+    const child = originalSpawn.call(this, command, args, options);
+    if (command === process.execPath && Array.isArray(args) && args[0] === process.env.RIG_TEST_FIXTURE_CHILD_ENTRY) {
+      fixtureGroup = -child.pid;
+    }
+    return child;
+  };
+  process.kill = function denyFixtureGroup(target, signal) {
+    if (target === fixtureGroup && (signal === 0 || signal === 'SIGTERM' || signal === 'SIGKILL')) {
+      const error = new Error('fixture-owned process-group stop denied');
+      error.code = 'EPERM';
+      throw error;
+    }
+    return originalKill.call(this, target, signal);
+  };
+  syncBuiltinESMExports();
+}
+`,
+    );
+
+    const { child, done } = spawnLauncher(
+      [
+        '--',
+        ...childCommand({
+          pidFile: path.join(workDir, 'denied-stop-child.pid'),
+          reportPath,
+          waitForFile: releasePath,
+          exitCode: 0,
+        }),
+      ],
+      launcherEnv({
+        RIG_TEST_LAUNCHER_BASE: base,
+        RIG_TEST_LAUNCHER_ENTRY: LAUNCHER,
+        RIG_TEST_FIXTURE_CHILD_ENTRY: childScript,
+        NODE_OPTIONS: `--import=${pathToFileURL(preloaderPath).href}`,
+      }),
+    );
+
+    let fixturePid: number | undefined;
+    let launcherExit: { code: number | null; signal: NodeJS.Signals | null } | undefined;
+    child.once('exit', (code, signal) => {
+      launcherExit = { code, signal };
+    });
+
+    try {
+      await waitForOrExit(() => existsSync(reportPath), done, 3000);
+      const report = JSON.parse(await readFile(reportPath, 'utf8')) as {
+        root: string;
+        pid: number;
+      };
+      fixturePid = report.pid;
+      expect(
+        isAlive(fixturePid),
+        'the exact fixture child must be alive before launcher SIGTERM',
+      ).toBe(true);
+
+      child.kill('SIGTERM');
+      await waitUntil(() => launcherExit !== undefined, 5000);
+
+      expect(launcherExit?.code, JSON.stringify(launcherExit)).toBe(143);
+      expect(launcherExit?.signal).toBeNull();
+      expect(
+        isAlive(fixturePid),
+        'the denied fixture group must remain alive until its release file',
+      ).toBe(true);
+      expect(
+        existsSync(report.root),
+        'a launcher that cannot stop its live fixture group must retain that group’s root',
+      ).toBe(true);
+    } finally {
+      await writeFile(releasePath, 'release');
+      if (fixturePid !== undefined) {
+        await waitUntil(() => !isAlive(fixturePid!), 3000);
+      }
+      await withTimeout(
+        done,
+        5000,
+        'launcher pipes did not close after the fixture released itself',
+      );
+    }
+  });
+
+  it('retains its root when successful POSIX TERM and KILL leave the fixture group observable', async (ctx) => {
+    skipUnless(ctx, process.platform !== 'win32', 'process-group liveness is POSIX-only');
+
+    const preloaderPath = path.join(workDir, 'pretend-stop-fixture-tree.mjs');
+    const releasePath = path.join(workDir, 'release-observable-fixture-child');
+    const reportPath = path.join(workDir, 'observable-stop-report.json');
+    // Only the exact negative process-group id returned for this fixture
+    // child is intercepted. TERM and KILL report success without touching a
+    // process, while the real `signal 0` probe continues to observe that
+    // group. Every unrelated process operation delegates unchanged.
+    await writeFile(
+      preloaderPath,
+      `
+import childProcess from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
+
+if (process.argv[1] === process.env.RIG_TEST_LAUNCHER_ENTRY) {
+  const originalSpawn = childProcess.spawn;
+  const originalKill = process.kill;
+  let fixtureGroup;
+  childProcess.spawn = function observedSpawn(command, args, options) {
+    const child = originalSpawn.call(this, command, args, options);
+    if (command === process.execPath && Array.isArray(args) && args[0] === process.env.RIG_TEST_FIXTURE_CHILD_ENTRY) {
+      fixtureGroup = -child.pid;
+    }
+    return child;
+  };
+  process.kill = function pretendFixtureGroupStopped(target, signal) {
+    if (target === fixtureGroup && (signal === 'SIGTERM' || signal === 'SIGKILL')) return true;
+    return originalKill.call(this, target, signal);
+  };
+  syncBuiltinESMExports();
+}
+`,
+    );
+
+    const { child, done } = spawnLauncher(
+      [
+        '--',
+        ...childCommand({
+          pidFile: path.join(workDir, 'observable-stop-child.pid'),
+          reportPath,
+          waitForFile: releasePath,
+          exitCode: 0,
+        }),
+      ],
+      launcherEnv({
+        RIG_TEST_LAUNCHER_BASE: base,
+        RIG_TEST_LAUNCHER_ENTRY: LAUNCHER,
+        RIG_TEST_FIXTURE_CHILD_ENTRY: childScript,
+        NODE_OPTIONS: `--import=${pathToFileURL(preloaderPath).href}`,
+      }),
+    );
+
+    let fixturePid: number | undefined;
+    let launcherExit: { code: number | null; signal: NodeJS.Signals | null } | undefined;
+    child.once('exit', (code, signal) => {
+      launcherExit = { code, signal };
+    });
+
+    try {
+      await waitForOrExit(() => existsSync(reportPath), done, 3000);
+      const report = JSON.parse(await readFile(reportPath, 'utf8')) as {
+        root: string;
+        pid: number;
+      };
+      fixturePid = report.pid;
+      expect(
+        isAlive(fixturePid),
+        'the exact fixture child must be alive before launcher SIGTERM',
+      ).toBe(true);
+
+      child.kill('SIGTERM');
+      await waitUntil(() => launcherExit !== undefined, 5000);
+
+      expect(launcherExit?.code, JSON.stringify(launcherExit)).toBe(143);
+      expect(launcherExit?.signal).toBeNull();
+      expect(
+        isAlive(fixturePid),
+        'signal 0 must still observe the fixture group after its fake TERM/KILL requests',
+      ).toBe(true);
+      expect(
+        existsSync(report.root),
+        'a launcher whose completed stop still leaves the fixture group observable must retain its root',
+      ).toBe(true);
+    } finally {
+      await writeFile(releasePath, 'release');
+      if (fixturePid !== undefined) {
+        await waitUntil(() => !isAlive(fixturePid!), 3000);
+      }
+      await withTimeout(
+        done,
+        5000,
+        'launcher pipes did not close after the fixture released itself',
+      );
+    }
+  });
+
+  it('SIGINT stops the tree, removes the root and exits 130', async (ctx) => {
+    skipUnless(ctx, process.platform !== 'win32', 'SIGINT/process-tree semantics are POSIX-only');
+
+    const pidFile = path.join(workDir, 'child.pid');
+    const grandchildPidFile = path.join(workDir, 'grandchild.pid');
+    const { child, done } = spawnLauncher(
+      ['--', ...childCommand({ pidFile, grandchildPidFile, ignoreTerm: true, sleepMs: 60_000 })],
+      launcherEnv({ RIG_TEST_LAUNCHER_BASE: base }),
+    );
+
+    let childProvenDead = false;
+    let grandchildProvenDead = false;
+
+    try {
+      await waitForOrExit(() => existsSync(pidFile) && existsSync(grandchildPidFile), done, 3000);
+      const childPid = safePid(await readFile(pidFile, 'utf8'));
+      const grandchildPid = safePid(await readFile(grandchildPidFile, 'utf8'));
+      expect(isAlive(childPid), 'the direct child must be alive before the signal').toBe(true);
+      expect(isAlive(grandchildPid), 'the grandchild must be alive before the signal').toBe(true);
+
+      child.kill('SIGINT');
+      const outcome = await withTimeout(
+        done,
+        5000,
+        'launcher did not close within 5s of receiving SIGINT',
+      );
+
+      expect(outcome.code, outcome.stderr).toBe(130);
+      expect(outcome.signal).toBeNull();
+
+      await waitUntil(() => !isAlive(childPid) && !isAlive(grandchildPid), 3000);
+      childProvenDead = true;
+      grandchildProvenDead = true;
+      expect(isAlive(childPid), 'the direct child must be dead after the signal').toBe(false);
+      expect(
+        isAlive(grandchildPid),
+        'the grandchild must be dead too — a tree stop, not one pid',
+      ).toBe(false);
+
+      expect(await rootEntries(base)).toEqual([]);
+    } finally {
+      for (const [file, provenDead] of [
+        [pidFile, childProvenDead],
+        [grandchildPidFile, grandchildProvenDead],
+      ] as const) {
+        if (provenDead || !existsSync(file)) continue;
+        try {
+          process.kill(safePid(await readFile(file, 'utf8')), 'SIGKILL');
+        } catch {
+          // already gone, or the pid was never safe to begin with
+        }
+      }
+    }
+  });
+
+  it('SIGHUP stops the tree, removes the root and exits 129', async (ctx) => {
+    skipUnless(ctx, process.platform !== 'win32', 'SIGHUP/process-tree semantics are POSIX-only');
+
+    const pidFile = path.join(workDir, 'child.pid');
+    const grandchildPidFile = path.join(workDir, 'grandchild.pid');
+    const { child, done } = spawnLauncher(
+      ['--', ...childCommand({ pidFile, grandchildPidFile, ignoreTerm: true, sleepMs: 60_000 })],
+      launcherEnv({ RIG_TEST_LAUNCHER_BASE: base }),
+    );
+
+    // Not `done` (it resolves on 'close', which an orphaned child still
+    // holding the inherited stdout pipe open can delay indefinitely): the
+    // launcher's own exit, captured directly and independently of its stdio.
+    let exitInfo: { code: number | null; signal: NodeJS.Signals | null } | undefined;
+    child.once('exit', (code, signal) => {
+      exitInfo = { code, signal };
+    });
+    done.catch(() => {});
+
+    let childProvenDead = false;
+    let grandchildProvenDead = false;
+
+    try {
+      await waitForOrExit(() => existsSync(pidFile) && existsSync(grandchildPidFile), done, 3000);
+      const childPid = safePid(await readFile(pidFile, 'utf8'));
+      const grandchildPid = safePid(await readFile(grandchildPidFile, 'utf8'));
+      expect(isAlive(childPid), 'the direct child must be alive before the signal').toBe(true);
+      expect(isAlive(grandchildPid), 'the grandchild must be alive before the signal').toBe(true);
+
+      child.kill('SIGHUP');
+      await waitUntil(() => exitInfo !== undefined, 5000);
+
+      expect(exitInfo?.code, JSON.stringify(exitInfo)).toBe(129);
+      expect(exitInfo?.signal).toBeNull();
+
+      await waitUntil(() => !isAlive(childPid) && !isAlive(grandchildPid), 3000);
+      childProvenDead = true;
+      grandchildProvenDead = true;
+      expect(isAlive(childPid), 'the direct child must be dead after SIGHUP').toBe(false);
+      expect(
+        isAlive(grandchildPid),
+        'the grandchild must be dead too — a tree stop, not one pid',
+      ).toBe(false);
+
+      expect(await rootEntries(base)).toEqual([]);
+    } finally {
+      for (const [file, provenDead] of [
+        [pidFile, childProvenDead],
+        [grandchildPidFile, grandchildProvenDead],
+      ] as const) {
+        if (provenDead || !existsSync(file)) continue;
+        try {
+          process.kill(safePid(await readFile(file, 'utf8')), 'SIGKILL');
+        } catch {
+          // already gone, or the pid was never safe to begin with
+        }
+      }
+    }
+  });
+
+  it("a child killed by a signal makes the launcher exit 128 plus that signal's number", async (ctx) => {
+    skipUnless(
+      ctx,
+      process.platform !== 'win32',
+      'POSIX signal-to-exit-code mapping is POSIX-only',
+    );
+
+    // The child kills ITSELF with SIGKILL, rather than this test sending the
+    // signal — so `close` reports exactly what a real OOM-killed `vitest`
+    // would: code=null, signal='SIGKILL'. The expected 137 is a literal, not
+    // `os.constants.signals.SIGKILL` — the same computation the launcher's
+    // own fix is expected to use must not also be this test's oracle.
+    const outcome = await runLauncher(
+      ['--', process.execPath, '-e', "process.kill(process.pid, 'SIGKILL')"],
+      launcherEnv({ RIG_TEST_LAUNCHER_BASE: base }),
+    );
+
+    expect(outcome.code, outcome.stderr).toBe(137);
+    expect(outcome.signal).toBeNull();
+    expect(await rootEntries(base)).toEqual([]);
+  });
+
+  it('an interrupted run writes diagnostics', async (ctx) => {
+    skipUnless(ctx, process.platform !== 'win32', 'SIGTERM/process-tree semantics are POSIX-only');
+
+    const SENTINEL = 'INTERRUPTED-RUN-SENTINEL';
+    // A plain inline child (not the shared fixture): it writes its sentinel
+    // once, then idles forever until the launcher stops it — there is
+    // nothing here but what this test needs to observe.
+    const { child, done } = spawnLauncher(
+      [
+        '--',
+        process.execPath,
+        '-e',
+        `process.stderr.write(${JSON.stringify(SENTINEL)} + '\\n'); setInterval(() => {}, 1000);`,
+      ],
+      launcherEnv({ RIG_TEST_LAUNCHER_BASE: base }),
+    );
+
+    let sawSentinel = false;
+    child.stderr!.on('data', (chunk: Buffer) => {
+      if (chunk.toString('utf8').includes(SENTINEL)) sawSentinel = true;
+    });
+
+    await waitForOrExit(() => sawSentinel, done, 3000);
+
+    const entries = await rootEntries(base);
+    expect(entries, 'exactly one active run while the child is alive').toHaveLength(1);
+    const id = entries[0]!.replace(/^rig-test-run-/, '');
+
+    child.kill('SIGTERM');
+    const outcome = await withTimeout(
+      done,
+      5000,
+      'launcher did not close within 5s of receiving SIGTERM',
+    );
+    expect(outcome.code, outcome.stderr).toBe(143);
+
+    const diagPath = path.join(base, 'rig-test-diagnostics', `${id}.log`);
+    expect(existsSync(diagPath), `expected a diagnostics file at ${diagPath}`).toBe(true);
+    expect(await readFile(diagPath, 'utf8')).toContain(SENTINEL);
+  });
+
+  it('after a failing child exits, a grandchild it left behind is stopped before the root is removed', async (ctx) => {
+    skipUnless(ctx, process.platform !== 'win32', 'process-group semantics are POSIX-only');
+
+    // The grandchild is spawned non-detached (same process group as the
+    // direct child), sleeps 120s, and ignores SIGTERM — the fixture's
+    // documented limit on what it can prove. The direct child waits for the
+    // grandchild's own pid file before exiting 1, so the grandchild is
+    // already running by the time the failing exit happens.
+    const grandchildPidFile = path.join(workDir, 'grandchild.pid');
+    const outcome = await runLauncher(
+      ['--', ...childCommand({ grandchildPidFile, waitForFile: grandchildPidFile, exitCode: 1 })],
+      launcherEnv({ RIG_TEST_LAUNCHER_BASE: base }),
+    );
+
+    expect(outcome.code, outcome.stderr).toBe(1);
+    expect(await rootEntries(base), 'the root must be removed once the launcher exits').toEqual([]);
+
+    const grandchildPid = safePid(await readFile(grandchildPidFile, 'utf8'));
+    let grandchildProvenDead = false;
+    try {
+      await waitUntil(() => !isAlive(grandchildPid), 2000);
+      grandchildProvenDead = true;
+      expect(
+        isAlive(grandchildPid),
+        'a grandchild the failing child left behind must be stopped, not merely orphaned, by the time the root it used is removed',
+      ).toBe(false);
+    } finally {
+      if (!grandchildProvenDead) {
+        try {
+          process.kill(grandchildPid, 'SIGKILL');
+        } catch {
+          // already gone
+        }
+      }
+    }
+  });
+
+  it('retains its root on Windows when an ordinary child exit leaves its own detached-stdio grandchild alive', async (ctx) => {
+    skipUnless(ctx, process.platform === 'win32', 'ordinary close gap is Windows-only');
+
+    const grandchildPidFile = path.join(workDir, 'windows-close-grandchild.pid');
+    const grandchildReleaseFile = path.join(workDir, 'release-windows-close-grandchild');
+    const reportPath = path.join(workDir, 'windows-close-report.json');
+    let grandchildPid: number | undefined;
+
+    try {
+      const outcome = await runLauncher(
+        [
+          '--',
+          ...childCommand({
+            grandchildPidFile,
+            grandchildReleaseFile,
+            reportPath,
+            waitForFile: grandchildPidFile,
+            exitCode: 1,
+          }),
+        ],
+        launcherEnv({ RIG_TEST_LAUNCHER_BASE: base }),
+      );
+
+      expect(outcome.code, outcome.stderr).toBe(1);
+      expect(outcome.signal).toBeNull();
+
+      const report = JSON.parse(await readFile(reportPath, 'utf8')) as { root: string };
+      grandchildPid = safePid(await readFile(grandchildPidFile, 'utf8'));
+      expect(
+        isAlive(grandchildPid),
+        'the fixture-owned grandchild must still be alive immediately before its root is checked',
+      ).toBe(true);
+      expect(
+        existsSync(report.root),
+        'an ordinary close may not remove a root while its own detached-stdio grandchild is alive',
+      ).toBe(true);
+    } finally {
+      // The fixture owns this exact process. Releasing it through its
+      // configured file avoids taskkill, a negative pid or any non-fixture
+      // process control, even after the assertion above fails.
+      await writeFile(grandchildReleaseFile, 'release');
+      if (grandchildPid !== undefined) {
+        await waitUntil(() => !isAlive(grandchildPid!), 5000);
+      }
+    }
+  });
 });
 
 describe('scripts/test-launcher.mjs: startup reclaim of stale roots', () => {
   it('removes a stale rig-test-run-* root whose marker names this launcher, this host, and a now-dead pid', async () => {
     const stalePid = await deadPid();
-    const control = await writeStaleRoot('rig-test-run-dead-control', validMarkerJSON(stalePid));
+    const control = await writeStaleRoot(
+      'rig-test-run-dead-control',
+      // This is the only marker state that has positive pre-spawn evidence:
+      // no child was ever created, so no child lifecycle identity is missing.
+      validMarkerJSON(stalePid, { lifecycle: 'empty' }),
+    );
 
     const outcome = await runLauncher(
       ['--', ...childCommand({ exitCode: 0 })],
@@ -610,12 +1238,69 @@ describe('scripts/test-launcher.mjs: startup reclaim of stale roots', () => {
     expect(outcome.code, outcome.stderr).toBe(0);
   });
 
+  it('retains a dead launching root because a child lifecycle may still be unknown', async () => {
+    // `launching` is the durable state the wrapper must record before it
+    // starts the child. A launcher killed in this interval leaves no reliable
+    // child identity, so a later start must retain the root rather than
+    // delete a possibly-live run's TMPDIR. Unlike the preceding
+    // `lifecycle: empty` control, lifecycle state is the sole deciding
+    // attribute here.
+    const ambiguous = await writeStaleRoot(
+      'rig-test-run-launching-unknown-child',
+      validMarkerJSON(await deadPid(), { lifecycle: 'launching' }),
+    );
+
+    const outcome = await runLauncher(
+      ['--', ...childCommand({ exitCode: 0 })],
+      launcherEnv({ RIG_TEST_LAUNCHER_BASE: base }),
+    );
+
+    expect(
+      existsSync(ambiguous),
+      'a dead launcher in lifecycle=launching has no reliable child identity and must be retained',
+    ).toBe(true);
+    expect(outcome.code, outcome.stderr).toBe(0);
+  });
+
+  it('retains dead markers whose lifecycle cannot prove that a child tree is gone', async () => {
+    // Both shapes name this launcher, this host and a launcher PID the OS
+    // has proved dead. Neither can prove the child lifecycle: a pre-schema
+    // marker records no lifecycle at all, and `running` without a child
+    // identity cannot establish that the detached tree has ended. This is
+    // deliberately cross-platform; it does not assume POSIX process groups
+    // or Windows-specific replacement identity.
+    const deadOwnerPid = await deadPid();
+    const ambiguousMarkers = [
+      ['legacy-no-lifecycle', validMarkerJSON(deadOwnerPid)],
+      ['running-without-child-identity', validMarkerJSON(deadOwnerPid, { lifecycle: 'running' })],
+    ] as const;
+    const roots = await Promise.all(
+      ambiguousMarkers.map(([name, marker]) => writeStaleRoot(`rig-test-run-${name}`, marker)),
+    );
+
+    const outcome = await runLauncher(
+      ['--', ...childCommand({ exitCode: 0 })],
+      launcherEnv({ RIG_TEST_LAUNCHER_BASE: base }),
+    );
+
+    for (const [index, [name]] of ambiguousMarkers.entries()) {
+      expect(
+        existsSync(roots[index]!),
+        `${name} cannot prove its child tree is gone and must be retained`,
+      ).toBe(true);
+    }
+    expect(outcome.code, outcome.stderr).toBe(0);
+  });
+
   it('never reclaims a root whose marker names a pid that is still alive', async () => {
     const control = await writeStaleRoot(
       'rig-test-run-dead-control',
-      validMarkerJSON(await deadPid()),
+      validMarkerJSON(await deadPid(), { lifecycle: 'empty' }),
     );
-    const live = await writeStaleRoot('rig-test-run-live-variant', validMarkerJSON(process.pid));
+    const live = await writeStaleRoot(
+      'rig-test-run-live-variant',
+      validMarkerJSON(process.pid, { lifecycle: 'empty' }),
+    );
 
     await runLauncher(
       ['--', ...childCommand({ exitCode: 0 })],
@@ -631,7 +1316,7 @@ describe('scripts/test-launcher.mjs: startup reclaim of stale roots', () => {
   it('never reclaims a rig-test-run-* directory with no marker file at all', async () => {
     const control = await writeStaleRoot(
       'rig-test-run-dead-control',
-      validMarkerJSON(await deadPid()),
+      validMarkerJSON(await deadPid(), { lifecycle: 'empty' }),
     );
     const unmarked = await writeStaleRoot('rig-test-run-no-marker', null);
 
@@ -649,10 +1334,13 @@ describe('scripts/test-launcher.mjs: startup reclaim of stale roots', () => {
 
   it('never reclaims a root whose marker names a different launcher', async () => {
     const dead = await deadPid();
-    const control = await writeStaleRoot('rig-test-run-dead-control', validMarkerJSON(dead));
+    const control = await writeStaleRoot(
+      'rig-test-run-dead-control',
+      validMarkerJSON(dead, { lifecycle: 'empty' }),
+    );
     const otherLauncher = await writeStaleRoot(
       'rig-test-run-other-launcher',
-      validMarkerJSON(dead, { launcher: 'some-other-tool' }),
+      validMarkerJSON(dead, { launcher: 'some-other-tool', lifecycle: 'empty' }),
     );
 
     await runLauncher(
@@ -669,10 +1357,13 @@ describe('scripts/test-launcher.mjs: startup reclaim of stale roots', () => {
 
   it('never reclaims a root whose marker names a different hostname', async () => {
     const dead = await deadPid();
-    const control = await writeStaleRoot('rig-test-run-dead-control', validMarkerJSON(dead));
+    const control = await writeStaleRoot(
+      'rig-test-run-dead-control',
+      validMarkerJSON(dead, { lifecycle: 'empty' }),
+    );
     const otherHost = await writeStaleRoot(
       'rig-test-run-other-host',
-      validMarkerJSON(dead, { hostname: `not-${hostname()}` }),
+      validMarkerJSON(dead, { hostname: `not-${hostname()}`, lifecycle: 'empty' }),
     );
 
     await runLauncher(
@@ -683,14 +1374,14 @@ describe('scripts/test-launcher.mjs: startup reclaim of stale roots', () => {
     expect(existsSync(control), 'the dead-pid control must still be reclaimed').toBe(false);
     expect(
       existsSync(otherHost),
-      'a pid namespace is per-host, so a different hostname’s marker proves nothing about liveness here',
+      'a different hostname’s marker proves nothing about liveness here',
     ).toBe(true);
   });
 
   it('never reclaims a root whose marker file is not valid JSON', async () => {
     const control = await writeStaleRoot(
       'rig-test-run-dead-control',
-      validMarkerJSON(await deadPid()),
+      validMarkerJSON(await deadPid(), { lifecycle: 'empty' }),
     );
     const malformed = await writeStaleRoot('rig-test-run-malformed-marker', '{ not valid json');
 
@@ -711,7 +1402,7 @@ describe('scripts/test-launcher.mjs: startup reclaim of stale roots', () => {
 
     const control = await writeStaleRoot(
       'rig-test-run-dead-control',
-      validMarkerJSON(await deadPid()),
+      validMarkerJSON(await deadPid(), { lifecycle: 'empty' }),
     );
 
     // The target lives OUTSIDE the base/prefix entirely, and on its own looks
@@ -719,7 +1410,10 @@ describe('scripts/test-launcher.mjs: startup reclaim of stale roots', () => {
     // between it and removal is that the entry under `base` is a symlink.
     const target = path.join(workDir, 'real-target-not-under-base');
     await mkdir(path.join(target, 'tmp'), { recursive: true });
-    await writeFile(path.join(target, '.rig-test-root.json'), validMarkerJSON(await deadPid()));
+    await writeFile(
+      path.join(target, '.rig-test-root.json'),
+      validMarkerJSON(await deadPid(), { lifecycle: 'empty' }),
+    );
     const sentinelFile = path.join(target, 'do-not-touch.txt');
     await writeFile(sentinelFile, 'untouched');
 
@@ -746,7 +1440,7 @@ describe('scripts/test-launcher.mjs: startup reclaim of stale roots', () => {
   it('never sweeps the diagnostics directory itself: a log left by an earlier run survives a later start', async () => {
     const control = await writeStaleRoot(
       'rig-test-run-dead-control',
-      validMarkerJSON(await deadPid()),
+      validMarkerJSON(await deadPid(), { lifecycle: 'empty' }),
     );
 
     const diagDir = path.join(base, 'rig-test-diagnostics');
@@ -768,6 +1462,56 @@ describe('scripts/test-launcher.mjs: startup reclaim of stale roots', () => {
     expect(existsSync(control), 'the dead-pid control must still be reclaimed').toBe(false);
     expect(existsSync(oldLog), 'a prior run’s retained diagnostics must never be swept').toBe(true);
     expect(await readFile(oldLog, 'utf8')).toBe('earlier evidence, not this run’s to clean up');
+  });
+
+  it('a later start retains a root whose launcher is dead but whose child process group is still alive', async (ctx) => {
+    skipUnless(ctx, process.platform !== 'win32', 'process-group liveness is POSIX-only');
+
+    // Detached, so the sleeper is the leader of its own session: its pid IS
+    // its process-group id, exactly what a marker's `childPgid` field names.
+    const sleeper = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000);'], {
+      detached: true,
+      stdio: 'ignore',
+    });
+    const sleeperPid = sleeper.pid;
+    if (sleeperPid === undefined) throw new Error('sleeper fixture reported no pid');
+
+    try {
+      await waitUntil(() => isAlive(sleeperPid), 2000);
+
+      // Both roots name a dead LAUNCHER pid — they differ only in childPgid,
+      // so only that one attribute can be what decides reclaim vs. retain.
+      const control = await writeStaleRoot(
+        'rig-test-run-dead-control',
+        validMarkerJSON(await deadPid(), {
+          lifecycle: 'running',
+          childPgid: await deadPid(),
+        }),
+      );
+      const live = await writeStaleRoot(
+        'rig-test-run-live-childpgid',
+        validMarkerJSON(await deadPid(), { lifecycle: 'running', childPgid: sleeperPid }),
+      );
+
+      await runLauncher(
+        ['--', ...childCommand({ exitCode: 0 })],
+        launcherEnv({ RIG_TEST_LAUNCHER_BASE: base }),
+      );
+
+      expect(
+        existsSync(control),
+        'a root whose launcher AND recorded child process group are both dead must still be reclaimed',
+      ).toBe(false);
+      expect(
+        existsSync(live),
+        'a root whose launcher is dead but whose recorded child process group is still alive must be retained',
+      ).toBe(true);
+    } finally {
+      // `sleeper.kill()`, not a raw `process.kill(sleeperPid, …)` — Node
+      // itself tracks whether this handle's process has already exited and
+      // no-ops rather than signalling a possibly-reused pid.
+      sleeper.kill('SIGKILL');
+    }
   });
 });
 
@@ -877,5 +1621,109 @@ describe('scripts/test-launcher.mjs: free-space preflight', () => {
     expect(outcome.stderr).toContain(base);
     expect(outcome.stderr).toContain(String(Number.MAX_SAFE_INTEGER));
     expect(await rootEntries(base), 'no root may be left behind by a refused run').toEqual([]);
+  });
+
+  it('an empty or negative RIG_TEST_MIN_FREE_BYTES is refused, never disables the preflight', async () => {
+    // Abundant fake free space: the only thing that can still refuse the
+    // run is the threshold's own validation, never the ordinary "free <
+    // required" comparison falling back to a passing default.
+    const ABUNDANT_FAKE_FREE_BYTES = Number.MAX_SAFE_INTEGER;
+
+    for (const invalidThreshold of ['', '-1']) {
+      const markerPath = path.join(workDir, `child-ran-${invalidThreshold || 'empty'}.marker`);
+      const outcome = await runLauncher(
+        ['--', ...childCommand({ pidFile: markerPath, exitCode: 0 })],
+        launcherEnv({
+          RIG_TEST_LAUNCHER_BASE: base,
+          RIG_TEST_MIN_FREE_BYTES: invalidThreshold,
+          RIG_TEST_FAKE_FREE_BYTES: String(ABUNDANT_FAKE_FREE_BYTES),
+        }),
+      );
+
+      // `.soft`: so a failure on `''` does not stop `'-1'` from being
+      // observed in the same run.
+      expect
+        .soft(
+          outcome.code,
+          `RIG_TEST_MIN_FREE_BYTES=${JSON.stringify(invalidThreshold)} must be refused rather than silently fall back to a passing default: ${outcome.stderr}`,
+        )
+        .not.toBe(0);
+      expect.soft(existsSync(markerPath), 'the child must never have been spawned').toBe(false);
+      expect
+        .soft(await rootEntries(base), 'no root may be left behind by a refused run')
+        .toEqual([]);
+    }
+  });
+});
+
+describe('scripts/test-launcher.mjs: diagnostics directory safety', () => {
+  it('diagnostics are written with owner-only permissions and never through a symlinked diagnostics directory', async (ctx) => {
+    skipUnless(ctx, symlinksAvailable().ok, symlinksAvailable().reason);
+    skipUnless(ctx, modeBitsExist().ok, modeBitsExist().reason);
+
+    // A file created with the default mode (no explicit `mode` option) under
+    // the ambient umask — if THAT already denies every group/other bit, an
+    // owner-only mode could never be told apart from the environment's own
+    // default here, and the assertion below would be vacuous.
+    const defaultMode = 0o666 & ~process.umask();
+    skipUnless(
+      ctx,
+      (defaultMode & 0o077) !== 0,
+      `the ambient umask (${process.umask().toString(8)}) already denies every group/other bit on a new file by itself, so an explicit owner-only mode could never be told apart from the default here`,
+    );
+
+    // Part 1: a pre-created symlink standing in for the diagnostics
+    // directory must never be followed. The launcher still has to exit with
+    // the child's own code, but no diagnostics file may land in the
+    // symlink's target.
+    const symlinkTarget = path.join(workDir, 'diagnostics-symlink-target');
+    await mkdir(symlinkTarget, { recursive: true });
+    await symlink(symlinkTarget, path.join(base, 'rig-test-diagnostics'), 'dir');
+
+    const floodBytes = 4 * 1024;
+    const outcome = await runLauncher(
+      ['--', ...childCommand({ exitCode: 5, floodBytes })],
+      launcherEnv({ RIG_TEST_LAUNCHER_BASE: base }),
+    );
+
+    expect.soft(outcome.code, outcome.stderr).toBe(5);
+    expect
+      .soft(
+        await readdir(symlinkTarget),
+        'no diagnostics file may be written through a pre-created symlink standing in for the diagnostics directory',
+      )
+      .toEqual([]);
+    expect
+      .soft(
+        lstatSync(path.join(base, 'rig-test-diagnostics')).isSymbolicLink(),
+        'the symlink entry itself must survive, untouched, as a symlink',
+      )
+      .toBe(true);
+
+    // Part 2: a normal run's own diagnostics file is owner-only, whatever
+    // the ambient umask would otherwise allow — a separate, unsymlinked base
+    // so part 1's refusal cannot be what keeps this file from existing.
+    const normalBase = await mkdtemp(path.join(await realpath(tmpdir()), 'rp666-diag-mode-'));
+    try {
+      const reportPath = path.join(workDir, 'mode-report.json');
+      const normalOutcome = await runLauncher(
+        ['--', ...childCommand({ reportPath, exitCode: 4, floodBytes })],
+        launcherEnv({ RIG_TEST_LAUNCHER_BASE: normalBase }),
+      );
+      expect.soft(normalOutcome.code, normalOutcome.stderr).toBe(4);
+
+      const report = JSON.parse(await readFile(reportPath, 'utf8')) as { root: string };
+      const id = path.basename(report.root).replace(/^rig-test-run-/, '');
+      const diagPath = path.join(normalBase, 'rig-test-diagnostics', `${id}.log`);
+      const diagStat = await stat(diagPath);
+      expect
+        .soft(
+          diagStat.mode & 0o077,
+          `diagnostics file mode must deny every group/other bit (ambient umask ${process.umask().toString(8)} would otherwise allow ${(defaultMode & 0o077).toString(8)})`,
+        )
+        .toBe(0);
+    } finally {
+      await removeFixture(normalBase);
+    }
   });
 });
