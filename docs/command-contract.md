@@ -2470,12 +2470,13 @@ provider ownership`); the only delivery path this contract covers is a
   "the workflow layer is exactly the named set RP-180 decided on".
 - **The runner layer.** `--layer runner` and the `runner` value of the
   manifest's `layers` are experimental and outside the 1.x guarantee; the
-  layer ships only its own nine files, none shared with
+  layer ships only its own ten files, none shared with
   `process` or `workflow` — `test/template/layers-split.test.ts` › "ships
-  `runner` as exactly its own nine files, overlapping neither other
+  `runner` as exactly its own ten files, overlapping neither other
   layer".
-  Its payload includes `.claude/runner.json` and the outside-check helper
-  `.claude/scripts/runner/checks.mjs`. Installation assigns the configuration
+  Its payload includes `.claude/runner.json`, the outside-check helper
+  `.claude/scripts/runner/checks.mjs`, and its decision record
+  `docs/decisions/runner-layer.md`. Installation assigns the configuration
   only to this layer — `test/template/runner-install.test.ts` › "assigns
   runner.json only to the opt-in runner layer, leaving process and workflow
   installations unchanged". Runtime reads the main-checkout configuration —

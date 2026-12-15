@@ -1017,6 +1017,39 @@ test('RP650 actual direct gitClone', async () => {
     });
   });
 
+  // RP-665: this caller timed out at 15000ms on Windows Node 22 with no
+  // child/phase evidence at all. Pins that the real `revalidate.mjs`
+  // owner-directed detection-id CLI invocation records a bounded
+  // failure-only node-subprocess stage, the same way the cases above do.
+  it('records a failed actual owner-directed detection-id CLI invocation', async () => {
+    await captureExistingFailure({
+      suiteUrl: pathToFileURL(
+        path.join(repoRoot, 'test', 'template', 'owner-directed-revalidation.test.ts'),
+      ).href,
+      targetTest: 'gives two different branch states two different detection ids',
+      expectedStage: 'stage=node-subprocess',
+    });
+  });
+
+  // RP-665: the historical Windows job 151700122142 timed out in this exact
+  // test, "refuses a GitHub claim when native duplicate-work advances the
+  // selected issue timestamp" (queue-claim-verified.test.ts), with no stage
+  // evidence at all. Pins that the real caller's five ordered phases —
+  // bootstrapProject, nativeSelectionFor, installGhFake, the synchronous
+  // in-process `claim(...)` run as a stage, and the postcondition
+  // assertions — are recorded in order as fixture-stage stages, the same way
+  // the git/node-subprocess cases above are already bounded.
+  it('records a failed actual GitHub claim native duplicate-work timestamp race', async () => {
+    await captureExistingFailure({
+      suiteUrl: pathToFileURL(
+        path.join(repoRoot, 'test', 'template', 'queue-claim-verified.test.ts'),
+      ).href,
+      targetTest:
+        'refuses a GitHub claim when native duplicate-work advances the selected issue timestamp',
+      expectedStage: 'stage=fixture-stage ordinal=5 event=FAILED state=settled',
+    });
+  });
+
   it('refuses an unsafe or unbounded stage label before emitting it', async () => {
     const { createStageDiagnostics } = await load();
     const lines: string[] = [];
@@ -1510,6 +1543,10 @@ test('RP650 actual direct gitClone', async () => {
           },
         } satisfies SubprocessLifecycle,
       });
+      // Attach the rejection handler synchronously, at creation, so the
+      // promise is never briefly unhandled between advanceTimersByTimeAsync
+      // (which settles it) and this test observing the result.
+      const deadlineOutcome = deadlineRun.catch((error: unknown) => error);
 
       let pid: number | undefined;
       for (let attempts = 0; attempts < 200 && pid === undefined; attempts += 1) {
@@ -1524,7 +1561,7 @@ test('RP650 actual direct gitClone', async () => {
       expect(pid, 'controlled child did not report its actual pid').toBeDefined();
 
       await vi.advanceTimersByTimeAsync(500);
-      const failure = await deadlineRun.catch((error: unknown) => error);
+      const failure = await deadlineOutcome;
       expect(deadlineObserverRan).toBe(true);
       expect(failure).toBeInstanceOf(Error);
       expect((failure as Error).message).toMatch(/timed out/i);

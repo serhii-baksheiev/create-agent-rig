@@ -155,8 +155,11 @@ describe('layers.json — the core/workflow split (RP-180)', () => {
   // RP-619 G7: `attribution.mjs` (default-branch-move attribution) joined it
   // too. RP-619 G8 adds `checks.mjs` for outside checks at the pushed head.
   // RP-619 G20 adds the opt-in runner configuration itself: core and workflow
-  // installs must not receive a file that enables runner execution.
-  it('ships `runner` as exactly its own nine files, overlapping neither other layer', async () => {
+  // installs must not receive a file that enables runner execution. RP-537:
+  // the runner layer's own decision record joins the set too — installed
+  // only with `runner`, so base (process-only) installs stay unchanged, per
+  // the controller's decision for RP-537.
+  it('ships `runner` as exactly its own ten files, overlapping neither other layer', async () => {
     const manifest = await layers();
     expect(manifest.runner).toEqual([
       '.claude/scripts/runner/attempts.mjs',
@@ -168,6 +171,7 @@ describe('layers.json — the core/workflow split (RP-180)', () => {
       '.claude/scripts/runner/runner.mjs',
       '.claude/scripts/runner/stop-class.mjs',
       '.claude/runner.json',
+      'docs/decisions/runner-layer.md',
     ]);
     const process_ = manifest.process ?? [];
     const workflow = manifest.workflow ?? [];

@@ -1,6 +1,7 @@
 /**
  * The Claude Code runner loop and its selection/hand-back kernel (RP-618,
- * RP-619 — design note v2 c25502).
+ * RP-619 — design note v2 c25502). Rationale and scope for the runner layer
+ * as a whole: docs/decisions/runner-layer.md
  * All upstream test pointers in this script name the generator suite, absent in a generated rig.
  *
  * The runner never calls `next`, `claim` or `continuation` — it lists items

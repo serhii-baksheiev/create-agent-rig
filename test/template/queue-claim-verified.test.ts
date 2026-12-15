@@ -1509,39 +1509,52 @@ describe('github-issues claim() is verified and stale-selection safe (RP-220)', 
   });
 
   it('refuses a GitHub claim when native duplicate-work advances the selected issue timestamp', async () => {
+    // RP-665: record this test's five phases as failure-only fixture-stage captures.
+    const capture = testCaptureStore.getStore();
+    const stage = <T>(fn: () => Promise<T>): Promise<T> =>
+      capture ? capture.run('fixture-stage', fn) : fn();
+
     const ticket = neutralTicket({ id: '42', updatedAt: T0 });
-    const root = await bootstrapProject(ticket, 'in-progress');
-    const runDir = await nativeSelectionFor(root, ticket, T0);
+    const root = await stage(() => bootstrapProject(ticket, 'in-progress'));
+    const runDir = await stage(() => nativeSelectionFor(root, ticket, T0));
     const nativeMarker = path.join(root, 'native-duplicate-work.log');
-    installed = await installGhFake({
-      state: 'OPEN',
-      labels: [],
-      updatedAt: T0,
-      login: 'me',
-      events: [],
-      ownEventAt: bump(T0, 1000),
-      duplicateWorkPulls: true,
-      nativeCheckMarker: nativeMarker,
-      nativeDuplicateWorkMutation: 'updated-at',
-      nativeUpdatedAt: bump(T0, 1000),
-    });
+    installed = await stage(() =>
+      installGhFake({
+        state: 'OPEN',
+        labels: [],
+        updatedAt: T0,
+        login: 'me',
+        events: [],
+        ownEventAt: bump(T0, 1000),
+        duplicateWorkPulls: true,
+        nativeCheckMarker: nativeMarker,
+        nativeDuplicateWorkMutation: 'updated-at',
+        nativeUpdatedAt: bump(T0, 1000),
+      }),
+    );
 
     await scopedRun(runDir, async () => {
       const { claim } = await load('github-issues.mjs');
-      const result = claim(ticket, { projectRoot: root, currentActor: { id: 'me' } });
+      const result = capture
+        ? capture.runSync('fixture-stage', () =>
+            claim(ticket, { projectRoot: root, currentActor: { id: 'me' } }),
+          )
+        : claim(ticket, { projectRoot: root, currentActor: { id: 'me' } });
 
-      expect(existsSync(nativeMarker)).toBe(true);
-      expect(result).toMatchObject({ ok: false, claimed: false });
-      expect(result).not.toMatchObject({ workflowClaimRecorded: true });
-      const calls = await installed!.calls();
-      expect(calls.some((line) => line.includes('/pulls?state=open'))).toBe(true);
-      expect(
-        calls.some(
-          (line) => line.startsWith('issue edit') && line.includes('--add-label in-progress'),
-        ),
-      ).toBe(false);
-      const persisted = JSON.parse(await readFile(claimPathFor(root, '42'), 'utf8'));
-      expect(persisted.workflowClaim).toBeUndefined();
+      await stage(async () => {
+        expect(existsSync(nativeMarker)).toBe(true);
+        expect(result).toMatchObject({ ok: false, claimed: false });
+        expect(result).not.toMatchObject({ workflowClaimRecorded: true });
+        const calls = await installed!.calls();
+        expect(calls.some((line) => line.includes('/pulls?state=open'))).toBe(true);
+        expect(
+          calls.some(
+            (line) => line.startsWith('issue edit') && line.includes('--add-label in-progress'),
+          ),
+        ).toBe(false);
+        const persisted = JSON.parse(await readFile(claimPathFor(root, '42'), 'utf8'));
+        expect(persisted.workflowClaim).toBeUndefined();
+      });
     });
   });
 

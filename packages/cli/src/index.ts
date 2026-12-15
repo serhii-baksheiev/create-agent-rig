@@ -71,7 +71,8 @@ Options
                     journal, revalidation, claim-records, and the PR-lifecycle
                     helpers) — see init below; default is the core layer only.
   --layer runner    also install the experimental runner layer, which implies
-                    the workflow layer — a Claude Code macOS preview; win32
+                    the workflow layer — its own ten files, shared with
+                    neither other layer. A Claude Code macOS preview; win32
                     and every other non-macOS platform are refused.
                     Successful completion requires a pushed branch with green
                     outside checks. Attempts can also end without completion,

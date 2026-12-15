@@ -11,7 +11,7 @@ named literally".
 
 | workflow  | when                                                                                | runners                                                                                                                                                                                                       |
 | --------- | ----------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ci.yml`  | every pull request and push to master                                               | `ubuntu-latest`, `windows-latest`                                                                                                                                                                             |
+| `ci.yml`  | every pull request and push to master, dispatch                                     | `ubuntu-latest`, `windows-latest`                                                                                                                                                                             |
 | `e2e.yml` | push to master, nightly, dispatch; PRs on CLI/template paths run the Linux job only | `ubuntu-latest` (`e2e`, `e2e-node-24`, `e2e-node-26`), `windows-latest` (`windows-e2e`, `windows-e2e-node-24`, `windows-e2e-node-26`), `macos-latest` (`macos-e2e`, `macos-e2e-node-24`, `macos-e2e-node-26`) |
 
 What each lane runs, and that the Windows and macOS full suites stay off pull
