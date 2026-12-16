@@ -394,16 +394,16 @@ public static class RigJob
         catch { return false; }
     }
 
-    static bool WaitForLiveDecision(string cancelPath, string completePath)
+    static string WaitForLiveDecision(string cancelPath, string completePath)
     {
         var timer = Stopwatch.StartNew();
         while (timer.ElapsedMilliseconds < 5000)
         {
-            if (File.Exists(cancelPath)) return true;
-            if (File.Exists(completePath)) return false;
+            if (File.Exists(cancelPath)) return "cancel";
+            if (File.Exists(completePath)) return "complete";
             Thread.Sleep(10);
         }
-        return false;
+        return "unknown";
     }
 
     public static RigJobResult Run(string command, string cwd, string cancelPath,
@@ -443,10 +443,15 @@ public static class RigJob
             CloseProcessHandles(ref process);
             var result = new RigJobResult { ExitCode = unchecked((int)exitCode), State = JobState(job) };
             if (result.State != "live" || !WriteLiveReady(readyPath)) return result;
-            if (WaitForLiveDecision(cancelPath, completePath))
+            string decision = WaitForLiveDecision(cancelPath, completePath);
+            if (decision == "cancel")
             {
                 Check(TerminateJobObject(job, 1));
                 result.State = WaitForEmptyAfterCancel(job);
+            }
+            else if (decision == "complete")
+            {
+                result.State = JobState(job);
             }
             return result;
         }
