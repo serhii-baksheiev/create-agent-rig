@@ -83,10 +83,10 @@
 //   - a `rig-test-run-*` entry that is itself a symlink is never followed and
 //     never removed, whatever its target looks like — see › "never follows a
 //     rig-test-run-* symlink, and leaves its target untouched".
-//   - stopping the child's process tree sends SIGTERM to the whole process
-//     group first (POSIX) or `taskkill /T` (Windows), then escalates to a
-//     hard kill after a short grace period — a child that ignores SIGTERM is
-//     exactly what › "stops the child process tree and removes the root
+//   - stopping the child's process tree sends SIGTERM to the whole POSIX
+//     process group first, then escalates to a hard kill after a short grace
+//     period — a child that ignores SIGTERM is exactly what › "stops the
+//     child process tree and removes the root
 //     when SIGTERM reaches the launcher, exiting 143" and › "after a
 //     failing child exits, a grandchild it left behind is stopped before
 //     the root is removed" exercise. `stopTree`'s polling loop, which
@@ -94,9 +94,7 @@
 //     sleeping out the full grace period, is not independently exercised by
 //     any test in this repository (every test above tolerates either
 //     timing). The ordinary (non-signaled) exit path only ever stops the
-//     tree on POSIX. Windows keeps its existing `taskkill /T /F` cleanup
-//     path, but this repository has no native Windows observation of its
-//     ordinary-exit or interrupt tree behavior.
+//     tree on POSIX. Windows uses its launch-scoped Job Object instead.
 //   - a launcher killed by SIGKILL (or an OOM kill of the launcher itself)
 //     runs no handler at all: `finish()` never executes, so the root is not
 //     removed immediately. The next start's reclaim sweep is what eventually
@@ -160,6 +158,296 @@ const MARKER_MAX_BYTES = 4096;
 const DEFAULT_MIN_FREE_BYTES = 512 * 1024 * 1024;
 const GRACE_PERIOD_MS = 1500;
 const GRACE_POLL_MS = 50;
+const WINDOWS_STATUS_PREFIX = '.rig-windows-job-status-';
+const WINDOWS_CANCEL_PREFIX = '.rig-windows-job-cancel-';
+
+/** A private, ordinary-exit-only Windows Job Object supervisor. It has no
+ * KILL_ON_JOB_CLOSE limit: after the direct child exits, Job accounting — not
+ * the supervisor process closing — decides whether the launch root is safe to
+ * remove. */
+const WINDOWS_JOB_SUPERVISOR = String.raw`
+$ErrorActionPreference = 'Stop'
+$source = @'
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+
+public sealed class RigJobResult
+{
+    public int ExitCode;
+    public string State;
+    public string SpawnError;
+}
+
+public static class RigJob
+{
+    const uint EXTENDED_STARTUPINFO_PRESENT = 0x00080000;
+    const uint STARTF_USESTDHANDLES = 0x00000100;
+    const uint HANDLE_FLAG_INHERIT = 0x00000001;
+    const uint INFINITE = 0xffffffff;
+    const uint WAIT_OBJECT_0 = 0;
+    const uint WAIT_TIMEOUT = 258;
+    const int JobObjectBasicAccountingInformation = 1;
+    static readonly IntPtr PROC_THREAD_ATTRIBUTE_JOB_LIST = (IntPtr)0x0002000D;
+    static readonly IntPtr PROC_THREAD_ATTRIBUTE_HANDLE_LIST = (IntPtr)0x00020002;
+    static readonly IntPtr STD_INPUT_HANDLE = (IntPtr)(-10);
+    static readonly IntPtr STD_OUTPUT_HANDLE = (IntPtr)(-11);
+    static readonly IntPtr STD_ERROR_HANDLE = (IntPtr)(-12);
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct STARTUPINFO
+    {
+        public int cb;
+        public string lpReserved, lpDesktop, lpTitle;
+        public int dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars, dwFillAttribute, dwFlags;
+        public short wShowWindow, cbReserved2;
+        public IntPtr lpReserved2, hStdInput, hStdOutput, hStdError;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct STARTUPINFOEX
+    {
+        public STARTUPINFO StartupInfo;
+        public IntPtr lpAttributeList;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct PROCESS_INFORMATION
+    {
+        public IntPtr hProcess, hThread;
+        public int dwProcessId, dwThreadId;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct JOBOBJECT_BASIC_ACCOUNTING_INFORMATION
+    {
+        public long TotalUserTime, TotalKernelTime, ThisPeriodTotalUserTime, ThisPeriodTotalKernelTime;
+        public uint TotalPageFaultCount, TotalProcesses, ActiveProcesses, TotalTerminatedProcesses;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern IntPtr CreateJobObject(IntPtr attributes, string name);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool QueryInformationJobObject(IntPtr job, int infoClass,
+        out JOBOBJECT_BASIC_ACCOUNTING_INFORMATION info, int length, IntPtr returnLength);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool TerminateJobObject(IntPtr job, uint exitCode);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool InitializeProcThreadAttributeList(IntPtr list, int count, int flags, ref IntPtr size);
+    [DllImport("kernel32.dll")]
+    static extern void DeleteProcThreadAttributeList(IntPtr list);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool UpdateProcThreadAttribute(IntPtr list, uint flags, IntPtr attribute,
+        IntPtr value, IntPtr size, IntPtr previous, IntPtr returnSize);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool CreateProcess(string application, StringBuilder commandLine,
+        IntPtr processAttributes, IntPtr threadAttributes, bool inheritHandles, uint flags,
+        IntPtr environment, string currentDirectory, ref STARTUPINFOEX startupInfo,
+        out PROCESS_INFORMATION processInformation);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool SetHandleInformation(IntPtr handle, uint mask, uint flags);
+    [DllImport("kernel32.dll")]
+    static extern IntPtr GetStdHandle(IntPtr standardHandle);
+    [DllImport("kernel32.dll")]
+    static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetExitCodeProcess(IntPtr process, out uint exitCode);
+    [DllImport("kernel32.dll")]
+    static extern bool CloseHandle(IntPtr handle);
+
+    static void Check(bool value)
+    {
+        if (!value) throw new Win32Exception(Marshal.GetLastWin32Error());
+    }
+
+    static bool IsValidHandle(IntPtr handle)
+    {
+        return handle != IntPtr.Zero && handle != new IntPtr(-1);
+    }
+
+    public static string Quote(string value)
+    {
+        var result = new StringBuilder("\"");
+        int slashes = 0;
+        foreach (char character in value)
+        {
+            if (character == '\\') { slashes++; continue; }
+            result.Append('\\', character == '\"' ? slashes * 2 + 1 : slashes);
+            result.Append(character);
+            slashes = 0;
+        }
+        result.Append('\\', slashes * 2);
+        result.Append('\"');
+        return result.ToString();
+    }
+
+    static IntPtr[] StandardHandles()
+    {
+        IntPtr input = GetStdHandle(STD_INPUT_HANDLE);
+        IntPtr output = GetStdHandle(STD_OUTPUT_HANDLE);
+        IntPtr error = GetStdHandle(STD_ERROR_HANDLE);
+        if (!IsValidHandle(input) || !IsValidHandle(output) || !IsValidHandle(error))
+            throw new InvalidOperationException("Windows supervisor has invalid standard handles");
+        Check(SetHandleInformation(input, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT));
+        Check(SetHandleInformation(output, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT));
+        Check(SetHandleInformation(error, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT));
+        return new[] { input, output, error };
+    }
+
+    static IntPtr[] DistinctHandles(IntPtr[] standardHandles)
+    {
+        var handles = new List<IntPtr>();
+        foreach (IntPtr handle in standardHandles)
+            if (!handles.Contains(handle)) handles.Add(handle);
+        return handles.ToArray();
+    }
+
+    static PROCESS_INFORMATION CreateInJob(IntPtr job, string command, string cwd)
+    {
+        IntPtr attributeList = IntPtr.Zero;
+        IntPtr jobList = IntPtr.Zero;
+        IntPtr handleList = IntPtr.Zero;
+        bool initialized = false;
+        try
+        {
+            IntPtr attributeBytes = IntPtr.Zero;
+            InitializeProcThreadAttributeList(IntPtr.Zero, 2, 0, ref attributeBytes);
+            if (attributeBytes == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+            attributeList = Marshal.AllocHGlobal(attributeBytes);
+            Check(InitializeProcThreadAttributeList(attributeList, 2, 0, ref attributeBytes));
+            initialized = true;
+
+            jobList = Marshal.AllocHGlobal(IntPtr.Size);
+            Marshal.WriteIntPtr(jobList, job);
+            Check(UpdateProcThreadAttribute(attributeList, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+                jobList, (IntPtr)IntPtr.Size, IntPtr.Zero, IntPtr.Zero));
+
+            IntPtr[] standardHandles = StandardHandles();
+            IntPtr[] inheritedHandles = DistinctHandles(standardHandles);
+            handleList = Marshal.AllocHGlobal(inheritedHandles.Length * IntPtr.Size);
+            Marshal.Copy(inheritedHandles, 0, handleList, inheritedHandles.Length);
+            Check(UpdateProcThreadAttribute(attributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                handleList, (IntPtr)(inheritedHandles.Length * IntPtr.Size), IntPtr.Zero, IntPtr.Zero));
+
+            var startup = new STARTUPINFOEX();
+            startup.StartupInfo.cb = Marshal.SizeOf(typeof(STARTUPINFOEX));
+            startup.StartupInfo.dwFlags = (int)STARTF_USESTDHANDLES;
+            startup.StartupInfo.hStdInput = standardHandles[0];
+            startup.StartupInfo.hStdOutput = standardHandles[1];
+            startup.StartupInfo.hStdError = standardHandles[2];
+            startup.lpAttributeList = attributeList;
+            PROCESS_INFORMATION process;
+            // A null application name makes CreateProcessW use normal PATH lookup.
+            Check(CreateProcess(null, new StringBuilder(command), IntPtr.Zero, IntPtr.Zero,
+                true, EXTENDED_STARTUPINFO_PRESENT, IntPtr.Zero, cwd, ref startup, out process));
+            return process;
+        }
+        finally
+        {
+            if (initialized) DeleteProcThreadAttributeList(attributeList);
+            if (attributeList != IntPtr.Zero) Marshal.FreeHGlobal(attributeList);
+            if (jobList != IntPtr.Zero) Marshal.FreeHGlobal(jobList);
+            if (handleList != IntPtr.Zero) Marshal.FreeHGlobal(handleList);
+        }
+    }
+
+    static string JobState(IntPtr job)
+    {
+        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION accounting;
+        if (!QueryInformationJobObject(job, JobObjectBasicAccountingInformation, out accounting,
+            Marshal.SizeOf(typeof(JOBOBJECT_BASIC_ACCOUNTING_INFORMATION)), IntPtr.Zero)) return "unknown";
+        return accounting.ActiveProcesses == 0 ? "empty" : "live";
+    }
+
+    static void CloseProcessHandles(ref PROCESS_INFORMATION process)
+    {
+        if (process.hThread != IntPtr.Zero) { CloseHandle(process.hThread); process.hThread = IntPtr.Zero; }
+        if (process.hProcess != IntPtr.Zero) { CloseHandle(process.hProcess); process.hProcess = IntPtr.Zero; }
+    }
+
+    static string WaitForEmptyAfterCancel(IntPtr job)
+    {
+        var timer = Stopwatch.StartNew();
+        while (timer.ElapsedMilliseconds < 2000)
+        {
+            string state = JobState(job);
+            if (state == "empty" || state == "unknown") return state;
+            Thread.Sleep(25);
+        }
+        return JobState(job) == "empty" ? "empty" : "unknown";
+    }
+
+    public static RigJobResult Run(string command, string cwd, string cancelPath)
+    {
+        IntPtr job = CreateJobObject(IntPtr.Zero, null);
+        if (job == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+        PROCESS_INFORMATION process = new PROCESS_INFORMATION();
+        try
+        {
+            try
+            {
+                process = CreateInJob(job, command, cwd);
+            }
+            catch (Exception error)
+            {
+                return new RigJobResult {
+                    ExitCode = 1,
+                    State = JobState(job),
+                    SpawnError = error.Message
+                };
+            }
+            while (true)
+            {
+                if (File.Exists(cancelPath))
+                {
+                    Check(TerminateJobObject(job, 1));
+                    CloseProcessHandles(ref process);
+                    return new RigJobResult { ExitCode = 1, State = WaitForEmptyAfterCancel(job) };
+                }
+                uint wait = WaitForSingleObject(process.hProcess, 25);
+                if (wait == WAIT_OBJECT_0) break;
+                if (wait != WAIT_TIMEOUT) throw new Win32Exception(Marshal.GetLastWin32Error());
+            }
+            uint exitCode;
+            Check(GetExitCodeProcess(process.hProcess, out exitCode));
+            CloseProcessHandles(ref process);
+            // One accounting query after the process handles are closed.
+            return new RigJobResult { ExitCode = unchecked((int)exitCode), State = JobState(job) };
+        }
+        finally
+        {
+            CloseProcessHandles(ref process);
+            CloseHandle(job);
+        }
+    }
+}
+'@
+$payload = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($env:RIG_TEST_WINDOWS_JOB_PAYLOAD)) | ConvertFrom-Json
+$exe = [string]$payload.executable
+$cwd = [string]$payload.cwd
+$statusPath = [string]$payload.statusPath
+$cancelPath = [string]$payload.cancelPath
+Remove-Item Env:RIG_TEST_WINDOWS_JOB_PAYLOAD -ErrorAction SilentlyContinue
+try {
+  Add-Type -TypeDefinition $source -Language CSharp
+  $parts = @($payload.args | ForEach-Object { [RigJob]::Quote([string]$_) })
+  $command = ([RigJob]::Quote($exe)) + (($parts | ForEach-Object { ' ' + $_ }) -join '')
+  $result = [RigJob]::Run($command, $cwd, $cancelPath)
+  if ($result.SpawnError) {
+    [Console]::Error.WriteLine(('test-launcher: cannot spawn {0}: {1}' -f $exe, $result.SpawnError))
+  }
+  [IO.File]::WriteAllText($statusPath, ($result | ConvertTo-Json -Compress), [Text.UTF8Encoding]::new($false))
+  exit $result.ExitCode
+} catch {
+  [Console]::Error.WriteLine(('test-launcher: cannot spawn {0}: {1}' -f $exe, $_.Exception.Message))
+  exit 1
+}
+`;
 
 function parseCommand(argv) {
   if (argv[0] !== '--' || argv.length < 2) {
@@ -345,19 +633,11 @@ class ENOSPCRefusal extends Error {}
  * test/template/test-launcher.test.ts › "stops the child process tree and
  * removes the root when SIGTERM reaches the launcher, exiting 143" and ›
  * "after a failing child exits, a grandchild it left behind is stopped
- * before the root is removed". Windows: `taskkill /T` walks the tree Windows
- * itself records; this branch has not run on Windows and is not exercised by
- * any test in this repository. */
+ * before the root is removed. Windows uses the launch-scoped Job Object
+ * supervisor instead. */
 async function stopTree(pid) {
   if (!isSafePid(pid)) return;
-  if (process.platform === 'win32') {
-    await new Promise((resolve) => {
-      const killer = spawn('taskkill', ['/pid', String(pid), '/t', '/f'], { stdio: 'ignore' });
-      killer.on('exit', resolve);
-      killer.on('error', resolve);
-    });
-    return;
-  }
+  if (process.platform === 'win32') return false;
   if (isGroupDead(pid)) return true;
   try {
     process.kill(-pid, 'SIGTERM');
@@ -480,6 +760,21 @@ function exitCodeForSignal(signal) {
   return 128 + (osConstants.signals[signal] ?? 1);
 }
 
+function windowsPowerShellExecutable() {
+  const systemRoot = process.env.SystemRoot || process.env.WINDIR;
+  if (!systemRoot) throw new Error('cannot find the Windows system root for powershell.exe');
+  return path.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+}
+
+async function readWindowsJobState(statusPath) {
+  try {
+    const status = JSON.parse(await readFile(statusPath, 'utf8'));
+    return status.State === 'empty' ? 'empty' : status.State === 'live' ? 'live' : 'unknown';
+  } catch {
+    return 'unknown';
+  }
+}
+
 async function main() {
   const command = parseCommand(process.argv.slice(2));
   // Validated before any side effect (reclaim, preflight, spawn): a
@@ -518,12 +813,34 @@ async function main() {
   const launchingMarkerPath = `${markerPath}.${process.pid}.tmp`;
   writeFileSync(launchingMarkerPath, JSON.stringify({ ...baseMarker, lifecycle: 'launching' }));
   renameSync(launchingMarkerPath, markerPath);
-  const child = spawn(exe, args, {
-    cwd: process.cwd(),
-    env: { ...process.env, TMPDIR: tmp, TMP: tmp, TEMP: tmp },
-    stdio: ['ignore', 'inherit', 'pipe'],
-    detached: process.platform !== 'win32',
-  });
+  const windowsJob = process.platform === 'win32';
+  const statusPath = path.join(root, `${WINDOWS_STATUS_PREFIX}${id}.json`);
+  const cancelPath = path.join(root, `${WINDOWS_CANCEL_PREFIX}${id}`);
+  const child = windowsJob
+    ? spawn(
+        windowsPowerShellExecutable(),
+        ['-NoProfile', '-NonInteractive', '-Command', WINDOWS_JOB_SUPERVISOR],
+        {
+          cwd: process.cwd(),
+          env: {
+            ...process.env,
+            TMPDIR: tmp,
+            TMP: tmp,
+            TEMP: tmp,
+            RIG_TEST_WINDOWS_JOB_PAYLOAD: Buffer.from(
+              JSON.stringify({ executable: exe, args, cwd: process.cwd(), statusPath, cancelPath }),
+              'utf8',
+            ).toString('base64'),
+          },
+          stdio: ['ignore', 'inherit', 'pipe'],
+        },
+      )
+    : spawn(exe, args, {
+        cwd: process.cwd(),
+        env: { ...process.env, TMPDIR: tmp, TMP: tmp, TEMP: tmp },
+        stdio: ['ignore', 'inherit', 'pipe'],
+        detached: true,
+      });
 
   // `childPgid` (POSIX only — the child is its own process-group leader
   // because it is spawned `detached`) is added once the child's pid is
@@ -562,11 +879,25 @@ async function main() {
 
   let handlingSignal = false;
   let finished = false;
-  // Memoised so the 'exit' listener below and every `finish` path share one
-  // in-flight `stopTree` call rather than starting a second one.
+  // Memoised so every signal shares one in-flight stop request rather than
+  // starting a second Job termination or process-tree stop.
   let stopTreePromise = null;
+  async function stopWindowsJob() {
+    const supervisorExited = new Promise((resolve) => {
+      child.once('exit', resolve);
+    });
+    try {
+      await writeFile(cancelPath, 'cancel', { flag: 'wx' });
+    } catch {
+      return false;
+    }
+    await supervisorExited;
+    return (await readWindowsJobState(statusPath)) === 'empty';
+  }
   function ensureTreeStopped() {
-    stopTreePromise ??= stopTree(child.pid).then((treeStopped) => treeStopped !== false);
+    stopTreePromise ??= windowsJob
+      ? stopWindowsJob()
+      : stopTree(child.pid).then((treeStopped) => treeStopped !== false);
     return stopTreePromise;
   }
 
@@ -584,7 +915,7 @@ async function main() {
     if (code !== 0 && tail.length > 0) {
       await writeDiagnostics(diagDir, diagPath, tail.bytes);
     }
-    if (treeStopped || process.platform === 'win32') {
+    if (treeStopped) {
       await rm(root, { recursive: true, force: true }).catch(() => {});
     }
     process.exit(code);
@@ -636,16 +967,22 @@ async function main() {
   // way the explicit-signal path above maps the launcher's own — see
   // test-launcher.test.ts › "a child killed by a signal makes the launcher
   // exit 128 plus that signal's number".
-  child.on('close', (code, signal) => {
+  const finishOrdinaryExit = async (code, signal) => {
     if (handlingSignal || finished) return;
     const exitCode = signal ? exitCodeForSignal(signal) : (code ?? 1);
-    if (process.platform === 'win32') {
-      finish(exitCode);
+    if (windowsJob) {
+      await finish(exitCode, (await readWindowsJobState(statusPath)) === 'empty');
       return;
     }
     ensureTreeStopped()
       .then((treeStopped) => finish(exitCode, treeStopped))
       .catch(() => finish(exitCode));
+  };
+
+  // `exit`, unlike `close`, returns as soon as the supervisor exits even when
+  // a retained descendant still owns the inherited stderr write-end.
+  child.on(windowsJob ? 'exit' : 'close', (code, signal) => {
+    void finishOrdinaryExit(code, signal);
   });
 }
 
