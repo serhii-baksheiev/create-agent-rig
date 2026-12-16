@@ -14,6 +14,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
+import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 
 // The sanitiser is IMPORTED, never re-derived. This repo had already ruled on
@@ -174,6 +175,113 @@ export const attemptRecordPathOf = (commonDir, item) => {
     throw new Error(`invalid runner attempt item id: ${JSON.stringify(item)}`);
   }
   return join(commonDir, 'rig-runner', 'attempts', `${item}.json`);
+};
+
+// This lives with the attempt path because duplicate-work is a workflow-layer
+// consumer: it must recognise a hand-back without importing runner code.
+export const handedBackReceiptPathOf = (commonDir, item) => {
+  attemptRecordPathOf(commonDir, item);
+  return join(commonDir, 'rig-runner', 'handed-back', `${item}.json`);
+};
+
+const receiptIo = { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, renameSync, writeFileSync };
+
+// Exported so the runner's attempt store (`runner/attempts.mjs`) can apply
+// the same non-symlink-ancestor check to its own store directories (RP-619
+// r4, the symlink-store class) — reused rather than re-spelled, per
+// `invariants.md`'s "one mechanism, one implementation".
+export const receiptDirectoriesAreSafe = (runnerDir, dir, lstat) => {
+  for (const directory of [runnerDir, dir]) {
+    try {
+      if (lstat(directory).isSymbolicLink()) return false;
+    } catch (error) {
+      if (error?.code !== 'ENOENT') throw error;
+    }
+  }
+  return true;
+};
+
+export const writeHandedBackReceipt = ({ commonDir, item, receipt }, io = receiptIo, platform = process.platform) => {
+  const file = handedBackReceiptPathOf(commonDir, item);
+  const dir = dirname(file);
+  const runnerDir = dirname(dir);
+  if (!receiptDirectoriesAreSafe(runnerDir, dir, io.lstatSync)) {
+    throw new Error(`refusing symlinked hand-back receipt directory for ${item}`);
+  }
+  io.mkdirSync(dir, { recursive: true });
+  try {
+    io.lstatSync(file);
+    // A resumed write of the SAME receipt is accepted (RP-619 r4 C2): a kill
+    // right after `writeReceipt` leaves no-overwrite refusing every later
+    // attempt forever, and per c25706 hand-back is the only exit for a
+    // completed attempt. Read through `readHandedBackReceipt` itself —
+    // never a second, looser copy of its trust checks — so a foreign,
+    // malformed or symlinked receipt at that path is never read as a match.
+    const existing = readHandedBackReceipt({ commonDir, item });
+    if (existing !== null && existing.branch === receipt.branch && existing.headSha === receipt.headSha) {
+      return;
+    }
+    // RP-619 r5 K4 (decision D2, Jira c25792): one hand-back receipt per
+    // item, never re-keyed to a different branch/head automatically — the
+    // message names the existing file and the manual recovery, so the
+    // owner can act on it directly rather than guessing a path.
+    throw new Error(
+      `hand-back receipt already exists for ${item} at ${file} for a different branch/head; ` +
+        `remove it once you have confirmed the earlier branch is resolved`,
+    );
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw error;
+  }
+  const temp = `${file}.${process.pid}.${Date.now()}.tmp`;
+  const fd = io.openSync(temp, 'wx', 0o600);
+  try {
+    io.writeFileSync(fd, `${JSON.stringify(receipt)}\n`, { encoding: 'utf8' });
+    io.fsyncSync(fd);
+  } finally {
+    io.closeSync(fd);
+  }
+  io.renameSync(temp, file);
+  if (platform !== 'win32') {
+    const dirFd = io.openSync(dir, 'r');
+    try {
+      io.fsyncSync(dirFd);
+    } finally {
+      io.closeSync(dirFd);
+    }
+  }
+};
+
+export const readHandedBackReceipt = ({ commonDir, item }) => {
+  const file = handedBackReceiptPathOf(commonDir, item);
+  try {
+    const dir = dirname(file);
+    if (!receiptDirectoriesAreSafe(dirname(dir), dir, lstatSync)) return null;
+    const stat = lstatSync(file);
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) return null;
+    const receipt = JSON.parse(readFileSync(file, 'utf8'));
+    if (
+      receipt === null ||
+      typeof receipt !== 'object' ||
+      Array.isArray(receipt) ||
+      Object.keys(receipt).sort().join(',') !== 'branch,headSha' ||
+      typeof receipt.branch !== 'string' ||
+      !receipt.branch.includes(item) ||
+      typeof receipt.headSha !== 'string' ||
+      !/^[0-9a-f]{40}$/i.test(receipt.headSha)
+    ) return null;
+    try {
+      execFileSync('git', ['check-ref-format', '--branch', receipt.branch], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'ignore', 'ignore'],
+        env: withoutGitLocation(),
+      });
+    } catch {
+      return null;
+    }
+    return receipt;
+  } catch {
+    return null;
+  }
 };
 
 /**

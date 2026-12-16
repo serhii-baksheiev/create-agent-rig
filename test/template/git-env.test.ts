@@ -380,6 +380,12 @@ describe('every authored git spawn passes an explicit environment', () => {
     // `--root` resolves to a genuine toplevel (RP-258 round 2).
     'test/template/unattended-flag.test.ts',
     'test/template/concurrent-sessions.test.ts',
+    // RP-619 P7: `verifyAttemptDiff` spawns `git` against the attempt's own
+    // gitDir to read the diff, size and sweep each changed blob, and build
+    // its own `gitEnv()` (GIT_NO_REPLACE_OBJECTS=1 on top of the sanitised
+    // environment) rather than inheriting the caller's.
+    'templates/agent-os/universal/.claude/scripts/runner/verify.mjs',
+    '.claude/scripts/runner/verify.mjs',
   ];
 
   it.each(files)('%s', async (rel) => {

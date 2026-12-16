@@ -54,6 +54,13 @@ const DOCUMENTED_ABSENT: Record<string, string> = {
     'the deploy HEALTHY/REGRESSION verdict that feeds the next automated ' +
     'selection — part of the opt-in workflow layer; autonomy.md’s ' +
     '"Post-deploy verification" says so',
+  // RP-619 D7: the runner configuration is protected by Core's shared
+  // unattended rulebook mechanism, but the file itself is runner-layer-only.
+  // AGENTS.md's "opt-in runner layer" section names both facts.
+  '.claude/runner.json':
+    'ships only with the opt-in runner layer (`init --layer runner`), which ' +
+    'implies workflow — Core and workflow-only installs omit it, while ' +
+    '`unattended-flag.mjs` protects the path whenever it exists',
   // RP-256 slice 1: `initFileContents` here defaults to the `root`
   // placement (no repo to inspect at `/tmp/example-repo`) — the nested
   // shim ships only when `init` finds a pre-existing root CLAUDE.md, the

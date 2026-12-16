@@ -617,6 +617,37 @@ describe('duplicate-work CLI — real git evidence, a stubbed gh', () => {
     }
   });
 
+  it('exit 3, verdict unverifiable — a git failure that is neither "no origin" (exit 2) nor "not a git repository" must not crash the CLI before any verdict is printed (RP-619 regression: commonDirOf is called unguarded, outside any try, at CLI top level)', async () => {
+    // `commonDirOf`'s own catch treats only TWO git failures as permissive:
+    // ENOENT (git missing) and stderr matching /not a git repository|not a
+    // work tree/i — every other git failure is a rethrow. That call,
+    // `commonDirOf(cwd)`, sits as a bare argument to `readHandedBackReceipt`
+    // at CLI top level, outside any try/catch, so the throw is never caught:
+    // the process crashes with an uncaught exception instead of reporting
+    // the `unverifiable` verdict every OTHER unreadable-git-source case in
+    // this file reports (see the non-repo-cwd test just above). The stub's
+    // exit code is deliberately 1, not `NO_ORIGIN_EXIT_CODE` (2), so this is
+    // never read as "no origin" (which would make the expected verdict
+    // `clean`, not `unverifiable`), and its stderr is deliberately unrelated
+    // to both of `commonDirOf`'s permissive messages — the exact gap this
+    // test pins. `git` itself is stubbed, so no further real git call is
+    // made against the shared `checkout` fixture after this point.
+    const git = await stubCommand(
+      'git',
+      "process.stderr.write('fatal: unable to read current working directory: No such file or directory (simulated, unrelated to no-origin/not-a-git-repository)\\n'); return { exitCode: 1 };",
+    );
+    const gh = await ghListing([]);
+    try {
+      const result = await runCli(checkout, ['--ticket', 'RP-9036', '--json'], hermeticEnv());
+      expect(result.code, result.out).toBe(3);
+      const parsed = JSON.parse(result.stdout.trim()) as DuplicateWorkResult;
+      expect(parsed.verdict, result.out).toBe('unverifiable');
+    } finally {
+      gh.restore();
+      git.restore();
+    }
+  });
+
   it('exit 0, verdict clean — gh answers "not a known GitHub host", so the PR source is not-applicable (decided by gh, not URL text)', async () => {
     // The rule this pins: a `gh` failure whose stderr contains "none of the
     // git remotes configured for this repository point to a known GitHub
@@ -1191,6 +1222,113 @@ describe('duplicate-work CLI — real git evidence, a stubbed gh', () => {
       expect(text.code, text.out).toBe(0);
     } finally {
       gh.restore();
+    }
+  }, 30_000);
+});
+
+// RP-619 round 6: a receipted own branch whose origin head has moved is the
+// real CLI shape `runner-resume-admission.test.ts` ›
+// "keeps a moved receipted branch as duplicate-work when that branch is the
+// current checkout" pins with a READABLE receipt (real git throughout: exit 2
+// duplicate-work) — asserted again below, as this test's own control, before
+// a narrow failure is introduced. This describe isolates that narrower case:
+// a git wrapper that fails ONLY the `--git-common-dir` call `commonDirOf`
+// makes, and passes every other git invocation through to the real binary —
+// the existing "a git failure that is neither ... must not crash the CLI"
+// regression test above stubs ALL git calls, so it can never isolate this
+// one-call failure from "every source is unavailable" (and indeed stays
+// `unverifiable` for that other, broader reason).
+describe('duplicate-work CLI — only --git-common-dir fails, every other git call reaches the real binary (RP-619 R6)', () => {
+  it('reports unverifiable, never clean, for a receipted own branch whose origin head moved past the receipt', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'duplicate-work-narrow-commondir-'));
+    const origin = path.join(root, 'origin.git');
+    const checkout = path.join(root, 'checkout');
+    const ticket = 'RP-9099';
+    const ownBranch = `runner/${ticket}-owned`;
+
+    await mkdir(origin);
+    await git(['init', '--bare', '-b', 'master'], origin);
+    await git(['clone', '-q', origin, checkout], root);
+    await writeFile(path.join(checkout, 'README.md'), 'seed\n');
+    await git(['add', '-A'], checkout);
+    await git(['commit', '-q', '-m', 'seed'], checkout);
+    await git(['push', '-q', '-u', 'origin', 'master'], checkout);
+
+    await git(['checkout', '-q', '-b', ownBranch], checkout);
+    await writeFile(path.join(checkout, 'receipt.txt'), 'receipt head\n');
+    await git(['add', '-A'], checkout);
+    await git(['commit', '-q', '-m', 'receipt head'], checkout);
+    const receiptHead = await git(['rev-parse', 'HEAD'], checkout);
+    await git(['push', '-q', '-u', 'origin', ownBranch], checkout);
+
+    // Origin's head for ownBranch moves PAST the receipted head, same "stale
+    // receipt" shape as the admitted-resume test cited above.
+    await writeFile(path.join(checkout, 'moved.txt'), 'moved head\n');
+    await git(['add', '-A'], checkout);
+    await git(['commit', '-q', '-m', 'moved receipt branch'], checkout);
+    await git(['push', '-q'], checkout);
+
+    await mkdir(path.join(checkout, '.git', 'rig-runner', 'handed-back'), { recursive: true });
+    await writeFile(
+      path.join(checkout, '.git', 'rig-runner', 'handed-back', `${ticket}.json`),
+      JSON.stringify({ branch: ownBranch, headSha: receiptHead }),
+    );
+
+    let gh: Awaited<ReturnType<typeof stubCommand>> | null = null;
+    let gitWrapper: Awaited<ReturnType<typeof stubCommand>> | null = null;
+    try {
+      gh = await ghListing([]);
+      // Control, with real git throughout and no narrow failure yet: the
+      // fixture's stale receipt must itself be read as duplicate-work, the
+      // same shape runner-resume-admission.test.ts's cited test pins. Without
+      // this, a fixture mistake (e.g. the receipt not actually being stale)
+      // could make the assertion below pass for the wrong reason.
+      const control = await runCliJson(checkout, ticket, hermeticEnv());
+      expect(control.verdict, JSON.stringify(control)).toBe('duplicate-work');
+
+      // Captured BEFORE stubbing `git`, so the wrapper below can hand the
+      // real binary a PATH that does not include the stub directory it is
+      // about to prepend — otherwise its own delegated call would recurse
+      // into itself.
+      const originalPath = process.env.PATH ?? '';
+      gitWrapper = await stubCommand(
+        'git',
+        [
+          // `args` here is the argv AFTER the command name itself
+          // (`stub-command.ts`'s own documented handler shape) —
+          // `commonDirOf`'s call is the only one in this run whose args
+          // include `--git-common-dir`.
+          "if (args.includes('--git-common-dir')) {",
+          "  process.stderr.write('fatal: simulated failure, only --git-common-dir (RP-619 R6 narrow probe)\\n');",
+          '  return { exitCode: 128 };',
+          '}',
+          "const cp = require('node:child_process');",
+          `const result = cp.spawnSync('git', args, { cwd: process.cwd(), env: { ...process.env, PATH: ${JSON.stringify(originalPath)} }, encoding: 'utf8' });`,
+          'if (result.error) {',
+          "  process.stderr.write(String(result.error) + '\\n');",
+          '  return { exitCode: 1 };',
+          '}',
+          'if (result.stderr) process.stderr.write(result.stderr);',
+          "return { stdout: result.stdout || '', exitCode: result.status ?? 0 };",
+        ].join('\n'),
+      );
+
+      const parsed = await runCliJson(checkout, ticket, hermeticEnv());
+      // The receipted branch's remote head moved, same as the control run
+      // above — here only the receipt read itself fails, narrowly. That
+      // narrow failure must not be read as `clean`.
+      expect(parsed.verdict, JSON.stringify(parsed)).toBe('unverifiable');
+      // Distinguishes this from "every git call fails": the branch source
+      // itself must still be `read` — only the receipt lookup failed.
+      const branchSource = parsed.sources.find((s) => s.name === 'branch');
+      expect(branchSource, JSON.stringify(parsed)).toBeDefined();
+      expect(branchSource!.status, JSON.stringify(parsed)).toBe('read');
+
+      const text = await runCli(checkout, ['--ticket', ticket], hermeticEnv());
+      expect(text.code, text.out).toBe(3);
+    } finally {
+      gitWrapper?.restore();
+      gh?.restore();
     }
   }, 30_000);
 });

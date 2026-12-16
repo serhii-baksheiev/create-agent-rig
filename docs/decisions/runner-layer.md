@@ -20,8 +20,8 @@ generator evidence (absent in a generated rig): `test/e2e/init.test.ts`
 given --layer runner". A rig that never asks for `runner` has no runner
 file, and the `process` array in `layers.json` is unchanged by this
 layer existing — `test/template/layers-split.test.ts` (absent in a
-generated rig) › "ships `runner` as exactly its two runner scripts plus
-its decision record, overlapping neither other layer".
+generated rig) › "ships `runner` as exactly its own twelve files,
+overlapping neither other layer".
 
 ## Decision 1 — a thin loop over this project's own parts, not an adopted orchestrator
 
@@ -39,28 +39,26 @@ acceptance-contract feature was not exercised in the probe, so this
 decision does not claim that feature was evaluated and rejected on its
 merits — only that the thin-loop shape was chosen without needing it.
 
-## Decision 2 — the trust model (RP-619): decided, not shipped
+## Decision 2 — the preview trust model (RP-619)
 
-The owner approved a trust model for how a runner-driven attempt reaches a
-reviewable commit without handing the session push access or operator
-credentials (RP-619, comments c25831, c25838, c25888). No part of the list
-below has an implementation or a test behind it yet, and a later
-implementation is expected to add its own test pointers in place of this
-paragraph:
+Owner decisions c25903 and c25904 supersede the earlier container design.
+The preview starts a fresh native Claude Code session in an attempt worktree on
+macOS. The session pushes its own attempt branch. The runner then observes
+origin and evaluates the pushed result from outside the session.
 
-- the session itself runs isolated — one container runtime instance per
-  phase of the attempt — with no operator credentials inside it;
-- the session never pushes anything itself;
-- the runner, not the session, verifies the session's finished bundle
-  against scope the operator's own runner configuration names, the
-  rulebook allow-list, a set of hard-refused paths, and a secret sweep;
-- only after that verification does the runner push its own commit,
-  create-only, to a branch under `runner/*`;
-- every outside check runs before that push, against the exact commit the
-  runner built, never against anything the session reported about itself;
-- one runner loop runs per checkout;
-- an attempt that is held rather than completed keeps its bundle on disk
-  and restarts fresh on the next pass, rather than resuming mid-bundle.
+The observer requires the expected branch head at origin and applies the
+configured item scope, fixed refusals, credential sweep and outside checks to
+that exact head. Its journal records a terminal result independently from the
+session's report. A held attempt preserves its local evidence for hand-back or
+recovery instead of resuming the provider session.
+
+This is a preview for drift and accident. It runs with the operator's
+privileges, is not a sandbox, and does not claim to prevent a deliberate
+credential read or network access. It is a native process without a container
+boundary, PR creation or gate execution. The shipped local checks document and exercise the individual
+dispatch, observer, scope and recovery contracts. A real macOS Claude attempt,
+its remote branch, outside checks and terminal journal are required release
+acceptance evidence.
 
 ## Decision 2a — already shipped ahead of the trust model: eligibility and hand-back (RP-618)
 
@@ -86,25 +84,61 @@ nothing about whether Decision 2's list is:
   two-clones-on-one-machine limit verbatim, and the behaviour matches: both
   clones win".
 
+## Threat model and limits (RP-619, owner decision c25903)
+
+The owner's threat model for this preview (comment c25903), verbatim:
+
+> In scope: drift and accident. A session that reports success without
+> effect; a change outside the item's scope; a credential written into the
+> diff; a session-made change to what the runner later runs or reads; a
+> session that does not stop; operator account connectors loaded into an
+> unattended session.
+>
+> Out of scope, stated as a limit: a session that deliberately reads the
+> operator's credentials or reaches the network. The runner runs with the
+> operator's privileges and is not a sandbox. Items for the runner are
+> chosen by the operator (`runner-owned`); items from an untrusted source are not supported.
+
+The runner states the same limits to a reader who never opens this file:
+printed once at CLI start, and exported as `RUNNER_LIMITS_LINE`
+(`.claude/scripts/runner/runner.mjs`) so every document that quotes it
+quotes the one constant rather than a hand-copied string —
+`test/template/runner-limits.test.ts` › "the ADR, the template AGENTS.md
+runner section, and docs/command-contract.md's runner-layer entry all
+carry RUNNER_LIMITS_LINE verbatim" (absent in a generated rig):
+
+> rig runner: not a sandbox — sessions run with the operator's privileges and can reach what the operator's user can reach; use it only for runner-owned items the operator chose, never for items from an untrusted source.
+
+Two limits bound what the observer can prove:
+
+- a diff-based scope/secret check can only **detect** a violation already
+  present in the branch, never **prevent** one landing there — by the time
+  any such check runs, the attempt branch is already on origin (RP-619
+  design note v2's own push ordering: push happens before an outside check
+  can run against the pushed commit);
+- a check over the `base..head` diff never sees a credential that was
+  added and then removed again between those two points — only a check of
+  every intermediate commit, or a sweep of the working tree at each one,
+  would.
+
 ## Decision 3 — ownership never crosses into the ordinary queue silently
 
 An item carrying the `runner-owned` label (design note v2, comment c25502,
 item c) is rejected by the ordinary 1.x selector —
 `test/template/queue-lifecycle.test.ts` (absent in a generated rig) ›
-"selectionOf rejects an item labelled runner-owned, like parked or later
-(RP-618 refusal 1)".
+"selectionOf rejects an item labelled runner-owned, like parked or
+later".
 
-## Decision 4 — completion is judged from outside the session: decided, not shipped (RP-619)
+## Decision 4 — completion is judged from outside the session (RP-619)
 
-The decision is that whether an attempt produced anything real will be
-judged from origin refs and this project's own checks, never from
-anything the session itself reports about its own run. No part of this
-has an implementation or a test behind it yet.
+Whether an attempt produced anything real is judged from origin refs and this
+project's own checks, never from anything the session reports about its run.
+This is implemented as local observer behaviour. It is not evidence that a
+real provider attempt has completed successfully.
 
-## Decision 5 — each subscription stays in its own client, and scope is deliberately narrow: decided, not shipped (RP-403)
+## Decision 5 — each subscription stays in its own client, and scope is deliberately narrow (RP-403)
 
-The runner's v0 scope is narrow on purpose, and each boundary below is a
-decision, not a measured absence or shipped behaviour:
+The runner's v0 scope is narrow on purpose:
 
 - one client per subscription — a Claude model only through Claude Code;
 - preview: Claude Code on macOS only (RP-612 design note v2, comment
@@ -112,15 +146,11 @@ decision, not a measured absence or shipped behaviour:
 - no Codex runner, no OpenCode runner, no Windows runner, no PR/gate
   automation, no multi-host.
 
-No part of this has an implementation or a test behind it yet.
+## Decision 6 — the runner owns none of the gate vocabulary (RP-604)
 
-## Decision 6 — the runner owns none of the gate vocabulary: decided, not shipped (RP-604)
-
-The owner decided (RP-604, comment c25451): the runner launches, observes
-and stops sessions; it does not decide verdicts, coverage or freshness,
-which remain with the existing governance contracts. Applicability comes
-from the RP-537 item text. No part of this has an implementation or a
-test behind it yet.
+The runner launches, observes and stops sessions. It does not decide verdicts,
+coverage or freshness, which remain with the existing governance contracts.
+The preview therefore does not open a PR or run a gate.
 
 ## Decision 7 — stop conditions for the runner itself (RP-403)
 
@@ -146,8 +176,6 @@ Evidence still stand.
   `runner` array in `layers.json` and
   `test/template/layers-split.test.ts` (absent in a generated rig)
   together, in the same change.
-- Each section marked "decided, not shipped" above (Decision 2, Decision
-  4, Decision 5, Decision 6) becomes a description of shipped behaviour
-  only in the change that adds its own test pointer in place of the
-  tracker citation.
+- Local contract tests do not substitute for the remote evidence required for
+  a real provider attempt.
 - Decision 7's stop conditions are decided policy, not a mechanism.

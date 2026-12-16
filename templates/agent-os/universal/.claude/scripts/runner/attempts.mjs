@@ -24,11 +24,13 @@ import {
   fsyncSync,
   mkdirSync,
   openSync,
+  readdirSync,
   readFileSync,
   renameSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
+import { lstatSync } from 'node:fs';
 import { dirname } from 'node:path';
 // `commonDirOf` and `attemptRecordPathOf` are owned by `queue/checkout.mjs`
 // (workflow layer, shipped whether or not `runner` is installed) and
@@ -37,15 +39,39 @@ import { dirname } from 'node:path';
 // contract; `attemptRecordPathOf` is this store's validated record-path
 // builder (RP-618 controller decision D3), imported rather than re-spelled
 // here — `queue/index.mjs`'s own refusal-2 check imports the same builder,
-// so both call sites share one decision.
-import { attemptRecordPathOf, commonDirOf } from '../queue/checkout.mjs';
+// so both call sites share one decision. `receiptDirectoriesAreSafe` is the
+// same non-symlink-ancestor check `writeHandedBackReceipt`/
+// `readHandedBackReceipt` already apply to the hand-back receipt directories
+// (RP-619 r4, the symlink-store class) — reused here for the attempt
+// store's own `rig-runner/` and `attempts/` ancestors rather than
+// re-spelled, per `invariants.md`'s "one mechanism, one implementation".
+import { attemptRecordPathOf, commonDirOf, receiptDirectoriesAreSafe } from '../queue/checkout.mjs';
 
 export { commonDirOf };
+
+/**
+ * Throws when `rig-runner/` or `attempts/` under `commonDir` is a symlink —
+ * every store read and write below calls this before touching disk, so a
+ * session that cannot write INTO the store cannot make it follow a link OUT
+ * of it either (RP-619 r4, the symlink-store class). Fails closed: unlike
+ * `receiptDirectoriesAreSafe`'s callers, which treat a symlinked ancestor as
+ * "no receipt here" (a read with a safe negative answer), the attempt store
+ * has no such safe negative — `listRecords` returning `[]` through a
+ * symlink is read by `runner.mjs` as "nothing in flight", which is unsafe.
+ */
+const assertAttemptDirectoriesAreSafe = (commonDir) => {
+  const attemptsDir = dirname(attemptRecordPathOf(commonDir, 'RP-0'));
+  const runnerDir = dirname(attemptsDir);
+  if (!receiptDirectoriesAreSafe(runnerDir, attemptsDir, lstatSync)) {
+    throw new Error(`refusing symlinked attempt store ancestor under ${commonDir}`);
+  }
+};
 
 const isAttemptRecordShape = (value) =>
   value !== null &&
   typeof value === 'object' &&
   !Array.isArray(value) &&
+  typeof value.item === 'string' &&
   typeof value.token === 'string';
 
 /**
@@ -61,6 +87,7 @@ const isAttemptRecordShape = (value) =>
  * token-less recordEffectStarted is refused rather than silently written").
  */
 const readRecord = (commonDir, item) => {
+  assertAttemptDirectoriesAreSafe(commonDir);
   let raw;
   try {
     raw = readFileSync(attemptRecordPathOf(commonDir, item), 'utf8');
@@ -90,6 +117,7 @@ const readRecord = (commonDir, item) => {
  * writes.
  */
 const writeRecordSync = (commonDir, item, data) => {
+  assertAttemptDirectoriesAreSafe(commonDir);
   const finalPath = attemptRecordPathOf(commonDir, item);
   const dir = dirname(finalPath);
   const tempPath = `${finalPath}.${process.pid}.${Date.now()}.tmp`;
@@ -122,6 +150,7 @@ export const acquire = ({ commonDir, item, token, baseSha, branch, worktree, now
   // disk is touched: `attemptRecordPathOf` is the one builder every store
   // operation in this file goes through (RP-618 controller decision D3).
   const path = attemptRecordPathOf(commonDir, item);
+  assertAttemptDirectoriesAreSafe(commonDir);
   mkdirSync(dirname(path), { recursive: true });
   const record = { item, token, baseSha, branch, worktree, acquiredAt: now };
   let fd;
@@ -190,6 +219,73 @@ export const register = ({ commonDir, item, token, checkRunPid, startTime }) => 
   writeRecordSync(commonDir, item, { ...existing.record, registration: { checkRunPid, startTime } });
 };
 
+export const listRecords = ({ commonDir }) => {
+  assertAttemptDirectoriesAreSafe(commonDir);
+  const attemptsDir = dirname(attemptRecordPathOf(commonDir, 'RP-0'));
+  let names;
+  try {
+    names = readdirSync(attemptsDir);
+  } catch (error) {
+    if (error?.code === 'ENOENT') return [];
+    throw error;
+  }
+  return names
+    .filter((name) => name.endsWith('.json'))
+    .map((name) => {
+      const item = name.slice(0, -'.json'.length);
+      const read = readRecord(commonDir, item);
+      if (read.status !== 'ok' || read.record.item !== item) {
+        throw new Error(`attempt record ${name} is unreadable`);
+      }
+      return read.record;
+    })
+    .sort((left, right) => left.item.localeCompare(right.item));
+};
+
+export const recordFlagIntent = ({ commonDir, item, token, flagIntent }) => {
+  const read = readRecord(commonDir, item);
+  if (read.status !== 'ok') throw new Error(`cannot record flag intent for ${item}`);
+  if (read.record.token !== token) throw new Error(`cannot record flag intent for ${item}: token mismatch`);
+  const record = { ...read.record, flagIntent };
+  writeRecordSync(commonDir, item, record);
+  return record;
+};
+
+export const recordTerminal = ({ commonDir, item, token, outcome, now }) => {
+  const read = readRecord(commonDir, item);
+  if (read.status !== 'ok') throw new Error(`cannot record terminal for ${item}`);
+  if (read.record.token !== token) throw new Error(`cannot record terminal for ${item}: token mismatch`);
+  const record = { ...read.record, terminal: { outcome, at: now } };
+  writeRecordSync(commonDir, item, record);
+  return record;
+};
+
+export const TERMINAL_STEPS = ['store', 'journal', 'release'];
+
+export const reconcileTerminal = async ({ commonDir, item, journal, afterStep }) => {
+  const read = readRecord(commonDir, item);
+  if (read.status === 'absent') return;
+  if (read.status === 'unreadable') {
+    throw new Error(`cannot reconcile terminal record for ${item}: unreadable`);
+  }
+  const record = read.record;
+  if (!record.terminal) {
+    throw new Error(`cannot reconcile terminal record for ${item}: terminal marker is missing`);
+  }
+
+  afterStep('store');
+  if (!record.terminalJournaled) {
+    if (!(await journal.hasTerminal(record.token))) {
+      await journal.appendTerminal({ token: record.token, item, terminal: record.terminal });
+    }
+    afterStep('journal');
+    writeRecordSync(commonDir, item, { ...record, terminalJournaled: true });
+  }
+  if (record.terminal.outcome?.outcome === 'completed') return;
+  release({ commonDir, item });
+  afterStep('release');
+};
+
 /**
  * Delete the record, idempotently — a missing file is not an error
  * (`force: true` on `rmSync`). Every other failure propagates rather than
@@ -199,6 +295,7 @@ export const register = ({ commonDir, item, token, checkRunPid, startTime }) => 
  * record is still there".
  */
 export const release = ({ commonDir, item }) => {
+  assertAttemptDirectoriesAreSafe(commonDir);
   const path = attemptRecordPathOf(commonDir, item);
   rmSync(path, { force: true });
 };
