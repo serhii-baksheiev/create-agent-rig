@@ -334,6 +334,24 @@ scripts/            prepare (build+hooks), sync-agent-os (composes this file),
 
 - `pnpm test` — build + all tests (unit, template, e2e)
 - `pnpm test:unit` — fast tests only (pre-commit runs these, after the sweep below)
+- Both run through `scripts/test-launcher.mjs`, which gives the run an
+  isolated, launcher-owned temp root under a base directory — the OS temp
+  directory by default — instead of the shared OS TMPDIR directly, and
+  refuses to start (nonzero exit, named `ENOSPC` diagnosis) when that base
+  volume has less than `DEFAULT_MIN_FREE_BYTES` free — see
+  `test/template/test-launcher.test.ts` › "refuses with ENOSPC, naming the
+  volume and the measured/required bytes, before spawning the child".
+  `RIG_TEST_MIN_FREE_BYTES` overrides that threshold and
+  `RIG_TEST_LAUNCHER_BASE` overrides the base directory itself
+  (`RIG_TEST_FAKE_FREE_BYTES` is test-only). `RIG_TEST_MIN_FREE_BYTES`, when
+  set, must be a non-negative integer: empty or negative is refused rather
+  than silently disabling the preflight, see › "an empty or negative
+  RIG_TEST_MIN_FREE_BYTES is refused, never disables the preflight". A
+  failing or interrupted run's stderr tail lands at
+  `<base>/rig-test-diagnostics/<id>.log`, outside the disposable root so it
+  survives the run's own cleanup — see › "propagates the child exit code on
+  failure, removes the root, and writes bounded diagnostics outside it" and
+  › "an interrupted run writes diagnostics".
 - `node scripts/validate-no-secrets.mjs` — the credential sweep over every tracked
   file; `--staged` is what pre-commit runs FIRST, before lint/typecheck/test, and
   `--self-test` proves the scanner still detects each shape it claims
