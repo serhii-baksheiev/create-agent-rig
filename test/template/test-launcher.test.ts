@@ -218,9 +218,11 @@ function isAlive(pid: number): boolean {
 
 /**
  * Reads a JSON config from argv[2] and, in order: installs a no-op SIGTERM
- * handler when `config.ignoreTerm` (and does the same to a non-detached
- * grandchild when `config.grandchildPidFile` is given, so a tree-wide kill is
- * actually exercised rather than one pid dying on its own), writes its own
+ * handler when `config.ignoreTerm` (and does the same to a grandchild when
+ * `config.grandchildPidFile` is given, normally non-detached so a tree-wide
+ * kill is actually exercised rather than one pid dying on its own; the
+ * Windows release-controlled close fixture is the deliberate exception),
+ * writes its own
  * pid to `config.pidFile` (so the TEST can check liveness independently),
  * reads the owner marker from `<root>/.rig-test-root.json` (root = the
  * parent of its own TMPDIR), probes the tmp dir with a real write, and
@@ -241,11 +243,14 @@ if (config.ignoreTerm) process.on('SIGTERM', () => {});
 if (config.pidFile) writeFileSync(config.pidFile, String(process.pid));
 
 if (config.grandchildPidFile) {
-  // Deliberately NOT detached: it stays in the same process group this
-  // process (and the launcher's own child) is in, so the launcher can only
-  // prove it stops the whole tree by actually reaching down to it — a
-  // detached/setsid escapee is a stated limit of this fixture, not a case it
-  // claims to cover.
+  // Deliberately NOT detached by default: it stays in the same process group
+  // this process (and the launcher's own child) is in, so the launcher can
+  // only prove it stops the whole tree by actually reaching down to it. The
+  // Windows release-controlled close fixture must be detached, because a
+  // non-detached child remains in the parent's Job Object and is killed when
+  // that parent exits even with ignored stdio.
+  const releaseControlledGrandchild =
+    process.platform === 'win32' && Boolean(config.grandchildReleaseFile);
   spawn(
     process.execPath,
     [
@@ -254,10 +259,10 @@ if (config.grandchildPidFile) {
         pidFile: config.grandchildPidFile,
         ignoreTerm: true,
         waitForFile: config.grandchildReleaseFile,
-        sleepMs: 120000,
+        sleepMs: releaseControlledGrandchild ? undefined : 120000,
       }),
     ],
-    { stdio: 'ignore' },
+    { stdio: 'ignore', detached: releaseControlledGrandchild },
   );
 }
 
