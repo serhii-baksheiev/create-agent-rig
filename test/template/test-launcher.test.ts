@@ -1403,15 +1403,13 @@ if (process.argv[1] === process.env.RIG_TEST_LAUNCHER_ENTRY) {
       );
       expect(outcome.code, outcome.stderr).toBe(130);
       expect(outcome.signal).toBeNull();
-      await waitUntil(() => !isAlive(directPid!) && !isAlive(grandchildPid!), 5000);
       expect(
-        isAlive(directPid),
-        'SIGINT must stop the exact direct child before the root is removed',
-      ).toBe(false);
-      expect(
-        isAlive(grandchildPid),
-        'SIGINT must stop the exact detached grandchild before the root is removed',
-      ).toBe(false);
+        {
+          directAlive: isAlive(directPid),
+          grandchildAlive: isAlive(grandchildPid),
+        },
+        'SIGINT must stop both exact fixture-owned processes before the root is removed',
+      ).toEqual({ directAlive: false, grandchildAlive: false });
       expect(
         existsSync(report.root),
         'the root may be removed only after the owned Windows Job is empty',
