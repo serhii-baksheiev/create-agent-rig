@@ -160,6 +160,8 @@ const GRACE_PERIOD_MS = 1500;
 const GRACE_POLL_MS = 50;
 const WINDOWS_STATUS_PREFIX = '.rig-windows-job-status-';
 const WINDOWS_CANCEL_PREFIX = '.rig-windows-job-cancel-';
+const WINDOWS_READY_PREFIX = '.rig-windows-job-ready-';
+const WINDOWS_COMPLETE_PREFIX = '.rig-windows-job-complete-';
 
 /** A private, ordinary-exit-only Windows Job Object supervisor. It has no
  * KILL_ON_JOB_CLOSE limit: after the direct child exits, Job accounting — not
@@ -382,7 +384,30 @@ public static class RigJob
         return JobState(job) == "empty" ? "empty" : "unknown";
     }
 
-    public static RigJobResult Run(string command, string cwd, string cancelPath)
+    static bool WriteLiveReady(string path)
+    {
+        try
+        {
+            File.WriteAllText(path, "{\"State\":\"live\"}", new UTF8Encoding(false));
+            return true;
+        }
+        catch { return false; }
+    }
+
+    static bool WaitForLiveDecision(string cancelPath, string completePath)
+    {
+        var timer = Stopwatch.StartNew();
+        while (timer.ElapsedMilliseconds < 5000)
+        {
+            if (File.Exists(cancelPath)) return true;
+            if (File.Exists(completePath)) return false;
+            Thread.Sleep(10);
+        }
+        return false;
+    }
+
+    public static RigJobResult Run(string command, string cwd, string cancelPath,
+        string readyPath, string completePath)
     {
         IntPtr job = CreateJobObject(IntPtr.Zero, null);
         if (job == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
@@ -416,8 +441,14 @@ public static class RigJob
             uint exitCode;
             Check(GetExitCodeProcess(process.hProcess, out exitCode));
             CloseProcessHandles(ref process);
-            // One accounting query after the process handles are closed.
-            return new RigJobResult { ExitCode = unchecked((int)exitCode), State = JobState(job) };
+            var result = new RigJobResult { ExitCode = unchecked((int)exitCode), State = JobState(job) };
+            if (result.State != "live" || !WriteLiveReady(readyPath)) return result;
+            if (WaitForLiveDecision(cancelPath, completePath))
+            {
+                Check(TerminateJobObject(job, 1));
+                result.State = WaitForEmptyAfterCancel(job);
+            }
+            return result;
         }
         finally
         {
@@ -432,17 +463,19 @@ $exe = [string]$payload.executable
 $cwd = [string]$payload.cwd
 $statusPath = [string]$payload.statusPath
 $cancelPath = [string]$payload.cancelPath
+$readyPath = [string]$payload.readyPath
+$completePath = [string]$payload.completePath
 Remove-Item Env:RIG_TEST_WINDOWS_JOB_PAYLOAD -ErrorAction SilentlyContinue
 try {
   Add-Type -TypeDefinition $source -Language CSharp
   $parts = @($payload.args | ForEach-Object { [RigJob]::Quote([string]$_) })
   $command = ([RigJob]::Quote($exe)) + (($parts | ForEach-Object { ' ' + $_ }) -join '')
-  $result = [RigJob]::Run($command, $cwd, $cancelPath)
+  $result = [RigJob]::Run($command, $cwd, $cancelPath, $readyPath, $completePath)
   if ($result.SpawnError) {
     [Console]::Error.WriteLine(('test-launcher: cannot spawn {0}: {1}' -f $exe, $result.SpawnError))
   }
   [IO.File]::WriteAllText($statusPath, ($result | ConvertTo-Json -Compress), [Text.UTF8Encoding]::new($false))
-  exit $result.ExitCode
+  exit $(if ($result.State -eq 'empty') { 0 } else { 1 })
 } catch {
   [Console]::Error.WriteLine(('test-launcher: cannot spawn {0}: {1}' -f $exe, $_.Exception.Message))
   exit 1
@@ -766,12 +799,18 @@ function windowsPowerShellExecutable() {
   return path.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
 }
 
-async function readWindowsJobState(statusPath) {
+async function readWindowsJobResult(statusPath) {
   try {
     const status = JSON.parse(await readFile(statusPath, 'utf8'));
-    return status.State === 'empty' ? 'empty' : status.State === 'live' ? 'live' : 'unknown';
+    if (
+      !['empty', 'live', 'unknown'].includes(status?.State) ||
+      !Number.isSafeInteger(status.ExitCode)
+    ) {
+      return null;
+    }
+    return status;
   } catch {
-    return 'unknown';
+    return null;
   }
 }
 
@@ -816,6 +855,8 @@ async function main() {
   const windowsJob = process.platform === 'win32';
   const statusPath = path.join(root, `${WINDOWS_STATUS_PREFIX}${id}.json`);
   const cancelPath = path.join(root, `${WINDOWS_CANCEL_PREFIX}${id}`);
+  const readyPath = path.join(root, `${WINDOWS_READY_PREFIX}${id}.json`);
+  const completePath = path.join(root, `${WINDOWS_COMPLETE_PREFIX}${id}`);
   const child = windowsJob
     ? spawn(
         windowsPowerShellExecutable(),
@@ -828,7 +869,15 @@ async function main() {
             TMP: tmp,
             TEMP: tmp,
             RIG_TEST_WINDOWS_JOB_PAYLOAD: Buffer.from(
-              JSON.stringify({ executable: exe, args, cwd: process.cwd(), statusPath, cancelPath }),
+              JSON.stringify({
+                executable: exe,
+                args,
+                cwd: process.cwd(),
+                statusPath,
+                cancelPath,
+                readyPath,
+                completePath,
+              }),
               'utf8',
             ).toString('base64'),
           },
@@ -841,6 +890,12 @@ async function main() {
         stdio: ['ignore', 'inherit', 'pipe'],
         detached: true,
       });
+  const supervisorCompletion = windowsJob
+    ? new Promise((resolve) => {
+        child.once('exit', (code, signal) => resolve({ code, signal }));
+        child.once('error', () => resolve({ code: null, signal: null }));
+      })
+    : null;
 
   // `childPgid` (POSIX only — the child is its own process-group leader
   // because it is spawned `detached`) is added once the child's pid is
@@ -883,16 +938,14 @@ async function main() {
   // starting a second Job termination or process-tree stop.
   let stopTreePromise = null;
   async function stopWindowsJob() {
-    const supervisorExited = new Promise((resolve) => {
-      child.once('exit', resolve);
-    });
     try {
       await writeFile(cancelPath, 'cancel', { flag: 'wx' });
     } catch {
       return false;
     }
-    await supervisorExited;
-    return (await readWindowsJobState(statusPath)) === 'empty';
+    const completion = await supervisorCompletion;
+    const result = await readWindowsJobResult(statusPath);
+    return completion.code === 0 && result?.State === 'empty';
   }
   function ensureTreeStopped() {
     stopTreePromise ??= windowsJob
@@ -928,9 +981,24 @@ async function main() {
       const exitCode = exitCodeForSignal(sig);
       ensureTreeStopped()
         .then((treeStopped) => finish(exitCode, treeStopped))
-        .catch(() => finish(exitCode));
+        .catch(() => finish(exitCode, windowsJob ? false : true));
     });
   }
+
+  async function acknowledgeLiveWindowsJob() {
+    const deadline = Date.now() + 5000;
+    while (!handlingSignal && !finished && Date.now() < deadline) {
+      try {
+        const ready = JSON.parse(await readFile(readyPath, 'utf8'));
+        if (ready?.State !== 'live' || handlingSignal || finished) return;
+        await writeFile(completePath, 'complete', { flag: 'wx' });
+        return;
+      } catch {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    }
+  }
+  if (windowsJob) void acknowledgeLiveWindowsJob();
 
   // Starts stopping the rest of the child's process group as soon as the
   // CHILD process itself exits — on POSIX only; see this file's Limits for
@@ -971,7 +1039,10 @@ async function main() {
     if (handlingSignal || finished) return;
     const exitCode = signal ? exitCodeForSignal(signal) : (code ?? 1);
     if (windowsJob) {
-      await finish(exitCode, (await readWindowsJobState(statusPath)) === 'empty');
+      const result = await readWindowsJobResult(statusPath);
+      if (handlingSignal || finished) return;
+      const jobIsEmpty = code === 0 && result?.State === 'empty';
+      await finish(result?.ExitCode ?? (code === 0 ? 1 : exitCode), jobIsEmpty);
       return;
     }
     ensureTreeStopped()

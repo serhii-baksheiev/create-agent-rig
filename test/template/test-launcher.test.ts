@@ -1520,6 +1520,7 @@ if (process.argv[1] === process.env.RIG_TEST_LAUNCHER_ENTRY) {
 
     const preloaderPath = path.join(workDir, 'interrupt-after-live-job-result.mjs');
     const interruptObservedPath = path.join(workDir, 'live-job-result-interrupt-observed');
+    const directReleaseFile = path.join(workDir, 'release-windows-live-result-child');
     const grandchildPidFile = path.join(workDir, 'windows-live-result-grandchild.pid');
     const grandchildReleaseFile = path.join(workDir, 'release-windows-live-result-grandchild');
     const reportPath = path.join(workDir, 'windows-live-result-report.json');
@@ -1571,7 +1572,7 @@ if (process.argv[1] === process.env.RIG_TEST_LAUNCHER_ENTRY) {
           grandchildPidFile,
           grandchildReleaseFile,
           reportPath,
-          waitForFile: grandchildPidFile,
+          waitForFile: directReleaseFile,
           exitCode: 1,
         }),
       ],
@@ -1593,6 +1594,7 @@ if (process.argv[1] === process.env.RIG_TEST_LAUNCHER_ENTRY) {
         'the exact detached fixture grandchild must be alive before the live Job result',
       ).toBe(true);
 
+      await writeFile(directReleaseFile, 'release');
       await waitForOrExit(() => existsSync(interruptObservedPath), done);
       const outcome = await withTimeout(
         done,
@@ -1610,6 +1612,7 @@ if (process.argv[1] === process.env.RIG_TEST_LAUNCHER_ENTRY) {
         'the root may be removed only after the interrupted Job is empty',
       ).toBe(false);
     } finally {
+      await writeFile(directReleaseFile, 'release');
       await writeFile(grandchildReleaseFile, 'release');
       if (grandchildPid !== undefined) await waitUntil(() => !isAlive(grandchildPid!), 5000);
       await withTimeout(done, 5000, 'launcher did not close after fixture release');
