@@ -1302,6 +1302,95 @@ if (process.argv[1] === process.env.RIG_TEST_LAUNCHER_ENTRY) {
     }
   });
 
+  it('on Windows retains its root when the exact Job supervisor reports an ambiguous exit', async (ctx) => {
+    skipUnless(ctx, process.platform === 'win32', 'Windows Job supervision is Windows-only');
+
+    const preloaderPath = path.join(workDir, 'make-job-supervisor-exit-ambiguous.mjs');
+    const supervisorObservedPath = path.join(workDir, 'ambiguous-job-supervisor-observed');
+    const reportPath = path.join(workDir, 'ambiguous-job-supervisor-report.json');
+
+    // This observes the one Windows supervisor process selected by its
+    // qualified executable and private payload. The real supervisor, its
+    // status file, and its child all remain untouched; only what the launcher
+    // observes as the supervisor's completion is made non-proof (97).
+    await writeFile(
+      preloaderPath,
+      `
+import childProcess from 'node:child_process';
+import { writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+import path from 'node:path';
+
+function isExactFixtureSupervisor(command, options) {
+  if (
+    process.platform !== 'win32' ||
+    typeof command !== 'string' ||
+    !path.isAbsolute(command) ||
+    path.basename(command).toLowerCase() !== 'powershell.exe'
+  ) return false;
+  const encoded = options?.env?.RIG_TEST_WINDOWS_JOB_PAYLOAD;
+  if (typeof encoded !== 'string') return false;
+  try {
+    const payload = JSON.parse(Buffer.from(encoded, 'base64').toString('utf8'));
+    return (
+      payload.executable === process.execPath &&
+      Array.isArray(payload.args) &&
+      payload.args[0] === process.env.RIG_TEST_FIXTURE_CHILD_ENTRY &&
+      typeof payload.cwd === 'string' &&
+      typeof payload.statusPath === 'string' &&
+      typeof payload.cancelPath === 'string'
+    );
+  } catch {
+    return false;
+  }
+}
+
+if (process.argv[1] === process.env.RIG_TEST_LAUNCHER_ENTRY) {
+  const originalSpawn = childProcess.spawn;
+  childProcess.spawn = function observeAmbiguousSupervisor(command, args, options) {
+    const child = originalSpawn.call(this, command, args, options);
+    if (!isExactFixtureSupervisor(command, options)) return child;
+    const originalEmit = child.emit;
+    child.emit = function reportAmbiguousExit(event, ...values) {
+      if (event !== 'exit') return originalEmit.call(this, event, ...values);
+      try {
+        Object.defineProperty(this, 'exitCode', { configurable: true, value: 97, writable: true });
+      } catch {
+        this.exitCode = 97;
+      }
+      writeFileSync(process.env.RIG_TEST_SUPERVISOR_OBSERVED, '97', { flag: 'wx' });
+      return originalEmit.call(this, event, 97, ...values.slice(1));
+    };
+    return child;
+  };
+  syncBuiltinESMExports();
+}
+`,
+    );
+
+    const outcome = await runLauncher(
+      ['--', ...childCommand({ reportPath, exitCode: 0 })],
+      launcherEnv({
+        RIG_TEST_LAUNCHER_BASE: base,
+        RIG_TEST_LAUNCHER_ENTRY: LAUNCHER,
+        RIG_TEST_FIXTURE_CHILD_ENTRY: childScript,
+        RIG_TEST_SUPERVISOR_OBSERVED: supervisorObservedPath,
+        NODE_OPTIONS: `--import=${pathToFileURL(preloaderPath).href}`,
+      }),
+    );
+
+    expect(
+      existsSync(supervisorObservedPath),
+      'the exact supervisor exit must have been observed',
+    ).toBe(true);
+    const report = JSON.parse(await readFile(reportPath, 'utf8')) as { root: string };
+    expect(outcome.signal).toBeNull();
+    expect(
+      existsSync(report.root),
+      'an ambiguous Windows supervisor completion may not authorize root removal',
+    ).toBe(true);
+  });
+
   it('on Windows removes its root only after SIGINT stops its exact child and detached grandchild', async (ctx) => {
     skipUnless(ctx, process.platform === 'win32', 'Windows Job shutdown is Windows-only');
 
@@ -1421,6 +1510,107 @@ if (process.argv[1] === process.env.RIG_TEST_LAUNCHER_ENTRY) {
       await writeFile(directReleaseFile, 'release');
       await writeFile(grandchildReleaseFile, 'release');
       if (directPid !== undefined) await waitUntil(() => !isAlive(directPid!), 5000);
+      if (grandchildPid !== undefined) await waitUntil(() => !isAlive(grandchildPid!), 5000);
+      await withTimeout(done, 5000, 'launcher did not close after fixture release');
+    }
+  });
+
+  it('on Windows gives SIGINT precedence over ordinary completion after a live Job result', async (ctx) => {
+    skipUnless(ctx, process.platform === 'win32', 'Windows Job lifecycle is Windows-only');
+
+    const preloaderPath = path.join(workDir, 'interrupt-after-live-job-result.mjs');
+    const interruptObservedPath = path.join(workDir, 'live-job-result-interrupt-observed');
+    const grandchildPidFile = path.join(workDir, 'windows-live-result-grandchild.pid');
+    const grandchildReleaseFile = path.join(workDir, 'release-windows-live-result-grandchild');
+    const reportPath = path.join(workDir, 'windows-live-result-report.json');
+
+    // The preloader changes neither supervisor output nor its status files.
+    // It emits once only after a successful launcher read has proved the Job
+    // result live; a missing/unparseable file is deliberately not a signal.
+    await writeFile(
+      preloaderPath,
+      `
+import fsPromises from 'node:fs/promises';
+import { writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+import path from 'node:path';
+
+function isLiveJobResult(filePath, contents) {
+  const basename = path.basename(String(filePath));
+  const currentStatus = basename.startsWith('.rig-windows-job-status-');
+  const futureReady = basename.startsWith('.rig-windows-job-ready-');
+  if (!currentStatus && !futureReady) return false;
+  try {
+    return JSON.parse(String(contents)).State === 'live';
+  } catch {
+    return futureReady && String(contents).trim() === 'live';
+  }
+}
+
+if (process.argv[1] === process.env.RIG_TEST_LAUNCHER_ENTRY) {
+  const originalReadFile = fsPromises.readFile;
+  let emitted = false;
+  fsPromises.readFile = async function interruptAfterLiveResult(filePath, ...args) {
+    const contents = await originalReadFile.call(this, filePath, ...args);
+    if (!emitted && isLiveJobResult(filePath, contents)) {
+      emitted = true;
+      writeFileSync(process.env.RIG_TEST_LIVE_RESULT_INTERRUPT_OBSERVED, 'SIGINT', { flag: 'wx' });
+      process.emit('SIGINT', 'SIGINT');
+    }
+    return contents;
+  };
+  syncBuiltinESMExports();
+}
+`,
+    );
+
+    const { done } = spawnLauncher(
+      [
+        '--',
+        ...childCommand({
+          grandchildPidFile,
+          grandchildReleaseFile,
+          reportPath,
+          waitForFile: grandchildPidFile,
+          exitCode: 1,
+        }),
+      ],
+      launcherEnv({
+        RIG_TEST_LAUNCHER_BASE: base,
+        RIG_TEST_LAUNCHER_ENTRY: LAUNCHER,
+        RIG_TEST_LIVE_RESULT_INTERRUPT_OBSERVED: interruptObservedPath,
+        NODE_OPTIONS: `--import=${pathToFileURL(preloaderPath).href}`,
+      }),
+    );
+
+    let grandchildPid: number | undefined;
+    try {
+      await waitForOrExit(() => existsSync(reportPath) && existsSync(grandchildPidFile), done);
+      const report = JSON.parse(await readFile(reportPath, 'utf8')) as { root: string };
+      grandchildPid = safePid(await readFile(grandchildPidFile, 'utf8'));
+      expect(
+        isAlive(grandchildPid),
+        'the exact detached fixture grandchild must be alive before the live Job result',
+      ).toBe(true);
+
+      await waitForOrExit(() => existsSync(interruptObservedPath), done);
+      const outcome = await withTimeout(
+        done,
+        5000,
+        'launcher did not close within 5s of SIGINT after the live Job result',
+      );
+      expect(outcome.code, outcome.stderr).toBe(130);
+      expect(outcome.signal).toBeNull();
+      expect(
+        isAlive(grandchildPid),
+        'SIGINT must stop the exact detached grandchild before removing the root',
+      ).toBe(false);
+      expect(
+        existsSync(report.root),
+        'the root may be removed only after the interrupted Job is empty',
+      ).toBe(false);
+    } finally {
+      await writeFile(grandchildReleaseFile, 'release');
       if (grandchildPid !== undefined) await waitUntil(() => !isAlive(grandchildPid!), 5000);
       await withTimeout(done, 5000, 'launcher did not close after fixture release');
     }
