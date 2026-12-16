@@ -221,7 +221,7 @@ function isAlive(pid: number): boolean {
  * handler when `config.ignoreTerm` (and does the same to a grandchild when
  * `config.grandchildPidFile` is given, normally non-detached so a tree-wide
  * kill is actually exercised rather than one pid dying on its own; the
- * Windows release-controlled close fixture is the deliberate exception),
+ * Windows release-controlled close fixtures are the deliberate exception),
  * writes its own
  * pid to `config.pidFile` (so the TEST can check liveness independently),
  * reads the owner marker from `<root>/.rig-test-root.json` (root = the
@@ -251,6 +251,9 @@ if (config.grandchildPidFile) {
   // that parent exits even with ignored stdio.
   const releaseControlledGrandchild =
     process.platform === 'win32' && Boolean(config.grandchildReleaseFile);
+  const grandchildStdio = config.grandchildInheritStderr
+    ? ['ignore', 'ignore', 'inherit']
+    : 'ignore';
   spawn(
     process.execPath,
     [
@@ -262,7 +265,7 @@ if (config.grandchildPidFile) {
         sleepMs: releaseControlledGrandchild ? undefined : 120000,
       }),
     ],
-    { stdio: 'ignore', detached: releaseControlledGrandchild },
+    { stdio: grandchildStdio, detached: releaseControlledGrandchild },
   );
 }
 
@@ -475,12 +478,35 @@ import path from 'node:path';
 if (process.argv[1] === process.env.RIG_TEST_LAUNCHER_ENTRY) {
   const originalSpawn = childProcess.spawn;
   childProcess.spawn = function observedSpawn(command, args, options) {
-    if (
+    const directFixtureSpawn =
       command === process.execPath &&
       Array.isArray(args) &&
       args[0] === process.env.RIG_TEST_FIXTURE_CHILD_ENTRY &&
+      typeof options?.env?.TMPDIR === 'string';
+    const encodedWindowsPayload = options?.env?.RIG_TEST_WINDOWS_JOB_PAYLOAD;
+    let windowsJobFixtureSpawn = false;
+    if (
+      process.platform === 'win32' &&
+      typeof command === 'string' &&
+      path.isAbsolute(command) &&
+      path.basename(command).toLowerCase() === 'powershell.exe' &&
+      typeof encodedWindowsPayload === 'string' &&
       typeof options?.env?.TMPDIR === 'string'
     ) {
+      try {
+        const payload = JSON.parse(Buffer.from(encodedWindowsPayload, 'base64').toString('utf8'));
+        windowsJobFixtureSpawn =
+          payload.executable === process.execPath &&
+          Array.isArray(payload.args) &&
+          payload.args[0] === process.env.RIG_TEST_FIXTURE_CHILD_ENTRY &&
+          typeof payload.cwd === 'string' &&
+          typeof payload.statusPath === 'string' &&
+          typeof payload.cancelPath === 'string';
+      } catch {
+        windowsJobFixtureSpawn = false;
+      }
+    }
+    if (directFixtureSpawn || windowsJobFixtureSpawn) {
       const root = path.dirname(options.env.TMPDIR);
       const marker = JSON.parse(readFileSync(path.join(root, '.rig-test-root.json'), 'utf8'));
       writeFileSync(process.env.RIG_TEST_PRESPAWN_OBSERVATION, JSON.stringify(marker), { flag: 'wx' });
@@ -1218,6 +1244,187 @@ if (process.argv[1] === process.env.RIG_TEST_LAUNCHER_ENTRY) {
       if (grandchildPid !== undefined) {
         await waitUntil(() => !isAlive(grandchildPid!), 5000);
       }
+    }
+  });
+
+  it('on Windows returns while a retained-root grandchild still holds the inherited stderr pipe', async (ctx) => {
+    skipUnless(ctx, process.platform === 'win32', 'ordinary close gap is Windows-only');
+
+    const grandchildPidFile = path.join(workDir, 'windows-pipe-grandchild.pid');
+    const grandchildReleaseFile = path.join(workDir, 'release-windows-pipe-grandchild');
+    const reportPath = path.join(workDir, 'windows-pipe-report.json');
+    const { done } = spawnLauncher(
+      [
+        '--',
+        ...childCommand({
+          grandchildPidFile,
+          grandchildReleaseFile,
+          grandchildInheritStderr: true,
+          reportPath,
+          waitForFile: grandchildPidFile,
+          exitCode: 1,
+        }),
+      ],
+      launcherEnv({ RIG_TEST_LAUNCHER_BASE: base }),
+    );
+    let grandchildPid: number | undefined;
+
+    try {
+      await waitForOrExit(() => existsSync(reportPath) && existsSync(grandchildPidFile), done);
+      const report = JSON.parse(await readFile(reportPath, 'utf8')) as { root: string };
+      grandchildPid = safePid(await readFile(grandchildPidFile, 'utf8'));
+      expect(
+        isAlive(grandchildPid),
+        'the fixture-owned grandchild must hold the inherited pipe',
+      ).toBe(true);
+
+      const outcome = await withTimeout(
+        done,
+        2000,
+        'launcher waited for the live grandchild to release its inherited stderr pipe',
+      );
+      expect(outcome.code, outcome.stderr).toBe(1);
+      expect(outcome.signal).toBeNull();
+      expect(
+        existsSync(report.root),
+        'the root must remain while the grandchild still holds the inherited stderr pipe',
+      ).toBe(true);
+    } finally {
+      await writeFile(grandchildReleaseFile, 'release');
+      if (grandchildPid !== undefined) {
+        await waitUntil(() => !isAlive(grandchildPid!), 5000);
+      }
+      await withTimeout(
+        done,
+        5000,
+        'launcher did not close after the fixture released its inherited pipe',
+      );
+    }
+  });
+
+  it('on Windows removes its root only after SIGINT stops its exact child and detached grandchild', async (ctx) => {
+    skipUnless(ctx, process.platform === 'win32', 'Windows Job shutdown is Windows-only');
+
+    const preloaderPath = path.join(workDir, 'interrupt-launcher-after-fixture-ready.mjs');
+    const interruptFile = path.join(workDir, 'request-launcher-sigint');
+    const interruptObservedFile = path.join(workDir, 'launcher-sigint-observed');
+    const directPidFile = path.join(workDir, 'windows-interrupt-child.pid');
+    const directReleaseFile = path.join(workDir, 'release-windows-interrupt-child');
+    const grandchildPidFile = path.join(workDir, 'windows-interrupt-grandchild.pid');
+    const grandchildReleaseFile = path.join(workDir, 'release-windows-interrupt-grandchild');
+    const reportPath = path.join(workDir, 'windows-interrupt-report.json');
+
+    // The preloader runs only in the launcher. It refuses only the launcher's
+    // legacy `taskkill` request, then emits SIGINT after this test writes its
+    // private readiness signal. A correct Windows Job implementation therefore
+    // has to terminate the exact fixture-owned Job rather than accepting a
+    // successful-looking taskkill result or a process-wide test signal.
+    await writeFile(
+      preloaderPath,
+      `
+import childProcess from 'node:child_process';
+import { existsSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+
+if (process.argv[1] === process.env.RIG_TEST_LAUNCHER_ENTRY) {
+  const originalSpawn = childProcess.spawn;
+  childProcess.spawn = function refuseOnlyLegacyTaskkill(command, args, options) {
+    if (command === 'taskkill') {
+      return originalSpawn.call(this, process.execPath, ['-e', 'process.exit(1)'], options);
+    }
+    return originalSpawn.call(this, command, args, options);
+  };
+  syncBuiltinESMExports();
+
+  const poll = setInterval(() => {
+    if (!existsSync(process.env.RIG_TEST_INTERRUPT_FILE)) return;
+    clearInterval(poll);
+    writeFileSync(process.env.RIG_TEST_INTERRUPT_OBSERVED_FILE, 'SIGINT', { flag: 'wx' });
+    process.emit('SIGINT', 'SIGINT');
+  }, 10);
+  poll.unref();
+}
+`,
+    );
+
+    const { done } = spawnLauncher(
+      [
+        '--',
+        ...childCommand({
+          pidFile: directPidFile,
+          grandchildPidFile,
+          grandchildReleaseFile,
+          reportPath,
+          waitForFile: directReleaseFile,
+          exitCode: 1,
+        }),
+      ],
+      launcherEnv({
+        RIG_TEST_LAUNCHER_BASE: base,
+        RIG_TEST_LAUNCHER_ENTRY: LAUNCHER,
+        RIG_TEST_INTERRUPT_FILE: interruptFile,
+        RIG_TEST_INTERRUPT_OBSERVED_FILE: interruptObservedFile,
+        NODE_OPTIONS: `--import=${pathToFileURL(preloaderPath).href}`,
+      }),
+    );
+
+    let directPid: number | undefined;
+    let grandchildPid: number | undefined;
+    try {
+      // Each process writes its own pid only after it has started. The test
+      // independently probes both exact pids before authorizing SIGINT, so a
+      // passing result cannot be explained by a child that never existed.
+      await waitForOrExit(
+        () => existsSync(reportPath) && existsSync(directPidFile) && existsSync(grandchildPidFile),
+        done,
+      );
+      const report = JSON.parse(await readFile(reportPath, 'utf8')) as {
+        pid: number;
+        root: string;
+      };
+      directPid = safePid(await readFile(directPidFile, 'utf8'));
+      grandchildPid = safePid(await readFile(grandchildPidFile, 'utf8'));
+      expect(report.pid).toBe(directPid);
+      expect(isAlive(directPid), 'the exact direct fixture child must be alive before SIGINT').toBe(
+        true,
+      );
+      expect(
+        isAlive(grandchildPid),
+        'the exact detached fixture grandchild must be alive before SIGINT',
+      ).toBe(true);
+
+      await writeFile(interruptFile, 'SIGINT');
+      await waitForOrExit(() => existsSync(interruptObservedFile), done);
+
+      const outcome = await withTimeout(
+        done,
+        5000,
+        'launcher did not close within 5s of the preloader-issued SIGINT',
+      );
+      expect(outcome.code, outcome.stderr).toBe(130);
+      expect(outcome.signal).toBeNull();
+      await waitUntil(() => !isAlive(directPid!) && !isAlive(grandchildPid!), 5000);
+      expect(
+        isAlive(directPid),
+        'SIGINT must stop the exact direct child before the root is removed',
+      ).toBe(false);
+      expect(
+        isAlive(grandchildPid),
+        'SIGINT must stop the exact detached grandchild before the root is removed',
+      ).toBe(false);
+      expect(
+        existsSync(report.root),
+        'the root may be removed only after the owned Windows Job is empty',
+      ).toBe(false);
+    } finally {
+      // These release files address only the fixture-owned processes. They
+      // make a failing legacy implementation recoverable without a PID-tree
+      // traversal, even when it exits before proving shutdown.
+      await writeFile(directReleaseFile, 'release');
+      await writeFile(grandchildReleaseFile, 'release');
+      if (directPid !== undefined) await waitUntil(() => !isAlive(directPid!), 5000);
+      if (grandchildPid !== undefined) await waitUntil(() => !isAlive(grandchildPid!), 5000);
+      await withTimeout(done, 5000, 'launcher did not close after fixture release');
     }
   });
 });
