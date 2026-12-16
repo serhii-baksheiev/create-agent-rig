@@ -1325,15 +1325,12 @@ const runCliAttempt = async ({
     snapshot: () => originSnapshot(root, defaultBranch),
     outcomeOf: ({ before, baseSha, attemptBranch, checks, verifiedHead }) => {
       const after = originSnapshot(root, defaultBranch);
-      // RP-619 P8: the attempt branch's own ref in `after` is pinned to the
-      // SAME head the diff check already verified, never a second fresh
-      // read of origin — origin can move again between the diff check's own
-      // fetch and this call (a race on the shared branch), and a second
-      // read here would silently observe that later, unverified state.
-      if (typeof verifiedHead === 'string' && verifiedHead !== '') {
-        after.refs[attemptBranch] = verifiedHead;
-      }
       const pushedHead = after.refs[attemptBranch];
+      // The outside checks ran against `verifiedHead`; this fresh origin
+      // snapshot must prove it is still the attempt branch's actual tip.
+      if (typeof verifiedHead === 'string' && verifiedHead !== '' && pushedHead !== verifiedHead) {
+        return { outcome: 'hold', reason: 'diff-unverifiable' };
+      }
       const ancestry = pushedHead ? gitResult(['merge-base', '--is-ancestor', baseSha, pushedHead], worktree) : null;
       const branchAhead = ancestry === null ? false : ancestry.status === 0 ? true : ancestry.status === 1 ? false : 'unknown';
       // Only a plan-md item has a plan-md line to lose at all — every other

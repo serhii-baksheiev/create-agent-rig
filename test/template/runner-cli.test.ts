@@ -2675,7 +2675,7 @@ describe('RP-619 P8 — the attempt diff is verified against the item scope and 
   // writes the race marker once `update-ref` has actually landed it — a
   // marker written regardless of whether the race itself succeeded would
   // prove nothing. Every `ls-remote`/`fetch` afterward sees the moved ref.
-  it('the outside checks run against the same head the diff check verified, even when origin moves again right after that fetch', async () => {
+  it('holds when origin moves after the verified fetch, even if the checked SHA passes', async () => {
     const rig = await fixture(JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }), {
       attempt: true,
       plan: '## Agent queue\n- ship runner fixture [runner-owned]\n\n## Operator queue\n',
@@ -2770,7 +2770,10 @@ describe('RP-619 P8 — the attempt diff is verified against the item scope and 
       ({ file, event }) =>
         file === path.join(rig.runDir, 'events.jsonl') && event.kind === 'attempt-terminal',
     );
-    expect(terminal?.event.data).toMatchObject({ outcome: 'completed' });
+    expect(terminal?.event.data).toMatchObject({
+      outcome: 'hold',
+      reason: 'diff-unverifiable',
+    });
   });
 });
 
