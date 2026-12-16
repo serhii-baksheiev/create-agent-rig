@@ -669,6 +669,52 @@ if (process.argv[1] === process.env.RIG_TEST_LAUNCHER_ENTRY) {
     expect(path.dirname(report.probePath)).toBe(report.tmp);
   });
 
+  it('creates its launcher-owned root and tmp directory with owner-only permissions', async (ctx) => {
+    skipUnless(ctx, modeBitsExist().ok, modeBitsExist().reason);
+
+    // If the current umask already removes every group/other bit, a default
+    // mkdir would satisfy the assertion by accident. The test stays
+    // non-vacuous only when the platform default would expose traversal.
+    const defaultMode = 0o777 & ~process.umask();
+    skipUnless(
+      ctx,
+      (defaultMode & 0o077) !== 0,
+      `the ambient umask (${process.umask().toString(8)}) already denies every group/other bit on a new directory by itself`,
+    );
+
+    const reportPath = path.join(workDir, 'private-root-report.json');
+    const releaseFile = path.join(workDir, 'release-private-root-child');
+    const { done } = spawnLauncher(
+      ['--', ...childCommand({ reportPath, waitForFile: releaseFile, exitCode: 0 })],
+      launcherEnv({ RIG_TEST_LAUNCHER_BASE: base }),
+    );
+
+    try {
+      await waitForOrExit(() => existsSync(reportPath), done);
+      const report = JSON.parse(await readFile(reportPath, 'utf8')) as {
+        root: string;
+        tmp: string;
+      };
+      const [rootStat, tmpStat] = await Promise.all([stat(report.root), stat(report.tmp)]);
+
+      expect(
+        rootStat.mode & 0o077,
+        'the isolated root must deny traversal to group and other users even when the ambient umask would allow it',
+      ).toBe(0);
+      expect(
+        tmpStat.mode & 0o077,
+        'the child TMPDIR inside the isolated root must also deny group and other users',
+      ).toBe(0);
+    } finally {
+      await writeFile(releaseFile, 'release');
+      await withTimeout(
+        done,
+        5000,
+        'launcher did not close after the private-root fixture release',
+      );
+    }
+  });
+
   it('propagates the child exit code on failure, removes the root, and writes bounded diagnostics outside it', async () => {
     const reportPath = path.join(workDir, 'report.json');
     const floodBytes = 16 * DIAGNOSTICS_BOUND_BYTES;
@@ -1510,6 +1556,114 @@ if (process.argv[1] === process.env.RIG_TEST_LAUNCHER_ENTRY) {
       await writeFile(directReleaseFile, 'release');
       await writeFile(grandchildReleaseFile, 'release');
       if (directPid !== undefined) await waitUntil(() => !isAlive(directPid!), 5000);
+      if (grandchildPid !== undefined) await waitUntil(() => !isAlive(grandchildPid!), 5000);
+      await withTimeout(done, 5000, 'launcher did not close after fixture release');
+    }
+  });
+
+  it('on Windows removes its root when the final detached descendant exits during the live Job completion handoff', async (ctx) => {
+    skipUnless(ctx, process.platform === 'win32', 'Windows Job lifecycle is Windows-only');
+
+    const preloaderPath = path.join(workDir, 'release-last-descendant-before-job-complete.mjs');
+    const completionObservedPath = path.join(workDir, 'live-job-completion-observed-empty');
+    const directReleaseFile = path.join(workDir, 'release-windows-live-complete-child');
+    const grandchildPidFile = path.join(workDir, 'windows-live-complete-grandchild.pid');
+    const grandchildReleaseFile = path.join(workDir, 'release-windows-live-complete-grandchild');
+    const reportPath = path.join(workDir, 'windows-live-complete-report.json');
+
+    // This preloader only holds the launcher's private completion write until
+    // the fixture's already-observed detached descendant has ended. It does
+    // not alter a status result or Windows Job file, so the ordinary helper
+    // must freshly establish that the Job is empty at its completion boundary.
+    await writeFile(
+      preloaderPath,
+      `
+import fsPromises from 'node:fs/promises';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+import path from 'node:path';
+
+if (process.argv[1] === process.env.RIG_TEST_LAUNCHER_ENTRY) {
+  const originalWriteFile = fsPromises.writeFile;
+  let released = false;
+  fsPromises.writeFile = async function releaseLastFixtureDescendant(filePath, contents, options) {
+    const isCompletion = path.basename(String(filePath)).startsWith('.rig-windows-job-complete-');
+    if (isCompletion && !released) {
+      released = true;
+      writeFileSync(process.env.RIG_TEST_LIVE_COMPLETE_GRANDCHILD_RELEASE, 'release', { flag: 'wx' });
+      const pid = Number(readFileSync(process.env.RIG_TEST_LIVE_COMPLETE_GRANDCHILD_PID, 'utf8'));
+      const deadline = Date.now() + 3000;
+      while (Number.isInteger(pid) && pid > 1) {
+        try {
+          process.kill(pid, 0);
+          if (Date.now() >= deadline) throw new Error('fixture grandchild remained alive before completion');
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        } catch (error) {
+          if (error?.code === 'ESRCH') break;
+          throw error;
+        }
+      }
+      writeFileSync(process.env.RIG_TEST_LIVE_COMPLETE_OBSERVED, 'empty', { flag: 'wx' });
+    }
+    return originalWriteFile.call(this, filePath, contents, options);
+  };
+  syncBuiltinESMExports();
+}
+`,
+    );
+
+    const { done } = spawnLauncher(
+      [
+        '--',
+        ...childCommand({
+          grandchildPidFile,
+          grandchildReleaseFile,
+          reportPath,
+          waitForFile: directReleaseFile,
+          exitCode: 1,
+        }),
+      ],
+      launcherEnv({
+        RIG_TEST_LAUNCHER_BASE: base,
+        RIG_TEST_LAUNCHER_ENTRY: LAUNCHER,
+        RIG_TEST_LIVE_COMPLETE_GRANDCHILD_RELEASE: grandchildReleaseFile,
+        RIG_TEST_LIVE_COMPLETE_GRANDCHILD_PID: grandchildPidFile,
+        RIG_TEST_LIVE_COMPLETE_OBSERVED: completionObservedPath,
+        NODE_OPTIONS: `--import=${pathToFileURL(preloaderPath).href}`,
+      }),
+    );
+
+    let grandchildPid: number | undefined;
+    try {
+      await waitForOrExit(() => existsSync(reportPath) && existsSync(grandchildPidFile), done);
+      const report = JSON.parse(await readFile(reportPath, 'utf8')) as { root: string };
+      grandchildPid = safePid(await readFile(grandchildPidFile, 'utf8'));
+      expect(
+        isAlive(grandchildPid),
+        'the exact fixture descendant must be live before the direct child exits',
+      ).toBe(true);
+
+      await writeFile(directReleaseFile, 'release');
+      await waitForOrExit(() => existsSync(completionObservedPath), done);
+      const outcome = await withTimeout(
+        done,
+        5000,
+        'launcher did not close after the final fixture descendant ended during Job completion',
+      );
+
+      expect(outcome.code, outcome.stderr).toBe(1);
+      expect(outcome.signal).toBeNull();
+      expect(
+        isAlive(grandchildPid),
+        'the controlled final fixture descendant must have ended',
+      ).toBe(false);
+      expect(
+        existsSync(report.root),
+        'a Job that became empty during ordinary completion must permit removal of its isolated root',
+      ).toBe(false);
+    } finally {
+      await writeFile(directReleaseFile, 'release');
+      await writeFile(grandchildReleaseFile, 'release');
       if (grandchildPid !== undefined) await waitUntil(() => !isAlive(grandchildPid!), 5000);
       await withTimeout(done, 5000, 'launcher did not close after fixture release');
     }

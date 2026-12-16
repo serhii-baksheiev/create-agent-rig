@@ -744,7 +744,7 @@ async function createRoot(base) {
     const id = crypto.randomBytes(RUN_ID_BYTES).toString('hex');
     const root = path.join(base, `${RUN_PREFIX}${id}`);
     try {
-      await mkdir(root);
+      await mkdir(root, { mode: 0o700 });
       return { id, root };
     } catch (err) {
       if (err?.code !== 'EEXIST') throw err;
@@ -829,7 +829,7 @@ async function main() {
 
   const { id, root } = await createRoot(base);
   const tmp = path.join(root, 'tmp');
-  await mkdir(tmp, { recursive: true });
+  await mkdir(tmp, { recursive: true, mode: 0o700 });
 
   // Written before the child is spawned, so the fixture's own startup read
   // of this file can never race it — see test-launcher.test.ts › "isolates
