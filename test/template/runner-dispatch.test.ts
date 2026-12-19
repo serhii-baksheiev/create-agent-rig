@@ -614,6 +614,36 @@ describe('RP-619 r4 C5 — regression guard: a stream-partial lower bound stays 
   });
 });
 
+describe('RP-619 P8 — buildPrompt never tells the session to background or full-suite its own checks', () => {
+  it('instructs foreground-only focused checks, forbids backgrounding and the full suite, and keeps commit+push+stop', async () => {
+    const { buildPrompt } = await load();
+
+    const prompt = buildPrompt('do the thing', 'attempt/rp-619-example');
+
+    // The session must run only the checks for its own change, in the
+    // foreground — not the full suite, and not backgrounded.
+    expect(prompt).toMatch(/foreground/i);
+
+    // It must be told never to start a background task and never to end its
+    // turn waiting on one: in a print-mode session nothing resumes it, which
+    // is exactly what the regressed attempt this prompt is fixed for did.
+    expect(prompt).toMatch(/never\b[^.]*background/i);
+
+    // It must be told NOT to run the full suite itself — the runner runs the
+    // outside checks after the push.
+    expect(prompt).toMatch(/do not run[^.]*full test suite/i);
+    expect(prompt).toMatch(/runner runs the outside checks/i);
+
+    // The existing commit/push/stop instruction must still be present,
+    // and the commit/push step itself must also be foreground (never
+    // backgrounded) — a session that backgrounds the push instead of the
+    // checks relearns the same failure mode one step later.
+    expect(prompt).toMatch(/commit the task changes/i);
+    expect(prompt).toMatch(/push the current branch to origin/i);
+    expect(prompt).toMatch(/then stop/i);
+  });
+});
+
 describe('RP-619 G3 — inspectInit never carries tool or account fields into the journal', () => {
   it('the result carries server names and a count, never tools or account fields', async () => {
     const { inspectInit } = await load();

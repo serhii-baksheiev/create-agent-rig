@@ -153,7 +153,7 @@ export function buildPrompt(item, branch) {
   return [
     item,
     `You are already working in the owned current branch ${branch}. Work only in this checkout.`,
-    'Follow the project TDD workflow and run the relevant checks. After checks pass, commit the task changes and push the current branch to origin, then stop.',
+    'Follow the project TDD workflow for your change, running only your own focused checks in the foreground. Never start a background task and never end a turn waiting on one: in this print-mode session nothing resumes you. Do not run the full test suite — the runner runs the outside checks itself once you have pushed. After your focused checks pass, commit the task changes and push the current branch to origin in the foreground, then stop.',
     'For a selected Agent queue item, remove only its selected line from PLAN.md on the attempt branch. Preserve other Agent queue items and the main PLAN.md in the main checkout.',
     'Do not open a pull request, run a review gate, merge, claim, relabel, or close the item. Do not modify the default branch or the main checkout.',
   ].join('\n\n');
