@@ -131,8 +131,9 @@ describe('root CI keeps ordinary pull requests fast and least-privileged', () =>
     // attempt branch. `workflow_dispatch` carries no inputs.
     const yaml = await workflow('ci.yml');
     const onBlock = yaml.match(/^on:\n([\s\S]*?)(?=^permissions:)/m)?.[1] ?? '';
+    const topLevelEvents = [...onBlock.matchAll(/^ {2}([\w-]+):/gm)].map((match) => match[1]);
+    expect(topLevelEvents).toEqual(['push', 'pull_request', 'workflow_dispatch']);
     expect(onBlock).toMatch(/^ {2}push:\n {4}branches:\s*\[master\]\s*$/m);
-    expect(onBlock).toMatch(/^ {2}pull_request:\s*$/m);
     expect(onBlock).toMatch(/^ {2}workflow_dispatch:\s*$/m);
     expect(onBlock).not.toMatch(/pull_request_target/);
 
