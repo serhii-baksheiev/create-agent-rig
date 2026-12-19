@@ -2415,19 +2415,31 @@ describe('scripts/test-launcher.mjs: diagnostics directory safety', () => {
 
 // RP-666 round 3, code-reviewer blocker
 // `scripts/test-launcher.mjs|job-state|ack-deadline-anchored-at-spawn`:
-// `acknowledgeLiveWindowsJob` (today inlined inside `main()`, win32-only, not
-// exported or port-injectable) sets its 5s acknowledgment deadline once at
-// call time — immediately after spawn — and never revisits it. The ready
-// marker it is waiting for is written by the Windows Job supervisor only
-// after the DIRECT CHILD exits, so for any wrapped command that runs longer
-// than 5s (every real `pnpm test`/`test:unit` invocation), the deadline has
-// already expired before the marker can even appear, and the "complete"
-// acknowledgment this function exists to make is unreachable.
+// `acknowledgeLiveWindowsJob` (round 3: inlined inside `main()`, win32-only,
+// not exported or port-injectable) set its 5s acknowledgment deadline once
+// at call time — immediately after spawn — and never revisited it. The
+// ready marker it is waiting for is written by the Windows Job supervisor
+// only after the DIRECT CHILD exits, so for any wrapped command that runs
+// longer than 5s (every real `pnpm test`/`test:unit` invocation), the
+// deadline had already expired before the marker could even appear, and the
+// "complete" acknowledgment this function exists to make was unreachable.
+//
+// RP-666 round 4, code-reviewer blocker
+// `test/template/test-launcher.test.ts|test-integrity|ack anchoring test
+// passes on the round-3 Date.now() deadline`: by round 3's close the
+// function had moved to `scripts/lib/windows-job.mjs` with no deadline at
+// all, but the test below drove time through a fake clock that only the
+// function's own `sleep` calls advanced, plus an injected `now` port the
+// function never reads. A transcription probe showed that body still PASSED
+// against the reintroduced round-3 regression (`deadline = Date.now() +
+// 5000` read at call time): the fake `sleep` consumed no real time, so
+// ~100 iterations finished in a few real milliseconds, well inside any
+// real-clock 5s deadline. The rewrite below measures the real clock the
+// regression itself reads, so restoring that regression makes it fail.
 describe('scripts/lib/windows-job.mjs: the live Job completion acknowledgment', () => {
   it('anchors its acknowledgment deadline to when the ready marker appears, not to when it is first called', async () => {
     const WINDOWS_JOB_LIB = path.join(repoRoot, 'scripts', 'lib', 'windows-job.mjs');
     let acknowledgeLiveWindowsJob: (ports: {
-      now: () => number;
       sleep: (ms: number) => Promise<void>;
       readReady: () => Promise<{ State?: string } | undefined>;
       writeComplete: () => Promise<void>;
@@ -2444,56 +2456,77 @@ describe('scripts/lib/windows-job.mjs: the live Job completion acknowledgment', 
       );
     }
 
-    // A fake clock the function itself advances only by calling `sleep` —
-    // no real timer is ever started. `readReady`'s own first call jumps the
-    // clock forward by a day before rejecting, standing in for a wrapped
-    // command whose runtime is unknown in advance and may vastly exceed any
-    // one fixed constant; the ready marker then appears 1s after that jump,
-    // same as it would 1s after any direct child's exit. A real-time
-    // ceiling (not a simulated-time one, which the day-long jump would trip
-    // immediately) fails a non-terminating implementation fast instead of
-    // hanging this run.
-    const realStartedAt = Date.now();
-    const REAL_CEILING_MS = 60_000;
-    let simulatedNow = 0;
-    const sleep = async (ms: number) => {
-      simulatedNow += ms;
-      if (Date.now() - realStartedAt > REAL_CEILING_MS) {
-        throw new Error(
-          `acknowledgeLiveWindowsJob ran past a ${REAL_CEILING_MS}ms real-time test ceiling without finishing`,
-        );
-      }
-    };
-    const now = () => simulatedNow;
+    // Real time, not simulated time: the round-3 regression read the real
+    // clock (`Date.now() + 5000` at call time), so only a scenario that
+    // distinguishes real elapsed time can tell the fixed function apart
+    // from that regression — a fake clock advanced solely by counting
+    // `sleep` calls cannot, because it never has to wait for anything. The
+    // ready marker does not appear until MARKER_AFTER_MS of REAL elapsed
+    // time since the first read, which is past the regression's own fixed
+    // deadline — standing in for a wrapped command whose own runtime is
+    // unknown in advance and ordinarily exceeds 5s (every real `pnpm
+    // test`/`test:unit` invocation).
+    const ROUND3_DEADLINE_MS = 5000;
+    const MARKER_AFTER_MS = 5500;
+    // A generous real-time ceiling, read by the fake `sleep` itself: if the
+    // function never gives up and the marker fake above is wrong, this
+    // rejects with a clear message (ending the poll loop) instead of this
+    // test hanging indefinitely.
+    const REAL_CEILING_MS = 20_000;
 
-    const DAY_MS = 24 * 60 * 60 * 1000;
-    const READY_AFTER_JUMP_MS = 1000;
-    let jumped = false;
+    const firstReadAt = Date.now();
+    let notReadyReads = 0;
     const readReady = async (): Promise<{ State?: string } | undefined> => {
-      if (!jumped) {
-        jumped = true;
-        simulatedNow = DAY_MS;
-      }
-      if (simulatedNow < DAY_MS + READY_AFTER_JUMP_MS) {
-        const notReady = new Error('ENOENT') as NodeJS.ErrnoException;
-        notReady.code = 'ENOENT';
-        throw notReady;
+      if (Date.now() - firstReadAt < MARKER_AFTER_MS) {
+        notReadyReads += 1;
+        return undefined;
       }
       return { State: 'live' };
     };
+    const sleep = () =>
+      new Promise<void>((resolve, reject) => {
+        if (Date.now() - firstReadAt > REAL_CEILING_MS) {
+          reject(
+            new Error(
+              `acknowledgeLiveWindowsJob ran past a ${REAL_CEILING_MS}ms real-time test ceiling without finishing`,
+            ),
+          );
+          return;
+        }
+        setTimeout(resolve, 25);
+      });
     let completeCalls = 0;
+    let completedAt = 0;
     const writeComplete = async () => {
       completeCalls += 1;
+      completedAt = Date.now();
     };
     const stopped = () => false;
 
-    await acknowledgeLiveWindowsJob({ now, sleep, readReady, writeComplete, stopped });
+    await expect(
+      acknowledgeLiveWindowsJob({ sleep, readReady, writeComplete, stopped }),
+    ).resolves.toBeUndefined();
 
+    // Premise: the fake was actually read as not-ready before it reported
+    // live, or this proves nothing about waiting for the marker.
+    expect(
+      notReadyReads,
+      'the marker fake must be read as not-ready at least once before it reports live, or this test cannot distinguish waiting from an immediate read',
+    ).toBeGreaterThan(0);
+
+    // Discriminating assertion: a deadline anchored at call time (the
+    // round-3 regression) gives up at ROUND3_DEADLINE_MS and never calls
+    // writeComplete, so resolving alone does not catch it — only
+    // `completeCalls` does.
     expect(
       completeCalls,
-      'the ready marker appeared only 1s after the wrapped command exited a simulated day after this function was first called; a deadline anchored to that exit must still acknowledge it as complete',
-    ).toBe(1);
-  });
+      'the ready marker appeared only after 5.5 real seconds; a deadline anchored at call time (the round-3 regression) would have given up at 5s and never acknowledged it',
+    ).toBeGreaterThanOrEqual(1);
+    expect(
+      completedAt - firstReadAt,
+      "the acknowledgment must land at or after the round-3 regression's own fixed deadline, proving it was not reached by that deadline alone",
+    ).toBeGreaterThanOrEqual(ROUND3_DEADLINE_MS);
+  }, 25_000);
 
   // Regression found during RP-666 Green: the extracted function calls
   // `writeComplete()` outside any try, so a rejected write becomes a
@@ -2502,7 +2535,6 @@ describe('scripts/lib/windows-job.mjs: the live Job completion acknowledgment', 
   it('a writeComplete that rejects does not reject acknowledgeLiveWindowsJob, and the write is retried', async () => {
     const WINDOWS_JOB_LIB = path.join(repoRoot, 'scripts', 'lib', 'windows-job.mjs');
     let acknowledgeLiveWindowsJob: (ports: {
-      now: () => number;
       sleep: (ms: number) => Promise<void>;
       readReady: () => Promise<{ State?: string } | undefined>;
       writeComplete: () => Promise<void>;
@@ -2519,11 +2551,7 @@ describe('scripts/lib/windows-job.mjs: the live Job completion acknowledgment', 
       );
     }
 
-    let simulatedNow = 0;
-    const sleep = async (ms: number) => {
-      simulatedNow += ms;
-    };
-    const now = () => simulatedNow;
+    const sleep = async () => {};
     // `readReady` resolves ready on its very first call: the regression is
     // in the write path, not in waiting for the marker.
     const readReady = async (): Promise<{ State?: string } | undefined> => ({ State: 'live' });
@@ -2537,7 +2565,7 @@ describe('scripts/lib/windows-job.mjs: the live Job completion acknowledgment', 
     const stopped = () => false;
 
     await expect(
-      acknowledgeLiveWindowsJob({ now, sleep, readReady, writeComplete, stopped }),
+      acknowledgeLiveWindowsJob({ sleep, readReady, writeComplete, stopped }),
     ).resolves.toBeUndefined();
 
     expect(
