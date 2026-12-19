@@ -181,6 +181,8 @@ import { loadConfig, optionsWithPlanPath, resolveAdapter } from './queue/index.m
 import { projectRootOfConfig } from './queue/index.mjs';
 import {
   CLAIM_SCHEMA_VERSION,
+  isAncestorOf,
+  readClaimForTicket,
   revalidateClaim,
   targetShaOf,
   unverifiableResult,
@@ -267,6 +269,70 @@ const citedByPremises = (runDir) => {
     .flatMap((record) => (Array.isArray(record.blockers) ? record.blockers : []))
     .map((blocker) => blocker?.file)
     .filter((file) => typeof file === 'string' && file !== '');
+};
+
+// RP-558 (c25511): the ref spellings `targetShaOf` already treats as the
+// default branch.
+const DEFAULT_BASE_REFS = new Set(['origin/master', 'origin/main', 'origin/HEAD']);
+
+const normalizeCitedPath = (path) => path.replace(/^\.\/+/, '');
+
+/** `path` is covered by `citedEntry` once both strip a leading `./`, and a
+ * `citedEntry` ending in `/` covers every path under it. */
+const isPathCited = (path, citedEntry) => {
+  const normalizedPath = normalizeCitedPath(path);
+  const normalizedEntry = normalizeCitedPath(citedEntry);
+  return normalizedEntry.endsWith('/')
+    ? normalizedPath.startsWith(normalizedEntry)
+    : normalizedPath === normalizedEntry;
+};
+
+/**
+ * RP-558 (c25511): the claim's scope-target advance is excused only when
+ * every one of these holds:
+ *
+ * 1. the claim recorded a non-null scope target SHA, and the new target
+ *    resolves too;
+ * 2. `--base` is one of the ref spellings `targetShaOf` treats as the
+ *    default branch, not HEAD or any other revision;
+ * 3. the recorded target is a git ancestor of the new one;
+ * 4. the changed set is read from exactly that recorded..new range, with
+ *    `--no-renames` so a rename lists both its old and new path;
+ * 5. a check-premises citation was recorded in the declared run directory,
+ *    and it is non-empty;
+ * 6. no path in the changed set is, or sits under, a normalised entry of
+ *    `cited` (the branch's own diff plus the premise citations).
+ *
+ * Any missing precondition takes the same branch: `false`, the pre-existing
+ * HOLD. See
+ * `test/template/revalidate-unrelated-advance.test.ts` › "holds when the
+ * recorded-to-new target range touches a cited path even though the branch
+ * already contains it", › "holds when the base is not the default branch",
+ * › "holds when the new target does not descend from the recorded target",
+ * › "holds when the claim recorded no target sha", › "holds when the
+ * default branch renamed a cited path away" and › "holds when the cited set
+ * may be incomplete".
+ */
+const unrelatedScopeAdvanceOf = ({ claimRoot, ticket, args, premiseCited, cited }) => {
+  try {
+    if (premiseCited.length === 0) return false; // condition 5
+    if (!DEFAULT_BASE_REFS.has(args.base)) return false; // condition 2
+
+    const recorded = readClaimForTicket({ projectRoot: claimRoot, ticket });
+    const recordedTarget = recorded?.fingerprints?.scope?.targetSha ?? null;
+    const newTarget = targetShaOf(claimRoot, args.base);
+    if (recordedTarget === null || newTarget === null) return false; // condition 1
+
+    if (!isAncestorOf(claimRoot, recordedTarget, newTarget)) return false; // condition 3
+
+    const changed = pathsOf(
+      git(['diff', '--no-renames', '--name-only', '-z', recordedTarget, newTarget]),
+    ); // condition 4
+    const touchesCited = changed.some((path) => cited.some((entry) => isPathCited(path, entry)));
+    return !touchesCited; // condition 6
+  } catch {
+    return false;
+  }
 };
 
 /** The last compatibility marker observed for this item, at any revalidation point. */
@@ -942,7 +1008,8 @@ if (invokedDirectly()) {
 
   const branchPaths = pathsOf(git(['diff', '--name-only', '-z', mergeBase, 'HEAD']));
   const mainPaths = pathsOf(git(['diff', '--name-only', '-z', mergeBase, args.base]));
-  const cited = [...new Set([...branchPaths, ...citedByPremises(runDir)])];
+  const premiseCited = citedByPremises(runDir);
+  const cited = [...new Set([...branchPaths, ...premiseCited])];
   const mainChanged = mainPaths.filter((path) => cited.includes(path));
 
   const claim = revalidateClaim({
@@ -951,6 +1018,14 @@ if (invokedDirectly()) {
     point: 'BEFORE_PR',
     claimedState: adapter.claimedState,
     targetSha: targetShaOf(claimRoot, args.base),
+    // RP-558 (c25511): see unrelatedScopeAdvanceOf for what this measures.
+    unrelatedMainAdvance: unrelatedScopeAdvanceOf({
+      claimRoot,
+      ticket: ticket ?? { id: args.ticket },
+      args,
+      premiseCited,
+      cited,
+    }),
   });
   const aggregate = withAdditionalDrift(
     claim,

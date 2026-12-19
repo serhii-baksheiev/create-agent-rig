@@ -607,7 +607,8 @@ const objectOf = (projectRoot, raw, relativePath) =>
  * whether this evidence is emitted, never the verdict — content drift
  * already holds on its own)".
  */
-const isAncestorOf = (projectRoot, ancestor, descendant) => {
+// RP-558 (c25511): exported for revalidate.mjs's own BEFORE_PR exemption.
+export const isAncestorOf = (projectRoot, ancestor, descendant) => {
   try {
     execFileSync('git', ['-C', projectRoot, 'merge-base', '--is-ancestor', ancestor, descendant], {
       env: withoutGitLocation(),
@@ -840,6 +841,11 @@ export const revalidateClaim = ({
   mergeCommit = null,
   allowCreate = false,
   isResume = false,
+  // RP-558 (c25511): true when the caller already found that the default
+  // branch's own advance touches none of this item's cited paths. Only
+  // `revalidate.mjs`'s BEFORE_PR (ticketed) call site passes this — see
+  // `scopeTargetIsUnrelatedAdvance` below, the one place it is read.
+  unrelatedMainAdvance = false,
 }) => {
   const path = claimPathFor(projectRoot, ticket);
   const pointer = pointerFor(projectRoot, ticket);
@@ -1006,11 +1012,12 @@ export const revalidateClaim = ({
 
   const scopeContentMoved = claim.fingerprints.scope.value !== current.scope.value;
   const scopeTargetMoved = claim.fingerprints.scope.targetSha !== current.scope.targetSha;
-  // The only widening this change makes: a target that moved by nothing but
-  // this item's own squash merge is not scope drift. Content drift and
-  // commentary drift (below) stay hold-authoritative no matter what moved the
-  // target, and this only ever runs at BEFORE_CLOSE — BEFORE_PR has no merge
-  // of its own yet to exempt.
+  // A target that moved by nothing but this item's own squash merge is not
+  // scope drift. Content drift and commentary drift (below) stay
+  // hold-authoritative no matter what moved the target. This exemption runs
+  // only at BEFORE_CLOSE — BEFORE_PR has no merge of its own yet to exempt
+  // this way; it gets its own, separate exemption below instead
+  // (`scopeTargetIsUnrelatedAdvance`), for a different widening.
   const scopeTargetIsOwnMerge =
     point === 'BEFORE_CLOSE' &&
     scopeTargetMoved &&
@@ -1021,7 +1028,14 @@ export const revalidateClaim = ({
       current.scope.targetSha,
       mergeCommit,
     );
-  const scopeMoved = scopeContentMoved || (scopeTargetMoved && !scopeTargetIsOwnMerge);
+  // RP-558 (c25511): at BEFORE_PR, a target-SHA advance under no path this
+  // item cites is not scope drift either. Content drift stays
+  // hold-authoritative regardless — the `!scopeContentMoved` conjunct only
+  // ever governs whether THIS exemption applies, never the verdict.
+  const scopeTargetIsUnrelatedAdvance =
+    point === 'BEFORE_PR' && scopeTargetMoved && !scopeContentMoved && unrelatedMainAdvance;
+  const scopeMoved =
+    scopeContentMoved || (scopeTargetMoved && !scopeTargetIsOwnMerge && !scopeTargetIsUnrelatedAdvance);
   const commentaryMoved = claim.fingerprints.commentary.value !== current.commentary.value;
   const movedFingerprintSet = [
     ...(scopeMoved ? ['scope'] : []),
@@ -1040,6 +1054,9 @@ export const revalidateClaim = ({
         ...(commentaryMoved && point !== 'BEFORE_CLOSE' ? { observedFingerprintSet: ['commentary'] } : {}),
         ...(scopeTargetIsOwnMerge
           ? { ownMergeAdvance: { from: claim.fingerprints.scope.targetSha, to: current.scope.targetSha } }
+          : {}),
+        ...(scopeTargetIsUnrelatedAdvance
+          ? { scopeTargetAdvance: { from: claim.fingerprints.scope.targetSha, to: current.scope.targetSha } }
           : {}),
       },
       identity: fingerprintIdentity(current),
