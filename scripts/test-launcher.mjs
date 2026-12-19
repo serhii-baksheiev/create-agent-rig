@@ -13,12 +13,14 @@
 // create `<base>/rig-test-run-<id>/` (marker + `tmp/`), `<id>` a short
 // random hex run id, retried on a name collision under `base` → spawn the
 // command with `TMPDIR`/`TMP`/`TEMP` pointed at `<root>/tmp` → on exit,
-// write a bounded tail of the child's stderr to
+// write a bounded tail of the child's stderr — or, when nothing was
+// captured, a single line saying so — to
 // `<base>/rig-test-diagnostics/<id>.log` (outside the root, so it survives
 // the root's removal) ONLY when the run failed (nonzero exit, ›
 // "propagates the child exit code on failure, removes the root, and writes
-// bounded diagnostics outside it") or was interrupted (› "an interrupted
-// run writes diagnostics"), then on POSIX removes the root only after the
+// bounded diagnostics outside it", and › "a failing child that writes
+// nothing to stderr still leaves a diagnostics file") or was interrupted
+// (› "an interrupted run writes diagnostics"), then on POSIX removes the root only after the
 // child's process group is confirmed gone and preserves the child's exit
 // code. A
 // missing-binary spawn failure is reported the same way — named on stderr,
@@ -130,7 +132,12 @@
 //     path (rather than merely landing on a fresh one). A failing
 //     `mkdir`/`writeFile` for any of these reasons is reported on stderr and
 //     otherwise ignored: it never changes the child's exit code and never
-//     blocks root removal.
+//     blocks root removal. The same fallback-line substitution for an
+//     empty capture (see › "a failing child that writes nothing to stderr
+//     still leaves a diagnostics file") is exercised only for an ordinary
+//     failing exit; an INTERRUPTED run (SIGTERM/SIGINT/SIGHUP) with no
+//     captured stderr, and the placeholder line's exact content, are not
+//     exercised by any test in this repository.
 
 import { spawn } from 'node:child_process';
 import { lstat, mkdir, readdir, readFile, rm, statfs, writeFile } from 'node:fs/promises';
@@ -138,6 +145,7 @@ import { renameSync, writeFileSync } from 'node:fs';
 import { constants as osConstants, hostname, tmpdir } from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { acknowledgeLiveWindowsJob } from './lib/windows-job.mjs';
 
 const MARKER_FILE = '.rig-test-root.json';
 const RUN_PREFIX = 'rig-test-run-';
@@ -449,8 +457,12 @@ public static class RigJob
                 Check(TerminateJobObject(job, 1));
                 result.State = WaitForEmptyAfterCancel(job);
             }
-            else if (decision == "complete")
+            else
             {
+                // re-query rather than trust the pre-wait read above - see
+                // test-launcher.test.ts: "on Windows removes its root when a
+                // live descendant exits during an expired live-decision
+                // wait, after a direct child that ran past 5 s"
                 result.State = JobState(job);
             }
             return result;
@@ -784,7 +796,8 @@ async function writeDiagnostics(diagDir, diagPath, bytes) {
       );
       return;
     }
-    await writeFile(diagPath, bytes, { mode: 0o600, flag: 'wx' });
+    const contents = bytes.length > 0 ? bytes : Buffer.from('no stderr was captured\n', 'utf8');
+    await writeFile(diagPath, contents, { mode: 0o600, flag: 'wx' });
   } catch (err) {
     process.stderr.write(`test-launcher: failed to write diagnostics: ${err?.message || err}\n`);
   }
@@ -966,11 +979,17 @@ async function main() {
   // much the child wrote to stderr — see
   // test-launcher.test.ts › "writes diagnostics only for a failing or
   // interrupted run: a successful child that writes to stderr leaves no new
-  // file in the diagnostics directory".
+  // file in the diagnostics directory". A failing or interrupted run with
+  // no captured stderr still leaves a file, a single fallback line
+  // substituted for the empty tail rather than writing nothing — see
+  // test-launcher.test.ts › "a failing child that writes nothing to stderr
+  // still leaves a diagnostics file". This file's Limits still name the
+  // cases where even that file is never written (a symlinked or
+  // non-directory diagnostics path, a failing mkdir/writeFile).
   async function finish(code, treeStopped = true) {
     if (finished) return;
     finished = true;
-    if (code !== 0 && tail.length > 0) {
+    if (code !== 0) {
       await writeDiagnostics(diagDir, diagPath, tail.bytes);
     }
     if (treeStopped) {
@@ -990,20 +1009,14 @@ async function main() {
     });
   }
 
-  async function acknowledgeLiveWindowsJob() {
-    const deadline = Date.now() + 5000;
-    while (!handlingSignal && !finished && Date.now() < deadline) {
-      try {
-        const ready = JSON.parse(await readFile(readyPath, 'utf8'));
-        if (ready?.State !== 'live' || handlingSignal || finished) return;
-        await writeFile(completePath, 'complete', { flag: 'wx' });
-        return;
-      } catch {
-        await new Promise((resolve) => setTimeout(resolve, 10));
-      }
-    }
+  if (windowsJob) {
+    void acknowledgeLiveWindowsJob({
+      sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+      readReady: async () => JSON.parse(await readFile(readyPath, 'utf8')),
+      writeComplete: () => writeFile(completePath, 'complete', { flag: 'wx' }),
+      stopped: () => handlingSignal || finished,
+    });
   }
-  if (windowsJob) void acknowledgeLiveWindowsJob();
 
   // Starts stopping the rest of the child's process group as soon as the
   // CHILD process itself exits — on POSIX only; see this file's Limits for

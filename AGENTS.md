@@ -347,11 +347,13 @@ scripts/            prepare (build+hooks), sync-agent-os (composes this file),
   set, must be a non-negative integer: empty or negative is refused rather
   than silently disabling the preflight, see › "an empty or negative
   RIG_TEST_MIN_FREE_BYTES is refused, never disables the preflight". A
-  failing or interrupted run's stderr tail lands at
-  `<base>/rig-test-diagnostics/<id>.log`, outside the disposable root so it
-  survives the run's own cleanup — see › "propagates the child exit code on
-  failure, removes the root, and writes bounded diagnostics outside it" and
-  › "an interrupted run writes diagnostics".
+  failing or interrupted run's stderr tail — or, when none was captured, a
+  line saying so — lands at `<base>/rig-test-diagnostics/<id>.log`, outside
+  the disposable root so it survives the run's own cleanup — see ›
+  "propagates the child exit code on failure, removes the root, and writes
+  bounded diagnostics outside it", › "an interrupted run writes
+  diagnostics", and › "a failing child that writes nothing to stderr still
+  leaves a diagnostics file".
 - `node scripts/validate-no-secrets.mjs` — the credential sweep over every tracked
   file; `--staged` is what pre-commit runs FIRST, before lint/typecheck/test, and
   `--self-test` proves the scanner still detects each shape it claims

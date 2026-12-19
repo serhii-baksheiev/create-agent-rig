@@ -458,11 +458,13 @@ volume and the measured/required bytes, before spawning the child".
 `RIG_TEST_MIN_FREE_BYTES`, when set, must be a non-negative integer: empty
 or negative is refused rather than the preflight silently disabled — see ›
 "an empty or negative RIG_TEST_MIN_FREE_BYTES is refused, never disables the
-preflight". A failing or interrupted run's stderr tail lands at
-`<base>/rig-test-diagnostics/<id>.log`, outside the disposable root so it
-survives the run's own cleanup — see › "propagates the child exit code on
-failure, removes the root, and writes bounded diagnostics outside it" and ›
-"an interrupted run writes diagnostics".
+preflight". A failing or interrupted run's stderr tail — or, when none was
+captured, a line saying so — lands at `<base>/rig-test-diagnostics/<id>.log`,
+outside the disposable root so it survives the run's own cleanup — see ›
+"propagates the child exit code on failure, removes the root, and writes
+bounded diagnostics outside it", › "an interrupted run writes diagnostics",
+and › "a failing child that writes nothing to stderr still leaves a
+diagnostics file".
 
 This repository uses its own rig: changes go through a branch, tests first, and
 review before merge. [`AGENTS.md`](AGENTS.md) is the working agreement.

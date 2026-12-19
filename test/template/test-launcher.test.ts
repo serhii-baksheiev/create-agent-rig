@@ -771,6 +771,30 @@ if (process.argv[1] === process.env.RIG_TEST_LAUNCHER_ENTRY) {
     ).toEqual([]);
   });
 
+  it('a failing child that writes nothing to stderr still leaves a diagnostics file', async () => {
+    const reportPath = path.join(workDir, 'report.json');
+    const outcome = await runLauncher(
+      ['--', ...childCommand({ reportPath, exitCode: 3 })],
+      launcherEnv({ RIG_TEST_LAUNCHER_BASE: base }),
+    );
+
+    expect(outcome.code, outcome.stderr).toBe(3);
+    // Confirms the premise: this child really captured nothing, so an
+    // absent diagnostics file could not be explained by a flood that failed
+    // to arrive on this test's own stderr capture.
+    expect(outcome.stderr).toBe('');
+
+    const report = JSON.parse(await readFile(reportPath, 'utf8')) as { root: string };
+    const id = path.basename(report.root).replace(/^rig-test-run-/, '');
+    const diagDir = path.join(base, 'rig-test-diagnostics');
+    const diagPath = path.join(diagDir, `${id}.log`);
+
+    expect(
+      existsSync(diagPath),
+      `a failing run must leave a diagnostics file at ${diagPath} even when the child wrote nothing to stderr`,
+    ).toBe(true);
+  });
+
   it('stops the child process tree and removes the root when SIGTERM reaches the launcher, exiting 143', async (ctx) => {
     skipUnless(ctx, process.platform !== 'win32', 'SIGTERM/process-tree semantics are POSIX-only');
 
@@ -1669,6 +1693,110 @@ if (process.argv[1] === process.env.RIG_TEST_LAUNCHER_ENTRY) {
     }
   });
 
+  it('on Windows removes its root when a live descendant exits during an expired live-decision wait, after a direct child that ran past 5 s', async (ctx) => {
+    skipUnless(ctx, process.platform === 'win32', 'Windows Job lifecycle is Windows-only');
+
+    const preloaderPath = path.join(workDir, 'block-live-job-completion.mjs');
+    const directReleaseFile = path.join(workDir, 'release-windows-expired-wait-child');
+    const grandchildPidFile = path.join(workDir, 'windows-expired-wait-grandchild.pid');
+    const grandchildReleaseFile = path.join(workDir, 'release-windows-expired-wait-grandchild');
+    const reportPath = path.join(workDir, 'windows-expired-wait-report.json');
+
+    // Unconditionally swallows every write aimed at the live completion
+    // marker — never letting it land — whether or not the launcher's own
+    // JS-side acknowledgment even attempts it (a separate, already
+    // reported blocker: ack-deadline-anchored-at-spawn). That isolates
+    // this test to the C# live-decision branch alone: the wait must
+    // always time out as "unknown" here, whichever of the two blockers
+    // is fixed first.
+    await writeFile(
+      preloaderPath,
+      `
+import fsPromises from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
+import path from 'node:path';
+
+if (process.argv[1] === process.env.RIG_TEST_LAUNCHER_ENTRY) {
+  const originalWriteFile = fsPromises.writeFile;
+  fsPromises.writeFile = async function blockLiveJobCompletion(filePath, contents, options) {
+    if (path.basename(String(filePath)).startsWith('.rig-windows-job-complete-')) return;
+    return originalWriteFile.call(this, filePath, contents, options);
+  };
+  syncBuiltinESMExports();
+}
+`,
+    );
+
+    const { done } = spawnLauncher(
+      [
+        '--',
+        ...childCommand({
+          grandchildPidFile,
+          grandchildReleaseFile,
+          reportPath,
+          waitForFile: directReleaseFile,
+          exitCode: 1,
+        }),
+      ],
+      launcherEnv({
+        RIG_TEST_LAUNCHER_BASE: base,
+        RIG_TEST_LAUNCHER_ENTRY: LAUNCHER,
+        NODE_OPTIONS: `--import=${pathToFileURL(preloaderPath).href}`,
+      }),
+    );
+
+    let grandchildPid: number | undefined;
+    try {
+      await waitForOrExit(() => existsSync(reportPath) && existsSync(grandchildPidFile), done);
+      const report = JSON.parse(await readFile(reportPath, 'utf8')) as { root: string };
+      grandchildPid = safePid(await readFile(grandchildPidFile, 'utf8'));
+      expect(
+        isAlive(grandchildPid),
+        'the exact fixture descendant must be live before the direct child exits',
+      ).toBe(true);
+
+      // Keeps the direct child running past the 5 s window this
+      // blocker's report measured, deterministically — the test itself
+      // controls exactly when the direct child is allowed to exit,
+      // rather than a best-effort sleep inside the fixture.
+      await new Promise((resolve) => setTimeout(resolve, 6000));
+      expect(
+        isAlive(grandchildPid),
+        'the exact fixture descendant must still be live when the direct child is released past 5 s',
+      ).toBe(true);
+
+      await writeFile(directReleaseFile, 'release');
+      // A short buffer for the direct child to actually exit and the
+      // supervisor to capture the Job state and enter its live-decision
+      // wait — the descendant released next must die DURING that wait,
+      // not before it starts.
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      await writeFile(grandchildReleaseFile, 'release');
+      await waitUntil(() => !isAlive(grandchildPid!), 5000);
+
+      const outcome = await withTimeout(
+        done,
+        10000,
+        'launcher did not close after its live-decision wait expired',
+      );
+
+      expect(outcome.signal).toBeNull();
+      expect(
+        isAlive(grandchildPid),
+        'the exact fixture descendant must have ended before the launcher closed',
+      ).toBe(false);
+      expect(
+        existsSync(report.root),
+        'an expired live-decision wait must re-query the Job: a descendant that exited during the wait leaves it genuinely empty, and the root must be removable rather than reported stale-live',
+      ).toBe(false);
+    } finally {
+      await writeFile(directReleaseFile, 'release').catch(() => {});
+      await writeFile(grandchildReleaseFile, 'release').catch(() => {});
+      if (grandchildPid !== undefined) await waitUntil(() => !isAlive(grandchildPid!), 5000);
+      await withTimeout(done, 10000, 'launcher did not close after fixture release');
+    }
+  }, 30000);
+
   it('on Windows gives SIGINT precedence over ordinary completion after a live Job result', async (ctx) => {
     skipUnless(ctx, process.platform === 'win32', 'Windows Job lifecycle is Windows-only');
 
@@ -2282,5 +2410,139 @@ describe('scripts/test-launcher.mjs: diagnostics directory safety', () => {
     } finally {
       await removeFixture(normalBase);
     }
+  });
+});
+
+// RP-666 round 3, code-reviewer blocker
+// `scripts/test-launcher.mjs|job-state|ack-deadline-anchored-at-spawn`:
+// `acknowledgeLiveWindowsJob` (today inlined inside `main()`, win32-only, not
+// exported or port-injectable) sets its 5s acknowledgment deadline once at
+// call time — immediately after spawn — and never revisits it. The ready
+// marker it is waiting for is written by the Windows Job supervisor only
+// after the DIRECT CHILD exits, so for any wrapped command that runs longer
+// than 5s (every real `pnpm test`/`test:unit` invocation), the deadline has
+// already expired before the marker can even appear, and the "complete"
+// acknowledgment this function exists to make is unreachable.
+describe('scripts/lib/windows-job.mjs: the live Job completion acknowledgment', () => {
+  it('anchors its acknowledgment deadline to when the ready marker appears, not to when it is first called', async () => {
+    const WINDOWS_JOB_LIB = path.join(repoRoot, 'scripts', 'lib', 'windows-job.mjs');
+    let acknowledgeLiveWindowsJob: (ports: {
+      now: () => number;
+      sleep: (ms: number) => Promise<void>;
+      readReady: () => Promise<{ State?: string } | undefined>;
+      writeComplete: () => Promise<void>;
+      stopped: () => boolean;
+    }) => Promise<void>;
+    try {
+      ({ acknowledgeLiveWindowsJob } = (await import(pathToFileURL(WINDOWS_JOB_LIB).href)) as {
+        acknowledgeLiveWindowsJob: typeof acknowledgeLiveWindowsJob;
+      });
+    } catch (err) {
+      throw new Error(
+        `expected scripts/lib/windows-job.mjs to export acknowledgeLiveWindowsJob(ports): ${err}`,
+        { cause: err },
+      );
+    }
+
+    // A fake clock the function itself advances only by calling `sleep` —
+    // no real timer is ever started. `readReady`'s own first call jumps the
+    // clock forward by a day before rejecting, standing in for a wrapped
+    // command whose runtime is unknown in advance and may vastly exceed any
+    // one fixed constant; the ready marker then appears 1s after that jump,
+    // same as it would 1s after any direct child's exit. A real-time
+    // ceiling (not a simulated-time one, which the day-long jump would trip
+    // immediately) fails a non-terminating implementation fast instead of
+    // hanging this run.
+    const realStartedAt = Date.now();
+    const REAL_CEILING_MS = 60_000;
+    let simulatedNow = 0;
+    const sleep = async (ms: number) => {
+      simulatedNow += ms;
+      if (Date.now() - realStartedAt > REAL_CEILING_MS) {
+        throw new Error(
+          `acknowledgeLiveWindowsJob ran past a ${REAL_CEILING_MS}ms real-time test ceiling without finishing`,
+        );
+      }
+    };
+    const now = () => simulatedNow;
+
+    const DAY_MS = 24 * 60 * 60 * 1000;
+    const READY_AFTER_JUMP_MS = 1000;
+    let jumped = false;
+    const readReady = async (): Promise<{ State?: string } | undefined> => {
+      if (!jumped) {
+        jumped = true;
+        simulatedNow = DAY_MS;
+      }
+      if (simulatedNow < DAY_MS + READY_AFTER_JUMP_MS) {
+        const notReady = new Error('ENOENT') as NodeJS.ErrnoException;
+        notReady.code = 'ENOENT';
+        throw notReady;
+      }
+      return { State: 'live' };
+    };
+    let completeCalls = 0;
+    const writeComplete = async () => {
+      completeCalls += 1;
+    };
+    const stopped = () => false;
+
+    await acknowledgeLiveWindowsJob({ now, sleep, readReady, writeComplete, stopped });
+
+    expect(
+      completeCalls,
+      'the ready marker appeared only 1s after the wrapped command exited a simulated day after this function was first called; a deadline anchored to that exit must still acknowledge it as complete',
+    ).toBe(1);
+  });
+
+  // Regression found during RP-666 Green: the extracted function calls
+  // `writeComplete()` outside any try, so a rejected write becomes a
+  // rejection of `acknowledgeLiveWindowsJob` itself instead of a retried
+  // write — the original inlined closure caught and retried it.
+  it('a writeComplete that rejects does not reject acknowledgeLiveWindowsJob, and the write is retried', async () => {
+    const WINDOWS_JOB_LIB = path.join(repoRoot, 'scripts', 'lib', 'windows-job.mjs');
+    let acknowledgeLiveWindowsJob: (ports: {
+      now: () => number;
+      sleep: (ms: number) => Promise<void>;
+      readReady: () => Promise<{ State?: string } | undefined>;
+      writeComplete: () => Promise<void>;
+      stopped: () => boolean;
+    }) => Promise<void>;
+    try {
+      ({ acknowledgeLiveWindowsJob } = (await import(pathToFileURL(WINDOWS_JOB_LIB).href)) as {
+        acknowledgeLiveWindowsJob: typeof acknowledgeLiveWindowsJob;
+      });
+    } catch (err) {
+      throw new Error(
+        `expected scripts/lib/windows-job.mjs to export acknowledgeLiveWindowsJob(ports): ${err}`,
+        { cause: err },
+      );
+    }
+
+    let simulatedNow = 0;
+    const sleep = async (ms: number) => {
+      simulatedNow += ms;
+    };
+    const now = () => simulatedNow;
+    // `readReady` resolves ready on its very first call: the regression is
+    // in the write path, not in waiting for the marker.
+    const readReady = async (): Promise<{ State?: string } | undefined> => ({ State: 'live' });
+    let writeCalls = 0;
+    const writeComplete = async () => {
+      writeCalls += 1;
+      if (writeCalls === 1) {
+        throw new Error('simulated transient write failure');
+      }
+    };
+    const stopped = () => false;
+
+    await expect(
+      acknowledgeLiveWindowsJob({ now, sleep, readReady, writeComplete, stopped }),
+    ).resolves.toBeUndefined();
+
+    expect(
+      writeCalls,
+      'a rejected writeComplete must be retried, not left as an unhandled rejection that kills the caller',
+    ).toBeGreaterThanOrEqual(2);
   });
 });
