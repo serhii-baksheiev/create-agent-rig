@@ -29,7 +29,7 @@
 //       Promise<{decision: 'allow' | 'refuse', reason?: string, guard?: string}>,
 //   }) => Promise<{decision: 'allow' | 'refuse', reason?: string, guard?: string}>
 //   ACCEPTANCE_FILE: string  — written into `runDir` to open the acceptance gate
-import { mkdir, mkdtemp, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -161,6 +161,129 @@ describe('RP-680 Decision 8 — judgeToolCall: the closed tool list', () => {
     expect(calls).toEqual([]);
   });
 
+  // RP-680 round-1 review — Decision 8's "Shape" bullet states the input-field
+  // rule once, as a general rule ("The plugin accepts a call only with the
+  // input fields it was measured with, and refuses a call that carries any
+  // other"), before spelling out `shell`'s own fields as the example. `read`
+  // and `subagent` are the two tools in the closed list that pass with no
+  // guard chain, and the measured field sets for them (`tools/experiments/
+  // rp680/REPORT.md` result 2; `raw/probe2-guard-refusal.plugin.log` line 4
+  // for `read`; `raw/probe5-write-tools-subagent.plugin.log` line 5 for
+  // `subagent`) are `read` = `{path}` and `subagent` =
+  // `{agent, description, prompt}`. No other field of either tool was
+  // measured, so this file reports no shape it could not establish from the
+  // raw logs.
+  describe('measured input shapes for the no-guard tools (`read`, `subagent`)', () => {
+    it('refuses a `read` call carrying any field beyond path, without running any guard', async () => {
+      const { judgeToolCall } = await load();
+      const { ctx, calls } = await ctxWith();
+
+      const verdict = await judgeToolCall(
+        { tool: 'read', input: { path: 'a.txt', extra: 'x' } },
+        ctx,
+      );
+
+      expect(verdict.decision).toBe('refuse');
+      expect(calls).toEqual([]);
+    });
+
+    it('refuses a `read` call missing path, without running any guard', async () => {
+      const { judgeToolCall } = await load();
+      const { ctx, calls } = await ctxWith();
+
+      const verdict = await judgeToolCall({ tool: 'read', input: {} }, ctx);
+
+      expect(verdict.decision).toBe('refuse');
+      expect(calls).toEqual([]);
+    });
+
+    it('refuses a `read` call whose path is not a string, without running any guard', async () => {
+      const { judgeToolCall } = await load();
+      const { ctx, calls } = await ctxWith();
+
+      const verdict = await judgeToolCall({ tool: 'read', input: { path: 42 } }, ctx);
+
+      expect(verdict.decision).toBe('refuse');
+      expect(calls).toEqual([]);
+    });
+
+    it.each([
+      ['a string', 'not-an-object'],
+      ['null', null],
+      ['an array', ['a.txt']],
+    ])(
+      'refuses a `read` call whose input is %s, not an object, without running any guard',
+      async (_label, input) => {
+        const { judgeToolCall } = await load();
+        const { ctx, calls } = await ctxWith();
+
+        const verdict = await judgeToolCall({ tool: 'read', input }, ctx);
+
+        expect(verdict.decision).toBe('refuse');
+        expect(calls).toEqual([]);
+      },
+    );
+
+    it('refuses a `subagent` call carrying any field beyond agent/description/prompt, without running any guard', async () => {
+      const { judgeToolCall } = await load();
+      const { ctx, calls } = await ctxWith();
+
+      const verdict = await judgeToolCall(
+        {
+          tool: 'subagent',
+          input: { agent: 'general', description: 'x', prompt: 'y', extra: 'bad' },
+        },
+        ctx,
+      );
+
+      expect(verdict.decision).toBe('refuse');
+      expect(calls).toEqual([]);
+    });
+
+    it('refuses a `subagent` call missing prompt, without running any guard', async () => {
+      const { judgeToolCall } = await load();
+      const { ctx, calls } = await ctxWith();
+
+      const verdict = await judgeToolCall(
+        { tool: 'subagent', input: { agent: 'general', description: 'x' } },
+        ctx,
+      );
+
+      expect(verdict.decision).toBe('refuse');
+      expect(calls).toEqual([]);
+    });
+
+    it('refuses a `subagent` call whose prompt is not a string, without running any guard', async () => {
+      const { judgeToolCall } = await load();
+      const { ctx, calls } = await ctxWith();
+
+      const verdict = await judgeToolCall(
+        { tool: 'subagent', input: { agent: 'general', description: 'x', prompt: 7 } },
+        ctx,
+      );
+
+      expect(verdict.decision).toBe('refuse');
+      expect(calls).toEqual([]);
+    });
+
+    it.each([
+      ['a string', 'not-an-object'],
+      ['null', null],
+      ['an array', ['general', 'x', 'y']],
+    ])(
+      'refuses a `subagent` call whose input is %s, not an object, without running any guard',
+      async (_label, input) => {
+        const { judgeToolCall } = await load();
+        const { ctx, calls } = await ctxWith();
+
+        const verdict = await judgeToolCall({ tool: 'subagent', input }, ctx);
+
+        expect(verdict.decision).toBe('refuse');
+        expect(calls).toEqual([]);
+      },
+    );
+  });
+
   const refusedTools = [
     ['glob', { pattern: '*.ts' }],
     ['grep', { pattern: 'TODO' }],
@@ -210,7 +333,12 @@ describe('RP-680 Decision 8 — judgeToolCall: shell dispatch', () => {
     expect(verdict.decision).toBe('allow');
     expect(calls.map((c) => c.hookName)).toEqual(['block-no-verify', 'guard-bash']);
     for (const call of calls) {
-      expect(call.payload).toEqual({ tool_name: 'Bash', tool_input: { command: 'echo hi' } });
+      expect(call.payload).toEqual({
+        tool_name: 'Bash',
+        tool_input: { command: 'echo hi' },
+        hook_event_name: 'PreToolUse',
+        cwd: ctx.worktreeDir,
+      });
     }
   });
 
@@ -246,6 +374,8 @@ describe('RP-680 Decision 8 — judgeToolCall: shell dispatch', () => {
     expect(calls[0]?.payload).toEqual({
       tool_name: 'Bash',
       tool_input: { command: `cd '${expectedDir}' && pwd` },
+      hook_event_name: 'PreToolUse',
+      cwd: ctx.worktreeDir,
     });
   });
 
@@ -258,6 +388,8 @@ describe('RP-680 Decision 8 — judgeToolCall: shell dispatch', () => {
     expect(calls[0]?.payload).toEqual({
       tool_name: 'Bash',
       tool_input: { command: "cd '/tmp' && pwd" },
+      hook_event_name: 'PreToolUse',
+      cwd: ctx.worktreeDir,
     });
   });
 
@@ -346,6 +478,8 @@ describe('RP-680 Decision 8 — judgeToolCall: write/edit dispatch', () => {
       expect(call.payload).toEqual({
         tool_name: 'Write',
         tool_input: { file_path: expectedPath, content: 'hello' },
+        hook_event_name: 'PreToolUse',
+        cwd: ctx.worktreeDir,
       });
     }
   });
@@ -407,6 +541,8 @@ describe('RP-680 Decision 8 — judgeToolCall: write/edit dispatch', () => {
       expect(call.payload).toEqual({
         tool_name: 'Edit',
         tool_input: { file_path: expectedPath, old_string: 'one', new_string: 'two' },
+        hook_event_name: 'PreToolUse',
+        cwd: ctx.worktreeDir,
       });
     }
   });
@@ -521,17 +657,334 @@ describe('RP-680 Decision 8 — wiring that cannot be read fails closed', () => 
       expect(calls).toEqual([]);
     });
 
-    // No "refuses a hook command carrying a shell operator" case here,
-    // deliberately: measured directly (see this file's own run), the
-    // wiring regex's trailing-args group matches everything after the
-    // closing quote — `&& rm -rf /` included — exactly the way it matches
-    // a legitimate `--harness=claude`. That text is never handed to a
-    // shell: it is split on whitespace into literal argv tokens and
-    // forwarded to the guard script with `shell: false`
-    // (`runner-opencode-guard-wiring.test.ts`'s "no shell ever starts a
-    // guard" pins that forwarding). So a shell operator there is inert by
-    // construction, not a case `loadChain`/`parseHookCommand` refuses, and
-    // asserting a refusal here would pin behaviour the module does not
-    // have. Reported, not asserted against — see this task's own report.
+    // RP-680 round-1 review corrects the comment that used to sit here. It
+    // read: a hook command's trailing-args group matches everything after
+    // the closing quote — `&& rm -rf /` included — and because that text is
+    // never handed to a shell (`shell: false`), a shell operator there is
+    // inert by construction and not a case worth refusing. The review
+    // narrowed that: the wiring is a SECOND thing worth distrusting on its
+    // own terms, independent of whether the forwarded text can ever run a
+    // shell — a settings.json this plugin cannot read as a closed set of
+    // literal tokens is wiring it should not trust at all. See "wiring
+    // arguments are literal tokens only" below, which pins the refusal this
+    // comment used to rule out.
   }
+});
+
+// RP-680 round-1 review — every matching wiring entry runs, not merely the
+// first one `Array.prototype.find` would return for a matcher word. Claude
+// Code itself runs every `PreToolUse` entry whose matcher names the tool, in
+// array order; `loadChain`'s `.find()` stops at the first one, which is
+// invisible while a real settings.json only ever wires one entry per word
+// and visible the moment it wires two.
+describe('RP-680 round-1 review — every matching wiring entry runs', () => {
+  /** A settings.json with exactly the given PreToolUse entries, in order. */
+  function settingsWithEntries(entries: Array<{ matcher: string; hooks: unknown[] }>): string {
+    return JSON.stringify({ hooks: { PreToolUse: entries } });
+  }
+
+  const hookLine = (name: string): unknown => ({
+    type: 'command',
+    command: `node "$CLAUDE_PROJECT_DIR/.claude/hooks/${name}.mjs"`,
+  });
+
+  /** A stub runGuard that allows every guard except the ones named `refuseOn`. */
+  function discriminatingStub(refuseOn: string[]) {
+    const calls: StubCall[] = [];
+    return {
+      calls,
+      runGuard: async (hookName: string, payload: unknown, args: string[]) => {
+        calls.push({ hookName, payload, args: args ?? [] });
+        return refuseOn.includes(hookName)
+          ? { decision: 'refuse' as const, reason: `refused-by-${hookName}` }
+          : { decision: 'allow' as const };
+      },
+    };
+  }
+
+  it('runs both guards of two Bash-matching entries, in entry order, for a shell call', async () => {
+    const { judgeToolCall } = await load();
+    const checkoutDir = await scratchCheckoutWithSettings(
+      settingsWithEntries([
+        { matcher: 'Bash', hooks: [hookLine('fixture-guard-a')] },
+        { matcher: 'Bash', hooks: [hookLine('fixture-guard-b')] },
+      ]),
+    );
+    const { worktreeDir, runDir } = await scratch();
+    const { runGuard, calls } = discriminatingStub(['fixture-guard-b']);
+    const ctx = { checkoutDir, worktreeDir, runDir, runGuard };
+
+    const verdict = await judgeToolCall({ tool: 'shell', input: { command: 'echo hi' } }, ctx);
+
+    expect(verdict.decision).toBe('refuse');
+    expect(verdict.reason).toBe('refused-by-fixture-guard-b');
+    expect(calls.map((c) => c.hookName)).toEqual(['fixture-guard-a', 'fixture-guard-b']);
+  });
+
+  it('runs both guards of two Write-matching entries, in entry order, for a write call', async () => {
+    const { judgeToolCall } = await load();
+    const checkoutDir = await scratchCheckoutWithSettings(
+      settingsWithEntries([
+        { matcher: 'Write', hooks: [hookLine('fixture-guard-a')] },
+        { matcher: 'Write|Edit', hooks: [hookLine('fixture-guard-b')] },
+      ]),
+    );
+    const { worktreeDir, runDir } = await scratch();
+    const { runGuard, calls } = discriminatingStub(['fixture-guard-b']);
+    const ctx = { checkoutDir, worktreeDir, runDir, runGuard };
+
+    const verdict = await judgeToolCall(
+      { tool: 'write', input: { path: 'a.txt', content: 'hi' } },
+      ctx,
+    );
+
+    expect(verdict.decision).toBe('refuse');
+    expect(verdict.reason).toBe('refused-by-fixture-guard-b');
+    expect(calls.map((c) => c.hookName)).toEqual(['fixture-guard-a', 'fixture-guard-b']);
+  });
+});
+
+// RP-680 round-1 review — the tool's own Claude Code name selects which
+// wiring entry runs: `edit` reads the entry whose matcher names `Edit`,
+// never a hard-coded `Write` lookup reused for both tools. The real
+// settings.json wires one entry matching both words
+// (`Write|Edit|MultiEdit|NotebookEdit|apply_patch`), which hides a lookup
+// that reused the wrong word; these fixtures wire each word on its own.
+describe("RP-680 round-1 review — the tool's own Claude name selects the wiring entry", () => {
+  it('runs an Edit-only entry for an edit call, and refuses it', async () => {
+    const { judgeToolCall } = await load();
+    const checkoutDir = await scratchCheckoutWithSettings(
+      settingsWiring('Edit', {
+        type: 'command',
+        command: 'node "$CLAUDE_PROJECT_DIR/.claude/hooks/fixture-guard.mjs"',
+      }),
+    );
+    const { worktreeDir, runDir } = await scratch();
+    const calls: StubCall[] = [];
+    const ctx = {
+      checkoutDir,
+      worktreeDir,
+      runDir,
+      runGuard: async (hookName: string, payload: unknown, args: string[]) => {
+        calls.push({ hookName, payload, args: args ?? [] });
+        return { decision: 'refuse' as const, reason: 'refused-by-edit-only-entry' };
+      },
+    };
+
+    const verdict = await judgeToolCall(
+      { tool: 'edit', input: { path: 'a.txt', oldString: 'one', newString: 'two' } },
+      ctx,
+    );
+
+    expect(verdict.decision).toBe('refuse');
+    expect(verdict.reason).toBe('refused-by-edit-only-entry');
+    expect(calls.map((c) => c.hookName)).toEqual(['fixture-guard']);
+  });
+
+  it('does not run an Edit-only entry for a write call — there is no Write-matching entry to find', async () => {
+    const { judgeToolCall } = await load();
+    const checkoutDir = await scratchCheckoutWithSettings(
+      settingsWiring('Edit', {
+        type: 'command',
+        command: 'node "$CLAUDE_PROJECT_DIR/.claude/hooks/fixture-guard.mjs"',
+      }),
+    );
+    const { ctx, calls } = await ctxWithCheckout(checkoutDir);
+
+    const verdict = await judgeToolCall(
+      { tool: 'write', input: { path: 'a.txt', content: 'hi' } },
+      ctx,
+    );
+
+    expect(verdict.decision).toBe('refuse');
+    expect(calls).toEqual([]);
+  });
+
+  it('runs a Write-only entry for a write call, and refuses it', async () => {
+    const { judgeToolCall } = await load();
+    const checkoutDir = await scratchCheckoutWithSettings(
+      settingsWiring('Write', {
+        type: 'command',
+        command: 'node "$CLAUDE_PROJECT_DIR/.claude/hooks/fixture-guard.mjs"',
+      }),
+    );
+    const { worktreeDir, runDir } = await scratch();
+    const calls: StubCall[] = [];
+    const ctx = {
+      checkoutDir,
+      worktreeDir,
+      runDir,
+      runGuard: async (hookName: string, payload: unknown, args: string[]) => {
+        calls.push({ hookName, payload, args: args ?? [] });
+        return { decision: 'refuse' as const, reason: 'refused-by-write-only-entry' };
+      },
+    };
+
+    const verdict = await judgeToolCall(
+      { tool: 'write', input: { path: 'a.txt', content: 'hi' } },
+      ctx,
+    );
+
+    expect(verdict.decision).toBe('refuse');
+    expect(verdict.reason).toBe('refused-by-write-only-entry');
+    expect(calls.map((c) => c.hookName)).toEqual(['fixture-guard']);
+  });
+
+  it('does not run a Write-only entry for an edit call — there is no Edit-matching entry to find', async () => {
+    const { judgeToolCall } = await load();
+    const checkoutDir = await scratchCheckoutWithSettings(
+      settingsWiring('Write', {
+        type: 'command',
+        command: 'node "$CLAUDE_PROJECT_DIR/.claude/hooks/fixture-guard.mjs"',
+      }),
+    );
+    const { ctx, calls } = await ctxWithCheckout(checkoutDir);
+
+    const verdict = await judgeToolCall(
+      { tool: 'edit', input: { path: 'a.txt', oldString: 'one', newString: 'two' } },
+      ctx,
+    );
+
+    expect(verdict.decision).toBe('refuse');
+    expect(calls).toEqual([]);
+  });
+});
+
+// RP-680 round-1 review — a matcher the plugin cannot read exactly refuses
+// EVERY call, not only calls for the tool whose word the malformed entry was
+// supposed to name. `.find()`'s predicate only ever asks "does this one
+// entry's matcher include my word", so a malformed entry elsewhere in the
+// array was invisible as long as some OTHER entry still matched — this pins
+// that the whole wiring is distrusted once any one entry's matcher cannot be
+// read as names-joined-by-`|`.
+describe('RP-680 round-1 review — an unreadable matcher refuses every call, even beside a well-formed entry', () => {
+  const malformedMatchers: Array<[string, unknown]> = [
+    ['is absent', undefined],
+    ['is empty', ''],
+    ['is a bare wildcard', '*'],
+    ['holds a regex-like fragment', 'Notebook.*'],
+    ['has a trailing empty segment', 'Bash|'],
+    ['is space-separated instead of pipe-separated', 'Write Edit'],
+  ];
+
+  for (const [tool, { input, matcher }] of Object.entries(CALLS_BY_TOOL) as Array<
+    [keyof typeof CALLS_BY_TOOL, (typeof CALLS_BY_TOOL)[keyof typeof CALLS_BY_TOOL]]
+  >) {
+    for (const [scenarioName, badMatcher] of malformedMatchers) {
+      it(`refuses a \`${tool}\` call without running any guard when another entry's matcher ${scenarioName}`, async () => {
+        const { judgeToolCall } = await load();
+        const malformedEntry: Record<string, unknown> = { hooks: [VALID_HOOK_LINE('unused')] };
+        if (badMatcher !== undefined) malformedEntry.matcher = badMatcher;
+        const checkoutDir = await scratchCheckoutWithSettings(
+          JSON.stringify({
+            hooks: {
+              PreToolUse: [malformedEntry, { matcher, hooks: [VALID_HOOK_LINE('fixture-guard')] }],
+            },
+          }),
+        );
+        const { ctx, calls } = await ctxWithCheckout(checkoutDir);
+
+        const verdict = await judgeToolCall({ tool, input }, ctx);
+
+        expect(verdict.decision).toBe('refuse');
+        expect(calls).toEqual([]);
+      });
+    }
+  }
+});
+
+// RP-680 round-1 review — wiring arguments are literal tokens only. A hook
+// command's trailing args are split on whitespace and forwarded as argv
+// (`runner-opencode-guard-wiring.test.ts`'s "no shell ever starts a guard"),
+// but that no longer makes every character in them trustworthy wiring: a
+// token holding anything outside `[A-Za-z0-9_=.,:/-]` — a quote, a `$`
+// expansion or variable, `;`, `&&`, a backtick — makes the WHOLE command
+// line unreadable, refusing the call before any guard starts, the same way
+// an unreadable matcher or an interpreter other than `node` does.
+describe('RP-680 round-1 review — wiring arguments are literal tokens only', () => {
+  const badArgCommands: Array<[string, string]> = [
+    [
+      'a quoted token',
+      'node "$CLAUDE_PROJECT_DIR/.claude/hooks/fixture-guard.mjs" "--mode=strict"',
+    ],
+    [
+      "a single-quoted variable expansion ('$HOME')",
+      'node "$CLAUDE_PROJECT_DIR/.claude/hooks/fixture-guard.mjs" \'$HOME\'',
+    ],
+    [
+      'a semicolon',
+      'node "$CLAUDE_PROJECT_DIR/.claude/hooks/fixture-guard.mjs" --mode=strict ; rm -rf /',
+    ],
+    [
+      'a logical-and operator',
+      'node "$CLAUDE_PROJECT_DIR/.claude/hooks/fixture-guard.mjs" && rm -rf /',
+    ],
+    ['a backtick', 'node "$CLAUDE_PROJECT_DIR/.claude/hooks/fixture-guard.mjs" `touch x`'],
+    [
+      'a command substitution',
+      'node "$CLAUDE_PROJECT_DIR/.claude/hooks/fixture-guard.mjs" $(touch x)',
+    ],
+  ];
+
+  for (const [tool, { input, matcher }] of Object.entries(CALLS_BY_TOOL) as Array<
+    [keyof typeof CALLS_BY_TOOL, (typeof CALLS_BY_TOOL)[keyof typeof CALLS_BY_TOOL]]
+  >) {
+    for (const [scenarioName, command] of badArgCommands) {
+      it(`refuses a \`${tool}\` call without running any guard when a wired hook command's trailing args hold ${scenarioName}`, async () => {
+        const { judgeToolCall } = await load();
+        const checkoutDir = await scratchCheckoutWithSettings(
+          settingsWiring(matcher, { type: 'command', command }),
+        );
+        const { ctx, calls } = await ctxWithCheckout(checkoutDir);
+
+        const verdict = await judgeToolCall({ tool, input }, ctx);
+
+        expect(verdict.decision).toBe('refuse');
+        expect(calls).toEqual([]);
+      });
+    }
+  }
+
+  it(
+    'still dispatches, and forwards --harness=claude and --mode=strict (unquoted) verbatim as argv, when ' +
+      'a hook command carries only literal-token trailing args',
+    async () => {
+      const { judgeToolCall, defaultRunGuard } = await load();
+      const checkoutDir = await mkdtemp(path.join(tmpdir(), 'rig-opencode-checkout-'));
+      pending.push(checkoutDir);
+      const hooksDir = path.join(checkoutDir, '.claude', 'hooks');
+      await mkdir(hooksDir, { recursive: true });
+      const outDir = await mkdtemp(path.join(tmpdir(), 'rig-opencode-out-'));
+      pending.push(outDir);
+      const outFile = path.join(outDir, 'argv.json');
+      await writeFile(
+        path.join(hooksDir, 'fixture-guard.mjs'),
+        `
+import { writeFileSync } from 'node:fs';
+writeFileSync(${JSON.stringify(outFile)}, JSON.stringify(process.argv.slice(2)));
+process.exit(0);
+`,
+        'utf8',
+      );
+      await mkdir(path.join(checkoutDir, '.claude'), { recursive: true });
+      await writeFile(
+        path.join(checkoutDir, '.claude', 'settings.json'),
+        settingsWiring('Bash', {
+          type: 'command',
+          command:
+            'node "$CLAUDE_PROJECT_DIR/.claude/hooks/fixture-guard.mjs" --harness=claude --mode=strict',
+        }),
+        'utf8',
+      );
+      const { worktreeDir, runDir } = await scratch();
+      const runGuard = defaultRunGuard({ checkoutDir, worktreeDir });
+      const ctx = { checkoutDir, worktreeDir, runDir, runGuard };
+
+      const verdict = await judgeToolCall({ tool: 'shell', input: { command: 'echo hi' } }, ctx);
+
+      expect(verdict.decision).toBe('allow');
+      const argv = JSON.parse(await readFile(outFile, 'utf8')) as string[];
+      expect(argv).toEqual(['--harness=claude', '--mode=strict']);
+    },
+  );
 });

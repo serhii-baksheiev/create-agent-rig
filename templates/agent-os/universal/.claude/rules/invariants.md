@@ -85,12 +85,22 @@ started, times out, exits with any code other than 0 or 2, or prints a
 decision it cannot read — taken for the same reason Probity's exception is
 taken: the record of a judged call is what the attempt is trusted on, so an
 unavailable guard has to read as a refusal, never as silence that an
-unattended attempt would count as allow. See
+unattended attempt would count as allow. A guard that never reads its own
+stdin — the write fails, asynchronously, as an `error` event rather than a
+synchronous throw — refuses the same way, and that failure never reaches the
+host process as an uncaught exception, including one arriving after the
+call's own promise has already settled. See
 `test/template/runner-opencode-guard-verdict.test.ts` (absent in a generated
 rig) › "refuses any exit code other than 0 or 2", › "refuses a guard that
-never exits, once its own bounded timeout elapses", › "refuses a printed ask
-decision — there is nobody to ask in a headless session", and › "refuses
-stdout the plugin cannot read, even on exit 0"; and
+never exits, once its own bounded timeout elapses, and leaves no child
+behind", › "refuses a printed ask decision — there is nobody to ask in a
+headless session", and › "refuses stdout the plugin cannot read, even on
+exit 0";
+`test/template/runner-opencode-guard-wiring.test.ts` (absent in a generated
+rig) › "refuses, with no uncaughtException in this process, a guard that
+exits immediately without ever reading stdin" and › "refuses, with no
+uncaughtException in this process, after the timeout kills a guard that
+never read stdin"; and
 `test/template/runner-opencode-guard-attestation.test.ts` (absent in a
 generated rig) › "refuses the call when its own call record cannot be
 written, even though every guard allowed it".

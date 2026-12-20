@@ -90,7 +90,8 @@ scripts/            prepare (build+hooks), sync-agent-os (composes this file),
    among files this repo does own — `journal/YYYY-MM.md` next to the one, nothing
    yet next to the other — so they are the natural things to edit in place, and
    an edit there is lost at the next sync. The month files themselves are this
-   repo's own and are never synced.
+   repo's own and are never synced. RP-680: the runner layer's OpenCode guard
+   plugin tree (`.opencode/`) is synced the same way `.agents/`/`.codex/` are.
 6. **This repo has a remote and CI, so it follows its own PR flow** (see the
    synced `.claude/rules/workflow.md`): one task per short-lived branch, never
    commit to `master` directly, merge through a PR once CI is green. The

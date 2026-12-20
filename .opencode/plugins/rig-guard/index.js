@@ -39,19 +39,28 @@ export default Plugin.define({
   async setup(ctx) {
     const runDir = process.env.RIG_RUN_DIR;
     const hasRunDir = typeof runDir === 'string' && runDir !== '';
+    // Set once the load record is attempted below — `undefined` means
+    // "nothing went wrong yet", not "nothing was attempted".
+    let loadError;
 
-    if (hasRunDir) {
-      const digest = createHash('sha256').update(readFileSync(pluginFile)).digest('hex');
-      await appendRecord(
-        runDir,
-        loadRecord({ pluginFile, digest, cwd: worktreeDir, pid: process.pid }),
-      );
-    }
-
+    // RP-680 round-1 review — the hook is registered BEFORE anything else in
+    // this function that can throw (the load-record write below). OpenCode
+    // does not hold the session's first prompt back until every plugin's
+    // `setup` has resolved, so a `setup` that throws before registering its
+    // hook leaves every subsequent tool call UNGUARDED rather than failing
+    // the session closed. Registering first and catching the load-record
+    // write's own failure into `loadError` means the hook is always there,
+    // and a load record that could not be written is read inside the hook
+    // as a refusal with a reason, never as a skipped registration.
     await ctx.tool.hook('execute.before', async (event) => {
       if (!hasRunDir) {
         throw new Error(
           'rig-guard: no RIG_RUN_DIR — there is nowhere to attest and no acceptance file to find, so every call is refused',
+        );
+      }
+      if (loadError) {
+        throw new Error(
+          `rig-guard: refused — the load record could not be written: ${loadError.message ?? loadError}`,
         );
       }
       const call = {
@@ -65,5 +74,17 @@ export default Plugin.define({
         throw new Error(verdict.reason ? `rig-guard: refused — ${verdict.reason}` : 'rig-guard: refused');
       }
     });
+
+    if (hasRunDir) {
+      try {
+        const digest = createHash('sha256').update(readFileSync(pluginFile)).digest('hex');
+        await appendRecord(
+          runDir,
+          loadRecord({ pluginFile, digest, cwd: process.cwd(), pid: process.pid }),
+        );
+      } catch (error) {
+        loadError = error;
+      }
+    }
   },
 });

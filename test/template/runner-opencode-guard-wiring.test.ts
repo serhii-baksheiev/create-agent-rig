@@ -284,3 +284,88 @@ process.exit(0);
     expect(JSON.parse(record.stdin as string)).toEqual({ marker: 'payload-reaches-stdin' });
   });
 });
+
+// RP-680 round-1 review — a guard that never takes its own payload is a
+// refusal, not a silent allow, and writing a payload it never reads must
+// never crash the host process. `defaultRunGuard` writes the payload to
+// `child.stdin` with only a synchronous try/catch around `.write()`/`.end()`;
+// a payload larger than the pipe buffer, written to a child that has
+// already exited (or is later killed) without ever reading stdin, fails
+// ASYNCHRONOUSLY as an `error` event on the stream — which a synchronous
+// try/catch around the call that triggered it does not catch, and which, if
+// nothing listens for it, is an uncaughtException in THIS process, not a
+// refused call.
+/** The shape `defaultRunGuard`'s returned function resolves with — `load()` is a dynamic import, so its exports are untyped without this. */
+interface GuardResult {
+  decision: 'allow' | 'refuse';
+  reason?: string;
+  guard?: string;
+}
+
+describe('RP-680 round-1 review — a guard that does not take its payload is a refusal, and the host process survives', () => {
+  // Several MiB: comfortably over any OS pipe buffer, so the write cannot
+  // silently finish inside the kernel's own buffer before the guard exits
+  // or is killed.
+  const OVERSIZED_PAYLOAD = { content: 'x'.repeat(8 * 1024 * 1024) };
+
+  /**
+   * Runs `run`, capturing every `uncaughtException` this process raises for
+   * its duration instead of letting one crash the test process — the same
+   * shape the task brief asks for. The listener outlives `run`'s own
+   * settlement by a short, bounded drain window: measured directly (this
+   * file's own run), the stray `EPIPE` this bug raises can land on the
+   * event loop a tick or more after `runGuard`'s promise has already
+   * resolved via the child's `close` event, so removing the listener the
+   * instant `run` resolves lets that same error escape uncaught into
+   * WHATEVER test runs next instead of being attributed to this one.
+   */
+  async function withUncaughtExceptionCapture<T>(
+    run: () => Promise<T>,
+  ): Promise<{ result: T; fired: unknown[] }> {
+    const fired: unknown[] = [];
+    const listener = (error: unknown) => {
+      fired.push(error);
+    };
+    process.on('uncaughtException', listener);
+    try {
+      const result = await run();
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      return { result, fired };
+    } finally {
+      process.off('uncaughtException', listener);
+    }
+  }
+
+  it('refuses, with no uncaughtException in this process, a guard that exits immediately without ever reading stdin', async () => {
+    const checkoutDir = await scratchDir('rig-opencode-checkout-');
+    const worktreeDir = await scratchDir('rig-opencode-worktree-');
+    await writeHook(checkoutDir, 'fixture-guard', 'process.exit(0);\n');
+    const { defaultRunGuard } = await load();
+    const runGuard = defaultRunGuard({ checkoutDir, worktreeDir });
+
+    const { result, fired } = await withUncaughtExceptionCapture<GuardResult>(() =>
+      runGuard('fixture-guard', OVERSIZED_PAYLOAD, []),
+    );
+
+    expect(fired, `an uncaughtException fired in this process: ${String(fired[0])}`).toEqual([]);
+    expect(result.decision).toBe('refuse');
+    expect(typeof result.reason).toBe('string');
+    expect(result.reason).toMatch(/input|stdin/i);
+  });
+
+  it('refuses, with no uncaughtException in this process, after the timeout kills a guard that never read stdin', async () => {
+    const timeoutMs = 300;
+    const checkoutDir = await scratchDir('rig-opencode-checkout-');
+    const worktreeDir = await scratchDir('rig-opencode-worktree-');
+    await writeHook(checkoutDir, 'fixture-guard', 'setTimeout(() => process.exit(0), 20000);\n');
+    const { defaultRunGuard } = await load();
+    const runGuard = defaultRunGuard({ checkoutDir, worktreeDir }, { timeoutMs });
+
+    const { result, fired } = await withUncaughtExceptionCapture<GuardResult>(() =>
+      runGuard('fixture-guard', OVERSIZED_PAYLOAD, []),
+    );
+
+    expect(fired, `an uncaughtException fired in this process: ${String(fired[0])}`).toEqual([]);
+    expect(result.decision).toBe('refuse');
+  });
+});

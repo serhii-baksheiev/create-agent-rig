@@ -676,10 +676,18 @@ describe('readUnattended: what the flag file says, or that it cannot be read', (
       ['.claude/rules/', false],
       ['.claude/skills/', false],
       ['.codex/', true],
-      // RP-680: the OpenCode guard plugin's own tree — an ordinary rulebook
-      // prefix, same treatment as `.claude/hooks/` above, not one of the
-      // three roots withheld from an allow-list outright.
-      ['.opencode/', false],
+      // RP-680 round-1 review corrects the row this same unmerged branch
+      // first added here (originally `false`, reasoned as "an ordinary
+      // rulebook prefix, same treatment as `.claude/hooks/` above, not one
+      // of the three roots withheld from an allow-list outright"). The
+      // review's point: the OpenCode guard plugin is the one file standing
+      // between every OpenCode tool call and the real guards, the same role
+      // `.claude/hooks/` plays for Claude Code — but `.codex/` is withheld
+      // outright specifically because it is a WHOLE harness's rulebook tree,
+      // and `.opencode/` is that for the runner's OpenCode executor. It
+      // belongs beside `.codex/`, not beside the ordinary entries that may
+      // still be allow-listed verbatim.
+      ['.opencode/', true],
       ['AGENTS.md', false],
       ['CLAUDE.md', false],
       ['.rig/revalidation.json', false],
@@ -695,6 +703,16 @@ describe('readUnattended: what the flag file says, or that it cannot be read', (
       expect(isWidening(prefix), prefix).toBe(expected);
     }
     expect(isWidening('src/')).toBe(false);
+  });
+
+  // RP-680 round-1 review — `.opencode/` is a never-allow root, like
+  // `.codex/`: a nested path under it must be refused too, not only the bare
+  // root string. `.codex/` has no equivalent nested-path pin today (its own
+  // single "root" entry sits in the exhaustiveness table above), so this is
+  // a new case for `.opencode/` specifically — the guard plugin's own file.
+  it('is true for .opencode/plugins/rig-guard/index.js — a nested path under the never-allow .opencode/ root, not only the bare root', async () => {
+    const { isWidening } = (await load()) as unknown as { isWidening: (entry: unknown) => boolean };
+    expect(isWidening('.opencode/plugins/rig-guard/index.js')).toBe(true);
   });
 
   /**

@@ -355,4 +355,97 @@ describe("RP-680 Decision 8 — a refusal's own reason never carries the tool's 
     const raw = await attestationTextOrEmpty(runDir, ATTESTATION_FILE);
     expect(raw).not.toContain(marker);
   });
+
+  // RP-680 round-1 review — the counterpart to the test above, with a REAL
+  // guard shape rather than a stub: a fixture guard that refuses by exit 2
+  // and a stderr message that names the input path, the way
+  // `guard-secret-file.mjs` actually does. The VERDICT returned to the
+  // caller still carries that reason (the session must see why — Decision 8
+  // never asks a guard to hide its own reason from the session, only the
+  // attestation file never derives from guard output or tool input). The
+  // persisted attestation record must carry neither the path nor any part of
+  // that stderr text.
+  it(
+    "does not carry a real guard's own refusal text — including the input path it quotes — " +
+      'in the attestation record, even though the returned verdict still does',
+    async () => {
+      const { judgeToolCall, defaultRunGuard, ACCEPTANCE_FILE, ATTESTATION_FILE } = await load();
+      const checkoutDir = await scratchDir('rig-opencode-checkout-');
+      const worktreeDir = await scratchDir('rig-opencode-worktree-');
+      const runDir = await scratchDir('rig-opencode-rundir-');
+      await writeFile(path.join(runDir, ACCEPTANCE_FILE), '{}');
+      const hooksDir = path.join(checkoutDir, '.claude', 'hooks');
+      await mkdir(hooksDir, { recursive: true });
+      await writeFile(
+        path.join(hooksDir, 'fixture-credential-guard.mjs'),
+        `
+import { readFileSync } from 'node:fs';
+const payload = JSON.parse(readFileSync(0, 'utf8'));
+const target = payload.tool_input.file_path;
+process.stderr.write(\`BLOCKED — "\${target}" is a credential file\\n\`);
+process.exit(2);
+`,
+        'utf8',
+      );
+      await mkdir(path.join(checkoutDir, '.claude'), { recursive: true });
+      await writeFile(
+        path.join(checkoutDir, '.claude', 'settings.json'),
+        JSON.stringify({
+          hooks: {
+            PreToolUse: [
+              {
+                matcher: 'Write',
+                hooks: [
+                  {
+                    type: 'command',
+                    command:
+                      'node "$CLAUDE_PROJECT_DIR/.claude/hooks/fixture-credential-guard.mjs"',
+                  },
+                ],
+              },
+            ],
+          },
+        }),
+        'utf8',
+      );
+      const ctx = {
+        checkoutDir,
+        worktreeDir,
+        runDir,
+        runGuard: defaultRunGuard({ checkoutDir, worktreeDir }),
+      };
+      const expectedPath = path.join(worktreeDir, 'secret.txt');
+
+      const verdict = await judgeToolCall(
+        {
+          tool: 'write',
+          input: { path: 'secret.txt', content: 'hi' },
+          id: 'call-1',
+          session: 'ses-1',
+        },
+        ctx,
+      );
+
+      expect(verdict.decision).toBe('refuse');
+      // The session must still see why — this is not the thing being refused.
+      expect(verdict.reason).toContain(expectedPath);
+      expect(verdict.reason).toContain('is a credential file');
+
+      const raw = await readFile(path.join(runDir, ATTESTATION_FILE), 'utf8');
+      expect(raw).not.toContain(expectedPath);
+      expect(raw).not.toContain('is a credential file');
+      expect(raw).not.toContain('BLOCKED');
+      const records = await readAttestationLines(runDir, ATTESTATION_FILE);
+      const callRecords = records.filter((r) => (r as { kind?: string }).kind === 'call');
+      expect(callRecords).toHaveLength(1);
+      expect(callRecords[0]).toMatchObject({
+        kind: 'call',
+        id: 'call-1',
+        tool: 'write',
+        session: 'ses-1',
+        verdict: 'refuse',
+        guards: [{ guard: '.claude/hooks/fixture-credential-guard.mjs', verdict: 'refuse' }],
+      });
+    },
+  );
 });

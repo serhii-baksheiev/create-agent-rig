@@ -278,11 +278,22 @@ export const isRulebookPath = (rel) => canonicalRulebookPath(rel) !== undefined;
 /**
  * Does this allow entry widen the rulebook? It is unsafe when it is an
  * exact protected prefix deliberately unavailable as an allow root (`.agents/`,
- * `.claude/scripts/`, `.codex/`), or when it is a proper prefix of any
- * rulebook prefix and would therefore admit that prefix plus siblings. All
- * protected script paths sit under `.claude/scripts/`; a narrower path such as
- * `.claude/scripts/queue/` is an ordinary allow entry and does not widen it.
- * `src/` also does not widen it because the guard judges nothing there.
+ * `.claude/scripts/`, `.codex/`, `.opencode/`), or when it is a proper prefix
+ * of any rulebook prefix and would therefore admit that prefix plus siblings.
+ * All protected script paths sit under `.claude/scripts/`; a narrower path
+ * such as `.claude/scripts/queue/` is an ordinary allow entry and does not
+ * widen it. `src/` also does not widen it because the guard judges nothing
+ * there.
+ *
+ * `.opencode/` is withheld more strictly than the other three roots: EVERY
+ * path under it, not only the bare root string, is refused as widening — the
+ * OpenCode guard plugin is the one file standing between every OpenCode tool
+ * call and the real guards, the same role `.claude/hooks/` plays for Claude
+ * Code, and `.claude/hooks/` is an ordinary `RULEBOOK_PREFIXES` directory
+ * entry already caught by the generic proper-prefix check below for anything
+ * naming it or a sibling. `.agents/`, `.claude/scripts/` and `.codex/` have no
+ * such nested-path pin today — RP-680 round-1 review added this one for
+ * `.opencode/` specifically, without retrofitting the other three.
  *
  * RP-215 round 2: the entry is case-folded once before either comparison —
  * the allow side now folds like the path side (`canonicalRulebookPath`) — so
@@ -299,6 +310,8 @@ export const isWidening = (entry) => {
     folded === '.agents/' ||
     folded === '.claude/scripts/' ||
     folded === '.codex/' ||
+    folded === '.opencode/' ||
+    folded.startsWith('.opencode/') ||
     FOLDED_RULEBOOK_PREFIXES.some((prefix) => prefix !== folded && prefix.startsWith(folded))
   );
 };

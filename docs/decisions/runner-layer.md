@@ -162,12 +162,13 @@ The preview therefore does not open a PR or run a gate.
   stops, return to native harness loops.
 - No token-savings claim.
 
-## Decision 8 — an OpenCode executor under the same contract (RP-680; decided, not shipped)
+## Decision 8 — an OpenCode executor under the same contract (RP-680; the plugin ships, the dispatcher does not)
 
 Owner decision RP-535 c26163 brings the runner to OpenCode in 1.9.0. This
-section is the design that decision is built to. Nothing in it is on disk
-yet: no dispatcher, no plugin, no configuration key. A reader who needs to
-know what a rig can do today reads Decisions 2 and 5, not this one.
+section is the design that decision is built to. The plugin and its decision
+module are on disk; the dispatcher and the configuration key are not, so
+nothing starts an OpenCode session yet. A reader who needs to know what a rig
+can do today reads Decisions 2 and 5, not this one.
 
 **What was measured first.** Decision 7 allows no runner for a client whose
 headless protections cannot be proven, and RP-538 and RP-615 found that

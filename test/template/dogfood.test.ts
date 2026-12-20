@@ -362,6 +362,32 @@ describe('dogfooding: the tool repo runs its own agent-os', () => {
     expect(detector.elevatedPathsIn(['.rig/claims/RP-61.json'], declared)).toEqual([]);
   });
 
+  // RP-680 round-1 review — same shape as the `.rig/revalidation.json` pair
+  // above, for `.opencode/`: this repo's own composed AGENTS.md needs both
+  // the SYNCED root tree (`.opencode/` — what `guard-rulebook`/
+  // `unattended-flag.mjs` protect in THIS checkout) and the TEMPLATE SOURCE
+  // (`templates/agent-os/universal/.opencode/`) declared, the way `.codex/`
+  // and `templates/agent-os/universal/.codex/` already are, or a merge that
+  // rewrites either copy of the OpenCode guard plugin sweeps clean.
+  it('declares .opencode/, the synced root copy of the runner layer OpenCode guard plugin tree', async () => {
+    const declared = await loadDeclaredPaths();
+    const detector = await loadDetector();
+    expect(
+      detector.elevatedPathsIn(['.opencode/plugins/rig-guard/index.js'], declared),
+    ).not.toEqual([]);
+  });
+
+  it('declares templates/agent-os/universal/.opencode/, the template SOURCE of the OpenCode guard plugin', async () => {
+    const declared = await loadDeclaredPaths();
+    const detector = await loadDetector();
+    expect(
+      detector.elevatedPathsIn(
+        ['templates/agent-os/universal/.opencode/plugins/rig-guard/index.js'],
+        declared,
+      ),
+    ).not.toEqual([]);
+  });
+
   it('the blocking hooks are active in this repo', async () => {
     const settings = JSON.parse(
       await readFile(path.join(repoRoot, '.claude', 'settings.json'), 'utf8'),

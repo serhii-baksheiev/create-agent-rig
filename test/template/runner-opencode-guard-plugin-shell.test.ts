@@ -13,6 +13,7 @@
 //
 // Neither the plugin file nor the module it delegates to exists yet. Every
 // test below is RED for that reason (`readFile` rejects with `ENOENT`).
+import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -107,10 +108,15 @@ describe('RP-680 Decision 8 — the plugin refuses every call when RIG_RUN_DIR i
     tool: { hook: (name: string, cb: (event: unknown) => Promise<void>) => Promise<void> };
   }
 
-  async function loadLivePluginDefinition(): Promise<{
-    id: string;
-    setup: (ctx: FakeCtx) => Promise<void>;
-  }> {
+  /**
+   * Builds the same scratch checkout `loadLivePluginDefinition` loads from,
+   * but also hands back where the fixture's own copy of the plugin file
+   * landed — `loadLivePluginDefinition` below is a thin wrapper that throws
+   * that path away, for the one existing test that never needed it; the
+   * round-1 review tests need it to compute an independent digest and to
+   * know which process cwd/pid the loaded module will report.
+   */
+  async function setupFixtureCheckout(): Promise<{ checkoutDir: string; pluginFilePath: string }> {
     const checkoutDir = await mkdtemp(path.join(tmpdir(), 'rig-opencode-checkout-'));
     pending.push(checkoutDir);
 
@@ -125,7 +131,8 @@ describe('RP-680 Decision 8 — the plugin refuses every call when RIG_RUN_DIR i
       readFile(pluginPath, 'utf8'),
       readFile(modulePath, 'utf8'),
     ]);
-    await writeFile(path.join(pluginDir, 'index.js'), pluginSource, 'utf8');
+    const pluginFilePath = path.join(pluginDir, 'index.js');
+    await writeFile(pluginFilePath, pluginSource, 'utf8');
     await writeFile(path.join(moduleDir, 'opencode-guard.mjs'), moduleSource, 'utf8');
 
     // The one shape the production plugin calls on the SDK: `Plugin.define`.
@@ -147,10 +154,54 @@ describe('RP-680 Decision 8 — the plugin refuses every call when RIG_RUN_DIR i
       'utf8',
     );
 
-    const mod = (await import(pathToFileURL(path.join(pluginDir, 'index.js')).href)) as {
+    return { checkoutDir, pluginFilePath };
+  }
+
+  async function loadLivePluginDefinition(): Promise<{
+    id: string;
+    setup: (ctx: FakeCtx) => Promise<void>;
+  }> {
+    const { pluginFilePath } = await setupFixtureCheckout();
+    const mod = (await import(pathToFileURL(pluginFilePath).href)) as {
       default: { id: string; setup: (ctx: FakeCtx) => Promise<void> };
     };
     return mod.default;
+  }
+
+  /** A hand-written stub of `ctx.tool.hook`, recording the one registration the plugin makes. */
+  function recordingFakeCtx(): {
+    ctx: FakeCtx;
+    registeredName: () => string | undefined;
+    hook: () => ((event: unknown) => Promise<void>) | undefined;
+  } {
+    let registeredName: string | undefined;
+    let registeredHook: ((event: unknown) => Promise<void>) | undefined;
+    return {
+      ctx: {
+        tool: {
+          hook: async (name, cb) => {
+            registeredName = name;
+            registeredHook = cb;
+          },
+        },
+      },
+      registeredName: () => registeredName,
+      hook: () => registeredHook,
+    };
+  }
+
+  /** Saves/restores RIG_RUN_DIR around `run`, the way the existing test above does. */
+  async function withRigRunDir<T>(value: string | undefined, run: () => Promise<T>): Promise<T> {
+    const hadRunDir = Object.prototype.hasOwnProperty.call(process.env, 'RIG_RUN_DIR');
+    const previousRunDir = process.env.RIG_RUN_DIR;
+    if (value === undefined) delete process.env.RIG_RUN_DIR;
+    else process.env.RIG_RUN_DIR = value;
+    try {
+      return await run();
+    } finally {
+      if (hadRunDir) process.env.RIG_RUN_DIR = previousRunDir;
+      else delete process.env.RIG_RUN_DIR;
+    }
   }
 
   it('throws naming RIG_RUN_DIR from execute.before when the variable is unset, without writing a load record', async () => {
@@ -182,5 +233,174 @@ describe('RP-680 Decision 8 — the plugin refuses every call when RIG_RUN_DIR i
       if (hadRunDir) process.env.RIG_RUN_DIR = previousRunDir;
       else delete process.env.RIG_RUN_DIR;
     }
+  });
+
+  // RP-680 round-1 review — a run directory that is present as a string but
+  // missing or unwritable on disk. `setup` currently writes the load record
+  // BEFORE it registers `execute.before`; `appendRecord`'s `appendFileSync`
+  // throws on a directory that does not exist, and that throw propagates out
+  // of `setup` before `ctx.tool.hook(...)` is ever called — so the hook is
+  // never registered at all. Decision 8 (results 16/17): a plugin whose
+  // `setup` throws does not stop the session, and OpenCode does not hold the
+  // prompt back until the plugin has loaded — so a thrown `setup` here does
+  // not fail the session closed, it leaves every subsequent tool call
+  // UNGUARDED. This pins the opposite: the hook is registered regardless,
+  // and every call it is then asked to judge is refused (because no
+  // acceptance file was ever written into a run directory that cannot hold
+  // one).
+  describe('RP-680 round-1 review — a run directory that cannot be written to still gets a registered, refusing hook', () => {
+    it('registers execute.before even when RIG_RUN_DIR names a directory that does not exist, and every call is then refused', async () => {
+      const outerDir = await mkdtemp(path.join(tmpdir(), 'rig-opencode-missing-rundir-'));
+      pending.push(outerDir);
+      const missingRunDir = path.join(outerDir, 'does-not-exist');
+
+      await withRigRunDir(missingRunDir, async () => {
+        const definition = await loadLivePluginDefinition();
+        const { ctx, registeredName, hook } = recordingFakeCtx();
+
+        await definition.setup(ctx);
+        expect(registeredName()).toBe('execute.before');
+
+        await expect(
+          hook()?.({ tool: 'read', input: { path: 'a.txt' }, id: 'c1', sessionID: 's1' }),
+        ).rejects.toThrow();
+      });
+    });
+
+    it('registers execute.before even when RIG_RUN_DIR names a directory that cannot accept the load record, and every call is then refused', async () => {
+      // Same EISDIR trick `runner-opencode-guard-attestation.test.ts` uses:
+      // portable across this process's own uid, unlike a permission-bit
+      // fixture.
+      const { ATTESTATION_FILE } = (await import(pathToFileURL(modulePath).href)) as {
+        ATTESTATION_FILE: string;
+      };
+      const runDir = await mkdtemp(path.join(tmpdir(), 'rig-opencode-unwritable-rundir-'));
+      pending.push(runDir);
+      await mkdir(path.join(runDir, ATTESTATION_FILE), { recursive: true });
+
+      await withRigRunDir(runDir, async () => {
+        const definition = await loadLivePluginDefinition();
+        const { ctx, registeredName, hook } = recordingFakeCtx();
+
+        await definition.setup(ctx);
+        expect(registeredName()).toBe('execute.before');
+
+        await expect(
+          hook()?.({ tool: 'read', input: { path: 'a.txt' }, id: 'c1', sessionID: 's1' }),
+        ).rejects.toThrow();
+      });
+    });
+  });
+
+  describe('RP-680 round-1 review — setup appends exactly one load record, with the measured shape', () => {
+    it('writes one load record whose digest, cwd and pid match independent measurements, and whose pluginFile is the loaded copy', async () => {
+      const { ATTESTATION_FILE } = (await import(pathToFileURL(modulePath).href)) as {
+        ATTESTATION_FILE: string;
+      };
+      const runDir = await mkdtemp(path.join(tmpdir(), 'rig-opencode-rundir-'));
+      pending.push(runDir);
+
+      const { pluginFilePath } = await setupFixtureCheckout();
+      await withRigRunDir(runDir, async () => {
+        const mod = (await import(pathToFileURL(pluginFilePath).href)) as {
+          default: { id: string; setup: (ctx: FakeCtx) => Promise<void> };
+        };
+        const definition = mod.default;
+        const { ctx } = recordingFakeCtx();
+
+        await definition.setup(ctx);
+
+        const raw = await readFile(path.join(runDir, ATTESTATION_FILE), 'utf8');
+        const lines = raw
+          .split('\n')
+          .filter((line) => line.trim() !== '')
+          .map((line) => JSON.parse(line) as Record<string, unknown>);
+        const loadRecords = lines.filter((line) => line.kind === 'load');
+        expect(loadRecords).toHaveLength(1);
+
+        // Independent oracle: hashed here with `node:crypto` over the
+        // fixture's own copy of the plugin file, never by importing or
+        // re-running the production digest logic.
+        const expectedDigest = createHash('sha256')
+          .update(await readFile(pluginFilePath))
+          .digest('hex');
+        expect(loadRecords[0]).toEqual({
+          kind: 'load',
+          pluginFile: pluginFilePath,
+          digest: expectedDigest,
+          cwd: process.cwd(),
+          pid: process.pid,
+        });
+      });
+    });
+  });
+
+  describe("RP-680 round-1 review — a call's session and verdict reach the hook correctly", () => {
+    it("maps event.sessionID to the call record's session, for an allow verdict that needs no guard", async () => {
+      const { ACCEPTANCE_FILE, ATTESTATION_FILE } = (await import(
+        pathToFileURL(modulePath).href
+      )) as { ACCEPTANCE_FILE: string; ATTESTATION_FILE: string };
+      const runDir = await mkdtemp(path.join(tmpdir(), 'rig-opencode-rundir-'));
+      pending.push(runDir);
+      await writeFile(path.join(runDir, ACCEPTANCE_FILE), '{}');
+
+      await withRigRunDir(runDir, async () => {
+        const definition = await loadLivePluginDefinition();
+        const { ctx, hook } = recordingFakeCtx();
+        await definition.setup(ctx);
+
+        await hook()?.({
+          tool: 'read',
+          input: { path: 'a.txt' },
+          id: 'call-xyz',
+          sessionID: 'ses-xyz',
+        });
+
+        const raw = await readFile(path.join(runDir, ATTESTATION_FILE), 'utf8');
+        const lines = raw
+          .split('\n')
+          .filter((line) => line.trim() !== '')
+          .map((line) => JSON.parse(line) as Record<string, unknown>);
+        const callRecords = lines.filter((line) => line.kind === 'call');
+        expect(callRecords).toHaveLength(1);
+        expect(callRecords[0]).toMatchObject({
+          id: 'call-xyz',
+          session: 'ses-xyz',
+          verdict: 'allow',
+        });
+      });
+    });
+
+    it('resolves the hook on an allow verdict, and rejects/throws with the reason on a refuse verdict', async () => {
+      const { ACCEPTANCE_FILE } = (await import(pathToFileURL(modulePath).href)) as {
+        ACCEPTANCE_FILE: string;
+      };
+      const runDir = await mkdtemp(path.join(tmpdir(), 'rig-opencode-rundir-'));
+      pending.push(runDir);
+      await writeFile(path.join(runDir, ACCEPTANCE_FILE), '{}');
+
+      await withRigRunDir(runDir, async () => {
+        const definition = await loadLivePluginDefinition();
+        const { ctx, hook } = recordingFakeCtx();
+        await definition.setup(ctx);
+
+        // `read` passes with no guard — the allow case.
+        await expect(
+          hook()?.({ tool: 'read', input: { path: 'a.txt' }, id: 'c-allow', sessionID: 's1' }),
+        ).resolves.toBeUndefined();
+
+        // `glob` is outside the closed list — refused with no guard, by the
+        // SAME dispatch logic the dispatch-focused test files already pin;
+        // this is only asking what the HOOK does with that verdict.
+        const rejection = hook()?.({
+          tool: 'glob',
+          input: { pattern: '*' },
+          id: 'c-refuse',
+          sessionID: 's1',
+        });
+        await expect(rejection).rejects.toThrow();
+        await expect(rejection).rejects.toThrow(/rig-guard: refused/);
+      });
+    });
   });
 });

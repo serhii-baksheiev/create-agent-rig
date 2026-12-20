@@ -14,11 +14,51 @@
 // (`.claude/rules/invariants.md`, "one mechanism, one implementation").
 //
 // Verdict rule (Decision 8): a guard passes a call only when it exits 0 and
-// prints either nothing or a decision that allows the call. Anything else —
-// a printed decision that asks or cannot be read, a spawn error, a timeout,
+// prints either nothing or a decision that allows the call — and only a
+// top-level `decision: 'allow'` on the printed object is ever read as allow;
+// any other value, a missing field, or output this plugin cannot parse as
+// JSON refuses. Anything else — a printed decision that asks or cannot be
+// read, a spawn error, a timeout, a guard that never reads its own payload,
 // any other exit — refuses the call. This is the second fail-closed
 // availability exception `.claude/rules/invariants.md` names beside Probity's:
 // the record of a judged call is what the attempt is trusted on.
+//
+// Wiring this plugin trusts: `loadChain` runs every `PreToolUse` entry whose
+// matcher names the call's own Claude Code tool word, in array order,
+// concatenated into one chain — never only the first matching entry — and
+// distrusts the WHOLE wiring (refuses, with no guard run) the moment any one
+// entry's matcher cannot be read as names joined by `|`, a matching entry's
+// hooks are not an array, or any hook command cannot be parsed into exactly
+// `node "$CLAUDE_PROJECT_DIR/.claude/hooks/<name>.mjs" [args…]` with every
+// trailing argument a literal token drawn from `[A-Za-z0-9_=.,:/-]`. See
+// `test/template/runner-opencode-guard-tools.test.ts` (absent in a generated
+// rig) › "runs both guards of two Bash-matching entries, in entry order, for
+// a shell call".
+//
+// `read` and `subagent`, the two tools that pass with no guard chain, are
+// accepted only with exactly the input fields this plugin has measured for
+// them (`read` = `{path}`, `subagent` = `{agent, description, prompt}`). See
+// `test/template/runner-opencode-guard-tools.test.ts` (absent in a generated
+// rig) › "refuses a `read` call carrying any field beyond path, without
+// running any guard".
+//
+// The attestation record `judgeToolCall` persists never carries a guard's
+// own reason or any part of the tool's input — only the guard script's path
+// and its verdict; the verdict RETURNED to the caller still carries the
+// reason, because the session has to see why. See
+// `test/template/runner-opencode-guard-attestation.test.ts` (absent in a
+// generated rig) › "does not carry a real guard's own refusal text —
+// including the input path it quotes — in the attestation record, even
+// though the returned verdict still does".
+//
+// A guard that never reads its own payload fails the write asynchronously as
+// an `error` event, not a synchronous throw; `defaultRunGuard` keeps a
+// permanent listener on that event so it resolves as a refusal instead of an
+// uncaught exception in this process, including one arriving after the
+// call's own promise has already settled. See
+// `test/template/runner-opencode-guard-wiring.test.ts` (absent in a
+// generated rig) › "refuses, with no uncaughtException in this process, a
+// guard that exits immediately without ever reading stdin".
 
 import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
@@ -31,13 +71,13 @@ export const ACCEPTANCE_FILE = 'opencode-guard.accepted';
 
 /**
  * Bounded work: a guard child gets this long to exit before it is killed and
- * the call is refused — well under the ten-second mark
- * `.claude/rules/invariants.md` ("A guard that fails open must do provably
- * bounded work") asks every guard here to respect, even though this plugin
- * fails CLOSED on the bound, not open. Overridable only through
- * `defaultRunGuard`'s own `options.timeoutMs` parameter — never through the
- * environment, which the guard child's own `CLAUDE_PROJECT_DIR` already uses
- * for something else.
+ * the call is refused. Overridable only through `defaultRunGuard`'s own
+ * `options.timeoutMs` parameter — never through the environment, which the
+ * guard child's own `CLAUDE_PROJECT_DIR` already uses for something else.
+ *
+ * Limit: the kill (`SIGKILL`) reaches only the guard's own direct child
+ * process — a guard that has itself spawned a grandchild can leave that
+ * process running past the timeout. No guard shipped here does.
  */
 export const GUARD_TIMEOUT_MS = 5_000;
 
@@ -58,9 +98,20 @@ const HOOKS_DIR = path.posix.join('.claude', 'hooks');
  * environment is not the checkout `.claude/settings.json` wiring describes).
  * A command this cannot parse into that exact shape returns `null`, and the
  * caller fails the whole chain closed rather than guess at it.
+ *
+ * A trailing argument is trusted only as a literal token drawn from
+ * `[A-Za-z0-9_=.,:/-]` — no quote, `$` expansion or variable, `;`, `&&`, or
+ * backtick. These tokens are forwarded as literal argv, never through a
+ * shell (`defaultRunGuard` spawns with `shell: false`), so none of those
+ * characters could ever run anything even if they slipped through — this
+ * check is not about preventing execution, it is about distrusting wiring
+ * this plugin cannot read as a closed set of literal tokens on its own
+ * terms. One unreadable token fails the whole command, the same way an
+ * unreadable interpreter or path does.
  */
 const HOOK_COMMAND_RE =
   /^node\s+"\$CLAUDE_PROJECT_DIR\/(\.claude\/hooks\/([A-Za-z0-9_-]+)\.mjs)"(?:\s+(.+))?$/;
+const ARG_TOKEN_RE = /^[A-Za-z0-9_=.,:/-]+$/;
 
 function parseHookCommand(command) {
   if (typeof command !== 'string') return null;
@@ -68,16 +119,43 @@ function parseHookCommand(command) {
   if (!match) return null;
   const [, , hookName, argsText] = match;
   const args = typeof argsText === 'string' ? argsText.trim().split(/\s+/).filter(Boolean) : [];
+  if (args.some((token) => !ARG_TOKEN_RE.test(token))) return null;
   return { hookName, args };
 }
 
 /**
+ * A `PreToolUse` matcher word-list, parsed only when it is readable as
+ * names joined by `|` — every word matching `[A-Za-z][A-Za-z0-9_]*`, no
+ * empty segment, no wildcard, no regex-like fragment, no space-separated
+ * form. Returns `null` otherwise, which `loadChain` treats as a reason to
+ * distrust the WHOLE wiring, not only the entry that carries it — Claude
+ * Code itself runs every `PreToolUse` entry whose matcher names the tool,
+ * so a matcher this plugin cannot parse is exactly the kind of wiring it
+ * should not guess at.
+ */
+const MATCHER_WORD_RE = /^[A-Za-z][A-Za-z0-9_]*$/;
+
+function parseMatcher(matcher) {
+  if (typeof matcher !== 'string' || matcher === '') return null;
+  const words = matcher.split('|');
+  if (words.some((word) => !MATCHER_WORD_RE.test(word))) return null;
+  return words;
+}
+
+/**
  * The guard chain the checkout's real `.claude/settings.json` wires for a
- * Claude Code tool-name matcher (`Bash`, `Write`) — read live, every call,
- * never cached and never duplicated here as a second list. Returns `null`
- * when the file, the matcher or any one of its hook lines cannot be read,
- * which the caller treats as a reason to refuse the whole call rather than
- * guess at a guard chain.
+ * Claude Code tool-name matcher (`Bash`, `Write`, `Edit`) — read live, every
+ * call, never cached and never duplicated here as a second list. Every
+ * `PreToolUse` entry whose matcher names the word runs, in array order,
+ * concatenated into one chain — the same rule Claude Code itself follows —
+ * never only the first matching entry. Returns `null` when the file cannot
+ * be read, when ANY entry's matcher cannot be parsed (even one that does
+ * not itself name this word — an unreadable matcher distrusts the whole
+ * wiring, not just its own entry), when a matching entry's hooks are not an
+ * array, or when any one of those hooks' commands cannot be parsed. `null`
+ * is also returned when no entry names the word at all, so the caller
+ * cannot tell "distrusted" from "nothing wired" apart — both refuse the
+ * call rather than guess at a guard chain.
  */
 function loadChain(checkoutDir, matcherWord) {
   let settings;
@@ -90,18 +168,19 @@ function loadChain(checkoutDir, matcherWord) {
   }
   const preToolUse = settings?.hooks?.PreToolUse;
   if (!Array.isArray(preToolUse)) return null;
-  const entry = preToolUse.find(
-    (candidate) =>
-      typeof candidate?.matcher === 'string' && candidate.matcher.split('|').includes(matcherWord),
-  );
-  if (!entry || !Array.isArray(entry.hooks)) return null;
   const chain = [];
-  for (const hook of entry.hooks) {
-    const parsed = parseHookCommand(hook?.command);
-    if (!parsed) return null;
-    chain.push(parsed);
+  for (const entry of preToolUse) {
+    const words = parseMatcher(entry?.matcher);
+    if (!words) return null;
+    if (!words.includes(matcherWord)) continue;
+    if (!Array.isArray(entry.hooks)) return null;
+    for (const hook of entry.hooks) {
+      const parsed = parseHookCommand(hook?.command);
+      if (!parsed) return null;
+      chain.push(parsed);
+    }
   }
-  return chain;
+  return chain.length > 0 ? chain : null;
 }
 
 /** Repo-relative, POSIX-style guard path for a bare hook name — the spelling attestation records persist. */
@@ -127,12 +206,42 @@ function planCall(call, checkoutDir, worktreeDir) {
   const tool = call?.tool;
   const input = call?.input;
 
-  if (tool === 'read') return { tool, kind: 'allow' };
+  // The two no-guard tools in the closed list still accept only the input
+  // fields this plugin has ever measured for them (RP-680 round-1 review —
+  // Decision 8's "Shape" bullet states the input-field rule once, as a
+  // general rule, before spelling out `shell`'s own fields as the example):
+  // `read` = `{path}`, `subagent` = `{agent, description, prompt}`.
+  if (tool === 'read') {
+    if (!hasOnlyKeys(input, ['path'])) {
+      return { tool, kind: 'refuse', reason: 'read call carries a field beyond path' };
+    }
+    if (typeof input.path !== 'string') {
+      return { tool, kind: 'refuse', reason: 'read call is missing a string path' };
+    }
+    return { tool, kind: 'allow' };
+  }
   // A subagent's own calls reach this same hook under its own tool name; the
   // guard `.claude/settings.json` wires for Claude Code's subagent tool
   // (`guard-subagent-model`) is not run here (Decision 8, last bullet before
   // "The plugin attests").
-  if (tool === 'subagent') return { tool, kind: 'allow' };
+  if (tool === 'subagent') {
+    if (!hasOnlyKeys(input, ['agent', 'description', 'prompt'])) {
+      return {
+        tool,
+        kind: 'refuse',
+        reason: 'subagent call carries a field beyond agent/description/prompt',
+      };
+    }
+    const { agent, description, prompt } = input;
+    if (typeof agent !== 'string' || typeof description !== 'string' || typeof prompt !== 'string') {
+      return {
+        tool,
+        kind: 'refuse',
+        reason: 'subagent call is missing a string agent/description/prompt',
+      };
+    }
+    return { tool, kind: 'allow' };
+  }
 
   if (tool === 'shell') {
     if (!hasOnlyKeys(input, ['command', 'workdir'])) {
@@ -158,7 +267,12 @@ function planCall(call, checkoutDir, worktreeDir) {
       tool,
       kind: 'dispatch',
       chain,
-      payload: { tool_name: 'Bash', tool_input: { command: finalCommand } },
+      payload: {
+        tool_name: 'Bash',
+        tool_input: { command: finalCommand },
+        hook_event_name: 'PreToolUse',
+        cwd: worktreeDir,
+      },
     };
   }
 
@@ -181,6 +295,8 @@ function planCall(call, checkoutDir, worktreeDir) {
       payload: {
         tool_name: 'Write',
         tool_input: { file_path: resolveAgainstWorktree(worktreeDir, inputPath), content },
+        hook_event_name: 'PreToolUse',
+        cwd: worktreeDir,
       },
     };
   }
@@ -201,7 +317,7 @@ function planCall(call, checkoutDir, worktreeDir) {
         reason: 'edit call is missing a string path/oldString/newString',
       };
     }
-    const chain = loadChain(checkoutDir, 'Write');
+    const chain = loadChain(checkoutDir, 'Edit');
     if (!chain) {
       return { tool, kind: 'refuse', reason: 'could not resolve the edit guard chain from settings.json' };
     }
@@ -216,6 +332,8 @@ function planCall(call, checkoutDir, worktreeDir) {
           old_string: oldString,
           new_string: newString,
         },
+        hook_event_name: 'PreToolUse',
+        cwd: worktreeDir,
       },
     };
   }
@@ -288,13 +406,17 @@ export async function judgeToolCall(call, ctx) {
     }
   }
 
+  // The attestation record never carries a guard's own reason or any part
+  // of the tool's input (`.claude/rules/invariants.md`'s remedy-belongs-to-
+  // the-refusal shape, applied to this file's own record: the RETURNED
+  // verdict above keeps `reason` for the session to read; the PERSISTED
+  // record below names only the guard script and its verdict).
   const record = callRecord({
     id: call?.id,
     tool: plan.tool,
     session: call?.session,
     verdict: verdict.decision,
     guards,
-    ...(verdict.decision === 'refuse' && verdict.reason !== undefined ? { reason: verdict.reason } : {}),
   });
 
   try {
@@ -368,6 +490,22 @@ export function defaultRunGuard({ checkoutDir, worktreeDir }, options = {}) {
         }
         finish({ decision: 'refuse', reason: `guard timed out after ${timeoutMs}ms` });
       }, timeoutMs);
+
+      // RP-680 round-1 review — a guard that never reads its own stdin (exits
+      // immediately, or is killed by the timeout above before it ever reads)
+      // makes the write fail ASYNCHRONOUSLY as an `error` event on this
+      // stream — not as a synchronous throw the try/catch below could catch.
+      // With no listener here, that `error` event has no handler and becomes
+      // an uncaughtException in THIS process, not a refused call. The
+      // listener stays attached for the stream's whole lifetime (never
+      // removed once `finish` has settled), because the error can land on a
+      // later tick than the child's own `close` event — measured directly:
+      // this file's own test fixtures. `finish` is already idempotent, so an
+      // error arriving after the promise has settled is swallowed here
+      // instead of escaping uncaught.
+      child.stdin.on('error', (error) => {
+        finish({ decision: 'refuse', reason: `guard did not take its input: ${error?.message ?? error}` });
+      });
 
       let stdoutBytes = 0;
       let stdoutTruncated = false;
