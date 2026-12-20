@@ -1610,6 +1610,83 @@ describe('RP-685 round 1 — verifyAttemptDiff: a symlink or gitlink at an allow
   });
 });
 
+describe('RP-685 — verifyAttemptDiff: an allow-listed rulebook path pushed with an unexpected mode', () => {
+  it('refuses an allow-listed rule file pushed with its exec bit set', async (ctx) => {
+    skipUnless(ctx, process.platform !== 'win32', WIN32_REASON);
+    const available = modeBitsExist();
+    skipUnless(ctx, available.ok, available.reason);
+    await withRoot(async (root) => {
+      const token = 'd9e0f1a2';
+      const { origin, clone, base } = await setupRepo(root);
+      await mkdir(path.join(clone, '.claude', 'rules'), { recursive: true });
+      await writeFile(
+        path.join(clone, '.claude', 'rules', 'workflow.md'),
+        'ordinary rule text\n',
+        'utf8',
+      );
+      await chmod(path.join(clone, '.claude', 'rules', 'workflow.md'), 0o755);
+      gitOk(['add', '-A'], clone);
+      gitOk(['commit', '-q', '-m', 'add an executable rule file'], clone);
+      const treeEntry = gitOk(['ls-tree', 'HEAD', '--', '.claude/rules/workflow.md'], clone).split(
+        /\s+|\t/,
+      );
+      expect(treeEntry[0]).toBe('100755');
+      const head = pushAttempt(clone, origin, `attempt-${token}`);
+
+      const compiled = await compileScope(['src/**']);
+      if (!compiled.ok) throw new Error(`fixture scope failed to compile: ${compiled.reason}`);
+
+      const { verifyAttemptDiff } = await load();
+      const result = await verifyAttemptDiff({
+        gitDir: origin,
+        base,
+        head,
+        scope: compiled.scope,
+        tokenValues: [token],
+        allow: ['.claude/rules/workflow.md'],
+      });
+
+      expect(result.refused).toBe('rulebook-unexpected-mode');
+    });
+  });
+
+  // RP-685 round 1 (code finding) — a DELETION is also a mode ≠ 100644, and
+  // the check above returns rulebook-unexpected-mode for it too, with a
+  // reason that describes an unexpected mode rather than a removed file.
+  it('refuses the deletion of an allow-listed rule file as rulebook-deleted, not rulebook-unexpected-mode', async (ctx) => {
+    skipUnless(ctx, process.platform !== 'win32', WIN32_REASON);
+    await withRoot(async (root) => {
+      const token = 'e1f2a3b4';
+      const { origin, clone } = await setupRepo(root);
+      await mkdir(path.join(clone, '.claude', 'rules'), { recursive: true });
+      await writeFile(path.join(clone, '.claude', 'rules', 'workflow.md'), 'rule text\n', 'utf8');
+      gitOk(['add', '-A'], clone);
+      gitOk(['commit', '-q', '-m', 'add the rule file'], clone);
+      const baseWithFile = gitOk(['rev-parse', 'HEAD'], clone);
+
+      await unlink(path.join(clone, '.claude', 'rules', 'workflow.md'));
+      gitOk(['add', '-A'], clone);
+      gitOk(['commit', '-q', '-m', 'delete the allow-listed rule file'], clone);
+      const head = pushAttempt(clone, origin, `attempt-${token}`);
+
+      const compiled = await compileScope(['src/**']);
+      if (!compiled.ok) throw new Error(`fixture scope failed to compile: ${compiled.reason}`);
+
+      const { verifyAttemptDiff } = await load();
+      const result = await verifyAttemptDiff({
+        gitDir: origin,
+        base: baseWithFile,
+        head,
+        scope: compiled.scope,
+        tokenValues: [token],
+        allow: ['.claude/rules/workflow.md'],
+      });
+
+      expect(result).toEqual({ refused: 'rulebook-deleted', reason: expect.any(String) });
+    });
+  });
+});
+
 /**
  * RP-685 round-1 review finding (B) — these pin behaviour the suite above
  * does not demonstrate: the rulebook-allow loop runs and refuses BEFORE

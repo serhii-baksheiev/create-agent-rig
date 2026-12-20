@@ -91,7 +91,7 @@
  */
 
 import { isAbsolute } from 'node:path';
-import { isWidening } from '../unattended-flag.mjs';
+import { isWidening, MAX_ALLOW_ENTRIES } from '../unattended-flag.mjs';
 
 export const ALLOWED_PERMISSION_MODES = Object.freeze(['acceptEdits', 'auto']);
 
@@ -217,6 +217,7 @@ const isValidItems = (value) => {
     if (!isStringList(entry.scope) || entry.scope.length === 0) return false;
     if (entry.allow !== undefined) {
       if (!isStringList(entry.allow)) return false;
+      if (entry.allow.length > MAX_ALLOW_ENTRIES) return false;
       if (entry.allow.some((path) => !isValidAllowEntry(path))) return false;
     }
   }

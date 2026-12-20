@@ -50,7 +50,7 @@ import { loadRunnerConfig } from './config.mjs';
 import { outcomeOf } from './observer.mjs';
 import { compileScope } from './scope.mjs';
 import { release } from './attempts.mjs';
-import { clearUnattended, readUnattended, writeUnattended } from '../unattended-flag.mjs';
+import { RULEBOOK_PREFIXES, clearUnattended, readUnattended, writeUnattended } from '../unattended-flag.mjs';
 import { stopClassOf } from './stop-class.mjs';
 import { verifyAttemptDiff } from './verify.mjs';
 
@@ -157,8 +157,12 @@ export const runUnattendedAttempt = async (ctx, ports) => {
   const { item, runDir, allow } = ctx;
   if (ports.unattended.read().on) return { verdict: 'hold' };
 
-  await ports.attempts.recordFlagIntent({ ...ctx, flagIntent: { item, runDir } });
-  await ports.unattended.write({ item, runDir, allow });
+  await ports.attempts.recordFlagIntent({ ...ctx, flagIntent: { item, runDir, allow } });
+  try {
+    await ports.unattended.write({ item, runDir, allow });
+  } catch {
+    return { verdict: 'hold', reason: 'unattended-flag-write-failed' };
+  }
 
   const armed = ports.unattended.read();
   if (armed.on !== true || armed.item !== item || armed.runDir !== runDir) {
@@ -169,12 +173,18 @@ export const runUnattendedAttempt = async (ctx, ports) => {
   return { verdict: 'armed' };
 };
 
+const sameAllowList = (a, b) => a.length === b.length && a.every((entry, index) => entry === b[index]);
+
 export const clearUnattendedAttempt = async (ctx, ports) => {
   const armed = ports.unattended.read();
   if (armed.on !== true || armed.item !== ctx.item) return { verdict: 'hold' };
 
   const [flagRunDir, attemptRunDir] = await Promise.all([ports.realpath(armed.runDir), ports.realpath(ctx.runDir)]);
   if (flagRunDir !== attemptRunDir) return { verdict: 'hold' };
+
+  if (!sameAllowList(armed.allow ?? [], ctx.allow ?? [])) {
+    return { verdict: 'hold', reason: 'unattended-flag-allow-changed' };
+  }
 
   await ports.unattended.clear();
   return { verdict: 'cleared' };
@@ -251,7 +261,8 @@ export const runAttempt = async (ctx, ports) => {
   // only: `projectComment`'s tracker-comment calls keep `commentEnv` above.
   const duplicateWorkChildEnv = minimalChildEnv({}, ports.env ?? process.env);
   delete duplicateWorkChildEnv.RIG_RUN_DIR;
-  const retainTerminal = async (outcome) => {
+  const retainTerminal = async (outcomeIn) => {
+    const outcome = { ...outcomeIn, allow: ctx.allow ?? [] };
     await ports.attempts.recordTerminal({
       commonDir: ctx.commonDir,
       item: ctx.item,
@@ -274,7 +285,14 @@ export const runAttempt = async (ctx, ports) => {
     const result = { outcome: 'hold', reason, stop: duplicate.status !== 2 };
     await ports.journal.recordEvent({
       kind: 'attempt-terminal',
-      data: { item: ctx.item, token: ctx.token, outcome: result.outcome, reason, duplicateExitStatus: duplicate.status },
+      data: {
+        item: ctx.item,
+        token: ctx.token,
+        outcome: result.outcome,
+        reason,
+        duplicateExitStatus: duplicate.status,
+        allow: ctx.allow ?? [],
+      },
     });
     return result;
   }
@@ -284,7 +302,7 @@ export const runAttempt = async (ctx, ports) => {
     const result = { outcome: 'hold', reason: 'exists', stop: false };
     await ports.journal.recordEvent({
       kind: 'attempt-terminal',
-      data: { item: ctx.item, token: ctx.token, outcome: result.outcome, reason: result.reason },
+      data: { item: ctx.item, token: ctx.token, outcome: result.outcome, reason: result.reason, allow: ctx.allow ?? [] },
     });
     return result;
   }
@@ -295,7 +313,7 @@ export const runAttempt = async (ctx, ports) => {
     // `worktree add` — see `runCliAttempt`'s `git` wrapper below), and names
     // the reason on the result it returns. Only a bare git failure with no
     // such reason falls back to the generic one.
-    const outcome = { outcome: 'hold', reason: worktreeAdded.reason ?? 'worktree-add-failed' };
+    const outcome = { outcome: 'hold', reason: worktreeAdded.reason ?? 'worktree-add-failed', allow: ctx.allow ?? [] };
     await ports.attempts.recordTerminal({
       commonDir: ctx.commonDir,
       item: ctx.item,
@@ -326,7 +344,8 @@ export const runAttempt = async (ctx, ports) => {
     }
     return projection;
   };
-  const projectTerminal = async (outcome) => {
+  const projectTerminal = async (outcomeIn) => {
+    const outcome = { ...outcomeIn, allow: ctx.allow ?? [] };
     await ports.attempts.recordTerminal({
       commonDir: ctx.commonDir,
       item: ctx.item,
@@ -383,7 +402,7 @@ export const runAttempt = async (ctx, ports) => {
     },
   });
   if (armed.verdict !== 'armed') {
-    const outcome = { outcome: 'hold', reason: 'unattended-flag-not-owned' };
+    const outcome = { outcome: 'hold', reason: armed.reason ?? 'unattended-flag-not-owned' };
     await retainTerminal(outcome);
     return { ...outcome, stop: true };
   }
@@ -440,6 +459,28 @@ export const runAttempt = async (ctx, ports) => {
     }
   }
 
+  // RP-619 P4 (owner ruling c25930 (a); rationale: `snapshotRunnerScripts`'s
+  // own header comment, below `handBackNativeAttempt`). Re-checking HERE,
+  // before `ports.checks.runOutsideChecks()` spawns anything AND before any
+  // early hold below is returned, means a mismatch holds the attempt as
+  // `runner-scripts-changed` — superseding whatever reason an early hold
+  // would otherwise carry — and runs not even ONE configured DoD check
+  // (`test/template/runner-cli.test.ts`, absent in a generated rig, ›
+  // "holds runner-scripts-changed and spawns no DoD check when the session
+  // edits the main checkout's check-run.mjs", › "holds runner-scripts-changed
+  // when the session writes to the shared git config from its worktree",
+  // and › "holds runner-scripts-changed when the session edits the main
+  // checkout's .claude/runner.json"). `stop: true` also ends the whole
+  // runner loop, so a later plan item is never attempted either. The
+  // control, › "does not hold runner-scripts-changed for a session that
+  // changes only files inside its own attempt worktree", pins that an
+  // ordinary worktree-only change never trips this.
+  if (typeof ports.verifyScripts === 'function' && (await ports.verifyScripts())?.ok !== true) {
+    const outcome = { outcome: 'hold', reason: 'runner-scripts-changed' };
+    await retainTerminal(outcome);
+    return { ...outcome, stop: true };
+  }
+
   if (terminalOutcome) {
     if (!terminalOutcome.stopClass) terminalOutcome = { ...terminalOutcome, stopClass: stopClass.class };
     const cleanInterruptedReceipt = interrupted && hasCompleteCleanSurvivorReceipt(checkResult);
@@ -453,7 +494,7 @@ export const runAttempt = async (ctx, ports) => {
       realpath: ports.realpath,
     });
     if (cleared.verdict !== 'cleared') {
-      const outcome = { outcome: 'hold', reason: 'unattended-flag-not-owned', stopClass: stopClass.class };
+      const outcome = { outcome: 'hold', reason: cleared.reason ?? 'unattended-flag-not-owned', stopClass: stopClass.class };
       await retainTerminal(outcome);
       return { ...outcome, stop: true };
     }
@@ -483,26 +524,6 @@ export const runAttempt = async (ctx, ports) => {
     };
   }
 
-  // RP-619 P4 (owner ruling c25930 (a); rationale: `snapshotRunnerScripts`'s
-  // own header comment, below `handBackNativeAttempt`). Re-checking HERE,
-  // before `ports.checks.runOutsideChecks()` spawns anything, means a
-  // mismatch holds the attempt and runs not even ONE configured DoD check
-  // (`test/template/runner-cli.test.ts`, absent in a generated rig, ›
-  // "holds runner-scripts-changed and spawns no DoD check when the session
-  // edits the main checkout's check-run.mjs", › "holds runner-scripts-changed
-  // when the session writes to the shared git config from its worktree",
-  // and › "holds runner-scripts-changed when the session edits the main
-  // checkout's .claude/runner.json"). `stop: true` also ends the whole
-  // runner loop, so a later plan item is never attempted either. The
-  // control, › "does not hold runner-scripts-changed for a session that
-  // changes only files inside its own attempt worktree", pins that an
-  // ordinary worktree-only change never trips this.
-  if (typeof ports.verifyScripts === 'function' && (await ports.verifyScripts())?.ok !== true) {
-    const outcome = { outcome: 'hold', reason: 'runner-scripts-changed' };
-    await retainTerminal(outcome);
-    return { ...outcome, stop: true };
-  }
-
   // RP-619 P8 — a native attempt's pushed diff is verified against the
   // item's configured scope and swept for a credential shape BEFORE any
   // outside check runs, never after (`verifyAttemptDiff`, `runner/verify.mjs`).
@@ -524,7 +545,7 @@ export const runAttempt = async (ctx, ports) => {
         realpath: ports.realpath,
       });
       if (cleared.verdict !== 'cleared') {
-        const outcome = { outcome: 'hold', reason: 'unattended-flag-not-owned', stopClass: stopClass.class };
+        const outcome = { outcome: 'hold', reason: cleared.reason ?? 'unattended-flag-not-owned', stopClass: stopClass.class };
         await retainTerminal(outcome);
         return { ...outcome, stop: true };
       }
@@ -578,7 +599,7 @@ export const runAttempt = async (ctx, ports) => {
     realpath: ports.realpath,
   });
   if (cleared.verdict !== 'cleared') {
-    const outcome = { outcome: 'hold', reason: 'unattended-flag-not-owned', stopClass: stopClass.class };
+    const outcome = { outcome: 'hold', reason: cleared.reason ?? 'unattended-flag-not-owned', stopClass: stopClass.class };
     await retainTerminal(outcome);
     return { ...outcome, stop: true };
   }
@@ -704,6 +725,7 @@ export const reconcileRunner = async (
         outcome: 'interrupted',
         reason: reconciliation.reason,
         observed: reconciliation.observed,
+        allow: record.flagIntent?.allow ?? [],
       },
       now: now(),
     });
@@ -990,27 +1012,30 @@ const handBackNativeAttempt = async ({ root, commonDir, item, journal, queueAdap
 // scope per the threat model (c25903); the runner is not a sandbox and
 // deliberate credential reading/network stays out of scope.
 //
-// `snapshotRunnerScripts(root)` hashes every regular file under
-// `<root>/.claude/scripts/**` and `<root>/.claude/runner.json` by content,
-// plus the shared `<git-common-dir>/config`'s own entries (read through
-// `git config --file <path> --list --null`, never the raw file bytes — see
+// `snapshotRunnerScripts(root)` hashes every regular file under the paths
+// `RULEBOOK_PREFIXES` names, plus the shared git config: the shared
+// `<git-common-dir>/config`'s own entries (read through `git config --file
+// <path> --list --null`, never the raw file bytes — see
 // `sharedGitConfigEntries`, below) into one sha256 digest, taken once at
 // CLI start (`runCli`, below, right after the runner config is confirmed
 // valid). `scriptsUnchanged(root, snapshot)` recomputes the same digest and
 // compares — wired through the `verifyScripts` port `runCliAttempt`
-// constructs below, and called again in `runAttempt` right before the
-// outside-checks phase (which is what spawns each configured DoD command —
-// see `runAttempt`'s own call site). A mismatch holds the attempt as
-// `runner-scripts-changed` and stops the run; nothing further is spawned
-// for ANY item (`test/template/runner-cli.test.ts`, absent in a generated
-// rig, › "holds runner-scripts-changed and spawns no DoD check when the
-// session edits the main checkout's check-run.mjs", › "holds
+// constructs below, and called again in `runAttempt` before any early hold
+// and before the outside-checks phase (which is what spawns each configured
+// DoD command — see `runAttempt`'s own call site). A mismatch holds the
+// attempt as `runner-scripts-changed` and stops the run; nothing further is
+// spawned for ANY item (`test/template/runner-cli.test.ts`, absent in a
+// generated rig, › "holds runner-scripts-changed and spawns no DoD check
+// when the session edits the main checkout's check-run.mjs", › "holds
 // runner-scripts-changed when the session writes to the shared git config
 // from its worktree", and › "holds runner-scripts-changed when the session
 // edits the main checkout's .claude/runner.json"; the control, › "does not
 // hold runner-scripts-changed for a session that changes only files inside
 // its own attempt worktree", pins that an ordinary worktree-only change is
-// never held on this ground).
+// never held on this ground). Per-prefix coverage:
+// `test/template/runner-rulebook-snapshot.test.ts` (absent in a generated
+// rig) › "every imported RULEBOOK_PREFIXES entry is covered by exactly one
+// representative test path".
 //
 // Controller ruling (b) (RP-619 P4 false positive): `git push -u origin
 // <branch>` from inside the attempt worktree is ordinary plumbing, not
@@ -1035,10 +1060,10 @@ const handBackNativeAttempt = async ({ root, commonDir, item, journal, queueAdap
 // enumerates the runner layer's files exactly, and a second test there
 // requires every payload file on disk to be listed under some layer).
 //
-// Limit: this watches exactly the three paths named above. A session that
-// tampers a file OUTSIDE them — a hook script elsewhere in `.claude/`, an
-// environment variable, a binary on `PATH` — is out of scope for this
-// check, same as the threat model's own boundary.
+// Limit: this watches exactly the paths named above. A session that
+// tampers anything OUTSIDE them — an environment variable, a binary on
+// `PATH` — is out of scope for this check, same as the threat model's own
+// boundary.
 const MAX_RUNNER_SCRIPT_FILES = 20_000;
 const MAX_RUNNER_SCRIPT_BYTES = 200 * 1024 * 1024;
 
@@ -1102,16 +1127,23 @@ const sharedGitConfigEntries = (root) => {
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
 };
 
-const snapshotRunnerScripts = (root) => {
-  const scriptsDir = join(root, '.claude', 'scripts');
-  const runnerConfigPath = join(root, '.claude', 'runner.json');
+// A `RULEBOOK_PREFIXES` entry is a repo-relative slash path; this turns one
+// into the path segments `join` expects, regardless of the host separator.
+const toPathSegments = (prefix) => prefix.split('/').filter(Boolean);
 
+export const snapshotRunnerScripts = (root) => {
   const files = [];
-  collectRunnerScriptFiles(scriptsDir, files);
-  try {
-    if (statSync(runnerConfigPath).isFile()) files.push(runnerConfigPath);
-  } catch (error) {
-    if (error?.code !== 'ENOENT') throw error;
+  for (const prefix of RULEBOOK_PREFIXES) {
+    const full = join(root, ...toPathSegments(prefix));
+    if (prefix.endsWith('/')) {
+      collectRunnerScriptFiles(full, files);
+      continue;
+    }
+    try {
+      if (statSync(full).isFile()) files.push(full);
+    } catch (error) {
+      if (error?.code !== 'ENOENT') throw error;
+    }
   }
   if (files.length > MAX_RUNNER_SCRIPT_FILES) {
     throw new Error(`refusing to hash more than ${MAX_RUNNER_SCRIPT_FILES} runner script files under ${root}`);
@@ -1121,11 +1153,14 @@ const snapshotRunnerScripts = (root) => {
   let totalBytes = 0;
   for (const file of files.sort()) {
     const label = relative(root, file).replaceAll('\\', '/');
-    const content = readFileSync(file);
-    totalBytes += content.length;
+    // Stat before read: an oversized file throws on its size alone, never
+    // read into memory.
+    const { size } = statSync(file);
+    totalBytes += size;
     if (totalBytes > MAX_RUNNER_SCRIPT_BYTES) {
       throw new Error(`refusing to hash more than ${MAX_RUNNER_SCRIPT_BYTES} bytes of runner scripts under ${root}`);
     }
+    const content = readFileSync(file);
     hash.update(label);
     hash.update('\u0000');
     hash.update(content);
@@ -1203,6 +1238,14 @@ const runCliAttempt = async ({
   mkdirSync(attemptDir, { recursive: true });
   mkdirSync(dirname(worktree), { recursive: true });
 
+  // RP-685: the scope key is the tracker ticket id for every adapter except
+  // `plan-md`, which has none — there the key is the item's own TITLE (owner
+  // ruling RP-619 c25930 (c)). Looked up once and shared with
+  // `verifyAttemptDiffPort` below, rather than two expressions.
+  const scopeKey = queueAdapter.name === 'plan-md' ? ticket.title : ticket.id;
+  const itemConfig = config.items?.[scopeKey];
+  const allow = Array.isArray(itemConfig?.allow) ? itemConfig.allow : [];
+
   const ctx = {
     commonDir,
     item: ticket.id,
@@ -1213,11 +1256,7 @@ const runCliAttempt = async ({
     runDir: attemptDir,
     attemptDir,
     config,
-    // RP-685: `config.allow` no longer exists — the per-item allow list
-    // (`config.items[<key>].allow`) is not yet wired into the unattended
-    // flag here; that is the next slice. Arming with an empty list for now
-    // keeps this run no more permissive than before RP-685.
-    allow: [],
+    allow,
   };
   const prompt = buildPrompt(ticket.body ?? ticket.title, branch);
   const promptFile = join(attemptDir, 'runner-prompt.txt');
@@ -1411,16 +1450,11 @@ const runCliAttempt = async ({
   // RP-619 P8 — the pushed attempt diff, verified against the item's
   // configured scope and swept for a credential shape before any outside
   // check runs (`runAttempt`'s own `ports.verifyAttemptDiff` seam, above).
-  // The scope key is the tracker ticket id for every adapter except
-  // `plan-md`, which has none — there the key is the item's own TITLE
-  // (owner ruling RP-619 c25930 (c)), the same title `parsePlan` already
-  // computed for `ticket.title`.
+  // `scopeKey`/`itemConfig` are the same lookup `ctx.allow` above already made.
   const verifyAttemptDiffPort = async () => {
-    const scopeKey = queueAdapter.name === 'plan-md' ? ticket.title : ticket.id;
-    const entry = config.items?.[scopeKey];
-    if (!entry) return { refused: 'item-scope-missing', stop: false };
+    if (!itemConfig) return { refused: 'item-scope-missing', stop: false };
 
-    const compiled = compileScope(entry.scope);
+    const compiled = compileScope(itemConfig.scope);
     if (!compiled.ok) return { refused: compiled.reason, stop: true };
 
     // The expected head is read from a fresh `ls-remote` snapshot (the same
@@ -1457,7 +1491,7 @@ const runCliAttempt = async ({
       // RP-685: the selected item's own allow list, or none at all —
       // `verifyAttemptDiff` itself refuses any rulebook path when this is
       // empty, never defaulting one open.
-      allow: Array.isArray(entry.allow) ? entry.allow : [],
+      allow,
     });
     if (verification.refused) {
       return { refused: verification.refused, stop: verification.refused === 'secret-in-diff' };
