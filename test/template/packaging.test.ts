@@ -489,6 +489,13 @@ describe('the root manifest is publish-complete', () => {
     expect(plan).toMatch(/`1\.9\.0` is being prepared; acceptance and freeze remain pending/);
     expect(plan).not.toMatch(/`latest` is `1\.7\.2`/);
     expect(plan).not.toMatch(/`?1\.7\.2`? is `latest`/);
+    // The overtaken versions accumulate here, per the comment above: 1.7.1's
+    // pair is kept beside 1.7.2's, and 1.7.0's — dropped when 1.8.0 was
+    // opened — is restored.
+    expect(plan).not.toMatch(/`latest` is `1\.7\.1`/);
+    expect(plan).not.toMatch(/`?1\.7\.1`? is `latest`/);
+    expect(plan).not.toMatch(/`latest` is `1\.7\.0`/);
+    expect(plan).not.toMatch(/`?1\.7\.0`? is `latest`/);
     expect(plan).not.toMatch(/`1\.8\.0` is being prepared/);
     expect(plan).not.toMatch(
       /`?1\.6\.1`? is (?:the [^.`]*)?(?:being )?prepared|`?1\.6\.1`? prepared|`?1\.6\.1`? is the release candidate|1\.6\.1 publish pending|owner publishes `?1\.6\.1`?|`?1\.6\.1`? is waiting on the owner/,
@@ -532,7 +539,6 @@ describe('the root manifest is publish-complete', () => {
     expect(plan).not.toMatch(/`1\.7\.0` is the Outcome Evidence minor being prepared/);
     expect(plan).not.toMatch(/Status \(1\.9\.0 published/);
     expect(plan).not.toMatch(/`?1\.9\.0`? is `latest`/);
-    expect(plan).not.toMatch(/`?1\.7\.2`? is `latest`/);
     expect(plan).not.toMatch(/`?1\.9\.0`? is frozen|frozen (?:release candidate )?`?1\.9\.0`?/i);
     expect(plan).not.toMatch(/`?1\.8\.0`? is frozen|frozen (?:release candidate )?`?1\.8\.0`?/i);
     expect(plan).not.toMatch(/`?1\.7\.2`? is frozen|frozen (?:release candidate )?`?1\.7\.2`?/i);
