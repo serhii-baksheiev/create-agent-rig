@@ -544,9 +544,8 @@ describe('the rule — "One mechanism, one implementation" makes correspondence 
 // adversary", but nothing in the review brief said which threats were in
 // scope, so every round found a new class. Three things have to hold, pinned
 // the same way facts 1-4 above are: a detector reading the real prose, an
-// existence assertion (red today — the sentence is not written yet), and one
-// mutation per side proving the detector names the offender rather than
-// degrading to a silent pass on a missing anchor.
+// existence assertion, and one mutation per side proving the detector names
+// the offender rather than degrading to a silent pass on a missing anchor.
 //
 // Limits, stated: every detector below is an anchor-substring/paragraph scan,
 // identical in kind to `bullet()` and `ruleStatementIn` above — a restatement
@@ -587,9 +586,8 @@ describe('fact 5 — a security review states its threat model', () => {
   /**
    * The scanner's own "Threat model" section — its heading to the next `## `
    * heading, or the end of the file — or `undefined` when the heading itself
-   * is gone. Mirrors `threatModelSectionIn`'s sibling detectors above: fails
-   * by a named assertion rather than degrading to an empty, falsely-passing
-   * section.
+   * is gone. Mirrors the sibling detectors above: fails by a named assertion
+   * rather than degrading to an empty, falsely-passing section.
    */
   const threatModelSectionIn = (prose: string): string | undefined => {
     const start = prose.indexOf(THREAT_MODEL_HEADING);
@@ -632,8 +630,12 @@ describe('fact 5 — a security review states its threat model', () => {
   const FLOOR_ANCHOR = 'stay blockers whatever the brief says';
   const FLOOR_CLASSES = [
     'credentials',
+    'config',
+    'logs',
+    'fixtures',
     'injection',
     'path traversal',
+    'unbounded work',
     'fail-open guard',
     'Never-tier rule',
   ] as const;
@@ -749,6 +751,158 @@ describe('fact 5 — a security review states its threat model', () => {
     ).toBeDefined();
     const mutated = prShipProse.replace(paragraph!, '');
     expect(sourceCorrespondence(workflowProse, mutated)).toEqual(['pr-ship/SKILL.md']);
+  });
+
+  // --- 5d continued: the scanner's own "Threat model" section is a third
+  //         side of the same fact — it must name the item as a source too,
+  //         not only the design note it cites, extending the two-document
+  //         check above (`sourceStatementIn`, `THREAT_MODEL_SOURCE_ANCHOR`)
+  //         to all three documents. Currently red: the scanner's opening
+  //         sentence names the design note only (see the literal text at
+  //         `.claude/agents/security-scanner.md`, "## Threat model") — a
+  //         reader is told where the model comes from only half the time.
+  //
+  //         Limits, stated: `sentenceContaining` is a `.`-plus-whitespace
+  //         boundary scan, not a parser — a sentence broken across such a
+  //         boundary by an abbreviation or a decimal is invisible to it, as
+  //         is any restatement that does not reuse the literal "the item" /
+  //         "design note" substrings. ---
+
+  const ITEM_ANCHOR = 'the item';
+  const DESIGN_NOTE_ANCHOR = 'design note';
+
+  /**
+   * The sentence containing `anchor` — from the end of the nearest preceding
+   * `.`+whitespace boundary to the next one (or the end of `text`) — or
+   * `undefined` when `anchor` is absent.
+   */
+  const sentenceContaining = (text: string, anchor: string): string | undefined => {
+    const idx = text.indexOf(anchor);
+    if (idx === -1) return undefined;
+    const before = text.slice(0, idx);
+    const boundaries = [...before.matchAll(/\.\s/g)];
+    const lastBoundary = boundaries[boundaries.length - 1];
+    const start = lastBoundary === undefined ? 0 : lastBoundary.index! + lastBoundary[0].length;
+    const after = text.slice(idx);
+    const nextBoundary = after.match(/\.\s/);
+    const end =
+      nextBoundary === null || nextBoundary.index === undefined
+        ? text.length
+        : idx + nextBoundary.index + 1;
+    return text.slice(start, end);
+  };
+
+  /**
+   * True when the sentence naming the design note, inside the scanner's own
+   * "Threat model" section, also names the item as a source.
+   */
+  const scannerNamesBothSources = (scannerProse: string): boolean => {
+    const section = threatModelSectionIn(scannerProse);
+    if (section === undefined) return false;
+    const sentence = sentenceContaining(section, DESIGN_NOTE_ANCHOR);
+    return sentence !== undefined && sentence.includes(ITEM_ANCHOR);
+  };
+
+  /** Names the side(s) missing the source statement, across all three documents. */
+  const sourceCorrespondence3 = (
+    workflowProse: string,
+    prShipProse: string,
+    scannerProse: string,
+  ): string[] => {
+    const offenders = sourceCorrespondence(workflowProse, prShipProse);
+    if (!scannerNamesBothSources(scannerProse)) offenders.push('security-scanner.md');
+    return offenders;
+  };
+
+  /**
+   * The scanner's own threat-model sentence, as it reads today — naming both
+   * the item and the design note it cites. Captured verbatim so the mutation
+   * below can remove exactly the item side of it and nothing else, against
+   * the real file rather than a synthetic stand-in.
+   */
+  const SCANNER_SOURCE_SENTENCE =
+    'The threat model comes from the item, or the design note it cites: look in the brief for the item\'s own statement of it, or for the "Threat model" section of the Tier-2 design note the item cites — the assets, who or what is assumed hostile, and what is explicitly out of scope, with the reason — before you grade your findings against that model.';
+
+  /** The same sentence with every mention of the item removed, the design note mentions kept. */
+  const SCANNER_SOURCE_SENTENCE_WITHOUT_ITEM =
+    'The threat model comes from the design note it cites: look in the brief for the brief\'s own statement of it, or for the "Threat model" section of the Tier-2 design note it cites — the assets, who or what is assumed hostile, and what is explicitly out of scope, with the reason — before you grade your findings against that model.';
+
+  it("workflow.md, pr-ship and the scanner all name the item and the design note it cites as the threat model's sources", async () => {
+    expect(sourceCorrespondence3(await workflow(), await prShip(), await scanner())).toEqual([]);
+  });
+
+  it('reports security-scanner alone missing the item as a source, with the other two good (mutation: security-scanner.md)', async () => {
+    const workflowProse = await workflow();
+    const prShipProse = await prShip();
+    const scannerProse = await scanner();
+    expect(
+      sourceStatementIn(workflowProse),
+      'setup: workflow.md must already name both sources',
+    ).toBeDefined();
+    expect(
+      sourceStatementIn(prShipProse),
+      'setup: pr-ship must already name both sources',
+    ).toBeDefined();
+    expect(
+      scannerNamesBothSources(scannerProse),
+      'setup: the real scanner text must already name both sources',
+    ).toBe(true);
+    expect(
+      scannerProse,
+      'setup: the scanner must carry the exact sentence this mutation removes the item from',
+    ).toContain(SCANNER_SOURCE_SENTENCE);
+    const mutated = scannerProse.replace(
+      SCANNER_SOURCE_SENTENCE,
+      SCANNER_SOURCE_SENTENCE_WITHOUT_ITEM,
+    );
+    expect(mutated, 'the mutation must actually change the text').not.toBe(scannerProse);
+    expect(sourceCorrespondence3(workflowProse, prShipProse, mutated)).toEqual([
+      'security-scanner.md',
+    ]);
+  });
+
+  it('reports workflow.md alone missing the source statement, with the other two good (mutation: workflow.md)', async () => {
+    const workflowProse = await workflow();
+    const prShipProse = await prShip();
+    const scannerProse = await scanner();
+    expect(
+      scannerNamesBothSources(scannerProse),
+      'setup: the scanner must already name both sources',
+    ).toBe(true);
+    expect(
+      sourceStatementIn(prShipProse),
+      'setup: pr-ship must already carry the source statement',
+    ).toBeDefined();
+    const paragraph = paragraphAt(workflowProse, THREAT_MODEL_SOURCE_ANCHOR);
+    expect(
+      paragraph,
+      'setup: workflow.md must carry the source statement before it can be removed',
+    ).toBeDefined();
+    const mutated = workflowProse.replace(paragraph!, '');
+    expect(sourceCorrespondence3(mutated, prShipProse, scannerProse)).toEqual(['workflow.md']);
+  });
+
+  it('reports pr-ship alone missing the source statement, with the other two good (mutation: pr-ship/SKILL.md)', async () => {
+    const workflowProse = await workflow();
+    const prShipProse = await prShip();
+    const scannerProse = await scanner();
+    expect(
+      scannerNamesBothSources(scannerProse),
+      'setup: the scanner must already name both sources',
+    ).toBe(true);
+    expect(
+      sourceStatementIn(workflowProse),
+      'setup: workflow.md must already carry the source statement',
+    ).toBeDefined();
+    const paragraph = paragraphAt(prShipProse, THREAT_MODEL_SOURCE_ANCHOR);
+    expect(
+      paragraph,
+      'setup: pr-ship must carry the source statement before it can be removed',
+    ).toBeDefined();
+    const mutated = prShipProse.replace(paragraph!, '');
+    expect(sourceCorrespondence3(workflowProse, mutated, scannerProse)).toEqual([
+      'pr-ship/SKILL.md',
+    ]);
   });
 
   // --- 5e: a Tier-2 design note carries its own "Threat model" section —
