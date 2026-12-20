@@ -24,8 +24,12 @@
 //      at all: `mainCheckoutRoot`'s own `--git-common-dir` call, and
 //      `readHandedBackReceipt`'s `check-ref-format` call — plus
 //      `checkoutIsShippable`'s own `timeout: 30_000` literal, which the
-//      decision is to replace with the shared constant too, so every git
-//      spawn in both files reads one spelling of the bound.
+//      decision is to replace with its own named constant
+//      (`GIT_STATUS_TIMEOUT_MS`), never the shared `GIT_CHILD_TIMEOUT_MS` —
+//      a `git status` over a whole tree is legitimately slower than a ref
+//      lookup, and narrowing it to the shared bound turned a slow status
+//      into "not shippable". So the two files end up with exactly two named
+//      bounds, each spelled once, rather than one shared bound everywhere.
 //   3. Once `readHandedBackReceipt`'s `check-ref-format` call IS bounded, a
 //      timeout there is still swallowed by its own bare `catch { return
 //      null; }` — indistinguishable from "no receipt ever existed" — which
@@ -385,10 +389,14 @@ describe('git-env.mjs: GIT_CHILD_TIMEOUT_MS default and override validation (rev
 // `mainCheckoutRoot` and `readHandedBackReceipt`'s own `check-ref-format`
 // call (both in queue/checkout.mjs) were never given the shared bound at
 // all, and `checkoutIsShippable` (same file) has its own `timeout: 30_000`
-// literal instead of it — a second spelling of the same fact,
+// literal instead of a named constant — a second spelling of the same fact,
 // `invariants.md`'s "one mechanism, one implementation" names as the
 // failure mode. The scan below requires exactly `timeout:
-// GIT_CHILD_TIMEOUT_MS` at every git spawn site in both files.
+// GIT_CHILD_TIMEOUT_MS` at every git spawn site in both files EXCEPT
+// `checkoutIsShippable`'s own two spawns, which it requires to carry
+// `timeout: GIT_STATUS_TIMEOUT_MS` instead — its own, longer bound, kept
+// separate because a `git status` over a whole tree is legitimately slower
+// than a ref lookup.
 const GIT_SPAWN_FN = /(execFileSync|spawnSync)\(/g;
 
 /** Every balanced `execFileSync(...)`/`spawnSync(...)` call in `source`, as
@@ -444,6 +452,13 @@ const gitSpawnFiles = [
   { abs: scriptPath('queue', 'checkout.mjs'), rel: 'queue/checkout.mjs' },
 ];
 
+// The ONE regex both the scan below and its own mutation-proof describe
+// (further down this file) test against — a module-level function rather
+// than two separately maintained copies, so a change to the matcher cannot
+// drift between the scan and the proof that characterises it.
+const exactTimeoutToken = (name: string): RegExp =>
+  new RegExp(`timeout\\s*:\\s*${name}\\s*(?:,|\\}|\\r?\\n)`);
+
 describe('duplicate-work.mjs and queue/checkout.mjs: every git spawn site shares one GIT_CHILD_TIMEOUT_MS (review round 1, item 2)', () => {
   it('discovers exactly the seven known git spawn sites (a sanity check on the scan itself)', async () => {
     const found: string[] = [];
@@ -478,8 +493,6 @@ describe('duplicate-work.mjs and queue/checkout.mjs: every git spawn site shares
   // GIT_CHILD_TIMEOUT_MS * 3`, must NOT satisfy it. The describe below this
   // one proves that tightening on synthetic source, independent of these
   // two files.
-  const exactTimeoutToken = (name: string): RegExp =>
-    new RegExp(`timeout\\s*:\\s*${name}\\s*(?:,|\\}|\\r?\\n)`);
   const EXACT_GIT_CHILD_TIMEOUT = exactTimeoutToken('GIT_CHILD_TIMEOUT_MS');
   const EXACT_GIT_STATUS_TIMEOUT = exactTimeoutToken('GIT_STATUS_TIMEOUT_MS');
 
@@ -500,7 +513,7 @@ describe('duplicate-work.mjs and queue/checkout.mjs: every git spawn site shares
     expect(offenders).toEqual([]);
   });
 
-  it("checkoutIsShippable's own git spawns carry exactly `timeout: GIT_STATUS_TIMEOUT_MS` — its own, longer bound, never the shared GIT_CHILD_TIMEOUT_MS (review round 2, item 3) [RED today: checkoutIsShippable currently carries GIT_CHILD_TIMEOUT_MS]", async () => {
+  it("checkoutIsShippable's own git spawns carry exactly `timeout: GIT_STATUS_TIMEOUT_MS` — its own, longer bound, never the shared GIT_CHILD_TIMEOUT_MS (review round 2, item 3)", async () => {
     const offenders: string[] = [];
     let sawCheckoutIsShippable = false;
     for (const file of gitSpawnFiles) {
@@ -528,10 +541,8 @@ describe('duplicate-work.mjs and queue/checkout.mjs: every git spawn site shares
 
 // The tightening itself, proven on synthetic source — never on the two real
 // files above, so this is a mutation proof of the MATCHER, independent of
-// whether either production file happens to comply today.
+// whether either production file complies.
 describe('the exact-match timeout regex rejects an expression built from the shared constant, not just a bare numeric literal (review round 2 tightening)', () => {
-  const exactTimeoutToken = (name: string): RegExp =>
-    new RegExp(`timeout\\s*:\\s*${name}\\s*(?:,|\\}|\\r?\\n)`);
   const EXACT_GIT_CHILD_TIMEOUT = exactTimeoutToken('GIT_CHILD_TIMEOUT_MS');
 
   it('accepts the token followed by a comma, a closing brace, or a newline', () => {
@@ -543,6 +554,17 @@ describe('the exact-match timeout regex rejects an expression built from the sha
   it('rejects an expression built from the token, e.g. `GIT_CHILD_TIMEOUT_MS * 3`', () => {
     expect(EXACT_GIT_CHILD_TIMEOUT.test('timeout: GIT_CHILD_TIMEOUT_MS * 3,')).toBe(false);
     expect(EXACT_GIT_CHILD_TIMEOUT.test('timeout: GIT_CHILD_TIMEOUT_MS2,')).toBe(false);
+  });
+
+  // A stated limit (`invariants.md`, "state the limits — and test them"):
+  // the newline terminator accepted above does not rule out an expression
+  // that CONTINUES on the next line — `timeout: GIT_CHILD_TIMEOUT_MS\n  *
+  // 3,` is valid JS (no semicolon is inserted inside an object literal's
+  // property value) and is still an expression built from the token, but
+  // this regex matches the token's own line and stops there, so it reads
+  // this shape the same as a bare token.
+  it('a stated limit: an expression continuing on the next line still matches, indistinguishable from a bare token', () => {
+    expect(EXACT_GIT_CHILD_TIMEOUT.test('timeout: GIT_CHILD_TIMEOUT_MS\n  * 3,')).toBe(true);
   });
 });
 
@@ -572,7 +594,7 @@ function findNonLiteralCommandSpawns(source: string): string[] {
 }
 
 describe('duplicate-work.mjs and queue/checkout.mjs: every execFileSync/spawnSync/spawn/execFile call names its command as a plain string literal (review round 2 tightening — a template literal or variable command is otherwise invisible to the scan above)', () => {
-  it('reports no offenders in the two real files today', async () => {
+  it('reports no offenders in the two real files', async () => {
     const offenders: string[] = [];
     for (const file of gitSpawnFiles) {
       const source = await readFile(file.abs, 'utf8');
@@ -598,7 +620,7 @@ describe('duplicate-work.mjs and queue/checkout.mjs: every execFileSync/spawnSyn
 
 // RP-684 review round 2, item 3: `GIT_STATUS_TIMEOUT_MS` itself.
 describe('git-env.mjs: GIT_STATUS_TIMEOUT_MS — checkoutIsShippable keeps its own, longer bound, with no override variable (review round 2, item 3)', () => {
-  it('is exactly 30_000 [RED today: git-env.mjs exports no such constant]', async () => {
+  it('is exactly 30_000', async () => {
     const mod = (await import(
       `${pathToFileURL(scriptPath('git-env.mjs')).href}?rp684review2gitstatus=${Math.random()}`
     )) as { GIT_STATUS_TIMEOUT_MS?: unknown };
@@ -610,7 +632,7 @@ describe('queue/checkout.mjs mainCheckoutRoot: a hung "git rev-parse --path-form
   /** A tiny standalone script, so this test exercises `mainCheckoutRoot`
    *  through a real child process — not a direct in-process call, which
    *  would block this test file's own thread for as long as the stub hangs
-   *  if the production call has no bound (today's exact failure this test
+   *  if the production call has no bound (the exact failure this test
    *  is written to catch). */
   const writeProbeScript = async (): Promise<string> => {
     const dir = await mkdtemp(path.join(tmpdir(), 'rp684-main-checkout-root-probe-'));
@@ -631,7 +653,7 @@ describe('queue/checkout.mjs mainCheckoutRoot: a hung "git rev-parse --path-form
     return probePath;
   };
 
-  it('returns/throws within the bound rather than hanging, and matches its own closed path for today\'s non-ENOENT, non-"not a git repository" git failure (a thrown Error naming "could not determine the main checkout for")', async () => {
+  it('returns/throws within the bound rather than hanging, and matches its own closed path for a non-ENOENT, non-"not a git repository" git failure (a thrown Error naming "could not determine the main checkout for")', async () => {
     const repo = await mkdtemp(path.join(tmpdir(), 'rp684-main-checkout-root-'));
     const initResult = await git(['init', '-q', '-b', 'master'], repo);
     expect(initResult.code, initResult.out).toBe(0);
@@ -953,25 +975,24 @@ describe('duplicate-work.mjs: a timed-out git child is named on stderr with its 
 
 // --- Review round 2 (code/security/prose reviewers), item 2 ----------------
 //
-// `readHandedBackReceipt`'s own `catch (error) { if (typeof error?.status ===
-// 'number') return null; throw error; }` reads EVERY numeric exit status from
-// its `check-ref-format` call as "no receipt" — not just the one git failure
-// that actually means that. Measured directly on this machine (git 2.54.0):
+// `readHandedBackReceipt`'s own confirmation reads ONLY `error.status === 128`
+// together with git's own exact "is not a valid branch name" text as "no
+// receipt" — not every numeric exit status its `check-ref-format` call could
+// come back with. Measured directly on this machine (git 2.54.0):
 //
 //   $ git check-ref-format --branch 'bad..name'; echo $?
 //   fatal: 'bad..name' is not a valid branch name
 //   128
 //
 // Any OTHER exit/stderr pairing — a plain 1 or 2, a 128 for an unrelated
-// reason, a signal-killed child, a spawn error, or a timeout — must THROW
+// reason, a signal-killed child, a spawn error, or a timeout — THROWS
 // instead, so `duplicate-work.mjs`'s own `receiptReadFailed`/`unverifiable`
-// forcing around this call actually applies to them (today it never can,
-// because every one of those currently comes back as plain `null`,
-// indistinguishable from "this item was never handed back at all"). The
-// fix will also have to start CAPTURING this call's stderr (currently
-// `stdio: ['ignore', 'ignore', 'ignore']` — measured directly: with stderr
-// ignored, `execFileSync`'s own thrown error carries `error.stderr === null`
-// no matter what the child wrote), since the exact-message check needs it.
+// forcing around this call actually applies to them, rather than reading as
+// plain `null`, indistinguishable from "this item was never handed back at
+// all". The `check-ref-format` child's stderr is CAPTURED
+// (`stdio: ['ignore', 'ignore', 'pipe']`, bounded by
+// `CHECK_REF_FORMAT_STDERR_MAX_BUFFER`), since the exact-message check needs
+// it.
 //
 // Independent oracle: every stub below answers with a FIXED exit/stderr pair
 // the test itself chose, never anything `classify()`/`readHandedBackReceipt`
@@ -1023,7 +1044,7 @@ describe('queue/checkout.mjs readHandedBackReceipt: only git\'s own invalid-bran
   ];
 
   for (const testCase of redCases) {
-    it(`${testCase.name}: throws, never reads as "no receipt" [RED today: any numeric exit status currently returns null]`, async () => {
+    it(`${testCase.name}: throws, never reads as "no receipt"`, async () => {
       const commonDir = await mkdtemp(path.join(tmpdir(), 'rp684-receipt-classify-'));
       await writeValidSchemaReceipt(commonDir, item, branch);
       const readHandedBackReceipt = await freshReadHandedBackReceipt();
@@ -1033,7 +1054,7 @@ describe('queue/checkout.mjs readHandedBackReceipt: only git\'s own invalid-bran
     });
   }
 
-  it('exit 128 with the EXACT "is not a valid branch name" message still reads as "no receipt" [pin: already green today, since any numeric status currently returns null regardless of stderr]', async () => {
+  it('exit 128 with the EXACT "is not a valid branch name" message still reads as "no receipt"', async () => {
     const commonDir = await mkdtemp(path.join(tmpdir(), 'rp684-receipt-classify-exact-'));
     await writeValidSchemaReceipt(commonDir, item, branch);
     const readHandedBackReceipt = await freshReadHandedBackReceipt();
@@ -1045,7 +1066,85 @@ describe('queue/checkout.mjs readHandedBackReceipt: only git\'s own invalid-bran
     expect(readHandedBackReceipt({ commonDir, item })).toBeNull();
   });
 
-  it('a genuinely invalid branch name, through REAL git (no stub), still reads as "no receipt" [pin: already green today]', async () => {
+  // The other half of the same conjunction: the EXACT invalid-branch-name
+  // text alone is not enough either. Only `error.status === 128` together
+  // with that text reads as "no receipt" — the same text at any OTHER exit
+  // status still throws. Each case below writes git's own exact wording
+  // (the one string the "exit 128" pin above also uses) and varies only the
+  // exit code, so the single variable each test introduces is that status.
+  const statusMismatchWithExactTextCases: Array<{ name: string; status: number }> = [
+    { name: 'exit 1', status: 1 },
+    { name: 'exit 129', status: 129 },
+  ];
+
+  for (const testCase of statusMismatchWithExactTextCases) {
+    it(`${testCase.name} with the EXACT "is not a valid branch name" text still throws — the text alone is not enough; only status 128 together with it reads as "no receipt"`, async () => {
+      const commonDir = await mkdtemp(
+        path.join(tmpdir(), 'rp684-receipt-classify-status-mismatch-'),
+      );
+      await writeValidSchemaReceipt(commonDir, item, branch);
+      const readHandedBackReceipt = await freshReadHandedBackReceipt();
+      const stub = await stubCommand(
+        'git',
+        `process.stderr.write(${JSON.stringify(`fatal: '${branch}' is not a valid branch name\n`)}); return { exitCode: ${testCase.status} };`,
+      );
+      stubs.push(stub);
+      expect(() => readHandedBackReceipt({ commonDir, item })).toThrow();
+    });
+  }
+
+  // Exceeding the capture buffer must not turn into a silent match: the
+  // EXACT invalid-branch-name line, followed by far more stderr than
+  // `CHECK_REF_FORMAT_STDERR_MAX_BUFFER` holds, still throws at exit 128 —
+  // because node reports a maxBuffer overflow as a killed child (measured
+  // directly: `error.status` is `null`, not `128`, for this exact shape),
+  // never as the ordinary exit-128 answer the pin above reads as "no
+  // receipt". A classifier that matched on text alone, without the status
+  // check, would read the TRUNCATED stderr — which still trims to exactly
+  // the one line once the trailing filler is stripped — as a match.
+  it('exit 128 with the exact text followed by stderr far larger than the capture buffer still throws, never reads as "no receipt"', async () => {
+    const commonDir = await mkdtemp(path.join(tmpdir(), 'rp684-receipt-classify-overflow-'));
+    await writeValidSchemaReceipt(commonDir, item, branch);
+    const readHandedBackReceipt = await freshReadHandedBackReceipt();
+    const stub = await stubCommand(
+      'git',
+      `process.stderr.write(${JSON.stringify(`fatal: '${branch}' is not a valid branch name\n`)}); process.stderr.write(' '.repeat(100 * 1024)); return { exitCode: 128 };`,
+    );
+    stubs.push(stub);
+    expect(() => readHandedBackReceipt({ commonDir, item })).toThrow();
+  });
+
+  // The capture itself is bounded, not merely the classification above it: a
+  // child that writes several MEGABYTES of stderr before hanging must still
+  // fail promptly, well inside the git bound, rather than this call
+  // buffering all of it first. Measured directly: node's own maxBuffer
+  // enforcement kills a child like this in tens of milliseconds, nowhere
+  // near the 10s `GIT_CHILD_TIMEOUT_MS` default this suite runs under — so
+  // the assertion below is generous (half that bound) while still ruling
+  // out "it only returned because the 10s timeout itself fired".
+  it('a check-ref-format child that writes several megabytes of stderr before hanging throws promptly, well inside the git bound — the capture is bounded, not just the classification', async () => {
+    const commonDir = await mkdtemp(path.join(tmpdir(), 'rp684-receipt-classify-bigbuffer-'));
+    await writeValidSchemaReceipt(commonDir, item, branch);
+    const readHandedBackReceipt = await freshReadHandedBackReceipt();
+    const stub = await stubCommand(
+      'git',
+      "const chunk = ' '.repeat(1024 * 1024); for (let i = 0; i < 5; i++) process.stderr.write(chunk); " +
+        'Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15000); return {};',
+    );
+    stubs.push(stub);
+    const gitEnv = (await import(pathToFileURL(scriptPath('git-env.mjs')).href)) as {
+      GIT_CHILD_TIMEOUT_MS: number;
+    };
+    const start = Date.now();
+    expect(() => readHandedBackReceipt({ commonDir, item })).toThrow();
+    const elapsed = Date.now() - start;
+    expect(
+      elapsed,
+      `must not buffer the full several-MB stderr before failing (took ${elapsed} ms against a ${gitEnv.GIT_CHILD_TIMEOUT_MS} ms git bound)`,
+    ).toBeLessThan(gitEnv.GIT_CHILD_TIMEOUT_MS / 2);
+  }, 20_000);
+
+  it('a genuinely invalid branch name, through REAL git (no stub), still reads as "no receipt"', async () => {
     const commonDir = await mkdtemp(path.join(tmpdir(), 'rp684-receipt-classify-real-'));
     // Includes the item id (passes the schema check) AND is an invalid git
     // ref (contains "..", which real git's check-ref-format refuses).
@@ -1056,7 +1155,7 @@ describe('queue/checkout.mjs readHandedBackReceipt: only git\'s own invalid-bran
   });
 
   it.skipIf(!canSendRealSignals)(
-    'a child killed by its own external signal throws, never reads as "no receipt" [pin: already green today — error.status is null for a signal-killed execFileSync child]',
+    'a child killed by its own external signal throws, never reads as "no receipt"',
     async () => {
       const commonDir = await mkdtemp(path.join(tmpdir(), 'rp684-receipt-classify-signal-'));
       await writeValidSchemaReceipt(commonDir, item, branch);
@@ -1067,7 +1166,7 @@ describe('queue/checkout.mjs readHandedBackReceipt: only git\'s own invalid-bran
     },
   );
 
-  it('git missing entirely (a spawn ENOENT) throws, never reads as "no receipt" [pin: already green today]', async () => {
+  it('git missing entirely (a spawn ENOENT) throws, never reads as "no receipt"', async () => {
     const commonDir = await mkdtemp(path.join(tmpdir(), 'rp684-receipt-classify-enoent-'));
     await writeValidSchemaReceipt(commonDir, item, branch);
     const readHandedBackReceipt = await freshReadHandedBackReceipt();
@@ -1082,7 +1181,7 @@ describe('queue/checkout.mjs readHandedBackReceipt: only git\'s own invalid-bran
     }
   });
 
-  it('a timed-out check-ref-format throws, never reads as "no receipt" [pin: already green today]', async () => {
+  it('a timed-out check-ref-format throws, never reads as "no receipt"', async () => {
     const commonDir = await mkdtemp(path.join(tmpdir(), 'rp684-receipt-classify-timeout-'));
     await writeValidSchemaReceipt(commonDir, item, branch);
     const readHandedBackReceipt = await freshReadHandedBackReceipt();
@@ -1101,7 +1200,7 @@ describe('queue/checkout.mjs readHandedBackReceipt: only git\'s own invalid-bran
   // `mainCheckoutRoot` describe already uses for the sibling `--git-common-dir`
   // call ("asks git for its failures in a language it can classify",
   // "falls back whatever language git refuses in").
-  it("forces LC_ALL=C on the check-ref-format child regardless of the parent shell's own locale [RED today: this call sets no LC_ALL override at all]", async () => {
+  it("forces LC_ALL=C on the check-ref-format child regardless of the parent shell's own locale", async () => {
     const commonDir = await mkdtemp(path.join(tmpdir(), 'rp684-receipt-classify-locale-env-'));
     await writeValidSchemaReceipt(commonDir, item, branch);
     const dump = path.join(commonDir, 'env-received.txt');
@@ -1135,7 +1234,7 @@ describe('queue/checkout.mjs readHandedBackReceipt: only git\'s own invalid-bran
     ).toBe('C');
   });
 
-  it('still reads a genuinely invalid branch name as "no receipt" even when the parent shell\'s own LC_ALL/LANGUAGE name another language, through a locale-sensitive stub [pin: already green today, but for the WRONG reason — today\'s classification ignores stderr entirely (any numeric exit status returns null), so the French-vs-English text never actually gets read; the environment check above is what is RED]', async () => {
+  it('still reads a genuinely invalid branch name as "no receipt" even when the parent shell\'s own LC_ALL/LANGUAGE name another language, through a locale-sensitive stub', async () => {
     const commonDir = await mkdtemp(path.join(tmpdir(), 'rp684-receipt-classify-locale-'));
     await writeValidSchemaReceipt(commonDir, item, branch);
     const saved: Record<string, string | undefined> = {

@@ -41,8 +41,10 @@ import { GIT_CHILD_TIMEOUT_MS, GIT_STATUS_TIMEOUT_MS, withoutGitLocation } from 
 // never a missing bound, a numeric literal, or an expression built from it"
 // and › "checkoutIsShippable's own git spawns carry exactly `timeout:
 // GIT_STATUS_TIMEOUT_MS` — its own, longer bound, never the shared
-// GIT_CHILD_TIMEOUT_MS (review round 2, item 3) [RED today: checkoutIsShippable
-// currently carries GIT_CHILD_TIMEOUT_MS]".
+// GIT_CHILD_TIMEOUT_MS (review round 2, item 3)". Limit of that scan: it
+// reads one line, so an expression that continues on the line after the
+// token passes it — same file › "a stated limit: an expression continuing on
+// the next line still matches, indistinguishable from a bare token".
 
 /**
  * The root of the MAIN checkout, from anywhere — main, a linked worktree, or a

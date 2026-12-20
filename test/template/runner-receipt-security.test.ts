@@ -268,19 +268,21 @@ describe('RP-619 receipt security', () => {
 
   // --- RP-684 review round 2 (code/security, blocker B1) --------------------
   //
-  // `writeHandedBackReceipt`'s own `catch (error) { if (error?.code !== 'ENOENT')
-  // throw error; }` (around checkout.mjs:245-247) is meant to tell "the file
-  // genuinely does not exist yet" apart from everything else. But the ONE
-  // `readHandedBackReceipt` call this guards (line ~233) can ALSO throw a git
-  // spawn ENOENT when git itself cannot be found — a completely different
-  // failure that happens to carry the identical `error.code === 'ENOENT'` —
-  // and the catch cannot tell them apart. Measured directly (probe scripts,
-  // not asserted from production's own logic): with PATH stripped of git and
-  // an existing receipt for branch A/head X on disk, writing a receipt for a
-  // DIFFERENT branch B/head Y silently OVERWRITES the existing one on the
-  // current head, while the identical scenario run against `origin/master`'s
-  // own copy of this file throws (the normal "already exists" refusal) and
-  // leaves the file untouched.
+  // `writeHandedBackReceipt`'s own existence check — `catch (error) { if
+  // (error?.code !== 'ENOENT') throw error; fileExists = false; }` around its
+  // own `io.lstatSync(file)` (checkout.mjs:245-251) — takes "no receipt file
+  // yet" ONLY from that lstat. The separate `readHandedBackReceipt` call this
+  // function makes when the file DOES exist (line ~264) sits outside that
+  // catch entirely: whatever it throws — including a git spawn ENOENT when
+  // git itself cannot be found, which happens to carry the identical
+  // `error.code === 'ENOENT'` a missing file would — propagates straight out
+  // as a refusal, never swallowed as "no receipt". Measured directly (probe
+  // scripts, not asserted from production's own logic): with PATH stripped
+  // of git and an existing receipt for branch A/head X on disk, writing a
+  // receipt for a DIFFERENT branch B/head Y refuses rather than silently
+  // overwriting the existing one — matching `origin/master`'s own copy of
+  // this file (the normal "already exists" refusal) — and leaves the file
+  // untouched.
   it('never overwrites an existing receipt for a different branch/head when git cannot be spawned at all (RP-684 review round 2 B1)', async () => {
     const parent = await mkdtemp(path.join(tmpdir(), 'runner-receipt-writer-git-missing-'));
     const commonDir = path.join(parent, 'common');
@@ -316,15 +318,15 @@ describe('RP-619 receipt security', () => {
     }
   });
 
-  // The sibling failure mode — a timed-out (rather than missing) git — is
-  // already read correctly today: `readHandedBackReceipt`'s check-ref-format
-  // call rethrows a timeout (`error.status` is not a number for an
-  // `ETIMEDOUT` error), so `writeHandedBackReceipt`'s `error?.code !==
-  // 'ENOENT'` catch already rethrows it too (`'ETIMEDOUT' !== 'ENOENT'`).
-  // Pinned here as a GREEN regression guard, not a red finding — measured
-  // directly: a probe against this exact scenario already throws on today's
-  // head.
-  it('still refuses the same write when check-ref-format times out past the bound — a timed-out confirmation is never read as "no receipt" either (pin: already correct today)', async () => {
+  // The sibling failure mode — a timed-out (rather than missing) git:
+  // `readHandedBackReceipt`'s check-ref-format call rethrows a timeout
+  // (`error.status` is not a number for an `ETIMEDOUT` error, so the
+  // status-128 check never matches), and — as above —
+  // `writeHandedBackReceipt` never catches anything `readHandedBackReceipt`
+  // throws, so it propagates straight out as a refusal. A regression guard
+  // rather than a new correctness finding here — measured directly: a probe
+  // against this exact scenario throws.
+  it('still refuses the same write when check-ref-format times out past the bound — a timed-out confirmation is never read as "no receipt" either', async () => {
     const parent = await mkdtemp(path.join(tmpdir(), 'runner-receipt-writer-git-hang-'));
     const commonDir = path.join(parent, 'common');
     const item = 'RP-684';

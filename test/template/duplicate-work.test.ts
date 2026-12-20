@@ -193,9 +193,10 @@ const runCli = (
 // for every caller at once: any stderr line naming a git child that hit its
 // own bound (`duplicate-work: git <call> did not finish within <N> ms`,
 // `reportGitChildTimeout` in duplicate-work.mjs) is NEVER a normal verdict in
-// this file — nothing here deliberately hangs a child — so it throws here,
-// with that line included, rather than quietly returning a result whatever
-// the hang happened to leave on stdout.
+// this file, outside the one test below built specifically to hang a child
+// and prove this helper's own rejection path — so it throws here, with that
+// line included, rather than quietly returning a result whatever the hang
+// happened to leave on stdout.
 const DID_NOT_FINISH_WITHIN = /did not finish within \d+ ms/;
 
 const runCliJson = async (
