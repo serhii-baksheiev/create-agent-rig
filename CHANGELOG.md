@@ -18,14 +18,28 @@ third, recorded the same way.
 ## 1.8.0 (release candidate)
 
 **1.8.0 — "Runner Preview & Stabilization" — is additive on the 1.7 line.**
-The additive surface is an opt-in `runner` layer: plumbing only (RP-617) plus
-the attempt store, the two 1.x selector refusals, the hand-back sequence and
-`doctor`'s recognition of the new layer (RP-618). A generator-dispatched
-runner session — the actual loop that acquires an attempt and runs it — is
-**not** part of this release: `[[CONTROLLER: state here whether RP-619/RP-537
-(the runner dispatch loop) landed before this release is cut, or is deferred
-to a later one, and update this paragraph and the "Not in this release"
-list below accordingly]]`. The rest of the release is hardening merged under
+The additive surface is an opt-in `runner` layer: the plumbing (RP-617), the
+attempt store, the two 1.x selector refusals, the hand-back sequence and
+`doctor`'s recognition of the new layer (RP-618), and — merged in PR #583
+(RP-619, RP-612) — the native runner loop itself, an experimental preview:
+one fresh `claude -p` session per operator-chosen `runner-owned` item, on
+macOS and Claude Code only. The session pushes its attempt branch; the runner
+verifies the pushed diff (the item's operator-authored file scope, a
+credential sweep over paths and whole blobs with full object ids, size and
+changed-entry bounds, replace objects off), runs the configured outside
+checks on the verified head, and records the terminal outcome; with no
+configured Definition-of-Done list the attempt is reported `unchecked`, never
+passed. An operator may set `claudeTokenFile` to a `claude setup-token`
+token; its value reaches only the session child. The preview ends at a pushed
+branch: it creates no PR and runs no review gate. Its stated limit, printed
+at every start: the runner is not a sandbox — sessions run with the
+operator's privileges and can reach what the operator's user can reach; use
+it only for runner-owned items the operator chose, never for items from an
+untrusted source (threat model: `docs/decisions/runner-layer.md`).
+Acceptance was recorded on a real item: the runner took RP-673 to pushed
+branch `runner/RP-673-e2aca22a` with green outside checks and handed it back
+(RP-619 comment 26166). RP-537's boundary decision is merged. The rest of
+the release is hardening merged under
 the owner's consolidation decision for RP-535 (comment 25517, label
 `delegated-review`): `check-run`'s graceful stop (RP-611, RP-616, RP-621),
 a bounded `gh` child timeout (RP-531), a higher `duplicate-work` open-PR
@@ -38,7 +52,13 @@ large share of the merged history behind this release is test-only CI
 stabilization (bounded fixtures and failure-only diagnostics for flaky
 Windows/macOS timing) and research reports under `tools/experiments/`; neither
 changes what a newly scaffolded project receives, so neither is itemized
-below.
+below. One such developer-facing change is still worth naming: this
+repository's own `pnpm test` and `pnpm test:unit` now run through
+`scripts/test-launcher.mjs` (PR #595, RP-666) — an isolated, launcher-owned
+temporary root per run, cleanup on success, failure and supported interrupts
+with the process tree stopped, owner-verified reclaim of stale roots, bounded
+failing-run diagnostics, and a free-space preflight that refuses with an
+ENOSPC diagnosis before any test starts. It ships to no generated project.
 
 ### Added (opt-in workflow layer, `--layer runner`)
 
@@ -100,6 +120,13 @@ below.
   hanging indefinitely (`gh-child-bound.test.ts` › "duplicate-work.mjs: a hung
   gh fails the pr source closed as \`unavailable\` (exit 3, verdict
   unverifiable) within the bound, not this test's own kill") (RP-531).
+- **The credential sweep detects a credential split by a NUL after an ASCII
+  word prefix without widening its intact word-boundary rule.** Its staged
+  scan also reads literal stage-0 index paths, including paths that begin with
+  a stage-like prefix (RP-601).
+- **Generator repository only: the dogfooded Codex Probity control now uses
+  `@openai/codex-sdk` 0.177.4 and records a semantic TDD-denial control
+  against it.** This does not change the generated-project payload (RP-655).
 - **`duplicate-work`'s open-PR search now looks across up to 1000 open pull
   requests (11 pages) instead of about 100**, and still fails closed —
   `unavailable` — rather than silently reading only the first page when the
@@ -160,10 +187,6 @@ below.
 
 By owner decision, recorded on the tickets named:
 
-- RP-619 / RP-537, the runner dispatch loop itself: `[[CONTROLLER: confirm
-disposition — see the lead paragraph above]]`.
-- RP-522's remaining heredoc-scan option (shell-text expansion and
-  backslash-syntax coverage, "option b") — deferred to RP-638 / 1.8.1.
 - RP-531 part 2, the Stop-check diet — blocked on RP-536, which is still open.
 - RP-536, owner-configured required-status / branch-protection binding —
   separate scope, not touched here.
