@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "ticket": "RP-668",
+  "fingerprints": {
+    "scope": {
+      "algorithm": "sha256",
+      "value": "408221d1e123b134ac66f9f7f28da6e4d5ec5ca0575948c9ceb65d860211ba84",
+      "targetSha": "09cb3e77926ae0cfbc88f2296042eaf53c0559a3"
+    },
+    "commentary": {
+      "algorithm": "sha256",
+      "value": "9adb41aca67abb7dc7a9fc9d2cb7990ee26010e322ba3d1cd181aff2cb806911",
+      "count": 2
+    }
+  },
+  "workflowClaim": {
+    "claimedState": "in-progress"
+  }
+}
