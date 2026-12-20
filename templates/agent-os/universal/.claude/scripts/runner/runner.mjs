@@ -50,7 +50,7 @@ import { loadRunnerConfig } from './config.mjs';
 import { outcomeOf } from './observer.mjs';
 import { compileScope } from './scope.mjs';
 import { release } from './attempts.mjs';
-import { clearUnattended, readUnattended, writeUnattended } from '../unattended-flag.mjs';
+import { RULEBOOK_PREFIXES, clearUnattended, readUnattended, writeUnattended } from '../unattended-flag.mjs';
 import { stopClassOf } from './stop-class.mjs';
 import { verifyAttemptDiff } from './verify.mjs';
 
@@ -285,7 +285,14 @@ export const runAttempt = async (ctx, ports) => {
     const result = { outcome: 'hold', reason, stop: duplicate.status !== 2 };
     await ports.journal.recordEvent({
       kind: 'attempt-terminal',
-      data: { item: ctx.item, token: ctx.token, outcome: result.outcome, reason, duplicateExitStatus: duplicate.status },
+      data: {
+        item: ctx.item,
+        token: ctx.token,
+        outcome: result.outcome,
+        reason,
+        duplicateExitStatus: duplicate.status,
+        allow: ctx.allow ?? [],
+      },
     });
     return result;
   }
@@ -295,7 +302,7 @@ export const runAttempt = async (ctx, ports) => {
     const result = { outcome: 'hold', reason: 'exists', stop: false };
     await ports.journal.recordEvent({
       kind: 'attempt-terminal',
-      data: { item: ctx.item, token: ctx.token, outcome: result.outcome, reason: result.reason },
+      data: { item: ctx.item, token: ctx.token, outcome: result.outcome, reason: result.reason, allow: ctx.allow ?? [] },
     });
     return result;
   }
@@ -337,7 +344,8 @@ export const runAttempt = async (ctx, ports) => {
     }
     return projection;
   };
-  const projectTerminal = async (outcome) => {
+  const projectTerminal = async (outcomeIn) => {
+    const outcome = { ...outcomeIn, allow: ctx.allow ?? [] };
     await ports.attempts.recordTerminal({
       commonDir: ctx.commonDir,
       item: ctx.item,
@@ -451,6 +459,28 @@ export const runAttempt = async (ctx, ports) => {
     }
   }
 
+  // RP-619 P4 (owner ruling c25930 (a); rationale: `snapshotRunnerScripts`'s
+  // own header comment, below `handBackNativeAttempt`). Re-checking HERE,
+  // before `ports.checks.runOutsideChecks()` spawns anything AND before any
+  // early hold below is returned, means a mismatch holds the attempt as
+  // `runner-scripts-changed` — superseding whatever reason an early hold
+  // would otherwise carry — and runs not even ONE configured DoD check
+  // (`test/template/runner-cli.test.ts`, absent in a generated rig, ›
+  // "holds runner-scripts-changed and spawns no DoD check when the session
+  // edits the main checkout's check-run.mjs", › "holds runner-scripts-changed
+  // when the session writes to the shared git config from its worktree",
+  // and › "holds runner-scripts-changed when the session edits the main
+  // checkout's .claude/runner.json"). `stop: true` also ends the whole
+  // runner loop, so a later plan item is never attempted either. The
+  // control, › "does not hold runner-scripts-changed for a session that
+  // changes only files inside its own attempt worktree", pins that an
+  // ordinary worktree-only change never trips this.
+  if (typeof ports.verifyScripts === 'function' && (await ports.verifyScripts())?.ok !== true) {
+    const outcome = { outcome: 'hold', reason: 'runner-scripts-changed' };
+    await retainTerminal(outcome);
+    return { ...outcome, stop: true };
+  }
+
   if (terminalOutcome) {
     if (!terminalOutcome.stopClass) terminalOutcome = { ...terminalOutcome, stopClass: stopClass.class };
     const cleanInterruptedReceipt = interrupted && hasCompleteCleanSurvivorReceipt(checkResult);
@@ -464,7 +494,7 @@ export const runAttempt = async (ctx, ports) => {
       realpath: ports.realpath,
     });
     if (cleared.verdict !== 'cleared') {
-      const outcome = { outcome: 'hold', reason: 'unattended-flag-not-owned', stopClass: stopClass.class };
+      const outcome = { outcome: 'hold', reason: cleared.reason ?? 'unattended-flag-not-owned', stopClass: stopClass.class };
       await retainTerminal(outcome);
       return { ...outcome, stop: true };
     }
@@ -494,26 +524,6 @@ export const runAttempt = async (ctx, ports) => {
     };
   }
 
-  // RP-619 P4 (owner ruling c25930 (a); rationale: `snapshotRunnerScripts`'s
-  // own header comment, below `handBackNativeAttempt`). Re-checking HERE,
-  // before `ports.checks.runOutsideChecks()` spawns anything, means a
-  // mismatch holds the attempt and runs not even ONE configured DoD check
-  // (`test/template/runner-cli.test.ts`, absent in a generated rig, ›
-  // "holds runner-scripts-changed and spawns no DoD check when the session
-  // edits the main checkout's check-run.mjs", › "holds runner-scripts-changed
-  // when the session writes to the shared git config from its worktree",
-  // and › "holds runner-scripts-changed when the session edits the main
-  // checkout's .claude/runner.json"). `stop: true` also ends the whole
-  // runner loop, so a later plan item is never attempted either. The
-  // control, › "does not hold runner-scripts-changed for a session that
-  // changes only files inside its own attempt worktree", pins that an
-  // ordinary worktree-only change never trips this.
-  if (typeof ports.verifyScripts === 'function' && (await ports.verifyScripts())?.ok !== true) {
-    const outcome = { outcome: 'hold', reason: 'runner-scripts-changed' };
-    await retainTerminal(outcome);
-    return { ...outcome, stop: true };
-  }
-
   // RP-619 P8 — a native attempt's pushed diff is verified against the
   // item's configured scope and swept for a credential shape BEFORE any
   // outside check runs, never after (`verifyAttemptDiff`, `runner/verify.mjs`).
@@ -535,7 +545,7 @@ export const runAttempt = async (ctx, ports) => {
         realpath: ports.realpath,
       });
       if (cleared.verdict !== 'cleared') {
-        const outcome = { outcome: 'hold', reason: 'unattended-flag-not-owned', stopClass: stopClass.class };
+        const outcome = { outcome: 'hold', reason: cleared.reason ?? 'unattended-flag-not-owned', stopClass: stopClass.class };
         await retainTerminal(outcome);
         return { ...outcome, stop: true };
       }
@@ -589,7 +599,7 @@ export const runAttempt = async (ctx, ports) => {
     realpath: ports.realpath,
   });
   if (cleared.verdict !== 'cleared') {
-    const outcome = { outcome: 'hold', reason: 'unattended-flag-not-owned', stopClass: stopClass.class };
+    const outcome = { outcome: 'hold', reason: cleared.reason ?? 'unattended-flag-not-owned', stopClass: stopClass.class };
     await retainTerminal(outcome);
     return { ...outcome, stop: true };
   }
@@ -715,6 +725,7 @@ export const reconcileRunner = async (
         outcome: 'interrupted',
         reason: reconciliation.reason,
         observed: reconciliation.observed,
+        allow: record.flagIntent?.allow ?? [],
       },
       now: now(),
     });
@@ -1001,30 +1012,30 @@ const handBackNativeAttempt = async ({ root, commonDir, item, journal, queueAdap
 // scope per the threat model (c25903); the runner is not a sandbox and
 // deliberate credential reading/network stays out of scope.
 //
-// `snapshotRunnerScripts(root)` hashes every regular file under
-// `<root>/.claude/scripts/**`, `<root>/.claude/rules/**`,
-// `<root>/.claude/hooks/**`, `<root>/.claude/skills/**`,
-// `<root>/.claude/agents/**`, `<root>/.claude/runner.json`,
-// `<root>/AGENTS.md`, `<root>/CLAUDE.md` and `<root>/.claude/settings.json`
-// by content, plus the shared `<git-common-dir>/config`'s own entries (read through
-// `git config --file <path> --list --null`, never the raw file bytes — see
+// `snapshotRunnerScripts(root)` hashes every regular file under the paths
+// `RULEBOOK_PREFIXES` names, plus the shared git config: the shared
+// `<git-common-dir>/config`'s own entries (read through `git config --file
+// <path> --list --null`, never the raw file bytes — see
 // `sharedGitConfigEntries`, below) into one sha256 digest, taken once at
 // CLI start (`runCli`, below, right after the runner config is confirmed
 // valid). `scriptsUnchanged(root, snapshot)` recomputes the same digest and
 // compares — wired through the `verifyScripts` port `runCliAttempt`
-// constructs below, and called again in `runAttempt` right before the
-// outside-checks phase (which is what spawns each configured DoD command —
-// see `runAttempt`'s own call site). A mismatch holds the attempt as
-// `runner-scripts-changed` and stops the run; nothing further is spawned
-// for ANY item (`test/template/runner-cli.test.ts`, absent in a generated
-// rig, › "holds runner-scripts-changed and spawns no DoD check when the
-// session edits the main checkout's check-run.mjs", › "holds
+// constructs below, and called again in `runAttempt` before any early hold
+// and before the outside-checks phase (which is what spawns each configured
+// DoD command — see `runAttempt`'s own call site). A mismatch holds the
+// attempt as `runner-scripts-changed` and stops the run; nothing further is
+// spawned for ANY item (`test/template/runner-cli.test.ts`, absent in a
+// generated rig, › "holds runner-scripts-changed and spawns no DoD check
+// when the session edits the main checkout's check-run.mjs", › "holds
 // runner-scripts-changed when the session writes to the shared git config
 // from its worktree", and › "holds runner-scripts-changed when the session
 // edits the main checkout's .claude/runner.json"; the control, › "does not
 // hold runner-scripts-changed for a session that changes only files inside
 // its own attempt worktree", pins that an ordinary worktree-only change is
-// never held on this ground).
+// never held on this ground). Per-prefix coverage:
+// `test/template/runner-rulebook-snapshot.test.ts` (absent in a generated
+// rig) › "every imported RULEBOOK_PREFIXES entry is covered by exactly one
+// representative test path".
 //
 // Controller ruling (b) (RP-619 P4 false positive): `git push -u origin
 // <branch>` from inside the attempt worktree is ordinary plumbing, not
@@ -1116,27 +1127,20 @@ const sharedGitConfigEntries = (root) => {
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
 };
 
-const RULEBOOK_SNAPSHOT_DIRS = ['rules', 'hooks', 'skills', 'agents'];
-const RULEBOOK_SNAPSHOT_FILES = ['AGENTS.md', 'CLAUDE.md', join('.claude', 'settings.json')];
+// A `RULEBOOK_PREFIXES` entry is a repo-relative slash path; this turns one
+// into the path segments `join` expects, regardless of the host separator.
+const toPathSegments = (prefix) => prefix.split('/').filter(Boolean);
 
-const snapshotRunnerScripts = (root) => {
-  const scriptsDir = join(root, '.claude', 'scripts');
-  const runnerConfigPath = join(root, '.claude', 'runner.json');
-
+export const snapshotRunnerScripts = (root) => {
   const files = [];
-  collectRunnerScriptFiles(scriptsDir, files);
-  for (const dir of RULEBOOK_SNAPSHOT_DIRS) {
-    collectRunnerScriptFiles(join(root, '.claude', dir), files);
-  }
-  try {
-    if (statSync(runnerConfigPath).isFile()) files.push(runnerConfigPath);
-  } catch (error) {
-    if (error?.code !== 'ENOENT') throw error;
-  }
-  for (const relPath of RULEBOOK_SNAPSHOT_FILES) {
-    const filePath = join(root, relPath);
+  for (const prefix of RULEBOOK_PREFIXES) {
+    const full = join(root, ...toPathSegments(prefix));
+    if (prefix.endsWith('/')) {
+      collectRunnerScriptFiles(full, files);
+      continue;
+    }
     try {
-      if (statSync(filePath).isFile()) files.push(filePath);
+      if (statSync(full).isFile()) files.push(full);
     } catch (error) {
       if (error?.code !== 'ENOENT') throw error;
     }
@@ -1149,11 +1153,14 @@ const snapshotRunnerScripts = (root) => {
   let totalBytes = 0;
   for (const file of files.sort()) {
     const label = relative(root, file).replaceAll('\\', '/');
-    const content = readFileSync(file);
-    totalBytes += content.length;
+    // Stat before read: an oversized file throws on its size alone, never
+    // read into memory.
+    const { size } = statSync(file);
+    totalBytes += size;
     if (totalBytes > MAX_RUNNER_SCRIPT_BYTES) {
       throw new Error(`refusing to hash more than ${MAX_RUNNER_SCRIPT_BYTES} bytes of runner scripts under ${root}`);
     }
+    const content = readFileSync(file);
     hash.update(label);
     hash.update('\u0000');
     hash.update(content);

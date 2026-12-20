@@ -185,6 +185,178 @@ describe('RP-619 G14a — runAttempt', () => {
     ]);
   });
 
+  it("carries the item's own allow list on the completed terminal, in both the store and the journal (RP-685)", async () => {
+    const { runAttempt } = await loadRunner();
+    const ctx = {
+      commonDir: '/fake/common',
+      item: 'RP685-completed-allow',
+      token: 't1',
+      baseSha: 'base-sha',
+      branch: 'runner/RP685-completed-allow-t1',
+      worktree: '/fake/worktree',
+      runDir: '/fake/run',
+      attemptDir: '/fake/attempt',
+      config: { timeoutS: 30, graceS: 5, maxTurns: 4, maxBudgetUsd: null, allow: [] },
+      allow: ['AGENTS.md'],
+    };
+    const terminal: unknown[] = [];
+    const journaled: unknown[] = [];
+    let armed = false;
+
+    const result = await runAttempt(ctx, {
+      child: {
+        run: (command: string, args: string[]) =>
+          command === 'node' && args.includes('duplicate-work.mjs')
+            ? { status: 0 }
+            : { status: 0, pid: 42 },
+        wait: () => ({
+          status: 0,
+          survivors: {
+            status: 'unknown',
+            remaining: [],
+            processGroupEmpty: true,
+            outputFileScan: 'complete',
+          },
+        }),
+      },
+      git: () => ({ status: 0, stdout: '' }),
+      adapter: { comment: () => ({ ok: true, journalInstead: null }) },
+      attempts: {
+        acquire: () => ({ ok: true, record: {} }),
+        recordFlagIntent: () => {},
+        recordEffectStarted: () => {},
+        register: () => {},
+        recordTerminal: (entry: unknown) => terminal.push(entry),
+        reconcileTerminal: ({
+          journal,
+        }: {
+          journal: { appendTerminal: (entry: unknown) => void };
+        }) => journal.appendTerminal({ terminal: terminal.at(-1) }),
+      },
+      unattended: {
+        read: () =>
+          armed
+            ? { on: true, item: ctx.item, runDir: ctx.runDir, allow: ctx.allow }
+            : { on: false },
+        write: () => {
+          armed = true;
+        },
+        clear: () => {
+          armed = false;
+        },
+      },
+      realpath: async (candidate: string) => candidate,
+      observer: {
+        snapshot: () => ({ refs: {}, defaultBranch: 'master', defaultSha: ctx.baseSha }),
+        outcomeOf: () => ({ outcome: 'completed', reason: 'pushed-ahead-checks-green' }),
+      },
+      checks: { runOutsideChecks: () => ({ ran: true, results: [{ name: 'dod-0', ok: true }] }) },
+      readDigest: () => ({
+        init: { trusted: true, servers: [], count: 0 },
+        usage: { source: 'result', numTurns: 1 },
+      }),
+      journal: {
+        hasTerminal: () => false,
+        appendTerminal: (entry: unknown) => journaled.push(entry),
+      },
+      now: () => '2026-12-20T00:00:00.000Z',
+      env: {},
+    });
+
+    expect(result).toEqual({ outcome: 'completed', stop: false });
+    expect(terminal.at(-1)).toEqual(
+      expect.objectContaining({ outcome: expect.objectContaining({ allow: ['AGENTS.md'] }) }),
+    );
+    expect(journaled).toEqual([
+      expect.objectContaining({
+        terminal: expect.objectContaining({
+          outcome: expect.objectContaining({ allow: ['AGENTS.md'] }),
+        }),
+      }),
+    ]);
+  });
+
+  it('keeps unattended-flag-allow-changed as the retained reason after a completed check, rather than overwriting it with unattended-flag-not-owned (RP-685)', async () => {
+    const { runAttempt } = await loadRunner();
+    const ctx = {
+      commonDir: '/fake/common',
+      item: 'RP685-completed-allow-changed',
+      token: 't1',
+      baseSha: 'base-sha',
+      branch: 'runner/RP685-completed-allow-changed-t1',
+      worktree: '/fake/worktree',
+      runDir: '/fake/run',
+      attemptDir: '/fake/attempt',
+      config: { timeoutS: 30, graceS: 5, maxTurns: 4, maxBudgetUsd: null, allow: [] },
+      allow: ['AGENTS.md'],
+    };
+    let armed = false;
+
+    const result = await runAttempt(ctx, {
+      child: {
+        run: (command: string, args: string[]) =>
+          command === 'node' && args.includes('duplicate-work.mjs')
+            ? { status: 0 }
+            : { status: 0, pid: 42 },
+        wait: () => ({
+          status: 0,
+          survivors: {
+            status: 'unknown',
+            remaining: [],
+            processGroupEmpty: true,
+            outputFileScan: 'complete',
+          },
+        }),
+      },
+      git: () => ({ status: 0, stdout: '' }),
+      adapter: { comment: () => ({ ok: true, journalInstead: null }) },
+      attempts: {
+        acquire: () => ({ ok: true, record: {} }),
+        recordFlagIntent: () => {},
+        recordEffectStarted: () => {},
+        register: () => {},
+        recordTerminal: () => {},
+        reconcileTerminal: () => {},
+      },
+      unattended: {
+        read: () =>
+          armed
+            ? { on: true, item: ctx.item, runDir: ctx.runDir, allow: [...ctx.allow, 'CLAUDE.md'] }
+            : { on: false },
+        write: () => {
+          armed = true;
+        },
+        clear: () => {
+          throw new Error('must not clear on an allow-list mismatch');
+        },
+      },
+      realpath: async (candidate: string) => candidate,
+      observer: {
+        snapshot: () => ({ refs: {}, defaultBranch: 'master', defaultSha: ctx.baseSha }),
+        outcomeOf: () => ({ outcome: 'completed', reason: 'pushed-ahead-checks-green' }),
+      },
+      checks: { runOutsideChecks: () => ({ ran: true, results: [{ name: 'dod-0', ok: true }] }) },
+      readDigest: () => ({
+        init: { trusted: true, servers: [], count: 0 },
+        usage: { source: 'result', numTurns: 1 },
+      }),
+      journal: {
+        hasTerminal: () => false,
+        appendTerminal: () => {},
+      },
+      now: () => '2026-12-20T00:00:00.000Z',
+      env: {},
+    });
+
+    expect(result).toEqual(
+      expect.objectContaining({
+        outcome: 'hold',
+        reason: 'unattended-flag-allow-changed',
+        stop: true,
+      }),
+    );
+  });
+
   // RP-619 R5 K1(a) (c25792): the duplicate-work child must get the same
   // minimal allowlist the session itself gets — never the runner's own full
   // ambient environment, which carries JIRA_*, GH_TOKEN, GITHUB_TOKEN,

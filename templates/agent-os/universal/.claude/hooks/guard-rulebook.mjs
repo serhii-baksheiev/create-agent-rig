@@ -416,7 +416,7 @@ function main() {
   }
   process.stderr.write(
     `BLOCKED — "${refused[0]}" is part of the rulebook, and an unattended run never edits the rulebook outside its item's allow-list ` +
-      `(item ${mode.item ?? '(none)'}; allowed prefixes: ${mode.allow.length === 0 ? 'none' : mode.allow.join(', ')}). ` +
+      `(item ${mode.item ?? '(none)'}; allowed entries: ${mode.allow.length === 0 ? 'none' : mode.allow.join(', ')}). ` +
       'If the item really needs this path, it belongs in the allow-list the loop wrote at claim time — a decision, not a default. ' +
       'See .claude/rules/autonomy.md, "Never".\n',
   );

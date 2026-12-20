@@ -717,3 +717,64 @@ describe('RP-619 G16 — startup reconciliation', () => {
     }
   });
 });
+
+describe("RP-685 round 2 — the startup-recovery interrupted terminal carries the record's own flag-intent allow list", () => {
+  it('sources the interrupted terminal allow list from the attempt record\u2019s own flag intent, since no ctx exists at startup', async () => {
+    const [{ reconcileRunner }, attempts] = await Promise.all([loadRunner(), loadAttempts()]);
+    const commonDir = await realpath(await mkdtemp(path.join(tmpdir(), 'runner-reconcile-allow-')));
+    const item = 'RP-685-interrupted-allow';
+    const token = 'tok1';
+    const journaled: unknown[] = [];
+    try {
+      attempts.acquire({
+        commonDir,
+        item,
+        token,
+        baseSha: 'base',
+        branch: `runner/${token}`,
+        worktree: '/fake/worktree',
+        now: '2026-12-10T00:00:00.000Z',
+      });
+      attempts.recordFlagIntent({
+        commonDir,
+        item,
+        token,
+        flagIntent: { item, runDir: '/fake/run', allow: ['AGENTS.md'] },
+      });
+      attempts.register({
+        commonDir,
+        item,
+        token,
+        checkRunPid: 42,
+        startTime: '2026-12-10T00:00:01.000Z',
+      });
+
+      const result = await reconcileRunner(
+        { commonDir },
+        {
+          attempts,
+          journal: {
+            hasTerminal: () => false,
+            appendTerminal: (entry: unknown) => journaled.push(entry),
+          },
+          reconcileUnattended: async () => ({ verdict: 'absent' }),
+          isAlive: () => false,
+          now: () => '2026-12-10T00:02:00.000Z',
+        },
+      );
+
+      expect(result).toEqual(expect.objectContaining({ stop: true }));
+      expect(journaled).toEqual([
+        expect.objectContaining({
+          item,
+          token,
+          terminal: expect.objectContaining({
+            outcome: expect.objectContaining({ outcome: 'interrupted', allow: ['AGENTS.md'] }),
+          }),
+        }),
+      ]);
+    } finally {
+      await removeFixture(commonDir);
+    }
+  });
+});

@@ -1398,6 +1398,87 @@ describe('RP-619 G11 — duplicate-work admission', () => {
       await removeFixture(commonDir);
     }
   });
+
+  it("carries the item's own allow list in the duplicate-work attempt-terminal journal event (RP-685)", async () => {
+    const { runAttempt } = await loadRunner();
+    const ctx = { ...context('RP-619-duplicate-error-allow'), allow: ['AGENTS.md'] };
+    const terminal: unknown[] = [];
+
+    await runAttempt(ctx, {
+      child: { run: () => ({ status: 1 }) },
+      attempts: {
+        acquire: () => {
+          throw new Error('must not acquire after nonzero duplicate-work');
+        },
+      },
+      git: () => {
+        throw new Error('must not create worktree after nonzero duplicate-work');
+      },
+      journal: {
+        recordEvent: (entry: unknown) => terminal.push(entry),
+        hasTerminal: () => false,
+        appendTerminal: () => {},
+      },
+      env: {},
+      now: () => '2026-12-10T00:00:00.000Z',
+    });
+
+    expect(terminal).toEqual([
+      expect.objectContaining({
+        kind: 'attempt-terminal',
+        data: expect.objectContaining({ allow: ['AGENTS.md'] }),
+      }),
+    ]);
+  });
+
+  it("carries the item's own allow list in the exists attempt-terminal journal event (RP-685)", async () => {
+    const [{ runAttempt }, attempts] = await Promise.all([loadRunner(), loadAttempts()]);
+    const commonDir = await realpath(
+      await mkdtemp(path.join(tmpdir(), 'runner-existing-winner-allow-')),
+    );
+    const ctx = {
+      ...context('RP-619-existing-allow'),
+      commonDir,
+      token: 'loser',
+      allow: ['AGENTS.md'],
+    };
+    const terminal: unknown[] = [];
+    try {
+      attempts.acquire({
+        commonDir,
+        item: ctx.item,
+        token: 'winner',
+        baseSha: 'base',
+        branch: 'runner/winner',
+        worktree: '/winner',
+        now: '2026-12-10T00:00:00.000Z',
+      });
+
+      await runAttempt(ctx, {
+        child: { run: () => ({ status: 0 }) },
+        attempts,
+        git: () => {
+          throw new Error('must not create worktree when acquire loses');
+        },
+        journal: {
+          recordEvent: (entry: unknown) => terminal.push(entry),
+          hasTerminal: () => false,
+          appendTerminal: () => {},
+        },
+        env: {},
+        now: () => '2026-12-10T00:00:00.000Z',
+      });
+
+      expect(terminal).toEqual([
+        expect.objectContaining({
+          kind: 'attempt-terminal',
+          data: expect.objectContaining({ allow: ['AGENTS.md'] }),
+        }),
+      ]);
+    } finally {
+      await removeFixture(commonDir);
+    }
+  });
 });
 
 describe('RP-619 review remediation — worktree admission failure', () => {
@@ -1488,5 +1569,358 @@ describe('RP-619 review remediation — worktree admission failure', () => {
         }),
       }),
     ]);
+  });
+});
+
+describe('RP-685 round 2 — early-hold terminal allow list and reason preservation', () => {
+  const cleanExitPorts = ({
+    terminal,
+    journaled,
+    unattendedAllowOnArm,
+    clearThrows,
+  }: {
+    terminal: unknown[];
+    journaled: unknown[];
+    unattendedAllowOnArm: (ctx: {
+      item: string;
+      runDir: string;
+      allow?: string[];
+    }) => string[] | undefined;
+    clearThrows?: boolean;
+  }) => {
+    let armed = false;
+    return (ctx: { item: string; runDir: string; baseSha: string }) => ({
+      child: {
+        run: (command: string, args: string[]) =>
+          command === 'node' && args.includes('duplicate-work.mjs')
+            ? { status: 0 }
+            : { status: 0, pid: 42 },
+        wait: () => ({
+          status: 0,
+          survivors: {
+            status: 'unknown',
+            remaining: [],
+            processGroupEmpty: true,
+            outputFileScan: 'complete',
+          },
+        }),
+      },
+      git: () => ({ status: 0, stdout: '' }),
+      adapter: { comment: () => ({ ok: true, journalInstead: null }) },
+      attempts: {
+        acquire: () => ({ ok: true, record: {} }),
+        recordFlagIntent: () => {},
+        recordEffectStarted: () => {},
+        register: () => {},
+        recordTerminal: (entry: unknown) => terminal.push(entry),
+        reconcileTerminal: ({
+          journal,
+        }: {
+          journal: { appendTerminal: (entry: unknown) => void };
+        }) => journal.appendTerminal({ terminal: terminal.at(-1) }),
+      },
+      unattended: {
+        read: () =>
+          armed
+            ? { on: true, item: ctx.item, runDir: ctx.runDir, allow: unattendedAllowOnArm(ctx) }
+            : { on: false },
+        write: () => {
+          armed = true;
+        },
+        clear: () => {
+          if (clearThrows) throw new Error('must not clear on an allow-list mismatch');
+          armed = false;
+        },
+      },
+      realpath: async (candidate: string) => candidate,
+      observer: {
+        snapshot: () => ({ refs: {}, defaultBranch: 'master', defaultSha: ctx.baseSha }),
+        outcomeOf: () => {
+          throw new Error('must not observe on an early hold');
+        },
+      },
+      checks: {
+        runOutsideChecks: () => {
+          throw new Error('must not run outside checks on an early hold');
+        },
+      },
+      readDigest: () => ({
+        init: { trusted: true, servers: [], count: 0 },
+        usage: { source: 'result', numTurns: 5 },
+      }),
+      journal: {
+        hasTerminal: () => false,
+        appendTerminal: (entry: unknown) => journaled.push(entry),
+      },
+      now: () => '2026-12-20T00:00:00.000Z',
+      env: {},
+    });
+  };
+
+  it('carries the allow list on a ceiling early-hold terminal, in both the store and the journal', async () => {
+    const { runAttempt } = await loadRunner();
+    const ctx = { ...context('RP685-ceiling-allow'), allow: ['AGENTS.md'] };
+    const terminal: unknown[] = [];
+    const journaled: unknown[] = [];
+    const ports = cleanExitPorts({
+      terminal,
+      journaled,
+      unattendedAllowOnArm: () => ctx.allow,
+    })(ctx);
+
+    const result = await runAttempt(ctx, ports);
+
+    expect(result).toEqual(
+      expect.objectContaining({ outcome: 'hold', reason: 'max-turns-exceeded' }),
+    );
+    expect(terminal.at(-1)).toEqual(
+      expect.objectContaining({ outcome: expect.objectContaining({ allow: ['AGENTS.md'] }) }),
+    );
+    expect(journaled).toEqual([
+      expect.objectContaining({
+        terminal: expect.objectContaining({
+          outcome: expect.objectContaining({ allow: ['AGENTS.md'] }),
+        }),
+      }),
+    ]);
+  });
+
+  it('keeps unattended-flag-allow-changed as the retained reason on a ceiling early hold, rather than overwriting it with unattended-flag-not-owned', async () => {
+    const { runAttempt } = await loadRunner();
+    const ctx = { ...context('RP685-ceiling-allow-changed'), allow: ['AGENTS.md'] };
+    const terminal: unknown[] = [];
+    const journaled: unknown[] = [];
+    const ports = cleanExitPorts({
+      terminal,
+      journaled,
+      unattendedAllowOnArm: () => [...ctx.allow, 'CLAUDE.md'],
+      clearThrows: true,
+    })(ctx);
+
+    const result = await runAttempt(ctx, ports);
+
+    expect(result).toEqual(
+      expect.objectContaining({
+        outcome: 'hold',
+        reason: 'unattended-flag-allow-changed',
+        stop: true,
+      }),
+    );
+    expect(terminal.at(-1)).toEqual(
+      expect.objectContaining({
+        outcome: expect.objectContaining({ reason: 'unattended-flag-allow-changed' }),
+      }),
+    );
+  });
+});
+
+describe('RP-685 round 2 — verifyAttemptDiff refusal: allow list and reason preservation', () => {
+  const cleanDigestPorts = ({
+    terminal,
+    journaled,
+    unattendedAllowOnArm,
+    clearThrows,
+  }: {
+    terminal: unknown[];
+    journaled: unknown[];
+    unattendedAllowOnArm: (ctx: {
+      item: string;
+      runDir: string;
+      allow?: string[];
+    }) => string[] | undefined;
+    clearThrows?: boolean;
+  }) => {
+    let armed = false;
+    return (ctx: { item: string; runDir: string; baseSha: string }) => ({
+      child: {
+        run: (command: string, args: string[]) =>
+          command === 'node' && args.includes('duplicate-work.mjs')
+            ? { status: 0 }
+            : { status: 0, pid: 42 },
+        wait: () => ({
+          status: 0,
+          survivors: {
+            status: 'unknown',
+            remaining: [],
+            processGroupEmpty: true,
+            outputFileScan: 'complete',
+          },
+        }),
+      },
+      git: () => ({ status: 0, stdout: '' }),
+      adapter: { comment: () => ({ ok: true, journalInstead: null }) },
+      attempts: {
+        acquire: () => ({ ok: true, record: {} }),
+        recordFlagIntent: () => {},
+        recordEffectStarted: () => {},
+        register: () => {},
+        recordTerminal: (entry: unknown) => terminal.push(entry),
+        reconcileTerminal: ({
+          journal,
+        }: {
+          journal: { appendTerminal: (entry: unknown) => void };
+        }) => journal.appendTerminal({ terminal: terminal.at(-1) }),
+      },
+      unattended: {
+        read: () =>
+          armed
+            ? { on: true, item: ctx.item, runDir: ctx.runDir, allow: unattendedAllowOnArm(ctx) }
+            : { on: false },
+        write: () => {
+          armed = true;
+        },
+        clear: () => {
+          if (clearThrows) throw new Error('must not clear on an allow-list mismatch');
+          armed = false;
+        },
+      },
+      realpath: async (candidate: string) => candidate,
+      observer: {
+        snapshot: () => ({ refs: {}, defaultBranch: 'master', defaultSha: ctx.baseSha }),
+        outcomeOf: () => {
+          throw new Error('must not observe after a diff refusal');
+        },
+      },
+      checks: {
+        runOutsideChecks: () => {
+          throw new Error('must not run outside checks after a diff refusal');
+        },
+      },
+      readDigest: () => ({
+        init: { trusted: true, servers: [], count: 0 },
+        usage: { source: 'result', numTurns: 1 },
+      }),
+      verifyAttemptDiff: async () => ({ refused: 'diff-out-of-scope', stop: false }),
+      journal: {
+        hasTerminal: () => false,
+        appendTerminal: (entry: unknown) => journaled.push(entry),
+      },
+      now: () => '2026-12-20T00:00:00.000Z',
+      env: {},
+    });
+  };
+
+  it('carries the allow list on a verifyAttemptDiff refusal terminal, in both the store and the journal', async () => {
+    const { runAttempt } = await loadRunner();
+    const ctx = { ...context('RP685-diff-refusal-allow'), allow: ['AGENTS.md'] };
+    const terminal: unknown[] = [];
+    const journaled: unknown[] = [];
+    const ports = cleanDigestPorts({
+      terminal,
+      journaled,
+      unattendedAllowOnArm: () => ctx.allow,
+    })(ctx);
+
+    const result = await runAttempt(ctx, ports);
+
+    expect(result).toEqual(
+      expect.objectContaining({ outcome: 'hold', reason: 'diff-out-of-scope' }),
+    );
+    expect(terminal.at(-1)).toEqual(
+      expect.objectContaining({ outcome: expect.objectContaining({ allow: ['AGENTS.md'] }) }),
+    );
+    expect(journaled).toEqual([
+      expect.objectContaining({
+        terminal: expect.objectContaining({
+          outcome: expect.objectContaining({ allow: ['AGENTS.md'] }),
+        }),
+      }),
+    ]);
+  });
+
+  it('keeps unattended-flag-allow-changed as the retained reason on a verifyAttemptDiff refusal, rather than overwriting it with unattended-flag-not-owned', async () => {
+    const { runAttempt } = await loadRunner();
+    const ctx = { ...context('RP685-diff-refusal-allow-changed'), allow: ['AGENTS.md'] };
+    const terminal: unknown[] = [];
+    const journaled: unknown[] = [];
+    const ports = cleanDigestPorts({
+      terminal,
+      journaled,
+      unattendedAllowOnArm: () => [...ctx.allow, 'CLAUDE.md'],
+      clearThrows: true,
+    })(ctx);
+
+    const result = await runAttempt(ctx, ports);
+
+    expect(result).toEqual(
+      expect.objectContaining({
+        outcome: 'hold',
+        reason: 'unattended-flag-allow-changed',
+        stop: true,
+      }),
+    );
+  });
+});
+
+describe('RP-685 round 2 — the tamper check runs on early holds too', () => {
+  it("holds runner-scripts-changed instead of the early hold's own reason when the session has tampered a watched file (ceiling early hold)", async () => {
+    const { runAttempt } = await loadRunner();
+    const ctx = context('RP685-tamper-early-hold');
+    let armed = false;
+
+    const result = await runAttempt(ctx, {
+      child: {
+        run: (command: string, args: string[]) =>
+          command === 'node' && args.includes('duplicate-work.mjs')
+            ? { status: 0 }
+            : { status: 0, pid: 42 },
+        wait: () => ({
+          status: 0,
+          survivors: {
+            status: 'unknown',
+            remaining: [],
+            processGroupEmpty: true,
+            outputFileScan: 'complete',
+          },
+        }),
+      },
+      git: () => ({ status: 0, stdout: '' }),
+      adapter: { comment: () => ({ ok: true, journalInstead: null }) },
+      attempts: {
+        acquire: () => ({ ok: true, record: {} }),
+        recordFlagIntent: () => {},
+        recordEffectStarted: () => {},
+        register: () => {},
+        recordTerminal: () => {},
+        reconcileTerminal: ({ journal }: { journal: { appendTerminal: () => void } }) =>
+          journal.appendTerminal(),
+      },
+      unattended: {
+        read: () => (armed ? { on: true, item: ctx.item, runDir: ctx.runDir } : { on: false }),
+        write: () => {
+          armed = true;
+        },
+        clear: () => {
+          armed = false;
+        },
+      },
+      realpath: async (candidate: string) => candidate,
+      observer: {
+        snapshot: () => ({ refs: {}, defaultBranch: 'master', defaultSha: ctx.baseSha }),
+        outcomeOf: () => {
+          throw new Error('must not observe on an early hold');
+        },
+      },
+      checks: {
+        runOutsideChecks: () => {
+          throw new Error('must not run outside checks on an early hold');
+        },
+      },
+      readDigest: () => ({
+        init: { trusted: true, servers: [], count: 0 },
+        usage: { source: 'result', numTurns: 5 },
+      }),
+      verifyScripts: async () => ({ ok: false }),
+      journal: {
+        hasTerminal: () => false,
+        appendTerminal: () => {},
+      },
+      now: () => '2026-12-20T00:00:00.000Z',
+      env: {},
+    });
+
+    expect(result).toEqual(
+      expect.objectContaining({ outcome: 'hold', reason: 'runner-scripts-changed' }),
+    );
   });
 });
