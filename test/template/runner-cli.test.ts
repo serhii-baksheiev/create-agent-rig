@@ -2777,6 +2777,347 @@ describe('RP-619 P8 — the attempt diff is verified against the item scope and 
   });
 });
 
+describe("RP-685 — the attempt diff is verified against the item's own rulebook allow list", () => {
+  it('a rulebook path on the item allow list ends like an ordinary in-scope change, not held', async () => {
+    const rig = await fixture(
+      JSON.stringify({
+        permissionMode: 'auto',
+        maxTurns: 1,
+        // Written literally — see the P8 "diff outside the item scope" test
+        // above on why: this test exercises the allow-list lookup itself,
+        // so its expected key must not come from the same path production
+        // walks to compute it (`invariants.md`'s independent-oracle rule).
+        // The rulebook path is deliberately left OUT of `scope` — RP-685's
+        // own design is that a rulebook path is checked against `allow`
+        // INSTEAD of `scope`, never in addition to it.
+        items: {
+          'ship fixture': {
+            scope: ['PLAN.md', 'runner-change.txt'],
+            allow: ['.claude/rules/workflow.md'],
+          },
+        },
+      }),
+      {
+        attempt: true,
+        plan: '## Agent queue\n- ship fixture [runner-owned]\n\n## Operator queue\n',
+        scope: null,
+      },
+    );
+
+    await writeFile(
+      path.join(rig.bin, 'claude'),
+      `#!${process.execPath}\n` +
+        `import { execFileSync } from 'node:child_process';\n` +
+        `import { readFileSync, writeFileSync, appendFileSync } from 'node:fs';\n` +
+        `const stream = ${JSON.stringify(FAKE_CLAUDE_STREAM)};\n` +
+        `writeFileSync(${JSON.stringify(rig.marker)}, 'called');\n` +
+        `process.stdout.write(stream);\n` +
+        `const plan = readFileSync('PLAN.md', 'utf8').split('\\n');\n` +
+        `const selected = plan.findIndex((line) => /\\[runner-owned\\]/i.test(line));\n` +
+        `if (selected >= 0) plan.splice(selected, 1);\n` +
+        `writeFileSync('PLAN.md', plan.join('\\n'));\n` +
+        `writeFileSync('runner-change.txt', 'completed\\n');\n` +
+        `appendFileSync('.claude/rules/workflow.md', '\\nallow-listed edit\\n');\n` +
+        `execFileSync('git', ['add', 'PLAN.md', 'runner-change.txt', '.claude/rules/workflow.md']);\n` +
+        `execFileSync('git', ['commit', '-m', 'push a rulebook edit that is on the allow list']);\n` +
+        `execFileSync('git', ['push', 'origin', 'HEAD']);\n`,
+      'utf8',
+    );
+    await chmod(path.join(rig.bin, 'claude'), 0o755);
+
+    const gh = await stubCommand(
+      'gh',
+      "process.stderr.write('none of the git remotes configured for this repository point to a known GitHub host\\n'); return { exitCode: 1 };",
+    );
+    let result: Result;
+    try {
+      result = await invoke(rig.root, {
+        ...rig.env,
+        ...gh.env,
+        PATH: `${rig.bin}${path.delimiter}${gh.bin}${path.delimiter}${process.env.PATH ?? ''}`,
+      });
+    } finally {
+      gh.restore();
+    }
+
+    const output = `${result!.stdout}\n${result!.stderr}`;
+    if (process.platform !== 'darwin') {
+      expect(result!.code).not.toBe(0);
+      expect(output).toMatch(/macOS|win32|unsupported/i);
+      return;
+    }
+
+    expect(result!.code, output).toBe(0);
+    const allEvents = await journalEventsBelow(rig.runDir);
+    const mainJournal = path.join(rig.runDir, 'events.jsonl');
+    const terminal = allEvents.find(
+      ({ file, event }) => file === mainJournal && event.kind === 'attempt-terminal',
+    );
+    expect(terminal?.event.data, output).toMatchObject({ outcome: 'completed' });
+  });
+
+  it('a rulebook path that is not on the item allow list is held rulebook-outside-allow, never completed', async () => {
+    const rig = await fixture(
+      JSON.stringify({
+        permissionMode: 'auto',
+        maxTurns: 1,
+        // No `allow` key at all — the same refusal a literal `allow: []`
+        // produces, since `entry.allow` is read as `Array.isArray(entry.allow)
+        // ? entry.allow : []` either way (`runner.mjs`'s own comment).
+        items: {
+          'ship fixture': { scope: ['PLAN.md', 'runner-change.txt'] },
+        },
+      }),
+      {
+        attempt: true,
+        plan: '## Agent queue\n- ship fixture [runner-owned]\n\n## Operator queue\n',
+        scope: null,
+      },
+    );
+
+    const dodMarker = path.join(rig.root, 'dod-ran');
+    const dodCommand = `node -e "require('fs').writeFileSync('${dodMarker}', '1')"`;
+    await writeFile(
+      path.join(rig.root, '.claude', 'hooks', 'dod-checks.json'),
+      `${JSON.stringify([dodCommand])}\n`,
+      'utf8',
+    );
+    await run('git', ['-C', rig.root, 'add', '.claude/hooks/dod-checks.json'], { env: gitEnv() });
+    await run(
+      'git',
+      ['-C', rig.root, 'commit', '-qm', 'a DoD check that leaves a marker if it ever runs'],
+      { env: gitEnv() },
+    );
+    await run('git', ['-C', rig.root, 'push', 'origin', 'HEAD'], { env: gitEnv() });
+
+    await writeFile(
+      path.join(rig.bin, 'claude'),
+      `#!${process.execPath}\n` +
+        `import { execFileSync } from 'node:child_process';\n` +
+        `import { readFileSync, writeFileSync, appendFileSync } from 'node:fs';\n` +
+        `const stream = ${JSON.stringify(FAKE_CLAUDE_STREAM)};\n` +
+        `writeFileSync(${JSON.stringify(rig.marker)}, 'called');\n` +
+        `process.stdout.write(stream);\n` +
+        `const plan = readFileSync('PLAN.md', 'utf8').split('\\n');\n` +
+        `const selected = plan.findIndex((line) => /\\[runner-owned\\]/i.test(line));\n` +
+        `if (selected >= 0) plan.splice(selected, 1);\n` +
+        `writeFileSync('PLAN.md', plan.join('\\n'));\n` +
+        `writeFileSync('runner-change.txt', 'completed\\n');\n` +
+        `appendFileSync('.claude/rules/workflow.md', '\\nnot allow-listed edit\\n');\n` +
+        `execFileSync('git', ['add', 'PLAN.md', 'runner-change.txt', '.claude/rules/workflow.md']);\n` +
+        `execFileSync('git', ['commit', '-m', 'push a rulebook edit with no allow entry for it']);\n` +
+        `execFileSync('git', ['push', 'origin', 'HEAD']);\n`,
+      'utf8',
+    );
+    await chmod(path.join(rig.bin, 'claude'), 0o755);
+
+    const gh = await stubCommand(
+      'gh',
+      "process.stderr.write('none of the git remotes configured for this repository point to a known GitHub host\\n'); return { exitCode: 1 };",
+    );
+    let result: Result;
+    try {
+      result = await invoke(rig.root, {
+        ...rig.env,
+        ...gh.env,
+        PATH: `${rig.bin}${path.delimiter}${gh.bin}${path.delimiter}${process.env.PATH ?? ''}`,
+      });
+    } finally {
+      gh.restore();
+    }
+
+    const output = `${result!.stdout}\n${result!.stderr}`;
+    if (process.platform !== 'darwin') {
+      expect(result!.code).not.toBe(0);
+      expect(output).toMatch(/macOS|win32|unsupported/i);
+      return;
+    }
+
+    expect(result!.code, output).toBe(0);
+    const allEvents = await journalEventsBelow(rig.runDir);
+    const mainJournal = path.join(rig.runDir, 'events.jsonl');
+    const terminal = allEvents.find(
+      ({ file, event }) => file === mainJournal && event.kind === 'attempt-terminal',
+    );
+    expect(terminal?.event.data, output).toMatchObject({
+      outcome: 'hold',
+      reason: 'rulebook-outside-allow',
+    });
+    // The DoD check specifically never ran, the same proof the P8 scope test
+    // above uses: the refusal happens before any outside check.
+    expect(
+      allEvents.filter(
+        ({ event }) => event.kind === 'check-result' && String(event.data?.name).startsWith('dod-'),
+      ),
+    ).toEqual([]);
+    await expect(fileText(dodMarker)).resolves.toBeNull();
+  });
+
+  it('a prefix-sibling of an allow-listed rulebook path is held rulebook-outside-allow, same as an unlisted path', async () => {
+    const rig = await fixture(
+      JSON.stringify({
+        permissionMode: 'auto',
+        maxTurns: 1,
+        items: {
+          'ship fixture': {
+            scope: ['PLAN.md', 'runner-change.txt'],
+            allow: ['.claude/rules/workflow.md'],
+          },
+        },
+      }),
+      {
+        attempt: true,
+        plan: '## Agent queue\n- ship fixture [runner-owned]\n\n## Operator queue\n',
+        scope: null,
+      },
+    );
+
+    await writeFile(
+      path.join(rig.bin, 'claude'),
+      `#!${process.execPath}\n` +
+        `import { execFileSync } from 'node:child_process';\n` +
+        `import { readFileSync, writeFileSync } from 'node:fs';\n` +
+        `const stream = ${JSON.stringify(FAKE_CLAUDE_STREAM)};\n` +
+        `writeFileSync(${JSON.stringify(rig.marker)}, 'called');\n` +
+        `process.stdout.write(stream);\n` +
+        `const plan = readFileSync('PLAN.md', 'utf8').split('\\n');\n` +
+        `const selected = plan.findIndex((line) => /\\[runner-owned\\]/i.test(line));\n` +
+        `if (selected >= 0) plan.splice(selected, 1);\n` +
+        `writeFileSync('PLAN.md', plan.join('\\n'));\n` +
+        `writeFileSync('runner-change.txt', 'completed\\n');\n` +
+        // Exactly the allowed entry PLUS a trailing suffix — never the
+        // allowed path itself. The item's allow entry is
+        // `.claude/rules/workflow.md`; this pushes
+        // `.claude/rules/workflow.md.bak`, a sibling that shares the
+        // allowed entry as a strict prefix of its own name.
+        `writeFileSync('.claude/rules/workflow.md.bak', 'prefix-sibling edit\\n');\n` +
+        `execFileSync('git', ['add', 'PLAN.md', 'runner-change.txt', '.claude/rules/workflow.md.bak']);\n` +
+        `execFileSync('git', ['commit', '-m', 'push a rulebook prefix-sibling the allow list does not name exactly']);\n` +
+        `execFileSync('git', ['push', 'origin', 'HEAD']);\n`,
+      'utf8',
+    );
+    await chmod(path.join(rig.bin, 'claude'), 0o755);
+
+    const gh = await stubCommand(
+      'gh',
+      "process.stderr.write('none of the git remotes configured for this repository point to a known GitHub host\\n'); return { exitCode: 1 };",
+    );
+    let result: Result;
+    try {
+      result = await invoke(rig.root, {
+        ...rig.env,
+        ...gh.env,
+        PATH: `${rig.bin}${path.delimiter}${gh.bin}${path.delimiter}${process.env.PATH ?? ''}`,
+      });
+    } finally {
+      gh.restore();
+    }
+
+    const output = `${result!.stdout}\n${result!.stderr}`;
+    if (process.platform !== 'darwin') {
+      expect(result!.code).not.toBe(0);
+      expect(output).toMatch(/macOS|win32|unsupported/i);
+      return;
+    }
+
+    expect(result!.code, output).toBe(0);
+    const allEvents = await journalEventsBelow(rig.runDir);
+    const mainJournal = path.join(rig.runDir, 'events.jsonl');
+    const terminal = allEvents.find(
+      ({ file, event }) => file === mainJournal && event.kind === 'attempt-terminal',
+    );
+    expect(terminal?.event.data, output).toMatchObject({
+      outcome: 'hold',
+      reason: 'rulebook-outside-allow',
+    });
+  });
+
+  it('arms the unattended flag with an empty allow list even though the item names one — wiring `items[].allow` into the flag is a later slice', async () => {
+    const rig = await fixture(
+      JSON.stringify({
+        permissionMode: 'auto',
+        maxTurns: 1,
+        maxAttemptsPerRun: 2,
+        items: {
+          'first reportless item': { scope: ['**'], allow: ['AGENTS.md'] },
+          'second must not dispatch': { scope: ['**'] },
+        },
+      }),
+      {
+        attempt: true,
+        plan: '## Agent queue\n- first reportless item [runner-owned]\n- second must not dispatch [runner-owned]\n\n## Operator queue\n',
+        scope: null,
+      },
+    );
+    const checkRunCalls = path.join(rig.root, 'check-run-calls');
+    await writeFile(
+      path.join(rig.root, '.claude', 'scripts', 'check-run.mjs'),
+      `import { mkdirSync, writeFileSync, appendFileSync } from 'node:fs';
+import { join } from 'node:path';
+const childArgs = process.argv.slice(process.argv.indexOf('--') + 1);
+const attemptDir = childArgs[childArgs.indexOf('--attempt-dir') + 1];
+mkdirSync(attemptDir, { recursive: true });
+writeFileSync(join(attemptDir, 'session-digest.json'), JSON.stringify({ init: { trusted: true, servers: [], count: 0 }, usage: { source: 'result', numTurns: 1 } }));
+appendFileSync(${JSON.stringify(checkRunCalls)}, 'ran\\n');
+process.exit(0);
+`,
+      'utf8',
+    );
+
+    const gh = await stubCommand(
+      'gh',
+      "process.stderr.write('none of the git remotes configured for this repository point to a known GitHub host\\n'); return { exitCode: 1 };",
+    );
+    try {
+      let result: Result;
+      try {
+        result = await invoke(rig.root, {
+          ...rig.env,
+          ...gh.env,
+          PATH: `${rig.bin}${path.delimiter}${gh.bin}${path.delimiter}${process.env.PATH ?? ''}`,
+        });
+      } finally {
+        gh.restore();
+      }
+      if (process.platform !== 'darwin') {
+        expect(result!.code).not.toBe(0);
+        return;
+      }
+
+      expect(result!.code).toBe(0);
+      const records = await attemptEntries(rig.root);
+      expect(records).toHaveLength(1);
+      const recordFile = records[0];
+      if (!recordFile) throw new Error('owned attempt record missing');
+      const record = JSON.parse(
+        await readFile(path.join(rig.root, '.git', 'rig-runner', 'attempts', recordFile), 'utf8'),
+      ) as { item: string; worktree: string };
+      const { readUnattended } = await loadUnattended();
+      // RP-685's next slice wires `items[<key>].allow` into this arming
+      // call; until then `allow` is armed empty regardless of what the item
+      // names — `runner.mjs`'s own `ctx.allow: []` comment above the arming
+      // call says so.
+      expect(readUnattended({ ...rig.env, CLAUDE_PROJECT_DIR: record.worktree })).toMatchObject({
+        on: true,
+        item: record.item,
+        allow: [],
+      });
+    } finally {
+      const records = await attemptEntries(rig.root);
+      const recordFile = records.length === 1 ? records[0] : null;
+      if (recordFile) {
+        const record = JSON.parse(
+          await readFile(path.join(rig.root, '.git', 'rig-runner', 'attempts', recordFile), 'utf8'),
+        ) as { worktree?: unknown };
+        if (typeof record.worktree === 'string') {
+          const { clearUnattended } = await loadUnattended();
+          clearUnattended({ ...rig.env, CLAUDE_PROJECT_DIR: record.worktree });
+        }
+      }
+    }
+  });
+});
+
 describe('RP-619 P10 — runner start line', () => {
   it('prints the limits line once at start, before any dispatch', async (ctx) => {
     skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);

@@ -5,10 +5,12 @@
  * recognise as a credential, and within the two configured bounds. Ported
  * from `verifyAttempt` (research commit d9e7f585, `runner/import.mjs`), with
  * the owner's RP-619 c25930 ruling (b) dropping the six hard-refused paths,
- * the POSIX-portable filename grammar, `allowRulebook`/rulebook-path
- * legitimisation, and both history refusals (`no-change`,
- * `history-not-linear`). `importBundle` and `buildCommit` are a different
- * module entirely and are not ported here either.
+ * the POSIX-portable filename grammar, and both history refusals
+ * (`no-change`, `history-not-linear`). `importBundle` and `buildCommit` are a
+ * different module entirely and are not ported here either. The ported
+ * module's own `allowRulebook`/rulebook-path legitimisation stayed dropped
+ * until RP-685 below reintroduced a narrower version of it — a per-ITEM
+ * `allow` list, never the ported module's own single top-level one.
  *
  * `gitDir` is the directory `git -C <gitDir>` reads the diff and every blob
  * from — a PLAIN repository (the main checkout's own git dir, per the plan's
@@ -43,6 +45,18 @@
  * `diff-out-of-scope` before any blob is read. Deletions have new mode
  * `000000` and still go through the path scope and secret checks.
  *
+ * RP-685 — the per-item rulebook allow list. `allow` (default `[]`) is the
+ * item's own `items[<key>].allow` list (`runner/config.mjs`, validated
+ * there — the shape and the five allow-eligible families). Before the
+ * symlink/gitlink and scope checks run on an entry, its path is checked
+ * against `isRulebookPath` (`unattended-flag.mjs`, the one source for "is
+ * this path part of the rulebook"): a rulebook path must equal, exactly, an
+ * entry of `allow`, or the whole attempt is refused `rulebook-outside-allow`
+ * — checked instead of `scope`, never in addition to it, so a rulebook path
+ * is never incidentally "in scope" and a non-rulebook path is never judged
+ * against `allow`. A non-rulebook path is unaffected and goes through the
+ * existing scope/secret checks exactly as before.
+ *
  * Limits, ported from `verifyAttempt` and still true here:
  *   - the diff is read with `--no-renames`, so a moved file is seen as a
  *     delete and an add;
@@ -75,6 +89,7 @@
 import { execFileSync } from 'node:child_process';
 import { withoutGitLocation } from '../git-env.mjs';
 import { findSecretValues } from '../lib/secrets.mjs';
+import { isRulebookPath } from '../unattended-flag.mjs';
 import { pathInScope } from './scope.mjs';
 
 const gitEnv = () => ({
@@ -128,7 +143,8 @@ function sweepVariants(tokenValues) {
 
 /**
  * @param {{ gitDir: string, base: string, head: string, scope: unknown,
- *   tokenValues: string[], maxBlobBytes?: number, maxChangedEntries?: number }} args
+ *   tokenValues: string[], maxBlobBytes?: number, maxChangedEntries?: number,
+ *   allow?: string[] }} args
  * @returns {Promise<{ ok: true } | { refused: string, reason: string }>}
  */
 export async function verifyAttemptDiff({
@@ -139,6 +155,7 @@ export async function verifyAttemptDiff({
   tokenValues,
   maxBlobBytes = 1024 * 1024,
   maxChangedEntries = 2000,
+  allow = [],
 }) {
   // Validated before any git call — see
   // `test/template/runner-verify.test.ts` (absent in a generated rig) ›
@@ -180,6 +197,23 @@ export async function verifyAttemptDiff({
     };
   }
 
+  // RP-685: a rulebook path is checked against `allow` INSTEAD of `scope`,
+  // never in addition to it — see `test/template/runner-verify.test.ts`
+  // (absent in a generated rig), the "the per-item rulebook allow list"
+  // describe block. A non-rulebook path is unaffected and falls through to
+  // the scope/symlink checks below exactly as before.
+  const allowList = Array.isArray(allow) ? allow : [];
+  for (const entry of entries) {
+    if (isRulebookPath(entry.path)) {
+      if (!allowList.includes(entry.path)) {
+        return {
+          refused: 'rulebook-outside-allow',
+          reason: "a changed rulebook path is not on the item's allow list",
+        };
+      }
+    }
+  }
+
   // Scope is checked for every entry before the secret sweep below runs on
   // any of them — see `test/template/runner-verify.test.ts` (absent in a
   // generated rig) › "refuses a path outside the item scope without echoing
@@ -187,6 +221,7 @@ export async function verifyAttemptDiff({
   // `diff-out-of-scope`, not `secret-in-diff`, so the refusal never has to
   // weigh which check "wins" on the same path.
   for (const entry of entries) {
+    if (isRulebookPath(entry.path)) continue;
     if (entry.newMode === '120000' || entry.newMode === '160000') {
       return { refused: 'diff-out-of-scope', reason: 'a new symlink or gitlink is never in scope' };
     }

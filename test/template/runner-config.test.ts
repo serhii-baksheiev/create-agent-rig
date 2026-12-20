@@ -17,9 +17,11 @@ import { describe, expect, it } from 'vitest';
  *     'invalid-json', 'not-an-object', 'invalid-permission-mode',
  *     'unknown-key', 'invalid-max-turns'.
  *
- * Closed key set (plan section 1): permissionMode, allowedTools, timeoutS,
- * graceS, maxTurns, maxBudgetUsd, checkTimeoutS, maxAttemptsPerRun,
- * allowedMcpServers, allow.
+ * Closed key set (plan section 1, narrowed by RP-685's removal of the
+ * top-level `allow`): permissionMode, allowedTools, timeoutS, graceS,
+ * maxTurns, maxBudgetUsd, checkTimeoutS, maxAttemptsPerRun,
+ * allowedMcpServers. RP-685 adds `allow` back only as a sibling of `scope`
+ * inside an `items` entry — see that section further down this file.
  *
  * `MINIMAL` is the one valid base every refusal test mutates by exactly one
  * field, so a refusal can only come from the rule under test.
@@ -168,7 +170,6 @@ describe('RP-619 G1 — loadRunnerConfig accepts only safe string allowlists', (
     for (const config of [
       { ...MINIMAL, allowedTools: ['Edit', 1] },
       { ...MINIMAL, allowedMcpServers: ['fixture', null] },
-      { ...MINIMAL, allow: 'fixture' },
       { ...MINIMAL, allowedTools: ['--max-turns'] },
     ]) {
       expect(loadRunnerConfig(JSON.stringify(config)).ok).toBe(false);
@@ -180,7 +181,6 @@ describe('RP-619 G1 — loadRunnerConfig accepts only safe string allowlists', (
           ...MINIMAL,
           allowedTools: ['Edit'],
           allowedMcpServers: ['fixture'],
-          allow: ['fixture'],
         }),
       ).ok,
     ).toBe(true);
@@ -206,7 +206,6 @@ describe('RP-619 G1 — loadRunnerConfig accepts an auto minimal config and fill
         maxTurns: 10,
         allowedTools: [],
         allowedMcpServers: [],
-        allow: [],
         timeoutS: 600,
         graceS: 20,
         checkTimeoutS: 300,
@@ -277,8 +276,10 @@ describe('RP-619 G1 — loadRunnerConfig refuses text that is not a JSON object'
 // thing from a minimal, otherwise-valid `items` map, so a refusal can only
 // come from the rule under test.
 //
-// `allowRulebook` is deliberately exercised here as an UNKNOWN key: an items
-// entry is `{ scope }` only, per the brief's own shape for this key.
+// `allowRulebook` is deliberately exercised here as an UNKNOWN key: RP-685
+// adds `allow` (not `allowRulebook`) as the one sibling key `scope` gets, so
+// an items entry is `{ scope, allow? }` — `allowRulebook` names neither and
+// stays refused. RP-685's own `allow` shape is pinned separately, below.
 describe('RP-619 P6 — loadRunnerConfig validates the optional items map', () => {
   it('refuses an items entry with an empty scope or an unknown key', async () => {
     const { loadRunnerConfig } = await load();
@@ -313,5 +314,210 @@ describe('RP-619 P6 — loadRunnerConfig validates the optional items map', () =
       JSON.stringify({ ...MINIMAL, items: { 'RP-1': { scope: ['a/b.ts'] } } }),
     );
     expect(valid).toMatchObject({ ok: true, config: { items: { 'RP-1': { scope: ['a/b.ts'] } } } });
+  });
+});
+
+// RP-685 — "Per-item allow-list: let a runner item name the rulebook paths
+// its session may edit." `items[<key>].allow` is the one new sibling key
+// `scope` gets (never a top-level key — that spelling is removed below).
+// Every violation here collapses into the SAME `invalid-items` reason the
+// P6 block above already uses for every other `items` shape violation —
+// this module has never minted a second reason for a second violation
+// inside the same nested shape, and `allow` does not start now.
+//
+// `NEVER_ALLOWED` is a literal table, independent of this module's own
+// `isWidening`/`RULEBOOK_PREFIXES` (`.claude/scripts/unattended-flag.mjs`)
+// and of any directory/glob rule below — each entry here is instead an
+// EXACT path the design names by hand as never nameable on an item's list:
+// a guard, the hook wiring, a script, the runner config itself, the queue
+// configuration or selector, the integrity manifest, the exemption file,
+// the revalidation contract file, and one example path each under
+// `.codex/`, `.agents/` and `.opencode/` (named in the design even though
+// `.opencode/` is not yet one of `unattended-flag.mjs`'s own
+// `RULEBOOK_PREFIXES` entries — this list is the owner's own enumeration,
+// not a derivation from that module, so it does not wait for that module to
+// catch up).
+const NEVER_ALLOWED = Object.freeze([
+  '.claude/hooks/guard-bash.mjs',
+  '.claude/settings.json',
+  '.claude/scripts/doctor.mjs',
+  '.claude/runner.json',
+  '.claude/queue.json',
+  '.claude/queue.board',
+  '.claude/.rig-manifest.json',
+  '.claude/doctor-exemptions.json',
+  '.rig/revalidation.json',
+  '.codex/config.toml',
+  '.agents/skills/foo/SKILL.md',
+  '.opencode/plugin.js',
+]);
+
+/** One exact, otherwise-valid file in each of the five families the design
+ * names as allow-eligible — used below both as individual valid entries and
+ * combined into one accepted list. */
+const VALID_ALLOW_ENTRIES = Object.freeze([
+  '.claude/rules/workflow.md',
+  '.claude/skills/new-invariant/SKILL.md',
+  '.claude/agents/code-reviewer.md',
+  'AGENTS.md',
+  'CLAUDE.md',
+]);
+
+/** `{ ...MINIMAL, items: { 'RP-1': { scope: ['a/b.ts'], allow } } }`, the one
+ * minimal, otherwise-valid base every case below mutates by exactly the
+ * `allow` array — so a refusal can only come from the rule under test. */
+const withAllow = (allow: unknown) =>
+  JSON.stringify({ ...MINIMAL, items: { 'RP-1': { scope: ['a/b.ts'], allow } } });
+
+describe('RP-685 — loadRunnerConfig refuses a top-level allow key', () => {
+  it('refuses allow at the top level now that the per-item list replaced it, even as a plain string array', async () => {
+    const { loadRunnerConfig } = await load();
+
+    const topLevelAllow = loadRunnerConfig(JSON.stringify({ ...MINIMAL, allow: ['fixture'] }));
+    expect(topLevelAllow).toEqual({ ok: false, reason: 'unknown-key' });
+
+    // Contrast: the same payload minus the removed key passes this rule.
+    const withoutAllow = loadRunnerConfig(JSON.stringify(MINIMAL));
+    expect(withoutAllow.ok).toBe(true);
+  });
+});
+
+describe('RP-685 — loadRunnerConfig refuses a directory, a glob, and a non-string items[].allow entry', () => {
+  it('refuses a trailing-slash directory and two glob shapes, while a non-string entry is refused by the existing list-shape rule', async () => {
+    const { loadRunnerConfig } = await load();
+
+    const directory = loadRunnerConfig(withAllow(['.claude/rules/']));
+    expect(directory).toEqual({ ok: false, reason: 'invalid-items' });
+
+    const starGlob = loadRunnerConfig(withAllow(['.claude/rules/*.md']));
+    expect(starGlob).toEqual({ ok: false, reason: 'invalid-items' });
+
+    const globstar = loadRunnerConfig(withAllow(['.claude/skills/**']));
+    expect(globstar).toEqual({ ok: false, reason: 'invalid-items' });
+
+    const nonString = loadRunnerConfig(withAllow([1]));
+    expect(nonString).toEqual({ ok: false, reason: 'invalid-items' });
+
+    // Contrast: the same family, named as one exact file, passes this rule.
+    const exactFile = loadRunnerConfig(withAllow(['.claude/rules/workflow.md']));
+    expect(exactFile.ok).toBe(true);
+  });
+});
+
+describe('RP-685 — loadRunnerConfig refuses an items[].allow entry that widens the rulebook', () => {
+  // `isWidening` (`unattended-flag.mjs`) refuses a candidate that is a
+  // PROPER PREFIX of a protected rulebook entry — e.g. `.claude/scripts`
+  // (missing the trailing slash) is a proper prefix of the directory entry
+  // `.claude/scripts/`. Neither of these two fixtures is a directory
+  // (no trailing slash), a glob, or a literal in `NEVER_ALLOWED` above
+  // (which spells the real, slash-terminated or fully-named paths, never a
+  // truncated one).
+  //
+  // Full isolation from "outside the rulebook altogether" is not reachable
+  // here: `canonicalRulebookPath`'s own matching rule for a directory entry
+  // requires something AFTER the trailing slash ("no trailing slash,
+  // nothing after" is itself a non-match — `canonicalRulebookPath`'s own
+  // comment), and a FILE entry's match requires the candidate to be AT
+  // LEAST as long as the full segment — so every proper-prefix candidate
+  // `isWidening` flags is, by that same module's own matching logic, never
+  // ALSO recognised as a rulebook path by `canonicalRulebookPath`. The two
+  // rules are expected to overlap on every case reachable through these
+  // primitives; this test exercises `isWidening`'s own documented family of
+  // inputs rather than claiming to isolate it from every other rule.
+  it('refuses a proper-prefix truncation of a protected rulebook directory or file, the shape isWidening exists to catch', async () => {
+    const { loadRunnerConfig } = await load();
+
+    const missingSlash = loadRunnerConfig(withAllow(['.claude/scripts']));
+    expect(missingSlash).toEqual({ ok: false, reason: 'invalid-items' });
+
+    const truncatedFile = loadRunnerConfig(withAllow(['.claude/doctor-exemptions.jso']));
+    expect(truncatedFile).toEqual({ ok: false, reason: 'invalid-items' });
+
+    // Contrast, in the SAME test: today, before `allow` is implemented at
+    // all, every value under this key is refused alike (`allow` is simply
+    // an unrecognised item-entry key yet), so the two refusals above would
+    // otherwise pass for the wrong reason. This acceptance line is what
+    // makes the whole test red until `allow` is implemented, and keeps it
+    // red if the widening rule is ever the one dropped — a Green that
+    // accepts truncated prefixes alongside the legitimate file would fail
+    // only the two lines above, never this one; a Green that forgets to
+    // accept `allow` at all would fail only this one.
+    const exactFile = loadRunnerConfig(withAllow(['.claude/rules/workflow.md']));
+    expect(exactFile.ok).toBe(true);
+  });
+});
+
+describe('RP-685 — loadRunnerConfig refuses every never-allowed rulebook path named by the design', () => {
+  // Each row also re-checks ONE fixed, legitimate entry alongside the
+  // never-allowed one under test — see the previous describe block's
+  // comment for why: before `allow` exists at all, `{ ok: false,
+  // reason: 'invalid-items' }` alone is already the result for every value
+  // under this key, so the never-allowed assertion by itself would pass
+  // today for the wrong reason. Pairing it with the fixed accepted entry in
+  // the SAME row makes every row red until `allow` is implemented, and
+  // keeps each row red on its own if that one specific path is ever the one
+  // a future change lets through.
+  it.each(NEVER_ALLOWED)('refuses %s as an items[].allow entry', async (neverAllowed) => {
+    const { loadRunnerConfig } = await load();
+
+    const result = loadRunnerConfig(withAllow([neverAllowed]));
+    expect(result).toEqual({ ok: false, reason: 'invalid-items' });
+
+    const legitimate = loadRunnerConfig(withAllow(['AGENTS.md']));
+    expect(legitimate.ok).toBe(true);
+  });
+});
+
+describe('RP-685 — loadRunnerConfig refuses an items[].allow entry outside the allow-eligible rulebook families', () => {
+  it('refuses an entry outside the rulebook altogether, and one inside the rulebook but outside the three named subdirectories and two named files', async () => {
+    const { loadRunnerConfig } = await load();
+
+    // Not a rulebook path at all — ordinary source, which belongs in
+    // `scope`, never in `allow`.
+    const ordinarySource = loadRunnerConfig(withAllow(['src/foo.ts']));
+    expect(ordinarySource).toEqual({ ok: false, reason: 'invalid-items' });
+
+    // A real rulebook file — protected by `RULEBOOK_PREFIXES` — but not one
+    // of the five families the design names as allow-eligible: it is the
+    // nested CLAUDE.md coexistence shim under `.claude/`, not `.claude/rules/`,
+    // `.claude/skills/`, `.claude/agents/`, `AGENTS.md` or `CLAUDE.md`.
+    const insideRulebookWrongFamily = loadRunnerConfig(withAllow(['.claude/CLAUDE.md']));
+    expect(insideRulebookWrongFamily).toEqual({ ok: false, reason: 'invalid-items' });
+
+    // Contrast, in the SAME test — see the sibling describe blocks above for
+    // why this is what makes the whole test red today.
+    const exactFile = loadRunnerConfig(withAllow(['.claude/agents/code-reviewer.md']));
+    expect(exactFile.ok).toBe(true);
+  });
+});
+
+describe('RP-685 — loadRunnerConfig accepts items[].allow entries in every allow-eligible family, and an empty list', () => {
+  it('accepts one exact file from each of the five allow-eligible families, together in one list, and accepts an empty list', async () => {
+    const { loadRunnerConfig } = await load();
+
+    for (const entry of VALID_ALLOW_ENTRIES) {
+      const result = loadRunnerConfig(withAllow([entry]));
+      expect(result, `single entry ${entry} must be accepted`).toMatchObject({
+        ok: true,
+        config: { items: { 'RP-1': { allow: [entry] } } },
+      });
+    }
+
+    const combined = loadRunnerConfig(withAllow(VALID_ALLOW_ENTRIES));
+    expect(combined).toMatchObject({
+      ok: true,
+      config: { items: { 'RP-1': { allow: VALID_ALLOW_ENTRIES } } },
+    });
+
+    // An item may validly have no edits to the rulebook at all.
+    const empty = loadRunnerConfig(withAllow([]));
+    expect(empty).toMatchObject({ ok: true, config: { items: { 'RP-1': { allow: [] } } } });
+
+    // `allow` stays genuinely optional: an items entry naming only `scope`
+    // is unaffected by this whole describe block.
+    const withoutAllowAtAll = loadRunnerConfig(
+      JSON.stringify({ ...MINIMAL, items: { 'RP-1': { scope: ['a/b.ts'] } } }),
+    );
+    expect(withoutAllowAtAll.ok).toBe(true);
   });
 });

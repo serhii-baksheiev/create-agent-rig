@@ -25,15 +25,30 @@
  * RP-619 P6 adds the OPTIONAL `items` key: a map of item key -> { scope:
  * string[] } that `runner/scope.mjs` later compiles per item. This module
  * validates only the shape — a non-empty, all-string `scope` array under a
- * closed per-entry key set (`scope` only) — never the globs themselves;
- * compiling and checking a glob is `compileScope`'s job (`runner/scope.mjs`),
- * pinned separately in `runner-scope.test.ts`. Every shape violation is the
- * one fixed reason `invalid-items`, pinned by
+ * closed per-entry key set (`scope`, and RP-685's `allow` below) — never the
+ * globs themselves; compiling and checking a glob is `compileScope`'s job
+ * (`runner/scope.mjs`), pinned separately in `runner-scope.test.ts`. Every
+ * shape violation is the one fixed reason `invalid-items`, pinned by
  * `test/template/runner-config.test.ts` (absent in a generated rig) ›
  * "refuses an items entry with an empty scope or an unknown key".
+ *
+ * RP-685 — "Per-item allow-list: let a runner item name the rulebook paths
+ * its session may edit." `allow` is the one sibling key `scope` gets inside
+ * an items entry (never a top-level key — a config that still sets a
+ * top-level `allow` is refused `unknown-key`, same as any other unrecognised
+ * key). Each entry must be one exact file under `.claude/rules/`,
+ * `.claude/skills/` or `.claude/agents/`, or exactly `AGENTS.md` or
+ * `CLAUDE.md` — a POSITIVE set of the five allow-eligible families, never a
+ * deny list: no directory (a trailing slash), no glob, and never a path that
+ * `isWidening` (`unattended-flag.mjs`) would refuse the flag itself for — see
+ * `test/template/runner-config.test.ts` (absent in a generated rig), the
+ * `RP-685` describe blocks, for every refused and accepted shape. Every
+ * violation here is the same `invalid-items` reason every other `items`
+ * shape violation already uses.
  */
 
 import { isAbsolute } from 'node:path';
+import { isWidening } from '../unattended-flag.mjs';
 
 export const ALLOWED_PERMISSION_MODES = Object.freeze(['acceptEdits', 'auto']);
 
@@ -41,7 +56,6 @@ export const ALLOWED_PERMISSION_MODES = Object.freeze(['acceptEdits', 'auto']);
 export const RUNNER_CONFIG_DEFAULTS = Object.freeze({
   allowedTools: [],
   allowedMcpServers: [],
-  allow: [],
   timeoutS: 600,
   graceS: 20,
   checkTimeoutS: 300,
@@ -59,12 +73,45 @@ const CLOSED_KEYS = Object.freeze([
   'checkTimeoutS',
   'maxAttemptsPerRun',
   'allowedMcpServers',
-  'allow',
   'claudeTokenFile',
   'items',
 ]);
 
-const ITEM_ENTRY_KEYS = Object.freeze(['scope']);
+const ITEM_ENTRY_KEYS = Object.freeze(['scope', 'allow']);
+
+// RP-685 — the five families an items[].allow entry may name, named by the
+// design (not derived from `RULEBOOK_PREFIXES`, which protects a wider set
+// than this one narrower, allow-eligible subset). A directory entry (ends
+// with `/`) and a glob (any of the characters below) are refused outright —
+// `allow` names exact files only, never a subtree or a pattern.
+const ALLOW_ELIGIBLE_DIR_PREFIXES = Object.freeze([
+  '.claude/rules/',
+  '.claude/skills/',
+  '.claude/agents/',
+]);
+const ALLOW_ELIGIBLE_FILES = Object.freeze(['AGENTS.md', 'CLAUDE.md']);
+const GLOB_CHARACTERS = /[*?[\]{}]/;
+
+/** Shape + family check for one `items[].allow` entry — see this file's header. */
+const isAllowEligiblePath = (entry) => {
+  if (typeof entry !== 'string' || entry === '') return false;
+  if (entry.endsWith('/') || GLOB_CHARACTERS.test(entry)) return false;
+  if (ALLOW_ELIGIBLE_FILES.includes(entry)) return true;
+  return ALLOW_ELIGIBLE_DIR_PREFIXES.some(
+    (prefix) => entry.startsWith(prefix) && entry.length > prefix.length,
+  );
+};
+
+/**
+ * `isWidening` (`unattended-flag.mjs`) is reused here even though every
+ * fixture it alone can refuse is already outside the allow-eligible families
+ * above — see `test/template/runner-config.test.ts` (absent in a generated
+ * rig), the "widens the rulebook" describe block, for why the two rules
+ * cannot be isolated from each other with the primitives available. Calling
+ * it anyway keeps this module and the flag writer agreeing on what widens
+ * the rulebook, per `invariants.md`'s "one mechanism, one implementation".
+ */
+const isValidAllowEntry = (entry) => isAllowEligiblePath(entry) && !isWidening(entry);
 
 const isPlainObject = (value) =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -85,6 +132,10 @@ const isValidItems = (value) => {
     if (!isPlainObject(entry)) return false;
     if (Object.keys(entry).some((key) => !ITEM_ENTRY_KEYS.includes(key))) return false;
     if (!isStringList(entry.scope) || entry.scope.length === 0) return false;
+    if (entry.allow !== undefined) {
+      if (!isStringList(entry.allow)) return false;
+      if (entry.allow.some((path) => !isValidAllowEntry(path))) return false;
+    }
   }
   return true;
 };
@@ -158,10 +209,6 @@ export function loadRunnerConfig(text) {
 
   if (!isStringList(config.allowedMcpServers)) {
     return { ok: false, reason: 'invalid-allowed-mcp-servers' };
-  }
-
-  if (!isStringList(config.allow)) {
-    return { ok: false, reason: 'invalid-allow' };
   }
 
   if (

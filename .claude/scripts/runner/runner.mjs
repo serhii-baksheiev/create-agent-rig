@@ -1213,7 +1213,11 @@ const runCliAttempt = async ({
     runDir: attemptDir,
     attemptDir,
     config,
-    allow: config.allow,
+    // RP-685: `config.allow` no longer exists — the per-item allow list
+    // (`config.items[<key>].allow`) is not yet wired into the unattended
+    // flag here; that is the next slice. Arming with an empty list for now
+    // keeps this run no more permissive than before RP-685.
+    allow: [],
   };
   const prompt = buildPrompt(ticket.body ?? ticket.title, branch);
   const promptFile = join(attemptDir, 'runner-prompt.txt');
@@ -1450,6 +1454,10 @@ const runCliAttempt = async ({
       head: expectedHead,
       scope: compiled.scope,
       tokenValues: typeof claudeToken === 'string' ? [claudeToken] : [],
+      // RP-685: the selected item's own allow list, or none at all —
+      // `verifyAttemptDiff` itself refuses any rulebook path when this is
+      // empty, never defaulting one open.
+      allow: Array.isArray(entry.allow) ? entry.allow : [],
     });
     if (verification.refused) {
       return { refused: verification.refused, stop: verification.refused === 'secret-in-diff' };
