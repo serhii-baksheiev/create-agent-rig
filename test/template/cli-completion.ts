@@ -14,11 +14,17 @@ type ExecFileError = {
  *
  * Measured portability limit (RP-677, 2026-12-20, macOS 27.2.1 on Apple
  * silicon). On one host, a `node` child started from a Homebrew-installed
- * binary (26.15.0 and 22.24.0 both) is killed with SIGKILL, with no output,
- * when a single argument is 939 characters or longer; 938 passes. The same
- * 22.24.0 release installed from npm ran a 200,000-character argument on
- * that host. What sends the signal is not known, and nothing here claims
- * the limit for any other host.
+ * binary (26.15.0 and 22.24.0 both) to run a script FILE is killed with
+ * SIGKILL, with no output, when a single argument is 939 characters or
+ * longer; 938 passes. The same binary given its program with `-e` ran a
+ * 200,000-character argument, and so did the same 22.24.0 release installed
+ * from npm running a script file. What sends the signal is not known, and
+ * nothing here claims the limit for any other host.
+ *
+ * Windows is the opposite blind spot. There a child that is killed is
+ * reported as an exit code with no signal, so this helper cannot tell it
+ * from a refusal, and the false pass this helper exists to stop can still
+ * happen on that platform.
  *
  * What that means for the suites that use this helper:
  * - Fixture data has no reason to travel in argv. `check-run.test.ts` passes

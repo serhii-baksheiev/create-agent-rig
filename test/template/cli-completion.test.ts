@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { completeExecFile, runExecFile } from './cli-completion.js';
+import { skipUnless } from '../helpers/env.js';
 
 describe('completeExecFile', () => {
   it('preserves a normally completed successful command', () => {
@@ -69,7 +70,12 @@ describe('runExecFile, against real children', () => {
     expect(result.code).toBe(3);
   });
 
-  it('rejects, naming the signal, for a child that was killed', async () => {
+  it('rejects, naming the signal, for a child that was killed', async (ctx) => {
+    skipUnless(
+      ctx,
+      process.platform !== 'win32',
+      'POSIX signals only — win32 process.kill exits with a code',
+    );
     await expect(
       runExecFile(process.execPath, ['-e', "process.kill(process.pid, 'SIGKILL')"], {}),
     ).rejects.toThrow(/SIGKILL/);

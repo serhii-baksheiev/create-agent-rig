@@ -38,7 +38,6 @@
 // (`secrets-fixtures.ts`), per that file's own header, so this suite itself
 // never carries a committable secret shape.
 import { createHash } from 'node:crypto';
-
 import {
   chmod,
   mkdir,
