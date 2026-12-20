@@ -64,7 +64,7 @@
 // generated rig) › "refuses, with no uncaughtException in this process, a
 // guard that exits immediately without ever reading stdin".
 
-import { appendFileSync, existsSync, readFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, realpathSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 
@@ -205,24 +205,29 @@ const guardPathOf = (hookName) => `${HOOKS_DIR}/${hookName}.mjs`;
 const resolveAgainstWorktree = (worktreeDir, candidate) =>
   path.isAbsolute(candidate) ? candidate : path.join(worktreeDir, candidate);
 
-/** Bounded work: at most this many PATH entries are inspected; any past this are dropped outright, never scanned. */
 const MAX_PATH_ENTRIES = 256;
 
-/**
- * Keeps only PATH entries that are absolute and neither equal to nor inside
- * `worktreeDir` — a relative, empty, `.` or in-worktree entry could let a
- * planted `node` run ahead of the real interpreter.
- */
+/** The real path of `candidate`, or null when it does not exist. */
+function realPathOrNull(candidate) {
+  try {
+    return realpathSync.native(candidate);
+  } catch {
+    return null;
+  }
+}
+
+/** Keeps only absolute PATH entries whose real path is neither the worktree nor inside it. */
 function filterGuardPath(rawPath, worktreeDir) {
-  const resolvedWorktree = path.resolve(worktreeDir);
+  const realWorktree = realPathOrNull(worktreeDir) ?? path.resolve(worktreeDir);
   return rawPath
-    .split(path.delimiter)
-    .slice(0, MAX_PATH_ENTRIES)
+    .split(path.delimiter, MAX_PATH_ENTRIES)
     .filter((entry) => {
       if (!entry || !path.isAbsolute(entry)) return false;
-      const resolvedEntry = path.resolve(entry);
+      const realEntry = realPathOrNull(entry);
       return (
-        resolvedEntry !== resolvedWorktree && !resolvedEntry.startsWith(resolvedWorktree + path.sep)
+        realEntry !== null &&
+        realEntry !== realWorktree &&
+        !realEntry.startsWith(realWorktree + path.sep)
       );
     })
     .join(path.delimiter);
@@ -484,11 +489,14 @@ export async function judgeToolCall(call, ctx) {
  *   guard spawned with it exits 1 printing OpenCode's own usage text and
  *   never runs at all — every call would then read as refused, by this same
  *   module's own verdict rule. The bare command `node`, found on PATH,
- *   exits 0 with the guard's own answer. Limit: a relative, empty, `.` or
- *   in-worktree PATH entry is dropped before the child ever sees it. See
+ *   exits 0 with the guard's own answer. Limit: the first remaining PATH
+ *   entry that holds a `node` decides the interpreter, and nothing checks
+ *   that it is Node. An entry that is relative, empty, missing, or — by
+ *   real path — the worktree or inside it is dropped first. See
  *   `test/template/runner-opencode-guard-interpreter.test.ts` (absent in a generated rig) ›
- *   "refuses, never running the stub node, with PATH holding %s ahead of a real node" and
- *   › "refuses as a start failure when every PATH entry is relative, empty or inside the worktree".
+ *   "refuses, never running the stub node, with PATH holding %s ahead of a real node",
+ *   › "refuses as a start failure when every PATH entry is relative, empty or inside the worktree" and
+ *   › "refuses, never running the stub node, with PATH holding a symlink to the worktree ahead of a real node".
  * - The guard child's environment is exactly `PATH`, `TMPDIR`, `LANG`,
  *   `USER`, this process's own `HOME`, and `CLAUDE_PROJECT_DIR` set to the
  *   worktree — nothing ambient. Its working directory is the worktree.

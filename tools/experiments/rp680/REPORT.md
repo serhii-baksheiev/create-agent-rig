@@ -366,3 +366,5 @@ session with no acceptance file.
   attempt directory has no acceptance file.
 - Whether a guard's own stdin write can hit the `EPIPE` path under this
   host's runtime. No probe here forced one.
+- How the host's runtime resolves the bare command `node` against the PATH
+  a spawn is given. The PATH tests ran under Node, not in the host.
