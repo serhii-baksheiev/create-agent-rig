@@ -177,54 +177,105 @@ and Codex hook wiring, which OpenCode does not read. A probe of OpenCode
 `tools/experiments/rp680/REPORT.md`, results 1 to 6) found that a project
 plugin loads in a headless session with no prompt, sees each tool call
 before it runs, refuses it by throwing, and can make that decision by
-running a child process. So the protections can be proven per session, by
-the mechanism below, on that version and host. Nothing is claimed for any
-other.
+running a child process. So a session can be made to prove, by the mechanism
+below, that the plugin loaded and judged the calls its stream shows, on that
+version and host. Nothing is claimed for any other, and two parts of the
+mechanism rest on cases the probe did not exercise; they are listed under
+"Measured before it ships" below.
 
 **Shape.**
 
 - One plugin, shipped with the runner layer, hands each tool call to the
   rig's existing guard scripts in a child process. There is no second guard
-  implementation.
-- The plugin understands a closed list of tools: read-only tools pass,
-  `shell` goes to the shell guards, `write` and `edit` go to the edit
-  guards, `subagent` passes because a subagent's own calls reach the same
-  hook. Every other tool is refused, including the code-execution tool,
-  whose inner calls were not measured.
-- The plugin attests. It writes one record when it loads, naming the MCP
-  servers the session has, and one record per call it judged, into the
-  attempt directory.
+  implementation: the plugin only translates OpenCode's call into the input
+  those scripts already read. A guard child gets the minimal environment,
+  not the session's.
+- The plugin understands a closed list of tools. `read`, `glob`, `grep`,
+  `list` and `skill` pass. `shell` goes to the shell guards. `write` and
+  `edit` go to the edit guards. `subagent` passes because a subagent's own
+  calls reach the same hook. Every other tool is refused, by name: the web
+  tools, the three MCP readers, the file tools whose input shape was not
+  measured, and the code-execution tool, whose inner calls were not
+  measured.
+- A guard that does not complete refuses the call. A spawn error, a timeout
+  or a missing interpreter is a refusal, not a pass. This is the
+  required-integration exception to fail-open that
+  `.claude/rules/invariants.md` already names for Probity, taken for the
+  same reason: here the record of a judged call is what the attempt is
+  trusted on.
+- The plugin attests. It writes one record when it loads and one per call,
+  into the attempt directory. The load record carries the plugin file's
+  digest, the directory and process it runs in, and what the session has:
+  its MCP servers, its tools and its listed plugins. A call record carries
+  the call's id, tool and session, and what the guards answered. Neither
+  carries a tool's input.
 - The dispatcher starts a fresh `opencode run --standalone --format json`
   session in the attempt worktree, with the same minimal environment the
-  Claude dispatcher uses.
-- The dispatcher holds the attempt when the plugin file in the worktree is
-  not the one the runner ships, when no load record appears, when the load
-  record names an MCP server the configuration does not allow, or when a
-  tool call in the session stream has no record. The comparison runs one
-  way: a record with no stream entry is a subagent call (same report,
-  result 6).
+  Claude dispatcher uses, and with OpenCode's configuration, data, state
+  and cache directories pointed at empty directories the attempt owns. The
+  operator's own OpenCode plugins, tools, agents and MCP servers are
+  therefore not the session's.
+- **Before the start**, the dispatcher holds the attempt unless three things
+  in the worktree are byte-for-byte what the operator's checkout has: the
+  whole `.opencode/` tree, the guard scripts the plugin runs with the
+  modules they import, and the project's OpenCode configuration file, which
+  must match or be absent on both sides. `.opencode/` joins the protected
+  rulebook paths, so an unattended session may not edit it.
+- **Before the first tool call**, the dispatcher stops the session unless a
+  load record has arrived that it accepts. It accepts one whose plugin
+  digest is the shipped one, whose directory is the worktree, whose listed
+  plugins are none, whose MCP servers are all allowed by the configuration,
+  and whose tools are all among the built-in tools of the measured version.
+  That last check is how the item's "hold on unexpected tools" is kept: a
+  tool that came from anywhere else stops the session before it can be
+  called, and a built-in tool outside the closed list is refused when
+  called.
+- **After the session**, the dispatcher holds the attempt when a tool call
+  in the session stream has no record. The comparison runs one way: a
+  record with no stream entry is a subagent call (same report, result 6).
+- The executor model is the operator's choice of a provider and model
+  OpenCode already has configured. Decision 5 still stands for it: a Claude
+  model runs only through Claude Code, so the configuration refuses an
+  Anthropic provider here.
 - A provider credential, when the operator configures one, is read from a
   file and passed to the session child only, under the same file rules as
-  `claudeTokenFile`.
-- Everything after the session is unchanged: the observer, the scope and
-  credential check over the pushed diff, the outside checks and the
-  terminal record do not know which client ran.
+  `claudeTokenFile`. It is never logged, and its literal value joins the
+  values the pushed diff is searched for.
+- Otherwise everything after the session is unchanged: the observer, the
+  scope and credential check over the pushed diff, the outside checks and
+  the terminal record do not know which client ran.
+
+**Measured before it ships.** The implementation carries these measurements
+or does not ship the part that rests on them: the MCP listing with a server
+configured (the probe saw only the empty case); the plugin listing, which
+returned nothing with a project plugin loaded and is therefore held to
+"none"; relocated directories with the operator's background service
+running; and a plugin whose setup fails.
 
 **Threat model.** Decision 2's model stands, word for word, and so does the
 limits line. Three things are specific to this client.
 
-- In scope: a session that runs with the plugin missing, unloaded or
-  replaced; a tool the plugin does not understand; a session attached to the
-  operator's background OpenCode service instead of a private one; an MCP
-  server from the operator's own OpenCode configuration.
+- In scope: a session that runs with the plugin or the guards it runs
+  missing, unloaded or replaced; a second plugin, a custom tool or a
+  configuration file in the worktree that changes what the session may do;
+  the operator's own OpenCode plugins, tools and MCP servers reaching the
+  session; a tool the plugin does not understand; a guard that did not run
+  being counted as one that passed; the provider credential written into
+  the diff.
 - Out of scope, stated as limits: a session that deliberately defeats the
   plugin from inside its own process, since the plugin runs in the OpenCode
-  process and is not a boundary against it; a different OpenCode version,
-  whose plugin interface is not assumed to be the measured one; Linux and
+  process and is not a boundary against it; a credential OpenCode has
+  stored for the operator outside the relocated directories, which the
+  probe found still listed after relocation (result 11) and which this
+  design does not remove, as the preview does not remove the operator's
+  keychain entry; a session attached to the operator's background OpenCode
+  service, which `--standalone` is meant to prevent and which was not
+  measured against a running service; a different OpenCode version, whose
+  plugin interface is not assumed to be the measured one; Linux and
   Windows.
-- The attestation proves the plugin loaded and judged the calls the stream
-  shows. It does not prove what a guard would have said about a call the
-  stream does not show.
+- The attestation proves the plugin loaded and what the guards answered for
+  the calls the stream shows. It does not prove what a guard would have
+  said about a call the stream does not show.
 
 **What this decision does not do.** It does not make OpenCode a third
 harness. There is no OpenCode projection of the rules, skills, agents, stop

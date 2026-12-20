@@ -15,9 +15,14 @@ nothing here is a compatibility claim beyond the exact version and host below.
 | Date     | 2026-12-20                                                           |
 
 The plugins the probes loaded are in `plugins/`; what they wrote and the
-reduced session streams are in `raw/`. Paths are redacted to `<scratch>` and
-`<home>`, long tool descriptions are dropped, and outputs are cut to 200
-characters. Nothing else was edited.
+reduced session streams are in `raw/`. The reduction is this, and nothing
+else: the scratch repository's path is replaced by `<scratch-repo>`; long
+tool descriptions are dropped; outputs are cut to 200 characters; the probe 3
+and probe 5 streams keep every `tool_use` line and no other line; the probe 5
+stream entries drop `state.input` and `state.output`; and the first line of
+`raw/probe2-guard-refusal.plugin.log` is cut before its `env` field, so that
+one line is not valid JSON. Rows 9 and 11 rest partly on command output that
+was not kept.
 
 RP-538 and RP-615 reported that OpenCode runs no rig hook. Those probes
 measured the Claude Code and Codex hook wiring, which OpenCode does not read.
@@ -34,7 +39,7 @@ can carry the same guards in a headless session.
 | 4   | Can the hook decide by running a child process?            | Yes. A `node` child given the call on stdin exited 2 with a message on stderr; the hook threw that message and the call was refused.                                                                                                                                                      | `raw/probe3-*.plugin.log`, `raw/probe3-*.stream.jsonl`      |
 | 5   | Is the tool-call id the same on both sides?                | Yes. `tool_use.part.id` in the stream equals `event.id` in the hook, for every call in probes 3 and 5.                                                                                                                                                                                    | `raw/probe3-*`, `raw/probe5-*`                              |
 | 6   | Do a subagent's tool calls reach the hook?                 | Yes, with the subagent's own `agent` and `sessionID`. They do **not** appear in the parent's stream: the stream carried four calls, the hook saw five.                                                                                                                                    | `raw/probe5-*`                                              |
-| 7   | Is there an init event naming MCP servers?                 | No. The stream has `step_start`, `text`, `tool_use` and `step_finish` only. `ctx.mcp.list()` inside `setup` returned the configured servers (none here), and `opencode mcp list` printed "No MCP servers configured".                                                                     | `raw/probe4-*.plugin.log`                                   |
+| 7   | Is there an init event naming MCP servers?                 | No. The stream has `step_start`, `text`, `tool_use` and `step_finish` only. `ctx.mcp.list()` inside `setup` returned an empty list with no server configured (the case with a server was not measured), and `opencode mcp list` printed "No MCP servers configured".                      | `raw/probe4-*.plugin.log`                                   |
 | 8   | What tools does the session have?                          | Thirty names, from `ctx.tool.list()`, including `shell`, `edit`, `write`, `patch`, `create`, `delete`, `move`, `rename`, `subagent`, `webfetch`, `websearch` and three MCP readers. The model also called a tool named `execute` that is not in that list: it takes JavaScript in `code`. | `raw/probe4-*.plugin.log`, `raw/probe5-*.plugin.log` line 3 |
 | 9   | What does `--auto` change?                                 | Nothing for these calls. The default `build` agent allows every action except reading `.env` files, so `shell` ran unprompted without `--auto`.                                                                                                                                           | `raw/probe3-*` (no `--auto`), `opencode debug agents`       |
 | 10  | Where is usage?                                            | On every `step_finish`: `tokens.input`, `tokens.output`, `tokens.reasoning`, `tokens.cache.read`, `tokens.cache.write`, and `cost`.                                                                                                                                                       | `raw/probe2-*.stream.jsonl`                                 |
@@ -70,6 +75,10 @@ can carry the same guards in a headless session.
   model did not call them when asked and used `write`, `edit` and `execute`.
 - A plugin whose `setup` throws, and a session started while the operator's
   background service is running.
+- `ctx.mcp.list()` with a server configured: only the empty case was seen,
+  and an empty answer is also what a listing that does not work would give.
+- What `ctx.plugin.list()` lists: it returned nothing while the probe's own
+  project plugin was loaded.
 - Any provider other than the one free model, including a local server.
 - Stop behaviour: whether an interrupted session ends its child processes.
   RP-615 measured that for 2.4.4 on Windows and found survivors.
