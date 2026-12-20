@@ -54,12 +54,27 @@
  * checked against `isRulebookPath` (`unattended-flag.mjs`, the one source
  * for "is this path part of the rulebook"): a rulebook path must equal,
  * exactly, an entry of `allow`, or the whole attempt is refused
- * `rulebook-outside-allow`. A rulebook path's exemption is from `scope`
+ * `rulebook-outside-allow` — see `test/template/runner-verify.test.ts`
+ * (absent in a generated rig), the "RP-685 — verifyAttemptDiff: the per-item
+ * rulebook allow list" describe block: › "refuses a changed rulebook path
+ * that is off the item's allow list, even though it is outside scope
+ * entirely", › "accepts a changed rulebook path that is exactly on the
+ * item's allow list, even though it is outside scope entirely", and ›
+ * "refuses any changed rulebook path for an item with no allow list at all".
+ * A rulebook path's exemption is from `scope`
  * ONLY — checked instead of `scope`, never in addition to it, so a rulebook
  * path is never incidentally "in scope" and a non-rulebook path is never
  * judged against `allow` — it is never an exemption from the symlink/gitlink
  * refusal or the secret sweep further below, both of which still run on a
- * rulebook path exactly as on any other. RP-685 round 1 fixed the original
+ * rulebook path exactly as on any other, see
+ * `test/template/runner-verify.test.ts` (absent in a generated rig), the
+ * "RP-685 round 2 — verifyAttemptDiff: the secret sweep still runs on an
+ * allow-listed rulebook path" describe block: › "refuses an allow-listed
+ * rule file whose new content carries a credential value, with the same
+ * blob-sweep reason an ordinary file would get" and › "refuses an
+ * allow-listed rulebook path whose own name carries a secrets.mjs credential
+ * shape, proving the path-name sweep is not skipped for a rulebook path
+ * either". RP-685 round 1 fixed the original
  * gap, where the rulebook loop's own `continue` inside the scope loop also
  * skipped that scope loop's symlink/gitlink check for a rulebook path — see
  * `test/template/runner-verify.test.ts` (absent in a generated rig), the
@@ -106,7 +121,21 @@
  *     further (APFS folds U+017F LATIN SMALL LETTER LONG S to `s`) can make a
  *     diff path this classification does NOT read as a rulebook path resolve,
  *     on disk, to a file that actually is one. That needs a deliberately
- *     crafted path and is not caught here.
+ *     crafted path and is not caught here — see
+ *     `test/template/unattended-flag.test.ts` (absent in a generated rig) ›
+ *     "is false for a "skills" path spelled with U+017F in place of the first
+ *     "s", while the plain spelling is true" for `isRulebookPath` itself, and
+ *     this file's own `test/template/runner-verify.test.ts` (absent in a
+ *     generated rig) › "refuses a changed path spelled with U+017F (LATIN
+ *     SMALL LETTER LONG S) in "skills" by scope alone, never
+ *     rulebook-outside-allow" for the behaviour this limit produces;
+ *   - the raw diff is read with `--ignore-submodules=none`, so a repository
+ *     configuring `diff.ignoreSubmodules` (any value other than the git
+ *     default) cannot make a new gitlink entry vanish from the diff entirely
+ *     and so skip the symlink/gitlink refusal above — see
+ *     `test/template/runner-verify.test.ts` (absent in a generated rig) ›
+ *     "still refuses a new gitlink even when the gitDir repository sets
+ *     diff.ignoreSubmodules=all".
  */
 import { execFileSync } from 'node:child_process';
 import { withoutGitLocation } from '../git-env.mjs';
@@ -200,7 +229,16 @@ export async function verifyAttemptDiff({
 
   let rawDiff;
   try {
-    rawDiff = git(['diff', '--raw', '--no-renames', '--no-abbrev', '-z', base, head]);
+    rawDiff = git([
+      'diff',
+      '--raw',
+      '--no-renames',
+      '--no-abbrev',
+      '-z',
+      '--ignore-submodules=none',
+      base,
+      head,
+    ]);
   } catch {
     // Fixed phrase only, per this file's own header: never the git argv or
     // stderr, either of which could carry session-influenced text.

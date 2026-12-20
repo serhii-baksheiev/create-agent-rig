@@ -1477,16 +1477,21 @@ describe('RP-685 — verifyAttemptDiff: the per-item rulebook allow list', () =>
 });
 
 /**
- * RP-685 round-1 review finding (A) — the rulebook loop above (lines ~205-215
- * of `verify.mjs`) decides a rulebook path against `allow` INSTEAD of the
- * symlink/gitlink/scope checks, via `if (isRulebookPath(entry.path)) continue;`
- * in the scope loop right after it. That `continue` skips the
- * `entry.newMode === '120000' || '160000'` refusal for every rulebook path —
- * including one that IS on the item's own allow list — so a symlink or
- * gitlink written at an allow-listed rulebook path is, today, swept for
- * secrets like any other blob and accepted. The fixtures below mirror "refuses
- * new in-scope symlink and gitlink entries…" above (same `update-index
- * --cacheinfo` technique), but allow-listed rather than scoped.
+ * RP-685 round-1 review finding (A) — FIXED, by the time this file reads
+ * `verify.mjs`. Before the fix, the rulebook-allow loop decided a rulebook
+ * path against `allow` INSTEAD of the symlink/gitlink/scope checks, via
+ * `if (isRulebookPath(entry.path)) continue;` inside the scope loop. That
+ * `continue` skipped the `entry.newMode === '120000' || '160000'` refusal for
+ * every rulebook path — including one that IS on the item's own allow list —
+ * so a symlink or gitlink written at an allow-listed rulebook path was swept
+ * for secrets like any other blob and accepted. The fix moved the
+ * symlink/gitlink refusal ahead of the rulebook-allow loop, over every entry
+ * unconditionally — see `verify.mjs`'s own header and its "RP-685 round 1 —
+ * the symlink/gitlink refusal runs first" comment, immediately above the loop
+ * that does it, rather than a line number here that the next edit would make
+ * stale. The fixtures below mirror "refuses new in-scope symlink and gitlink
+ * entries…" above (same `update-index --cacheinfo` technique), but
+ * allow-listed rather than scoped.
  */
 describe('RP-685 round 1 — verifyAttemptDiff: a symlink or gitlink at an allow-listed rulebook path', () => {
   it('refuses an existing allow-listed rule file type-changed to a symlink', async (ctx) => {
@@ -1616,8 +1621,8 @@ describe('RP-685 round 1 — verifyAttemptDiff: a symlink or gitlink at an allow
  * exactly like an ordinary edit at the same text. Each test below is
  * independently proven non-vacuous: every one of them was run once against a
  * one-line mutation of `verify.mjs`'s rulebook-allow loop and observed to
- * fail before the mutation was reverted byte-for-byte (see this task's
- * report for the mutation diff and the failing output).
+ * fail, then the mutation was reverted byte-for-byte before this file was
+ * committed.
  */
 describe('RP-685 round 1 — verifyAttemptDiff: pinning the existing allow-list behaviour against broad scope and diff edge cases', () => {
   it('holds an off-list rulebook path to rulebook-outside-allow even when scope is the single globstar **', async (ctx) => {
@@ -1886,6 +1891,230 @@ describe('RP-685 round 1 — verifyAttemptDiff: pinning the existing allow-list 
       });
 
       expect(result).toEqual({ refused: 'rulebook-outside-allow', reason: expect.any(String) });
+    });
+  });
+});
+
+/**
+ * RP-685 round 2 — code review finding (test integrity): the two secret-sweep
+ * loops in `verify.mjs` (path-name, then blob content) iterate EVERY changed
+ * entry unconditionally — neither the rulebook-allow loop above nor the
+ * scope loop's `if (isRulebookPath(entry.path)) continue;` ever reaches
+ * either sweep loop, so a rulebook path that IS on the item's own allow list
+ * is swept for secrets exactly like any other path. Both tests below are
+ * green today. Mutation evidence (applied, observed, reverted byte-for-byte
+ * with `git checkout --`, confirmed by `git status --short` showing only
+ * this project's test-file changes): adding
+ * `if (isRulebookPath(entry.path)) continue;` to the head of the path-name
+ * sweep loop (`verify.mjs`, the `for (const entry of entries) { if
+ * (findSecretValues(entry.path).length > 0) … }` loop) turned the second
+ * test below from `refused: 'secret-in-diff'` to `{ ok: true }`; the same
+ * mutation at the head of the blob-content sweep loop (the `sweptClean`
+ * loop) turned the first test below from `refused: 'secret-in-diff'` to
+ * `{ ok: true }`.
+ */
+describe('RP-685 round 2 — verifyAttemptDiff: the secret sweep still runs on an allow-listed rulebook path', () => {
+  it('refuses an allow-listed rule file whose new content carries a credential value, with the same blob-sweep reason an ordinary file would get', async (ctx) => {
+    skipUnless(ctx, process.platform !== 'win32', WIN32_REASON);
+    await withRoot(async (root) => {
+      const token = 'a9b8c7d6';
+      const secret = makeSweepSecret();
+      const { origin, clone, base } = await setupRepo(root);
+      await mkdir(path.join(clone, '.claude', 'rules'), { recursive: true });
+      await writeFile(path.join(clone, '.claude', 'rules', 'workflow.md'), `${secret}\n`, 'utf8');
+      gitOk(['add', '-A'], clone);
+      gitOk(['commit', '-q', '-m', 'leak a secret into an allow-listed rule file'], clone);
+      const head = pushAttempt(clone, origin, `attempt-${token}`);
+
+      const compiled = await compileScope(['src/**']);
+      if (!compiled.ok) throw new Error(`fixture scope failed to compile: ${compiled.reason}`);
+
+      const { verifyAttemptDiff } = await load();
+      const result = await verifyAttemptDiff({
+        gitDir: origin,
+        base,
+        head,
+        scope: compiled.scope,
+        tokenValues: [secret],
+        allow: ['.claude/rules/workflow.md'],
+      });
+
+      expect(result).toEqual({ refused: 'secret-in-diff', reason: expect.any(String) });
+      expect(JSON.stringify(result)).not.toContain(secret);
+    });
+  });
+
+  // RP-685's five allow-eligible families, narrowed by round 2's own `.md`
+  // rule, cannot name a credential FILE (no allow-eligible path can end in
+  // one of `lib/secrets.mjs`'s own credential extensions/basenames and ALSO
+  // end in `.md`) — but the path-name sweep below is `findSecretValues`, a
+  // credential-SHAPE text scan, never `isCredentialPath`'s name-based check,
+  // and a `.md`-ending path can still carry a recognised credential shape as
+  // part of its own text. This is therefore the real case, not a fallback to
+  // an off-list or non-rulebook path.
+  it('refuses an allow-listed rulebook path whose own name carries a secrets.mjs credential shape, proving the path-name sweep is not skipped for a rulebook path either', async (ctx) => {
+    skipUnless(ctx, process.platform !== 'win32', WIN32_REASON);
+    await withRoot(async (root) => {
+      const token = 'd6c7b8a9';
+      const ghpPrefix = 'ghp_';
+      const ghpTail = 'X4mP9kQ2wZ8tN3dH6qLy';
+      const shapedValue = `${ghpPrefix}${ghpTail}`;
+      const { origin, clone, base } = await setupRepo(root);
+      await mkdir(path.join(clone, '.claude', 'rules'), { recursive: true });
+      const allowEntry = `.claude/rules/${shapedValue}.md`;
+      await writeFile(
+        path.join(clone, '.claude', 'rules', `${shapedValue}.md`),
+        'ordinary, secret-free rule text\n',
+        'utf8',
+      );
+      gitOk(['add', '-A'], clone);
+      gitOk(['commit', '-q', '-m', 'add a rule file named after a credential shape'], clone);
+      const head = pushAttempt(clone, origin, `attempt-${token}`);
+
+      const compiled = await compileScope(['src/**']);
+      if (!compiled.ok) throw new Error(`fixture scope failed to compile: ${compiled.reason}`);
+
+      const { verifyAttemptDiff } = await load();
+      // `tokenValues` deliberately does NOT contain `shapedValue` — only
+      // `findSecretValues` scanning the path text itself can be what refuses
+      // this, same isolation as "refuses a path name carrying a secrets.mjs
+      // credential shape…" far above.
+      const result = await verifyAttemptDiff({
+        gitDir: origin,
+        base,
+        head,
+        scope: compiled.scope,
+        tokenValues: [token],
+        allow: [allowEntry],
+      });
+
+      expect(result).toEqual({
+        refused: expect.stringMatching(/\S/),
+        reason: expect.stringMatching(/\S/),
+      });
+      expect(JSON.stringify(result)).not.toContain(shapedValue);
+    });
+  });
+});
+
+/**
+ * RP-685 round 2 — prose review finding: `verify.mjs`'s own header names a
+ * documented classification limit — `isRulebookPath` compares case-folded
+ * ASCII only, so it does not fold a character the way APFS's own
+ * case-insensitive comparison folds it (APFS folds U+017F LATIN SMALL LETTER
+ * LONG S to plain "s"). This test is the direct evidence for that bullet
+ * (quoted by name from `verify.mjs`'s header pointer): `isRulebookPath` is
+ * tested directly, independently, in `unattended-flag.test.ts` — see
+ * "isRulebookPath: does not fold U+017F (LATIN SMALL LETTER LONG S) to a
+ * plain "s" — the documented classification limit (RP-685 round 2)" — and
+ * this test is the behavioural half: `verifyAttemptDiff` treats a path
+ * spelled with U+017F by `scope` ALONE, never by `allow`, because it is not
+ * classified as a rulebook path at all. Green today — it pins a documented
+ * limit, not a gap this suite claims to close.
+ */
+describe('RP-685 round 2 — verifyAttemptDiff: the isRulebookPath classification limit (APFS/U+017F)', () => {
+  it('refuses a changed path spelled with U+017F (LATIN SMALL LETTER LONG S) in "skills" by scope alone, never rulebook-outside-allow', async (ctx) => {
+    skipUnless(ctx, process.platform !== 'win32', WIN32_REASON);
+    await withRoot(async (root) => {
+      const token = 'a1b2c3d4';
+      const { origin, clone, base } = await setupRepo(root);
+      const longSDir = path.join(clone, '.claude', '\u017fkills', 's');
+      await mkdir(longSDir, { recursive: true });
+      await writeFile(path.join(longSDir, 'SKILL.md'), 'ordinary skill text\n', 'utf8');
+      gitOk(['add', '-A'], clone);
+      gitOk(['commit', '-q', '-m', 'add a skill file under a long-s spelled directory'], clone);
+      const head = pushAttempt(clone, origin, `attempt-${token}`);
+
+      const compiled = await compileScope(['src/**']);
+      if (!compiled.ok) throw new Error(`fixture scope failed to compile: ${compiled.reason}`);
+
+      const { verifyAttemptDiff } = await load();
+      const result = await verifyAttemptDiff({
+        gitDir: origin,
+        base,
+        head,
+        scope: compiled.scope,
+        tokenValues: [token],
+        // No `allow` at all: if this path were (mis-)classified as a
+        // rulebook path, an absent `allow` would refuse it
+        // `rulebook-outside-allow` (see "refuses any changed rulebook path
+        // for an item with no allow list at all" above) — it must not.
+      });
+
+      expect(result).toEqual({ refused: 'diff-out-of-scope', reason: expect.any(String) });
+    });
+  });
+});
+
+/**
+ * RP-685 round 2 — security review finding (deliberate evasion, pre-existing):
+ * `verify.mjs`'s own `git diff --raw` call does not pass
+ * `--ignore-submodules=none`, so a repository that configures
+ * `diff.ignoreSubmodules=all` makes a newly added gitlink vanish from the raw
+ * diff entirely — confirmed independently of `verifyAttemptDiff`, with a
+ * plain `git diff --raw` against the same two commits, that the gitlink line
+ * disappears with this config set and reappears with
+ * `--ignore-submodules=none` appended. RED today: with no entries at all to
+ * inspect, `verifyAttemptDiff` returns `{ ok: true }` instead of refusing the
+ * gitlink the symlink/gitlink rule above exists to catch.
+ */
+describe('RP-685 round 2 — verifyAttemptDiff: the raw diff argv must not be fooled by a configured diff.ignoreSubmodules', () => {
+  it('still refuses a new gitlink even when the gitDir repository sets diff.ignoreSubmodules=all', async (ctx) => {
+    skipUnless(ctx, process.platform !== 'win32', WIN32_REASON);
+    await withRoot(async (root) => {
+      const token = 'e5f6a7b8';
+      const { origin, clone, base } = await setupRepo(root);
+      const entryPath = 'src/new-gitlink';
+
+      gitOk(['update-index', '--add', '--cacheinfo', `160000,${base},${entryPath}`], clone);
+      gitOk(['commit', '-q', '-m', 'add an in-scope gitlink entry'], clone);
+      const head = pushAttempt(clone, origin, `attempt-${token}`);
+
+      // A deliberate evasion: a repository config that tells `git diff` to
+      // ignore every submodule/gitlink change entirely.
+      gitOk(['config', 'diff.ignoreSubmodules', 'all'], origin);
+
+      // Independent-oracle confirmation, via a plain `git diff --raw` with no
+      // `--ignore-submodules` override at all — never `verifyAttemptDiff`
+      // itself — that this config really does hide the gitlink from the
+      // exact diff invocation `verify.mjs` otherwise uses.
+      expect(
+        gitOk(['diff', '--raw', '--no-renames', '--no-abbrev', '-z', base, head], origin),
+        'fixture sanity: a plain git diff --raw must be fooled by this config',
+      ).toBe('');
+      expect(
+        gitOk(
+          [
+            'diff',
+            '--raw',
+            '--no-renames',
+            '--no-abbrev',
+            '-z',
+            '--ignore-submodules=none',
+            base,
+            head,
+          ],
+          origin,
+        ),
+        'fixture sanity: --ignore-submodules=none must still show the gitlink',
+      ).toContain(entryPath);
+
+      const compiled = await compileScope(['src/**']);
+      if (!compiled.ok) throw new Error(`fixture scope failed to compile: ${compiled.reason}`);
+
+      const { verifyAttemptDiff } = await load();
+      const result = await verifyAttemptDiff({
+        gitDir: origin,
+        base,
+        head,
+        scope: compiled.scope,
+        tokenValues: [token],
+      });
+
+      expect(result).toEqual({
+        refused: 'diff-out-of-scope',
+        reason: 'a new symlink or gitlink is never in scope',
+      });
     });
   });
 });

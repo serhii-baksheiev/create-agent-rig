@@ -48,18 +48,46 @@
  *
  * RP-685 round 1 — "one exact file" is enforced, not just claimed.
  * `isAllowEligiblePath` below refuses, before the family-prefix test ever
- * runs: a backslash or a control character (U+0000–U+001F, U+007F) anywhere
- * in the entry; a path component, once split on `/`, that is empty, `.`, or
- * `..`, or that ends in a dot or a space, or starts with a space; and a final
- * component whose name ends — case-insensitively — in `.mjs`, `.cjs`, `.js`,
- * `.ts`, `.sh` or `.py`. The last rule means `allow` names a rulebook
- * DOCUMENT, never a script, even one that otherwise sits in an
- * allow-eligible family (a skill's own `.mjs` helper, a hook-shaped `.sh`).
- * See `test/template/runner-config.test.ts` (absent in a generated rig) ›
- * "refuses an allow entry with %s" (the non-exact-spelling table) and ›
+ * runs: a path component, once split on `/`, that is empty, `.`, or `..`, or
+ * that ends in a dot or a space, or starts with a space. (Round 1 also
+ * refused a backslash and a control character here, and round 2 below folded
+ * both into one wider rule.) See `test/template/runner-config.test.ts`
+ * (absent in a generated rig) › "refuses an allow entry with %s" (the
+ * non-exact-spelling table).
+ *
+ * RP-685 round 2 — code review finding (contract drift) and security review
+ * finding (broken authorization): round 1's own `allow` rule, by both this
+ * header's and the amendment's own words, is a POSITIVE set — "names a
+ * rulebook DOCUMENT, never a script" — but round 1's actual check was a
+ * six-extension DENY list (`.mjs`, `.cjs`, `.js`, `.ts`, `.sh`, `.py`,
+ * case-insensitively), which let through every spelling outside those six:
+ * `.bash`, `.zsh`, `.ps1`, `.mts`, `.cts`, `.jsx`, `.rb`, `.pl`, an
+ * extensionless file, and a directory entry with its trailing slash
+ * stripped. The rule is now genuinely positive and decided from the file
+ * name alone — it reads nothing about what a `.md` file actually contains:
+ * an entry is eligible only if its final `/`-split component ends in the
+ * literal, lowercase, three characters `.md` (so `.MD`, `.mdx` and `.md.mjs`
+ * are all refused), AND every character in the whole entry is printable
+ * ASCII (U+0020–U+007E) — which refuses a backslash, every control character
+ * (U+0000–U+001F, U+007F) round 1 already refused, and every other
+ * non-ASCII or non-printable character (a non-breaking space, a zero-width
+ * space, a line separator, a fullwidth solidus, APFS's own U+017F fold
+ * target, and the rest) in the same one forward pass over the entry's
+ * character codes, never a second regular expression. An entry is therefore
+ * one Markdown document inside one of the three allow-eligible directory
+ * families, or exactly `AGENTS.md` or `CLAUDE.md` — never a script, never an
+ * extensionless file, never a directory, whatever that file's own content
+ * happens to be. See `test/template/runner-config.test.ts` (absent in a
+ * generated rig) › "refuses an allow entry with %s" (round 1's
+ * non-exact-spelling table, round 2's non-markdown table, and round 2's
+ * non-printable-ASCII table all share this title), ›
  * "refuses %s, a script file name, even though its family is otherwise
- * allow-eligible", and › "still accepts a plain document in each
- * allow-eligible family".
+ * allow-eligible", › "still accepts a plain document in each allow-eligible
+ * family", › "still accepts a plain, lowercase-.md document in each
+ * allow-eligible family (unchanged by this rule)", › "refuses a backslash
+ * inside the final component, and a backslash used as the family
+ * separator", and › "refuses a leading space inside a later component, and a
+ * leading space on the whole entry".
  */
 
 import { isAbsolute } from 'node:path';
@@ -107,19 +135,20 @@ const ALLOW_ELIGIBLE_DIR_PREFIXES = Object.freeze([
 const ALLOW_ELIGIBLE_FILES = Object.freeze(['AGENTS.md', 'CLAUDE.md']);
 const GLOB_CHARACTERS = /[*?[\]{}]/;
 
-// RP-685 round 1 — one forward pass over `entry` by character code, no
-// regular expression: a backslash, or a control character (U+0000–U+001F,
-// U+007F).
-function hasControlOrBackslashCharacter(entry) {
+// RP-685 round 2 — one forward pass over `entry` by character code, no
+// regular expression (a regular expression matching a control character is
+// linter-refused): a backslash, or any character outside the printable
+// ASCII range (U+0020–U+007E). That range excludes every control character
+// (U+0000–U+001F, U+007F — round 1's own check) and every other non-ASCII or
+// non-printable character in the same pass, so this single function replaces
+// round 1's narrower `hasControlOrBackslashCharacter`.
+function hasBackslashOrNonPrintableAsciiCharacter(entry) {
   for (let i = 0; i < entry.length; i += 1) {
     const code = entry.charCodeAt(i);
-    if (code <= 0x1f || code === 0x7f || code === 0x5c) return true;
+    if (code === 0x5c || code < 0x20 || code > 0x7e) return true;
   }
   return false;
 }
-
-// RP-685 round 1 finding (D) — `allow` names a document, never a script.
-const SCRIPT_EXTENSIONS = Object.freeze(['.mjs', '.cjs', '.js', '.ts', '.sh', '.py']);
 
 /**
  * RP-685 round 1 finding (C) — is any `/`-split component of the entry NOT
@@ -135,20 +164,21 @@ const hasIneligibleComponent = (components) =>
     return component.startsWith(' ');
   });
 
-/** Case-insensitive, final-component-only — see finding (D) above. */
-const endsWithScriptExtension = (finalComponent) => {
-  const folded = finalComponent.toLowerCase();
-  return SCRIPT_EXTENSIONS.some((extension) => folded.endsWith(extension));
-};
+/**
+ * RP-685 round 2 — is the final `/`-split component NOT exactly a Markdown
+ * document: case-sensitive, so only a literal lowercase `.md` suffix
+ * qualifies (`.MD`, `.mdx` and `.md.mjs` do not). See this file's header.
+ */
+const isNotMarkdownDocument = (finalComponent) => !finalComponent.endsWith('.md');
 
 /** Shape + family check for one `items[].allow` entry — see this file's header. */
 const isAllowEligiblePath = (entry) => {
   if (typeof entry !== 'string' || entry === '') return false;
   if (entry.endsWith('/') || GLOB_CHARACTERS.test(entry)) return false;
-  if (hasControlOrBackslashCharacter(entry)) return false;
+  if (hasBackslashOrNonPrintableAsciiCharacter(entry)) return false;
   const components = entry.split('/');
   if (hasIneligibleComponent(components)) return false;
-  if (endsWithScriptExtension(components[components.length - 1])) return false;
+  if (isNotMarkdownDocument(components[components.length - 1])) return false;
   if (ALLOW_ELIGIBLE_FILES.includes(entry)) return true;
   return ALLOW_ELIGIBLE_DIR_PREFIXES.some(
     (prefix) => entry.startsWith(prefix) && entry.length > prefix.length,

@@ -458,6 +458,35 @@ describe('readUnattended: what the flag file says, or that it cannot be read', (
   });
 
   /**
+   * RP-685 round 2 — prose review finding: the documented classification
+   * limit this module's fold is stated against (`runner/verify.mjs`'s own
+   * header, and the comment on `canonicalRulebookPath`/`isRulebookPath`
+   * above): the case fold here is `String.prototype.toLowerCase`, ASCII case
+   * only — it does not fold a character the way APFS's own case-insensitive
+   * comparison folds it. APFS folds U+017F LATIN SMALL LETTER LONG S to
+   * plain "s" (confirmed directly against a real APFS volume for this task,
+   * independently of this module: creating a directory spelled with U+017F
+   * and then testing for the plain-"s" spelling resolves to the same
+   * directory) — so a diff path spelled with U+017F in "skills" is, on such a
+   * volume, the exact same file as the canonical `.claude/skills/` rulebook
+   * path, while this comparison sees two different strings and judges only
+   * the literal one.
+   *
+   * Independent oracle: both strings below are written out literally in this
+   * test, never derived from one another by a fold the fix might also
+   * supply (`invariants.md`, "the independent-oracle invariant").
+   */
+  describe('isRulebookPath: does not fold U+017F (LATIN SMALL LETTER LONG S) to a plain "s" — the documented classification limit (RP-685 round 2)', () => {
+    it('is false for a "skills" path spelled with U+017F in place of the first "s", while the plain spelling is true', async () => {
+      const { isRulebookPath } = (await load()) as unknown as {
+        isRulebookPath: (rel: string) => boolean;
+      };
+      expect(isRulebookPath('.claude/\u017fkills/s/SKILL.md')).toBe(false);
+      expect(isRulebookPath('.claude/skills/s/SKILL.md')).toBe(true);
+    });
+  });
+
+  /**
    * RP-243 — `canonicalRulebookPath`/`isRulebookPath` compare the literal
    * spelling of a path component. Win32 strips a TRAILING dot or space from
    * each path component when it actually creates the file — `cmd /c "echo x

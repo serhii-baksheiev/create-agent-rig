@@ -572,11 +572,13 @@ describe('RP-685 round 1 — loadRunnerConfig refuses a non-exact items[].allow 
 
 /**
  * RP-685 round-1 review finding (D) — the owner-accepted amendment text says
- * an item's allow list may name "any script" under an allow-eligible family;
- * the dispatching session's strict reading is that `allow` names rulebook
- * DOCUMENTS only, never an executable file, so an entry whose name ends in
- * one of the six script extensions below must be refused even though its
- * directory family is otherwise allow-eligible.
+ * an item's allow list may NOT name a script, even one that otherwise sits in
+ * an allow-eligible family: `allow` names rulebook DOCUMENTS only, never an
+ * executable file, so an entry whose name ends in one of the six script
+ * extensions below must be refused even though its directory family is
+ * otherwise allow-eligible. (Superseded by RP-685 round 2's positive `.md`
+ * rule further down this file — these six extensions stay refused under that
+ * rule too, so this table and its test are kept rather than replaced.)
  */
 const SCRIPT_EXTENSION_ALLOW_ENTRIES = Object.freeze([
   '.claude/skills/new-invariant/guard-invariant.example.mjs',
@@ -615,5 +617,180 @@ describe('RP-685 round 1 — loadRunnerConfig refuses an items[].allow entry tha
         config: { items: { 'RP-1': { allow: [entry] } } },
       });
     }
+  });
+});
+
+/**
+ * RP-685 round 2 — code review finding (contract drift) and security review
+ * finding (broken authorization): the six-extension denylist
+ * (`SCRIPT_EXTENSIONS` above) is not what either the header comment or the
+ * amendment actually promises. `allow` must name a rulebook DOCUMENT and
+ * nothing else — a POSITIVE rule, decided from the final component alone:
+ * it must end in the literal, lowercase three characters `.md`. Everything
+ * below is refused under THAT rule even though every one of these rows is
+ * accepted TODAY by the six-extension denylist alone (reproduced by the
+ * security reviewer: `.bash`, `.mts`, `.ps1`, `.zsh`, an extensionless file,
+ * and the two directory entries all validate `ok` against the current
+ * `isAllowEligiblePath`). Each row is paired with the same canonical,
+ * accepted `.claude/rules/workflow.md` entry as every other table in this
+ * file, so a refusal here can only be about THIS entry.
+ */
+const NON_MARKDOWN_ALLOW_ENTRIES: Array<[string, string]> = [
+  ['a .bash script extension', '.claude/skills/x/run.bash'],
+  ['a .zsh script extension', '.claude/skills/x/run.zsh'],
+  ['a .ps1 script extension', '.claude/skills/x/run.ps1'],
+  ['an .mts script extension', '.claude/skills/x/run.mts'],
+  ['a .cts script extension', '.claude/skills/x/run.cts'],
+  ['a .jsx script extension', '.claude/skills/x/run.jsx'],
+  ['a .rb script extension', '.claude/skills/x/run.rb'],
+  ['a .pl script extension', '.claude/skills/x/run.pl'],
+  ['no extension at all', '.claude/skills/x/run'],
+  [
+    'a directory entry with no trailing slash (.claude/skills/new-invariant)',
+    '.claude/skills/new-invariant',
+  ],
+  ['a directory entry with no trailing slash (.claude/skills/loop)', '.claude/skills/loop'],
+  ['an uppercase .MD extension', '.claude/rules/x.MD'],
+  ['a .md.mjs double extension', '.claude/rules/x.md.mjs'],
+  ['an .mdx extension', '.claude/rules/x.mdx'],
+  ['a trailing U+00A0 (NBSP) after .md', '.claude/rules/x.md\u00a0'],
+  ['an NTFS-ADS-shaped suffix after .mjs', '.claude/skills/x/run.mjs::$DATA'],
+];
+
+describe('RP-685 round 2 — loadRunnerConfig refuses an items[].allow entry whose final component is not exactly ".md", replacing the six-extension denylist (code/security review finding)', () => {
+  it.each(NON_MARKDOWN_ALLOW_ENTRIES)('refuses an allow entry with %s', async (_label, entry) => {
+    const { loadRunnerConfig } = await load();
+
+    const result = loadRunnerConfig(withAllow([entry]));
+    expect(result).toEqual({ ok: false, reason: 'invalid-items' });
+
+    // Contrast, in the same row — see the sibling describe blocks above for
+    // why this is what keeps the row red only on the rule under test.
+    const canonical = loadRunnerConfig(withAllow(['.claude/rules/workflow.md']));
+    expect(canonical.ok).toBe(true);
+  });
+
+  it('still accepts a plain, lowercase-.md document in each allow-eligible family (unchanged by this rule)', async () => {
+    const { loadRunnerConfig } = await load();
+
+    const documents = [
+      '.claude/skills/loop/SKILL.md',
+      '.claude/rules/workflow.md',
+      '.claude/agents/code-reviewer.md',
+      'AGENTS.md',
+      'CLAUDE.md',
+    ];
+    for (const entry of documents) {
+      const result = loadRunnerConfig(withAllow([entry]));
+      expect(result, `document ${entry} must still be accepted`).toMatchObject({
+        ok: true,
+        config: { items: { 'RP-1': { allow: [entry] } } },
+      });
+    }
+  });
+});
+
+/**
+ * RP-685 round 2 — security review finding (broken authorization), the
+ * "printable ASCII only" half of the same fix: an entry's final component
+ * can end in the literal characters `.md` while still carrying a character
+ * nothing above refuses — none of these seven is a control character
+ * (already refused by `hasControlOrBackslashCharacter`, U+0000–U+001F and
+ * U+007F only) and none of them is caught by the `.md`-only rule above,
+ * since every entry below genuinely ends in `.md`. Each one is embedded
+ * INSIDE a path component (never at the family-prefix or extension
+ * boundary) so this table is isolated from the `NON_MARKDOWN_ALLOW_ENTRIES`
+ * table above: a Green that only replaces the six-extension denylist with a
+ * `.md`-suffix check, and refuses nothing else, leaves every row here
+ * accepted.
+ */
+const NON_PRINTABLE_ASCII_ALLOW_ENTRIES: Array<[string, string]> = [
+  ['an embedded non-breaking space (U+00A0)', '.claude/rules/x\u00a0y.md'],
+  ['an embedded zero-width space (U+200B)', '.claude/rules/x\u200by.md'],
+  ['an embedded line separator (U+2028)', '.claude/rules/x\u2028y.md'],
+  ['an embedded soft hyphen (U+00AD)', '.claude/rules/x\u00ady.md'],
+  ['an embedded NEL control character (U+0085)', '.claude/rules/x\u0085y.md'],
+  ['an embedded fullwidth solidus (U+FF0F)', '.claude/rules/x\uff0fy.md'],
+  ['an embedded LATIN SMALL LETTER LONG S (U+017F)', '.claude/rules/x\u017fy.md'],
+];
+
+describe('RP-685 round 2 — loadRunnerConfig refuses an items[].allow entry carrying a non-ASCII or non-printable character anywhere, even when the family and the .md extension are otherwise valid (security review finding)', () => {
+  it.each(NON_PRINTABLE_ASCII_ALLOW_ENTRIES)(
+    'refuses an allow entry with %s',
+    async (_label, entry) => {
+      const { loadRunnerConfig } = await load();
+
+      const result = loadRunnerConfig(withAllow([entry]));
+      expect(result).toEqual({ ok: false, reason: 'invalid-items' });
+
+      // Contrast, in the same row — a plain-ASCII entry one character shorter
+      // (no inserted character at all) still passes.
+      const canonical = loadRunnerConfig(withAllow(['.claude/rules/xy.md']));
+      expect(canonical.ok).toBe(true);
+    },
+  );
+});
+
+/**
+ * RP-685 round 2 — code review finding (test integrity): two spellings each
+ * for the backslash rule and the leading-space rule, every one of them
+ * ending in `.md` so the NEW positive rule above never refuses it first (the
+ * round-1 table's own backslash row, `.claude/rules/x\..\hooks\g.mjs`, is
+ * refused by the extension rule alone — the review's own finding). Mutation
+ * evidence for each row is recorded in this file's own Red-step report
+ * (applied, observed, then reverted byte-for-byte with `git checkout --`):
+ *
+ *   - `.claude/rules/x\y.md` (a backslash inside the final component): with
+ *     the `code === 0x5c` branch removed from
+ *     `hasControlOrBackslashCharacter` (config.mjs), this ONE row alone
+ *     turns green — every other check still passes this entry (the family
+ *     prefix, the `.md` suffix, no ineligible component) — so this row
+ *     isolates the backslash rule by itself.
+ *   - `.claude\rules\x.md` (backslash used AS the path separator, so the
+ *     whole string is a single component): the SAME removal leaves this row
+ *     red — with no `/` anywhere the string never matches
+ *     `.claude/rules/`'s own `startsWith` family-prefix test, so the family
+ *     check refuses it regardless of the backslash rule. This row does not
+ *     isolate the backslash check on its own; it is kept because it is the
+ *     literal "otherwise eligible" spelling the round-2 brief names, and the
+ *     non-isolation is itself the reported evidence.
+ *   - `.claude/rules/ x.md` (a leading space on a later component): with the
+ *     `component.startsWith(' ')` branch removed from
+ *     `hasIneligibleComponent` (config.mjs), this ONE row alone turns
+ *     green — isolating the leading-space rule.
+ *   - ` .claude/rules/x.md` (a leading space on the WHOLE entry, i.e. on its
+ *     first component): the SAME removal leaves this row red too, but for
+ *     the SAME branch — the leading space sits on the path's first
+ *     component (` .claude`), which the very same `startsWith(' ')` check
+ *     also catches; once it is removed, the family-prefix check is what
+ *     refuses it next (the entry no longer starts with the literal text
+ *     `.claude/rules/`). Both rows exercise one branch, not two; kept for
+ *     the same literal-spelling reason as the backslash pair above.
+ */
+describe('RP-685 round 2 — loadRunnerConfig refuses a backslash or a leading space on an otherwise-eligible, .md-ending allow entry (test integrity finding)', () => {
+  it('refuses a backslash inside the final component, and a backslash used as the family separator', async () => {
+    const { loadRunnerConfig } = await load();
+
+    const backslashInComponent = loadRunnerConfig(withAllow(['.claude/rules/x\\y.md']));
+    expect(backslashInComponent).toEqual({ ok: false, reason: 'invalid-items' });
+
+    const backslashAsSeparator = loadRunnerConfig(withAllow(['.claude\\rules\\x.md']));
+    expect(backslashAsSeparator).toEqual({ ok: false, reason: 'invalid-items' });
+
+    const canonical = loadRunnerConfig(withAllow(['.claude/rules/workflow.md']));
+    expect(canonical.ok).toBe(true);
+  });
+
+  it('refuses a leading space inside a later component, and a leading space on the whole entry', async () => {
+    const { loadRunnerConfig } = await load();
+
+    const leadingSpaceComponent = loadRunnerConfig(withAllow(['.claude/rules/ x.md']));
+    expect(leadingSpaceComponent).toEqual({ ok: false, reason: 'invalid-items' });
+
+    const leadingSpaceWholeEntry = loadRunnerConfig(withAllow([' .claude/rules/x.md']));
+    expect(leadingSpaceWholeEntry).toEqual({ ok: false, reason: 'invalid-items' });
+
+    const canonical = loadRunnerConfig(withAllow(['.claude/rules/workflow.md']));
+    expect(canonical.ok).toBe(true);
   });
 });
