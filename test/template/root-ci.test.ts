@@ -80,6 +80,20 @@ const expensiveWorkflow = async (): Promise<string> => {
   return candidates[0] ?? '';
 };
 
+/** The keys nested directly under one top-level event of an `on:` block. */
+const nestedKeysOf = (onBlock: string, event: string): string[] => {
+  const lines = onBlock.split('\n');
+  const start = lines.findIndex((line) => new RegExp(`^ {2}${event}:\\s*$`).test(line));
+  if (start === -1) return [];
+  const keys: string[] = [];
+  for (const line of lines.slice(start + 1)) {
+    if (/^ {2}\S/.test(line) && !/^ {2}#/.test(line)) break;
+    const key = line.match(/^ {4}([\w-]+):/)?.[1];
+    if (key) keys.push(key);
+  }
+  return keys;
+};
+
 describe('root CI keeps ordinary pull requests fast and least-privileged', () => {
   it('grants the root workflow read-only repository contents', async () => {
     expect(await workflow('ci.yml')).toMatch(/^permissions:\n {2}contents:\s*read\s*$/m);
@@ -126,6 +140,20 @@ describe('root CI keeps ordinary pull requests fast and least-privileged', () =>
     expect(commandText(windowsJobs[0] ?? '')).not.toMatch(/\bpnpm test:unit\b|\bpnpm test\b(?!:)/);
   });
 
+  it('reports a branches or types filter nested under pull_request (mutation: filtered trigger)', async () => {
+    // RP-673 review: the top-level key set alone stays green when a filter is
+    // added UNDER `pull_request`, which is what narrows the trigger.
+    const yaml = await workflow('ci.yml');
+    const onBlock = yaml.match(/^on:\n([\s\S]*?)(?=^permissions:)/m)?.[1] ?? '';
+    const filtered = onBlock.replace(
+      /^ {2}pull_request:\s*$/m,
+      '  pull_request:\n    branches: [master]\n    types: [opened]',
+    );
+    expect(filtered).not.toBe(onBlock);
+    expect(nestedKeysOf(filtered, 'pull_request')).toEqual(['branches', 'types']);
+    expect(nestedKeysOf(onBlock, 'push')).toEqual(['branches']);
+  });
+
   it('carries a no-input workflow_dispatch trigger, alongside push and pull_request, with no pull_request_target', async () => {
     // RP-619 (c25888, CI option a): the runner needs to dispatch CI on its own
     // attempt branch. `workflow_dispatch` carries no inputs.
@@ -134,6 +162,8 @@ describe('root CI keeps ordinary pull requests fast and least-privileged', () =>
     const topLevelEvents = [...onBlock.matchAll(/^ {2}([\w-]+):/gm)].map((match) => match[1]);
     expect(topLevelEvents).toEqual(['push', 'pull_request', 'workflow_dispatch']);
     expect(onBlock).toMatch(/^ {2}push:\n {4}branches:\s*\[master\]\s*$/m);
+    expect(onBlock).toMatch(/^ {2}pull_request:\s*$/m);
+    expect(nestedKeysOf(onBlock, 'pull_request')).toEqual([]);
     expect(onBlock).toMatch(/^ {2}workflow_dispatch:\s*$/m);
     expect(onBlock).not.toMatch(/pull_request_target/);
 
