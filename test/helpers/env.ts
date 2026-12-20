@@ -112,6 +112,17 @@ export const posixShellAvailable = (): { ok: boolean; reason: string } => ({
     'the generated POSIX hook command requires /bin/sh; Windows wiring is decoded and asserted separately',
 });
 
+/**
+ * Is a `/bin/sh` script usable as a stub `node` on PATH? RP-680's PATH-filter
+ * fixtures write a shebang script standing in for the `node` interpreter;
+ * Windows resolves `node.exe` by extension, not a shebang, so that stub is
+ * never invoked there.
+ */
+export const shellScriptStubsAvailable = (): { ok: boolean; reason: string } => ({
+  ok: process.platform !== 'win32',
+  reason: 'the stub interpreter is a /bin/sh script; Windows resolves node.exe',
+});
+
 /** Do mode bits exist at all here? Windows has none; root sees them, so this is not `modeBitsDeny`. */
 export const modeBitsExist = (): { ok: boolean; reason: string } => ({
   ok: process.platform !== 'win32',

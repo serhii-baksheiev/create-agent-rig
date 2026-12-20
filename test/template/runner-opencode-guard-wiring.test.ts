@@ -19,7 +19,7 @@
 //   (e.g. `.claude/hooks/guard-bash.mjs`) — the spelling
 //   `runner-opencode-guard-attestation.test.ts`'s call records persist.
 import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
-import { realpathSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -242,16 +242,18 @@ process.exit(0);
         ...new Set(['HOME', 'CLAUDE_PROJECT_DIR', 'PATH', 'TMPDIR', 'LANG', 'USER', ...baseline]),
       ].filter(
         (key) =>
-          key === 'HOME' ||
-          key === 'CLAUDE_PROJECT_DIR' ||
-          baseline.includes(key) ||
-          process.env[key] !== undefined,
+          key === 'CLAUDE_PROJECT_DIR' || baseline.includes(key) || process.env[key] !== undefined,
       );
       expect(Object.keys(env).sort()).toEqual([...new Set(expectedKeys)].sort());
       expect(env[ambientKey]).toBeUndefined();
-      for (const key of ['PATH', 'TMPDIR', 'LANG', 'USER']) {
+      for (const key of ['TMPDIR', 'LANG', 'USER']) {
         if (process.env[key] !== undefined) expect(env[key]).toBe(process.env[key]);
       }
+      const existingPath = (process.env.PATH ?? '')
+        .split(path.delimiter)
+        .filter((entry) => path.isAbsolute(entry) && existsSync(entry))
+        .join(path.delimiter);
+      expect(env.PATH).toBe(existingPath);
     } finally {
       delete process.env[ambientKey];
     }

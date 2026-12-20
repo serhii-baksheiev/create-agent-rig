@@ -24,7 +24,27 @@ import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 // `invariants.md` names by rule. It comes from the small shared module rather
 // than from `preflight.mjs`, because a CLI script has no business on the queue's
 // read path: importing one there broke every fixture that copies only `queue/`.
-import { withoutGitLocation } from '../git-env.mjs';
+import { GIT_CHILD_TIMEOUT_MS, GIT_STATUS_TIMEOUT_MS, withoutGitLocation } from '../git-env.mjs';
+
+// Every `git` child this file spawns carries the same `GIT_CHILD_TIMEOUT_MS`
+// bound (review round 1, item 2) — `mainCheckoutRoot`, `commonDirOf`, and the
+// hand-back receipt's own `check-ref-format` call — with ONE exception:
+// `checkoutIsShippable`'s own two calls carry `GIT_STATUS_TIMEOUT_MS`
+// instead, a longer, dedicated bound for a `git status` over the whole tree
+// (review round 2, item 3; `git-env.mjs` has the reason). A scan over both
+// this file and `duplicate-work.mjs` requires exactly `timeout:
+// GIT_CHILD_TIMEOUT_MS` at every OTHER discovered git-spawn site, and
+// exactly `timeout: GIT_STATUS_TIMEOUT_MS` at `checkoutIsShippable`'s own —
+// see `test/template/duplicate-work-git-child-bound.test.ts` (absent in a
+// generated rig) › "every discovered git spawn site OTHER than
+// checkoutIsShippable carries exactly `timeout: GIT_CHILD_TIMEOUT_MS` —
+// never a missing bound, a numeric literal, or an expression built from it"
+// and › "checkoutIsShippable's own git spawns carry exactly `timeout:
+// GIT_STATUS_TIMEOUT_MS` — its own, longer bound, never the shared
+// GIT_CHILD_TIMEOUT_MS (review round 2, item 3)". Limit of that scan: it
+// reads one line, so an expression that continues on the line after the
+// token passes it — same file › "a stated limit: an expression continuing on
+// the next line still matches, indistinguishable from a bare token".
 
 /**
  * The root of the MAIN checkout, from anywhere — main, a linked worktree, or a
@@ -75,6 +95,7 @@ export const mainCheckoutRoot = (startDir) => {
         stdio: ['ignore', 'pipe', 'pipe'],
         // `LC_ALL: 'C'` — see the note on classifying stderr, above.
         env: { ...withoutGitLocation(), LC_ALL: 'C', LANGUAGE: '' },
+        timeout: GIT_CHILD_TIMEOUT_MS,
       },
     ).trim();
     // `resolve`, because git answers with forward slashes on Windows
@@ -128,6 +149,7 @@ export const commonDirOf = (cwd) => {
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'pipe'],
         env: { ...withoutGitLocation(), LC_ALL: 'C', LANGUAGE: '' },
+        timeout: GIT_CHILD_TIMEOUT_MS,
       },
     );
     const lines = stdout.split(/\r?\n/).filter((line) => line !== '');
@@ -209,14 +231,38 @@ export const writeHandedBackReceipt = ({ commonDir, item, receipt }, io = receip
     throw new Error(`refusing symlinked hand-back receipt directory for ${item}`);
   }
   io.mkdirSync(dir, { recursive: true });
+  // The ENOENT that means "no receipt file yet" comes ONLY from this
+  // existence check — never from anything `readHandedBackReceipt` throws
+  // below (review round 2, blocker B1). Before this split, both lived in
+  // one `try`/`catch (error) { if (error?.code !== 'ENOENT') throw error; }`:
+  // a git spawn ENOENT from INSIDE `readHandedBackReceipt` (git missing
+  // entirely) carries that identical code, and the shared catch could not
+  // tell it apart from "the file itself does not exist" — so a write for a
+  // DIFFERENT branch/head silently overwrote an existing receipt whenever
+  // git could not even be spawned. See
+  // test/template/runner-receipt-security.test.ts (absent in a generated
+  // rig) › "never overwrites an existing receipt for a different
+  // branch/head when git cannot be spawned at all (RP-684 review round 2
+  // B1)".
+  let fileExists = true;
   try {
     io.lstatSync(file);
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw error;
+    fileExists = false;
+  }
+  if (fileExists) {
     // A resumed write of the SAME receipt is accepted (RP-619 r4 C2): a kill
     // right after `writeReceipt` leaves no-overwrite refusing every later
     // attempt forever, and per c25706 hand-back is the only exit for a
     // completed attempt. Read through `readHandedBackReceipt` itself —
     // never a second, looser copy of its trust checks — so a foreign,
     // malformed or symlinked receipt at that path is never read as a match.
+    // Any THROW from this call (a git spawn failure, a timed-out
+    // `check-ref-format`) is a refusal, not "no receipt": it propagates
+    // straight out of this function, leaving the existing file untouched,
+    // rather than being caught here — the one property the split above
+    // exists to give this call.
     const existing = readHandedBackReceipt({ commonDir, item });
     if (existing !== null && existing.branch === receipt.branch && existing.headSha === receipt.headSha) {
       return;
@@ -229,8 +275,6 @@ export const writeHandedBackReceipt = ({ commonDir, item, receipt }, io = receip
       `hand-back receipt already exists for ${item} at ${file} for a different branch/head; ` +
         `remove it once you have confirmed the earlier branch is resolved`,
     );
-  } catch (error) {
-    if (error?.code !== 'ENOENT') throw error;
   }
   const temp = `${file}.${process.pid}.${Date.now()}.tmp`;
   const fd = io.openSync(temp, 'wx', 0o600);
@@ -251,37 +295,86 @@ export const writeHandedBackReceipt = ({ commonDir, item, receipt }, io = receip
   }
 };
 
+// `check-ref-format`'s own stderr for the one answer this function treats as
+// "no receipt" — a single, short, fixed-shape line, never unbounded output —
+// so the bound below is generous for that one line and nothing more (review
+// round 2, item 2).
+const CHECK_REF_FORMAT_STDERR_MAX_BUFFER = 4096;
+
+const escapeForRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+// Git's own exact wording for an invalid branch name (measured directly,
+// git 2.54.0: `git check-ref-format --branch 'bad..name'` exits 128 with
+// `fatal: 'bad..name' is not a valid branch name` on stderr) — matched only
+// under the forced `LC_ALL=C` the child below is given, never a second
+// language this function would have to keep in sync with git's own
+// translations.
+const invalidBranchNameStderr = (branch) =>
+  new RegExp(`^fatal: '${escapeForRegExp(branch)}' is not a valid branch name$`);
+
 export const readHandedBackReceipt = ({ commonDir, item }) => {
   const file = handedBackReceiptPathOf(commonDir, item);
+  let receipt;
   try {
     const dir = dirname(file);
     if (!receiptDirectoriesAreSafe(dirname(dir), dir, lstatSync)) return null;
     const stat = lstatSync(file);
     if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) return null;
-    const receipt = JSON.parse(readFileSync(file, 'utf8'));
+    const candidate = JSON.parse(readFileSync(file, 'utf8'));
     if (
-      receipt === null ||
-      typeof receipt !== 'object' ||
-      Array.isArray(receipt) ||
-      Object.keys(receipt).sort().join(',') !== 'branch,headSha' ||
-      typeof receipt.branch !== 'string' ||
-      !receipt.branch.includes(item) ||
-      typeof receipt.headSha !== 'string' ||
-      !/^[0-9a-f]{40}$/i.test(receipt.headSha)
+      candidate === null ||
+      typeof candidate !== 'object' ||
+      Array.isArray(candidate) ||
+      Object.keys(candidate).sort().join(',') !== 'branch,headSha' ||
+      typeof candidate.branch !== 'string' ||
+      !candidate.branch.includes(item) ||
+      typeof candidate.headSha !== 'string' ||
+      !/^[0-9a-f]{40}$/i.test(candidate.headSha)
     ) return null;
-    try {
-      execFileSync('git', ['check-ref-format', '--branch', receipt.branch], {
-        encoding: 'utf8',
-        stdio: ['ignore', 'ignore', 'ignore'],
-        env: withoutGitLocation(),
-      });
-    } catch {
-      return null;
-    }
-    return receipt;
+    receipt = candidate;
   } catch {
     return null;
   }
+  // The branch-name confirmation runs OUTSIDE the read/parse try above, and
+  // on purpose (review round 1, item 3): a timed-out or otherwise-unreached
+  // `check-ref-format` must not read as "no receipt", which `null` is
+  // everywhere else in this function. Distinguished by what the child
+  // itself reports, never by "did git merely exit nonzero" (review round 2,
+  // item 2 — that used to read EVERY numeric exit status as "invalid branch
+  // name", which also swallowed a plain exit 1/2 and an unrelated exit 128):
+  // only `error.status === 128` together with git's own exact "is not a
+  // valid branch name" text (captured below, under a forced `LC_ALL=C` so the
+  // match cannot miss under another locale) is read as `null`. A 128 with no
+  // stderr at all is not that answer and is re-thrown like any other.
+  // Every other outcome — any other status, a signal, a spawn error, a
+  // timeout, a 128 with OTHER, non-matching text — is re-thrown rather than
+  // swallowed. This function has two callers: the CLI in
+  // `duplicate-work.mjs` already forces `unverifiable` on any throw here —
+  // see that file's Limits section — and `writeHandedBackReceipt`, above in
+  // this same file, treats a throw here as a refusal to write rather than
+  // "no receipt file yet" (review round 2, blocker B1). See
+  // `test/template/duplicate-work-git-child-bound.test.ts` (absent in a
+  // generated rig), the "queue/checkout.mjs readHandedBackReceipt: only
+  // git's own invalid-branch-name answer reads as "no receipt" (review
+  // round 2, item 2)" describe block.
+  try {
+    execFileSync('git', ['check-ref-format', '--branch', receipt.branch], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'ignore', 'pipe'],
+      // `LC_ALL: 'C'` — the exact-text match above can only ever recognise
+      // git's ENGLISH wording; see `mainCheckoutRoot`'s own comment for the
+      // same locale-classification caveat.
+      env: { ...withoutGitLocation(), LC_ALL: 'C', LANGUAGE: '' },
+      timeout: GIT_CHILD_TIMEOUT_MS,
+      maxBuffer: CHECK_REF_FORMAT_STDERR_MAX_BUFFER,
+    });
+  } catch (error) {
+    const stderr = typeof error?.stderr === 'string' ? error.stderr.trim() : '';
+    const matchesInvalidBranchName = invalidBranchNameStderr(receipt.branch).test(stderr);
+    if (error?.status === 128 && matchesInvalidBranchName) return null;
+    throw error;
+  }
+  return receipt;
 };
 
 /**
@@ -326,11 +419,16 @@ const currentCounterArtifact = (root, counterPath) => {
  * upstream, and commits the upstream has not seen. `{ ok: true }` otherwise; a git that cannot answer
  * is reported as such, never as clean.
  *
- * Bounded: two git calls, each with a timeout, and the porcelain output is
- * read only for lines other than that entry or an explicitly supplied current
- * counter's lock, exact reclaim marker, or decimal-PID temp. The upstream question has
- * one catch for three states — a detached HEAD, a branch with no upstream, an upstream that is
- * gone — and names none of them apart; the refusal is right for all three.
+ * Bounded: two git calls, each with `GIT_STATUS_TIMEOUT_MS` — its own,
+ * longer 30-second bound (review round 2, item 3; `git-env.mjs` has the
+ * reason: a `git status` over a whole working tree is legitimately slower
+ * than the ref lookups the rest of this pair of files makes, so it is not
+ * the shared `GIT_CHILD_TIMEOUT_MS` other git spawns in this file carry) —
+ * and the porcelain output is read only for lines other than that entry or
+ * an explicitly supplied current counter's lock, exact reclaim marker, or
+ * decimal-PID temp. The upstream question has one catch for three states —
+ * a detached HEAD, a branch with no upstream, an upstream that is gone —
+ * and names none of them apart; the refusal is right for all three.
  */
 export const checkoutIsShippable = (root, { counterPath } = {}) => {
   const git = (args) =>
@@ -339,7 +437,7 @@ export const checkoutIsShippable = (root, { counterPath } = {}) => {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
       env: withoutGitLocation(),
-      timeout: 30_000,
+      timeout: GIT_STATUS_TIMEOUT_MS,
     }).trim();
   let status;
   try {

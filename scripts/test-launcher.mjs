@@ -29,7 +29,17 @@
 // removes the root when SIGTERM reaches the launcher, exiting 143"), SIGINT
 // (› "SIGINT stops the tree, removes the root and exits 130") and SIGHUP
 // (› "SIGHUP stops the tree, removes the root and exits 129") to the
-// launcher all stop the child's whole process tree and exit 128+signal.
+// launcher all stop the child's whole process tree and exit 128+signal. The
+// SIGTERM/SIGINT/SIGHUP handlers are registered BEFORE `spawn()` is called
+// (RP-686), so the same tree-stop/root-removal/128+signal outcome also holds
+// for a signal delivered in the gap between the child being created and (the
+// pre-fix) handler registration — see › "a SIGTERM that reaches the launcher
+// while it is stalled between spawning the child and registering its signal
+// handlers still stops the tree, removes the root, and exits 143", and the
+// matching SIGINT/SIGHUP cases. A signal recorded before `spawn()` itself
+// ran is never left to orphan a child: the launcher never starts one and
+// exits with the signal's own code instead; not exercised by any test in
+// this repository (see this file's Limits for why).
 // A POSIX root is retained when cessation cannot be confirmed, including ›
 // "retains its root when POSIX tree stop is denied only for the live fixture
 // group" and › "retains its root when successful POSIX TERM and KILL leave
@@ -138,6 +148,17 @@
 //     failing exit; an INTERRUPTED run (SIGTERM/SIGINT/SIGHUP) with no
 //     captured stderr, and the placeholder line's exact content, are not
 //     exercised by any test in this repository.
+//   - (RP-686) the SIGTERM/SIGINT/SIGHUP handlers are registered before
+//     `spawn()` is called, with no `await` between registration and the
+//     call, so this launcher cannot itself observe a signal landing in that
+//     now-zero-width window; the `child === null` branch inside the
+//     handlers and the `handlingSignal` guard just before `spawn()` are
+//     defensive and not exercised by any test in this repository. A signal
+//     landing in an EARLIER `await` — before these handlers are even
+//     registered (reclaim, the free-space preflight, root/marker creation)
+//     — still takes the default action, exactly as it always has; this fix
+//     narrows the pre-existing gap to that earlier window, it does not
+//     close it, and no test in this repository exercises that window either.
 
 import { spawn } from 'node:child_process';
 import { lstat, mkdir, readdir, readFile, rm, statfs, writeFile } from 'node:fs/promises';
@@ -875,81 +896,23 @@ async function main() {
   const cancelPath = path.join(root, `${WINDOWS_CANCEL_PREFIX}${id}`);
   const readyPath = path.join(root, `${WINDOWS_READY_PREFIX}${id}.json`);
   const completePath = path.join(root, `${WINDOWS_COMPLETE_PREFIX}${id}`);
-  const child = windowsJob
-    ? spawn(
-        windowsPowerShellExecutable(),
-        ['-NoProfile', '-NonInteractive', '-Command', WINDOWS_JOB_SUPERVISOR],
-        {
-          cwd: process.cwd(),
-          env: {
-            ...process.env,
-            TMPDIR: tmp,
-            TMP: tmp,
-            TEMP: tmp,
-            RIG_TEST_WINDOWS_JOB_PAYLOAD: Buffer.from(
-              JSON.stringify({
-                executable: exe,
-                args,
-                cwd: process.cwd(),
-                statusPath,
-                cancelPath,
-                readyPath,
-                completePath,
-              }),
-              'utf8',
-            ).toString('base64'),
-          },
-          stdio: ['ignore', 'inherit', 'pipe'],
-        },
-      )
-    : spawn(exe, args, {
-        cwd: process.cwd(),
-        env: { ...process.env, TMPDIR: tmp, TMP: tmp, TEMP: tmp },
-        stdio: ['ignore', 'inherit', 'pipe'],
-        detached: true,
-      });
-  const supervisorCompletion = windowsJob
-    ? new Promise((resolve) => {
-        child.once('exit', (code, signal) => resolve({ code, signal }));
-        child.once('error', () => resolve({ code: null, signal: null }));
-      })
-    : null;
 
-  // `childPgid` (POSIX only — the child is its own process-group leader
-  // because it is spawned `detached`) is added once the child's pid is
-  // known, by writing a sibling temp file and renaming it over the marker —
-  // atomic on the SAME directory/filesystem, so a concurrent reader of
-  // `markerPath` only ever sees a complete, valid marker, before or after.
-  // See test-launcher.test.ts › "a later start retains a root whose
-  // launcher is dead but whose child process group is still alive". A
-  // failure here (e.g. ENOSPC) is reported and otherwise ignored, never
-  // thrown out of `main()`: the child is already running, and a crash here
-  // must not leave it an orphan with no marker at all, which the next
-  // start's reclaim sweep could never prove dead-and-ownerless. The base
-  // marker (no `childPgid`) is left in place instead, and reclaim then
-  // falls back to the launcher pid alone for this root, same as any older
-  // marker shape. Not exercised by any test in this repository.
-  if (process.platform !== 'win32' && isSafePid(child.pid)) {
-    try {
-      const tmpMarkerPath = `${markerPath}.${process.pid}.tmp`;
-      writeFileSync(
-        tmpMarkerPath,
-        JSON.stringify({ ...baseMarker, lifecycle: 'running', childPgid: child.pid }),
-      );
-      renameSync(tmpMarkerPath, markerPath);
-    } catch (err) {
-      process.stderr.write(
-        `test-launcher: failed to record childPgid in the marker: ${err?.message || err}\n`,
-      );
-    }
-  }
-
+  // RP-686 — every piece of state the SIGTERM/SIGINT/SIGHUP handlers need,
+  // and the handlers themselves, are set up BEFORE `spawn()` is called, not
+  // after. A signal's default action (kill the process, no handler runs)
+  // applies until a JS listener for it exists, so registering the listeners
+  // after `spawn()` — as this launcher used to — left exactly the gap
+  // between creating the child and this registration where a signal killed
+  // the launcher outright: no handler ran, the child's tree was never
+  // stopped, and the root was never removed. See test-launcher.test.ts ›
+  // "a SIGTERM that reaches the launcher while it is stalled between
+  // spawning the child and registering its signal handlers still stops the
+  // tree, removes the root, and exits 143", and the matching SIGINT/SIGHUP
+  // cases. `child` starts `null` and is assigned only once `spawn()`
+  // actually returns.
   const tail = new TailBuffer(DIAGNOSTICS_BOUND_BYTES);
-  child.stderr.on('data', (chunk) => {
-    process.stderr.write(chunk);
-    tail.push(chunk);
-  });
-
+  let child = null;
+  let supervisorCompletion = null;
   let handlingSignal = false;
   let finished = false;
   // Memoised so every signal shares one in-flight stop request rather than
@@ -1003,11 +966,106 @@ async function main() {
       if (handlingSignal) return;
       handlingSignal = true;
       const exitCode = exitCodeForSignal(sig);
+      if (child === null) {
+        // The signal arrived before `spawn()` itself ran — not exercised by
+        // any test in this repository. The honest choice is to never start
+        // a child only to orphan it: there is no tree to stop, so the root
+        // (which never held a child) is simply removed and the launcher
+        // exits with the signal's own code.
+        void finish(exitCode, true);
+        return;
+      }
       ensureTreeStopped()
         .then((treeStopped) => finish(exitCode, treeStopped))
         .catch(() => finish(exitCode, windowsJob ? false : true));
     });
   }
+
+  if (handlingSignal) {
+    // A signal already decided this run's fate while `main()` was still
+    // inside an earlier `await`, before any child existed — `finish()`
+    // above has already started (or finished) the shutdown. Returning here
+    // without spawning is what keeps that signal from starting a child that
+    // would otherwise be orphaned. Not exercised by any test in this
+    // repository: with the handlers above registered immediately before
+    // this check and no `await` between them, this launcher cannot
+    // currently observe the window it guards.
+    return;
+  }
+
+  child = windowsJob
+    ? spawn(
+        windowsPowerShellExecutable(),
+        ['-NoProfile', '-NonInteractive', '-Command', WINDOWS_JOB_SUPERVISOR],
+        {
+          cwd: process.cwd(),
+          env: {
+            ...process.env,
+            TMPDIR: tmp,
+            TMP: tmp,
+            TEMP: tmp,
+            RIG_TEST_WINDOWS_JOB_PAYLOAD: Buffer.from(
+              JSON.stringify({
+                executable: exe,
+                args,
+                cwd: process.cwd(),
+                statusPath,
+                cancelPath,
+                readyPath,
+                completePath,
+              }),
+              'utf8',
+            ).toString('base64'),
+          },
+          stdio: ['ignore', 'inherit', 'pipe'],
+        },
+      )
+    : spawn(exe, args, {
+        cwd: process.cwd(),
+        env: { ...process.env, TMPDIR: tmp, TMP: tmp, TEMP: tmp },
+        stdio: ['ignore', 'inherit', 'pipe'],
+        detached: true,
+      });
+  supervisorCompletion = windowsJob
+    ? new Promise((resolve) => {
+        child.once('exit', (code, signal) => resolve({ code, signal }));
+        child.once('error', () => resolve({ code: null, signal: null }));
+      })
+    : null;
+
+  // `childPgid` (POSIX only — the child is its own process-group leader
+  // because it is spawned `detached`) is added once the child's pid is
+  // known, by writing a sibling temp file and renaming it over the marker —
+  // atomic on the SAME directory/filesystem, so a concurrent reader of
+  // `markerPath` only ever sees a complete, valid marker, before or after.
+  // See test-launcher.test.ts › "a later start retains a root whose
+  // launcher is dead but whose child process group is still alive". A
+  // failure here (e.g. ENOSPC) is reported and otherwise ignored, never
+  // thrown out of `main()`: the child is already running, and a crash here
+  // must not leave it an orphan with no marker at all, which the next
+  // start's reclaim sweep could never prove dead-and-ownerless. The base
+  // marker (no `childPgid`) is left in place instead, and reclaim then
+  // falls back to the launcher pid alone for this root, same as any older
+  // marker shape. Not exercised by any test in this repository.
+  if (process.platform !== 'win32' && isSafePid(child.pid)) {
+    try {
+      const tmpMarkerPath = `${markerPath}.${process.pid}.tmp`;
+      writeFileSync(
+        tmpMarkerPath,
+        JSON.stringify({ ...baseMarker, lifecycle: 'running', childPgid: child.pid }),
+      );
+      renameSync(tmpMarkerPath, markerPath);
+    } catch (err) {
+      process.stderr.write(
+        `test-launcher: failed to record childPgid in the marker: ${err?.message || err}\n`,
+      );
+    }
+  }
+
+  child.stderr.on('data', (chunk) => {
+    process.stderr.write(chunk);
+    tail.push(chunk);
+  });
 
   if (windowsJob) {
     void acknowledgeLiveWindowsJob({

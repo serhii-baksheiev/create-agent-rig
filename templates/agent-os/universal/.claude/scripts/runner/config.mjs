@@ -25,10 +25,10 @@
  * RP-619 P6 adds the OPTIONAL `items` key: a map of item key -> { scope:
  * string[] } that `runner/scope.mjs` later compiles per item. This module
  * validates only the shape — a non-empty, all-string `scope` array under a
- * closed per-entry key set (`scope` only) — never the globs themselves;
- * compiling and checking a glob is `compileScope`'s job (`runner/scope.mjs`),
- * pinned separately in `runner-scope.test.ts`. Every shape violation is the
- * one fixed reason `invalid-items`, pinned by
+ * closed per-entry key set (`scope`, and RP-685's `allow` below) — never the
+ * globs themselves; compiling and checking a glob is `compileScope`'s job
+ * (`runner/scope.mjs`), pinned separately in `runner-scope.test.ts`. Every
+ * shape violation is the one fixed reason `invalid-items`, pinned by
  * `test/template/runner-config.test.ts` (absent in a generated rig) ›
  * "refuses an items entry with an empty scope or an unknown key".
  *
@@ -40,9 +40,66 @@
  * provider — the defence Decision 8 names against a provider alias that
  * fronts a Claude model. Pinned by
  * `test/template/runner-opencode-config.test.ts` (absent in a generated rig).
+ * RP-685 — "Per-item allow-list: let a runner item name the rulebook paths
+ * its session may edit." `allow` is the one sibling key `scope` gets inside
+ * an items entry (never a top-level key — a config that still sets a
+ * top-level `allow` is refused `unknown-key`, same as any other unrecognised
+ * key). Each entry must be one exact file under `.claude/rules/`,
+ * `.claude/skills/` or `.claude/agents/`, or exactly `AGENTS.md` or
+ * `CLAUDE.md` — a POSITIVE set of the five allow-eligible families, never a
+ * deny list: no directory (a trailing slash), no glob, and never a path that
+ * `isWidening` (`unattended-flag.mjs`) would refuse the flag itself for — see
+ * `test/template/runner-config.test.ts` (absent in a generated rig), the
+ * `RP-685` describe blocks, for every refused and accepted shape. Every
+ * violation here is the same `invalid-items` reason every other `items`
+ * shape violation already uses.
+ *
+ * RP-685 round 1 — "one exact file" is enforced, not just claimed.
+ * `isAllowEligiblePath` below refuses, before the family-prefix test ever
+ * runs: a path component, once split on `/`, that is empty, `.`, or `..`, or
+ * that ends in a dot or a space, or starts with a space. (Round 1 also
+ * refused a backslash and a control character here, and round 2 below folded
+ * both into one wider rule.) See `test/template/runner-config.test.ts`
+ * (absent in a generated rig) › "refuses an allow entry with %s" (the
+ * non-exact-spelling table).
+ *
+ * RP-685 round 2 — code review finding (contract drift) and security review
+ * finding (broken authorization): round 1's own `allow` rule, by both this
+ * header's and the amendment's own words, is a POSITIVE set — "names a
+ * rulebook DOCUMENT, never a script" — but round 1's actual check was a
+ * six-extension DENY list (`.mjs`, `.cjs`, `.js`, `.ts`, `.sh`, `.py`,
+ * case-insensitively), which let through every spelling outside those six:
+ * `.bash`, `.zsh`, `.ps1`, `.mts`, `.cts`, `.jsx`, `.rb`, `.pl`, an
+ * extensionless file, and a directory entry with its trailing slash
+ * stripped. The rule is now genuinely positive and decided from the file
+ * name alone — it reads nothing about what a `.md` file actually contains:
+ * an entry is eligible only if its final `/`-split component ends in the
+ * literal, lowercase, three characters `.md` (so `.MD`, `.mdx` and `.md.mjs`
+ * are all refused), AND every character in the whole entry is printable
+ * ASCII (U+0020–U+007E) — which refuses a backslash, every control character
+ * (U+0000–U+001F, U+007F) round 1 already refused, and every other
+ * non-ASCII or non-printable character (a non-breaking space, a zero-width
+ * space, a line separator, a fullwidth solidus, APFS's own U+017F fold
+ * target, and the rest) in the same one forward pass over the entry's
+ * character codes, never a second regular expression. An entry is therefore
+ * one Markdown document inside one of the three allow-eligible directory
+ * families, or exactly `AGENTS.md` or `CLAUDE.md` — never a script, never an
+ * extensionless file, never a directory, whatever that file's own content
+ * happens to be. See `test/template/runner-config.test.ts` (absent in a
+ * generated rig) › "refuses an allow entry with %s" (round 1's
+ * non-exact-spelling table, round 2's non-markdown table, and round 2's
+ * non-printable-ASCII table all share this title), ›
+ * "refuses %s, a script file name, even though its family is otherwise
+ * allow-eligible", › "still accepts a plain document in each allow-eligible
+ * family", › "still accepts a plain, lowercase-.md document in each
+ * allow-eligible family (unchanged by this rule)", › "refuses a backslash
+ * inside the final component, and a backslash used as the family
+ * separator", and › "refuses a leading space inside a later component, and a
+ * leading space on the whole entry".
  */
 
 import { isAbsolute } from 'node:path';
+import { isWidening } from '../unattended-flag.mjs';
 
 export const ALLOWED_PERMISSION_MODES = Object.freeze(['acceptEdits', 'auto']);
 
@@ -53,7 +110,6 @@ export const ALLOWED_HARNESSES = Object.freeze(['claude', 'opencode']);
 export const RUNNER_CONFIG_DEFAULTS = Object.freeze({
   allowedTools: [],
   allowedMcpServers: [],
-  allow: [],
   timeoutS: 600,
   graceS: 20,
   checkTimeoutS: 300,
@@ -78,7 +134,6 @@ const CLOSED_KEYS = Object.freeze([
   'checkTimeoutS',
   'maxAttemptsPerRun',
   'allowedMcpServers',
-  'allow',
   'claudeTokenFile',
   'items',
   'harness',
@@ -98,7 +153,81 @@ const isValidOpencodeModel = (value) => {
   return value.slice(0, slashIndex) === 'opencode';
 };
 
-const ITEM_ENTRY_KEYS = Object.freeze(['scope']);
+const ITEM_ENTRY_KEYS = Object.freeze(['scope', 'allow']);
+
+// RP-685 — the five families an items[].allow entry may name, named by the
+// design (not derived from `RULEBOOK_PREFIXES`, which protects a wider set
+// than this one narrower, allow-eligible subset). A directory entry (ends
+// with `/`) and a glob (any of the characters below) are refused outright —
+// `allow` names exact files only, never a subtree or a pattern.
+const ALLOW_ELIGIBLE_DIR_PREFIXES = Object.freeze([
+  '.claude/rules/',
+  '.claude/skills/',
+  '.claude/agents/',
+]);
+const ALLOW_ELIGIBLE_FILES = Object.freeze(['AGENTS.md', 'CLAUDE.md']);
+const GLOB_CHARACTERS = /[*?[\]{}]/;
+
+// RP-685 round 2 — one forward pass over `entry` by character code, no
+// regular expression (a regular expression matching a control character is
+// linter-refused): a backslash, or any character outside the printable
+// ASCII range (U+0020–U+007E). That range excludes every control character
+// (U+0000–U+001F, U+007F — round 1's own check) and every other non-ASCII or
+// non-printable character in the same pass, so this single function replaces
+// round 1's narrower `hasControlOrBackslashCharacter`.
+function hasBackslashOrNonPrintableAsciiCharacter(entry) {
+  for (let i = 0; i < entry.length; i += 1) {
+    const code = entry.charCodeAt(i);
+    if (code === 0x5c || code < 0x20 || code > 0x7e) return true;
+  }
+  return false;
+}
+
+/**
+ * RP-685 round 1 finding (C) — is any `/`-split component of the entry NOT
+ * "one exact file name": empty (a doubled slash), `.` or `..`, or a
+ * component ending in a dot or a space, or starting with a space. One
+ * bounded pass over an already-bounded array (`entry.split('/')`), never a
+ * second regex over the whole string.
+ */
+const hasIneligibleComponent = (components) =>
+  components.some((component) => {
+    if (component === '' || component === '.' || component === '..') return true;
+    if (component.endsWith('.') || component.endsWith(' ')) return true;
+    return component.startsWith(' ');
+  });
+
+/**
+ * RP-685 round 2 — is the final `/`-split component NOT exactly a Markdown
+ * document: case-sensitive, so only a literal lowercase `.md` suffix
+ * qualifies (`.MD`, `.mdx` and `.md.mjs` do not). See this file's header.
+ */
+const isNotMarkdownDocument = (finalComponent) => !finalComponent.endsWith('.md');
+
+/** Shape + family check for one `items[].allow` entry — see this file's header. */
+const isAllowEligiblePath = (entry) => {
+  if (typeof entry !== 'string' || entry === '') return false;
+  if (entry.endsWith('/') || GLOB_CHARACTERS.test(entry)) return false;
+  if (hasBackslashOrNonPrintableAsciiCharacter(entry)) return false;
+  const components = entry.split('/');
+  if (hasIneligibleComponent(components)) return false;
+  if (isNotMarkdownDocument(components[components.length - 1])) return false;
+  if (ALLOW_ELIGIBLE_FILES.includes(entry)) return true;
+  return ALLOW_ELIGIBLE_DIR_PREFIXES.some(
+    (prefix) => entry.startsWith(prefix) && entry.length > prefix.length,
+  );
+};
+
+/**
+ * `isWidening` (`unattended-flag.mjs`) is reused here even though every
+ * fixture it alone can refuse is already outside the allow-eligible families
+ * above — see `test/template/runner-config.test.ts` (absent in a generated
+ * rig), the "widens the rulebook" describe block, for why the two rules
+ * cannot be isolated from each other with the primitives available. Calling
+ * it anyway keeps this module and the flag writer agreeing on what widens
+ * the rulebook, per `invariants.md`'s "one mechanism, one implementation".
+ */
+const isValidAllowEntry = (entry) => isAllowEligiblePath(entry) && !isWidening(entry);
 
 const isPlainObject = (value) =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -119,6 +248,10 @@ const isValidItems = (value) => {
     if (!isPlainObject(entry)) return false;
     if (Object.keys(entry).some((key) => !ITEM_ENTRY_KEYS.includes(key))) return false;
     if (!isStringList(entry.scope) || entry.scope.length === 0) return false;
+    if (entry.allow !== undefined) {
+      if (!isStringList(entry.allow)) return false;
+      if (entry.allow.some((path) => !isValidAllowEntry(path))) return false;
+    }
   }
   return true;
 };
@@ -200,10 +333,6 @@ export function loadRunnerConfig(text) {
 
   if (!isStringList(config.allowedMcpServers)) {
     return { ok: false, reason: 'invalid-allowed-mcp-servers' };
-  }
-
-  if (!isStringList(config.allow)) {
-    return { ok: false, reason: 'invalid-allow' };
   }
 
   if (
