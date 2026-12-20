@@ -63,6 +63,48 @@ export type StubDependencies = {
 const isBusyRemoval = (code: string | undefined): boolean =>
   code === 'EBUSY' || (code === 'EPERM' && process.platform === 'win32');
 
+/**
+ * Removes exactly ONE occurrence of `entry` from the DELIMITED list `current`
+ * (never a stale snapshot) and returns the result, or `undefined` when
+ * nothing is left — so "unset" stays unset rather than becoming an empty
+ * string. For `PATH`, where no entry ever contains the delimiter itself, a
+ * plain split/filter/join is exact — this is how `restore()` removes this
+ * stub's own `bin` directory, below.
+ */
+const removePathEntry = (current: string | undefined, entry: string): string | undefined => {
+  if (current === undefined) return undefined;
+  const next = current
+    .split(path.delimiter)
+    .filter((part) => part !== entry)
+    .join(path.delimiter);
+  return next === '' ? undefined : next;
+};
+
+/**
+ * Removes exactly ONE occurrence of `token` from `current` (never a stale
+ * snapshot) and returns the result, or `undefined` when nothing is left — so
+ * "unset" stays unset rather than becoming an empty string. Used only for
+ * win32's `NODE_OPTIONS`, whose own entries are themselves space-separated —
+ * `--require "<preload>"` contains a space — so a plain split-by-space/filter
+ * (the trick that works for `PATH`, above) would fragment the very token
+ * this is trying to match and never find it. A plain substring removal is
+ * exact instead, since each stub's token embeds its own unique temp-directory
+ * path and nothing else in a realistic `NODE_OPTIONS` can collide with it.
+ * Checked against a leading space first (this token was appended after
+ * whatever came before it — see `stubCommand`'s own composition, below) and
+ * falls back to a trailing space, so removing it never leaves a double space
+ * or a stray leading/trailing one, whichever position it was found in.
+ */
+const removeNodeOptionsToken = (current: string | undefined, token: string): string | undefined => {
+  if (current === undefined) return undefined;
+  let next: string;
+  if (current.includes(` ${token}`)) next = current.replace(` ${token}`, '');
+  else if (current.includes(`${token} `)) next = current.replace(`${token} `, '');
+  else if (current === token) next = '';
+  else return current; // not present — never seen in practice, left untouched
+  return next === '' ? undefined : next;
+};
+
 // On Windows, CreateHardLink can report an exhausted link count either as
 // EMLINK or as UNKNOWN with the original link syscall (RP-468). Keep UNKNOWN
 // narrow: it is only a fallback when the failed operation was the hard link.
@@ -133,6 +175,14 @@ export const stubCommand = async (
   const savedPath = process.env['PATH'];
   const savedNodeOptions = process.env['NODE_OPTIONS'];
   const env: Record<string, string> = {};
+  // The exact token THIS call adds to `NODE_OPTIONS` — `undefined` on POSIX,
+  // where nothing is ever written to `process.env.NODE_OPTIONS` at all (see
+  // the module header). `restore()`, below, removes this exact token from
+  // whatever `NODE_OPTIONS` holds AT RESTORE TIME, never by reapplying
+  // `savedNodeOptions` — reapplying a snapshot captured here would also
+  // reintroduce any OTHER stub's token this call's own snapshot happened to
+  // carry, or drop one a differently-ordered restore already removed.
+  let ownNodeOptionsToken: string | undefined;
   if (process.platform === 'win32') {
     await materializeStubExecutable(process.execPath, path.join(bin, `${name}.exe`));
     // Forward slashes: NODE_OPTIONS strips a backslash inside its quotes —
@@ -140,9 +190,8 @@ export const stubCommand = async (
     // `C:UsersrunneradminAppData...` (AR-93) — and node accepts a forward-slash
     // path there.
     const preloadForOptions = preload.replace(/\\/g, '/');
-    env['NODE_OPTIONS'] = [savedNodeOptions, `--require "${preloadForOptions}"`]
-      .filter(Boolean)
-      .join(' ');
+    ownNodeOptionsToken = `--require "${preloadForOptions}"`;
+    env['NODE_OPTIONS'] = [savedNodeOptions, ownNodeOptionsToken].filter(Boolean).join(' ');
   } else {
     // exec, not `node`: the handler runs in the same binary the test runs in
     await writeFile(
@@ -174,9 +223,22 @@ export const stubCommand = async (
     bin,
     env,
     restore: () => {
-      process.env['PATH'] = savedPath;
-      if (savedNodeOptions === undefined) delete process.env['NODE_OPTIONS'];
-      else process.env['NODE_OPTIONS'] = savedNodeOptions;
+      // Removes only THIS stub's own contribution from whatever PATH/
+      // NODE_OPTIONS hold right now — never a reapplied snapshot (RP-684):
+      // two stubs restored out of their creation order would otherwise walk
+      // process.env back to a STALE snapshot, one that still names the
+      // OTHER stub's (by then already-deleted) directory.
+      const nextPath = removePathEntry(process.env['PATH'], bin);
+      if (nextPath === undefined) delete process.env['PATH'];
+      else process.env['PATH'] = nextPath;
+      if (ownNodeOptionsToken !== undefined) {
+        const nextNodeOptions = removeNodeOptionsToken(
+          process.env['NODE_OPTIONS'],
+          ownNodeOptionsToken,
+        );
+        if (nextNodeOptions === undefined) delete process.env['NODE_OPTIONS'];
+        else process.env['NODE_OPTIONS'] = nextNodeOptions;
+      }
       try {
         remove(bin);
         handle.leftover = undefined;

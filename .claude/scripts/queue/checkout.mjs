@@ -24,7 +24,7 @@ import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 // `invariants.md` names by rule. It comes from the small shared module rather
 // than from `preflight.mjs`, because a CLI script has no business on the queue's
 // read path: importing one there broke every fixture that copies only `queue/`.
-import { withoutGitLocation } from '../git-env.mjs';
+import { GIT_CHILD_TIMEOUT_MS, withoutGitLocation } from '../git-env.mjs';
 
 /**
  * The root of the MAIN checkout, from anywhere — main, a linked worktree, or a
@@ -128,6 +128,7 @@ export const commonDirOf = (cwd) => {
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'pipe'],
         env: { ...withoutGitLocation(), LC_ALL: 'C', LANGUAGE: '' },
+        timeout: GIT_CHILD_TIMEOUT_MS,
       },
     );
     const lines = stdout.split(/\r?\n/).filter((line) => line !== '');

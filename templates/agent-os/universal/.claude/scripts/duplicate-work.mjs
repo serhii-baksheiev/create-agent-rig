@@ -158,6 +158,15 @@
 //   `test/template/duplicate-work.test.ts` (absent in a generated rig) ›
 //   "reports unverifiable, never clean, for a receipted own branch whose
 //   origin head moved past the receipt".
+// - Every `git` child this script spawns (`currentBranch`, `originStatus`,
+//   `remoteBranches`, and `commonDirOf` behind it) is bounded by the shared
+//   `GIT_CHILD_TIMEOUT_MS` from `git-env.mjs`, the same shape RP-531 already
+//   gave the `gh` child above — a hung `git` is killed and read exactly like
+//   any other git failure the same call already handles (closed for
+//   `currentBranch`/`originStatus`/`remoteBranches`; re-thrown and forced
+//   `unverifiable` for `commonDirOf`), never left to hang this CLI —
+//   `test/template/duplicate-work-git-child-bound.test.ts` (absent in a
+//   generated rig).
 import { execFileSync } from 'node:child_process';
 import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -165,7 +174,7 @@ import { fileURLToPath } from 'node:url';
 // reimplemented — `git-env.mjs`'s own header has the incident this guards
 // against. All upstream test pointers in this script name the generator
 // suite, absent in a generated rig.
-import { withoutGitLocation } from './git-env.mjs';
+import { GIT_CHILD_TIMEOUT_MS, withoutGitLocation } from './git-env.mjs';
 import { GH_CHILD_TIMEOUT_MS } from './lib/gh.mjs';
 import { commonDirOf, readHandedBackReceipt } from './queue/checkout.mjs';
 
@@ -297,6 +306,7 @@ const currentBranch = (cwd) => {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
       env: withoutGitLocation(),
+      timeout: GIT_CHILD_TIMEOUT_MS,
     }).trim();
   } catch {
     return null;
@@ -321,6 +331,7 @@ const originStatus = (cwd) => {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
       env: withoutGitLocation(),
+      timeout: GIT_CHILD_TIMEOUT_MS,
     }).trim();
     return { ok: true, noOrigin: false, url };
   } catch (error) {
@@ -364,6 +375,7 @@ const remoteBranches = (cwd, origin) => {
       stdio: ['ignore', 'pipe', 'pipe'],
       env: withoutGitLocation(),
       maxBuffer: MAX_BUFFER,
+      timeout: GIT_CHILD_TIMEOUT_MS,
     });
     const refs = parseHeads(raw);
     if (refs.length > MAX_REFS) return { status: 'unavailable', refs: [] };

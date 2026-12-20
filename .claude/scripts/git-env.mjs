@@ -48,3 +48,27 @@ export const withoutGitLocation = (env = process.env) => {
   for (const key of GIT_LOCATION_VARS) delete sanitised[key];
   return sanitised;
 };
+
+// The one timeout every `git` child `duplicate-work.mjs` and
+// `queue/checkout.mjs` spawn is given — the same shape `lib/gh.mjs`'s
+// `GH_CHILD_TIMEOUT_MS` already bounds a `gh` child with (RP-531), applied to
+// `git` (RP-684). Placed here rather than a new `lib/` sibling of `gh.mjs`:
+// both call sites already import this module (`withoutGitLocation`, above),
+// and this module ships in the `process` layer — present whenever the
+// `workflow` layer that `duplicate-work.mjs`/`checkout.mjs` ship in is
+// installed — so no new file needs adding to `layers.json`'s workflow set,
+// which `test/template/layers-split.test.ts` (absent in a generated rig) ›
+// "the workflow layer is exactly the named set RP-180 decided on" pins as a
+// closed list a new file would fall outside of.
+//
+// All upstream test pointers in this script name the generator suite, absent
+// in a generated rig: `test/template/duplicate-work-git-child-bound.test.ts`
+// pins the hang/timeout behaviour this unblocks.
+const STRICT_POSITIVE_INTEGER = /^[1-9]\d*$/;
+
+const gitTimeoutOverride = process.env.RIG_GIT_CHILD_TIMEOUT_MS;
+
+export const GIT_CHILD_TIMEOUT_MS =
+  typeof gitTimeoutOverride === 'string' && STRICT_POSITIVE_INTEGER.test(gitTimeoutOverride)
+    ? Number(gitTimeoutOverride)
+    : 10_000;
