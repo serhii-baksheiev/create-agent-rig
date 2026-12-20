@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { completeExecFile } from './cli-completion.js';
+import { completeExecFile, runExecFile } from './cli-completion.js';
 
 describe('completeExecFile', () => {
   it('preserves a normally completed successful command', () => {
@@ -60,5 +60,24 @@ describe('completeExecFile', () => {
         'sensitive stderr',
       ),
     ).not.toThrow(/sensitive/);
+  });
+});
+
+describe('runExecFile, against real children', () => {
+  it('resolves with the exit status of a child that exited non-zero', async () => {
+    const result = await runExecFile(process.execPath, ['-e', 'process.exit(3)'], {});
+    expect(result.code).toBe(3);
+  });
+
+  it('rejects, naming the signal, for a child that was killed', async () => {
+    await expect(
+      runExecFile(process.execPath, ['-e', "process.kill(process.pid, 'SIGKILL')"], {}),
+    ).rejects.toThrow(/SIGKILL/);
+  });
+
+  it('rejects, naming the error code, for a command that cannot be launched', async () => {
+    await expect(runExecFile('rig-no-such-command-for-this-test', [], {})).rejects.toThrow(
+      /ENOENT/,
+    );
   });
 });

@@ -38,7 +38,7 @@
 // (`secrets-fixtures.ts`), per that file's own header, so this suite itself
 // never carries a committable secret shape.
 import { createHash } from 'node:crypto';
-import { execFile } from 'node:child_process';
+
 import {
   chmod,
   mkdir,
@@ -53,7 +53,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { completeExecFile, type RunResult } from './cli-completion.js';
+import { runExecFile, type RunResult } from './cli-completion.js';
 import { modeBitsDeny, skipUnless, symlinksAvailable } from '../helpers/env.js';
 import { CLOUD_ACCESS_KEY, GITHUB_PAT } from './secrets-fixtures.js';
 
@@ -73,16 +73,7 @@ const run = (
   args: string[],
   cwd: string,
   env: NodeJS.ProcessEnv,
-): Promise<RunResult> =>
-  new Promise((resolve, reject) => {
-    execFile(file, args, { cwd, env }, (error, stdout, stderr) => {
-      try {
-        resolve(completeExecFile(error, stdout, stderr));
-      } catch (completionError) {
-        reject(completionError);
-      }
-    });
-  });
+): Promise<RunResult> => runExecFile(file, args, { cwd, env });
 
 const runCli = (args: string[], cwd: string, env: NodeJS.ProcessEnv) =>
   run(process.execPath, [evidenceAttachScript, ...args], cwd, env);
