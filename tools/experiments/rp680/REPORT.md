@@ -45,12 +45,14 @@ filter, because the row it backs is about a call's input: it keeps the
 start, finish and tool lines of the stream, and for the tool line the
 `input` and `output` fields as well.
 
-The probe 9 files are command output kept whole. Each file shows the
-command line above its output. In `raw/probe9-session-env.txt` the commands
-ran with the home directory and the four directories pointed at a scratch
-fixture, which the file's first comment says and its command lines do not
-show. `raw/probe9-N.subscription-model.jsonl` is the one error line of that
-session's stream, reduced to its `type` and `error` fields.
+The probe 9 files are command output kept whole, each command line above
+its output. A comment on a command line says which environment it ran in;
+the environment variables themselves are not shown. One line is reduced on
+purpose: the operator's own `auth list` is kept only as a count of the
+"No authenticated integrations" line, because the listing names the
+operator's accounts. `raw/probe9-N.subscription-model.jsonl` is the one
+error line of that session's stream, reduced to its `type` and `error`
+fields.
 
 Some of what the rows below say was seen on the terminal and not kept in a
 file: whether the target file existed after runs A, B, C and G (rows 15, 16
@@ -143,24 +145,30 @@ of using `cd`.
 
 Same OpenCode. The host reported macOS 27.2.1 on this day; the table at
 the top says 27.2, which is what was written down for the earlier probes.
-The commands ran in the worktree of the run G fixture, in the environment a
-runner session gets: a home directory of its own and the configuration,
-data, state and cache directories relocated. Every command carried
-`--standalone`. Without it, these commands fail on this host when the home
-or data directory is relocated, because the operator's managed service
-holds its port, and a failed listing prints nothing.
+The commands ran in the worktree of the run G fixture, in the environment
+the design gives a session: the operator's home directory left in place,
+and the configuration, data, state and cache directories relocated. The
+listing commands carried `--standalone`. Without it, on this host, they
+ask the operator's managed service; where that fails they print nothing,
+and an empty listing looks like an empty answer.
 
-| #   | Question                                                                    | Observed                                                                                                                                                                                                                                                                                                                                                        | Evidence                                                                                                |
-| --- | --------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
-| 26  | Is the operator's stored login in effect in a runner session's environment? | No. `opencode auth list` printed "No authenticated integrations", and `opencode models` listed ten models, all of the `opencode` provider, where the operator's own environment lists 42 from two providers, one of them named after a Claude model, and has one stored login. A session asked for a subscription model ended at once with `provider.no-route`. | `raw/probe9-session-env.txt`, `raw/probe9-operator-models.txt`, `raw/probe9-N.subscription-model.jsonl` |
-| 27  | Where would a system-wide configuration be?                                 | The 2.5.1 binary names `/Library/Application Support/opencode` and `/etc/opencode`. Neither existed on this host. Whether OpenCode reads them, and what it does with what it finds, was not measured.                                                                                                                                                           | `raw/probe9-managed-path.txt`                                                                           |
+| #   | Question                                                                    | Observed                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | Evidence                                                                                                |
+| --- | --------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| 26  | Is the operator's stored login in effect in a runner session's environment? | No. `opencode auth list` printed "No authenticated integrations", and `opencode models` listed ten models, all of the `opencode` provider. In the operator's own environment the same `auth list` did not print that line, and `opencode models` listed 42 models from two providers, one of them a model with `claude` in its name. A session asked for a model of the second provider ended with `provider.no-route`.                                                                                                      | `raw/probe9-session-env.txt`, `raw/probe9-operator-models.txt`, `raw/probe9-N.subscription-model.jsonl` |
+| 27  | Where would a system-wide configuration be?                                 | The 2.5.1 binary holds five candidate paths: `/Library/Application Support/opencode`, `/Library/Application Support/ClaudeCode`, `/etc/opencode`, `/Library/Managed Preferences/ai.opencode.managed.plist`, and the same file name under a per-account directory of `/Library/Managed Preferences/`. None existed on this host. The search is a pattern over the binary's strings and finds what the pattern matches, no more. Which of them OpenCode reads on macOS, and what it does with what it finds, was not measured. | `raw/probe9-managed-path.txt`                                                                           |
 
 Result 26 withdraws the second half of result 11. That row's command output
 was not kept, and the command was most likely run without `--standalone`,
 which on this host asks the operator's service and not the relocated
 directories. Which single directory holds the login was looked at and not
-kept: relocating the data directory alone, or the home directory alone, hid
-it; relocating the configuration, state or cache directory alone did not.
+kept: relocating the data directory alone hid it; relocating the
+configuration, state or cache directory alone did not.
+
+The same strings search shows three variable names that begin
+`OPENCODE_DISABLE_CLAUDE_CODE`, two of them ending `_PROMPT` and `_SKILLS`.
+That suggests OpenCode reads Claude Code's instruction and skill files,
+which with the operator's home directory in place would include the
+operator's own. No probe looked at whether it does.
 
 ## What follows for a dispatcher
 
@@ -216,13 +224,13 @@ it; relocating the configuration, state or cache directory alone did not.
     guard judge it as if it ran in the worktree. And an input field the
     plugin was not measured with is a field no guard has been shown.
 
-11. **A stored login is out of a session by construction, and that is
-    checkable.** Result 26: with the directories relocated there is no
-    login, so nothing can be fetched for one. A dispatcher can ask the same
-    two questions before the start and hold on any other answer.
+11. **A stored login is out of a session once the data directory is
+    relocated, and that is checkable.** Result 26. A dispatcher can ask the
+    same two questions before the start, in the same form, and hold on any
+    answer but the measured one, an empty answer included.
 12. **A system-wide configuration can only be ruled out by its absence.**
-    Result 27 gives two paths to look at and nothing about how they are
-    read, so their existence is a reason to hold, not to inspect.
+    Result 27 gives five paths to look at and nothing about how they are
+    read, so the existence of any one is a reason to hold, not to inspect.
 
 ## Not measured
 
@@ -252,6 +260,10 @@ it; relocating the configuration, state or cache directory alone did not.
   configuration directory relocated: probe 4 ran with the operator's own.
 - `ctx.mcp.list()` later than `setup`, and with a server that completes the
   protocol handshake: the probe's server did not speak the protocol.
-- Any provider other than the one free model, including a local server.
+- Any provider other than the one free model, including a local server,
+  and a provider credential passed to a session by any route.
+- Whether OpenCode reads Claude Code's instruction and skill files from the
+  operator's home directory or from above the worktree, and whether the
+  list in result 22 would show them.
 - Stop behaviour: whether an interrupted session ends its child processes.
   RP-615 measured that for 2.4.4 on Windows and found survivors.

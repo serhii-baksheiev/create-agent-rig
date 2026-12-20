@@ -196,11 +196,13 @@ from. The result numbers in this section are that report's.
 - A `shell` call names its working directory in a field of its input, the
   command runs there and not in the session directory, and the plugin sees
   that field before the call runs (result 25).
-- With its directories relocated, a session has none of the operator's
-  stored logins and is offered only the models that need none (result 26).
+- With the four OpenCode directories relocated and the operator's home
+  directory left in place, a session has none of the operator's stored
+  logins and is offered only the models that need none (result 26).
 
-Nothing is claimed for any other version or host, and the design holds an
-attempt on one rather than running it.
+Nothing is claimed for any other version or host. The design holds an
+attempt on one rather than running it, with the one exception the next
+paragraph names.
 
 **One rule under all of it: only what was measured passes.** A tool or an
 input field no probe saw in a call is refused. A client version other than
@@ -277,12 +279,19 @@ a thing is there, the limits at the end say so by name.
     version the report measured, and the host is macOS on Apple silicon. A
     newer OpenCode gets in by a new probe and a change to this list, never
     by an upgrade on the operator's machine.
-  - `opencode auth list` and `opencode models`, run with the session's
-    environment, report no stored login and no model outside the provider
-    that needs none (result 26).
-  - Neither of the two system-wide configuration paths the client names
-    exists (result 27). What OpenCode does with one was not measured, so
-    its presence holds the attempt.
+  - `opencode auth list --standalone` and `opencode models --standalone`,
+    run with the session's environment, each exit 0. The first prints the
+    line "No authenticated integrations". The second prints at least one
+    model, and every model it prints belongs to the `opencode` provider
+    (result 26). Any other answer holds the attempt, an empty one
+    included: without `--standalone` these commands can fail and print
+    nothing, which is not an answer.
+  - None of the five system-wide paths the report found in the client
+    exists (result 27): the two directories under `/Library/Application
+    Support/`, `/etc/opencode`, and the managed-preferences file at its
+    machine-wide and its per-account place, the account being the one the
+    runner runs as. The check is existence only. What OpenCode does with
+    any of them was not measured, so the presence of one holds the attempt.
   - The checkout's `.opencode/` tree holds exactly the files the runner
     layer ships there, and nothing else: no second plugin, no custom tool,
     no agent definition, no configuration file. Where the rig has an
@@ -298,10 +307,8 @@ a thing is there, the limits at the end say so by name.
     file name, and so does any other directory. No MCP server is allowed at
     all, which is what the Claude dispatcher's server list does when it is
     left at its empty default.
-  - The session's environment carries no OpenCode variable. The variable
-    that carries a provider credential may not be one of the minimal
-    environment's names, nor one that OpenCode or Node reads as
-    configuration.
+  - The session's environment carries no OpenCode variable and nothing
+    beyond the minimal environment's names.
 - `.opencode/` joins the protected rulebook paths, so an unattended session
   may not edit it.
 - **At the start**, the dispatcher reads the load record. It expects
@@ -329,20 +336,28 @@ a thing is there, the limits at the end say so by name.
   tools" is the last case: OpenCode ships tools the plugin does not
   understand (result 8), so a call to one is refused when it is made and
   holds the attempt afterwards.
-- The executor model is one OpenCode offers with no configuration of its
-  own. A provider that needs a configuration entry, a local model for one,
-  is not part of this decision. Decision 5 still stands: a Claude model
+- The executor model is one of the `opencode` provider's models, the ones
+  OpenCode offers with no login and no configuration. A provider that
+  needs a configuration entry or a credential, a local model or a
+  subscription for two, is not part of this decision: the check above
+  holds an attempt that is offered one, and each gets in by its own probe
+  and a change to this record. Decision 5 still stands: a Claude model
   runs only through Claude Code. The rule is about the model, so the
   configuration refuses the model by name, on any provider: an executor
   model whose provider is Anthropic, or whose model name contains `claude`
   in any letter case, is not a valid configuration. A provider that serves
   a Claude model under a name without that word is not recognised; that is
   a limit of a check by name.
-- A provider credential, when the operator configures one, is read from a
-  file under the same file rules as `claudeTokenFile` and passed to the
-  session child only, in the environment variable the configuration names.
-  It is never logged, and its literal value joins the values the pushed
-  diff is searched for.
+- No provider credential is passed to a session under this decision, and
+  no ambient value is: the session gets the minimal environment and
+  nothing else. The item this decision answers asks for credential
+  handling equal to `claudeTokenFile`. With no credentialed provider
+  admitted there is no credential to handle, so that part of the item is
+  moved, as a scope correction recorded on the item, to the two items that
+  admit such a provider. What they inherit from here is the shape: a file
+  under the `claudeTokenFile` rules, the value given to the session child
+  only, never logged, and its literal value joined to what the pushed diff
+  is searched for.
 - Otherwise everything after the session is unchanged: the observer, the
   scope and credential check over the pushed diff, the outside checks and
   the terminal record do not know which client ran.
@@ -359,8 +374,7 @@ client.
   attempt starts; a second plugin, a custom tool, a configuration file or a
   declared server, in the worktree, in a parent directory or in the
   operator's global OpenCode configuration; a tool the plugin does not
-  understand; a guard that did not run being counted as one that passed;
-  the provider credential written into the diff.
+  understand; a guard that did not run being counted as one that passed.
 - Out of scope, stated as limits:
   - A session that deliberately defeats the plugin from inside its own
     process. The plugin runs in the OpenCode process and is not a boundary
@@ -373,9 +387,16 @@ client.
     unlikely; they do not make this window zero. Two starts that might
     close it were not measured, and the report names them.
   - Child processes a session leaves behind when the dispatcher ends it.
-  - A system-wide configuration kept anywhere other than the two paths the
-    client names. The check before the start looks at those two and
-    nothing else.
+  - A system-wide configuration kept anywhere other than the five paths the
+    report found. The check before the start looks at those five and
+    nothing else, and the search that found them is a pattern over the
+    client's strings, not a reading of how it finds configuration.
+  - Instruction and skill files of Claude Code in the operator's home
+    directory and above the worktree. The client has switches that suggest
+    it reads them, the session keeps the operator's home directory, and no
+    probe looked. A skill call is refused; an instruction file, if read,
+    reaches the session's prompt.
+  - The macOS version, which the rule above leaves unpinned.
   - The calls judged between a guard file being replaced during the session
     and the session's end. The comparison after the session holds the
     attempt; it does not undo what a replaced guard let through.
@@ -396,15 +417,12 @@ client.
 
 **How this meets Decision 7.** Decision 7 allows no runner for a client
 whose headless protections cannot be proven. They are proven here for one
-version on one host, and the first check before the start holds every
-other. Not proven, each named in the limits above: the window for a session
-whose plugin did not load; what a session's leftover child processes do;
-a system-wide configuration outside the two named paths; a session
-started while the operator's background service runs under a flag meant to
-keep it apart; and a session that defeats the plugin on purpose, which
-Decision 2 leaves out for every client. The executor therefore ships as
-experimental, with those limits in what the release states, and not as a
-second supported client. Whether experimental is enough for Decision 7 is
+version of the client, and the first check before the start holds any
+other version and any host that is not macOS on Apple silicon. Not proven
+is every entry of the out-of-scope list above. That list, and not a
+summary of it, is what the release states and what the owner is asked to
+accept. The executor therefore ships as experimental, and not as a second
+supported client. Whether experimental is enough for Decision 7 is
 the owner's to confirm when the release candidate is accepted; this record
 does not amend Decision 7.
 

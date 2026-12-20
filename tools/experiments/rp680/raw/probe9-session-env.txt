@@ -1,4 +1,4 @@
-$ opencode models --standalone   # session environment: own HOME, four XDG directories relocated
+$ opencode models --standalone   # session environment: the operator's HOME, the four OpenCode directories relocated
 opencode/big-pickle
 opencode/deepseek-v4.1-flash-free
 opencode/flint-v1.1-free
@@ -10,10 +10,13 @@ opencode/nemotron-3.5-lightning-free
 opencode/nemotron-3.5-super-vl-free
 opencode/subq-savant-1.4-free
 
-$ opencode auth list --standalone   # same environment
+$ opencode auth list --standalone | sed "s/\[[0-9;]*m//g"   # same environment
 No authenticated integrations
 
-$ opencode --version
+$ opencode auth list --standalone | grep -c "No authenticated integrations"   # the operator's own environment, nothing relocated; the listing itself is not kept
+0
+
+$ opencode --version --standalone 2>&1 | head -1
 opencode v2.5.1
 
 $ uname -sm; sw_vers -productVersion

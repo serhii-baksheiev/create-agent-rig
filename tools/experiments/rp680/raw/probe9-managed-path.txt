@@ -1,8 +1,21 @@
-$ strings <opencode 2.5.1 binary> | grep -o -E "\"/Library/Application Support/[A-Za-z]+\"|/etc/opencode[a-z/.]*" | sort | uniq -c
+$ strings <opencode 2.5.1 binary> | grep -o -E "\"?/Library/(Application Support|Managed Preferences)/[A-Za-z./]*\"?|/etc/opencode[a-z/.]*|ai\.opencode\.managed\.plist|failed to convert managed preferences|OPENCODE_DISABLE_CLAUDE_CODE[A-Z_]*" | sort | uniq -c
    1 "/Library/Application Support/ClaudeCode"
    1 "/Library/Application Support/opencode"
+   1 "/Library/Managed Preferences/ai.opencode.managed.plist"
+   1 /Library/Application Support/ClaudeCode
+   1 /Library/Application Support/opencode
+   3 /Library/Managed Preferences/
+   1 /Library/Managed Preferences/ai.opencode.managed.plist
    2 /etc/opencode
+   3 OPENCODE_DISABLE_CLAUDE_CODE
+   2 OPENCODE_DISABLE_CLAUDE_CODE_PROMPT
+   2 OPENCODE_DISABLE_CLAUDE_CODE_SKILLS
+   2 ai.opencode.managed.plist
+   2 failed to convert managed preferences
 
-$ ls -d "/Library/Application Support/opencode" /etc/opencode
-ls: /Library/Application Support/opencode: No such file or directory
-ls: /etc/opencode: No such file or directory
+$ for p in "/Library/Application Support/opencode" "/Library/Application Support/ClaudeCode" /etc/opencode "/Library/Managed Preferences/ai.opencode.managed.plist" "/Library/Managed Preferences/$(id -un)/ai.opencode.managed.plist"; do [ -e "$p" ] && echo present || echo absent; done   # in that order; the account name is not printed
+absent
+absent
+absent
+absent
+absent
