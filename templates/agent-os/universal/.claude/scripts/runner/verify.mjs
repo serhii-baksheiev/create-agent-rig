@@ -282,6 +282,15 @@ export async function verifyAttemptDiff({
           reason: "a changed rulebook path is not on the item's allow list",
         };
       }
+      if (entry.status === 'D' || entry.newMode === '000000') {
+        return { refused: 'rulebook-deleted', reason: 'an allow-listed rulebook path was deleted' };
+      }
+      if (entry.newMode !== '100644') {
+        return {
+          refused: 'rulebook-unexpected-mode',
+          reason: 'an allow-listed rulebook path was pushed with an unexpected file mode',
+        };
+      }
     }
   }
 

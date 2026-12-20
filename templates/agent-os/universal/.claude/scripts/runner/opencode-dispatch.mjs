@@ -2,27 +2,46 @@
  * OpenCode dispatch argv, session environment, checkout-identity and
  * before-start/after-session checks (RP-680, Decision 8,
  * `docs/decisions/runner-layer.md`). Measurements this module is built from
- * are in `tools/experiments/rp680/REPORT.md` and `tools/experiments/rp680/raw/`.
+ * are in `tools/experiments/rp680/REPORT.md` and `tools/experiments/rp680/raw/`
+ * (generator evidence, absent in a generated rig).
  *
  * Shaped like the neighbour `claude-dispatch.mjs`: pure/injectable functions
  * first, a thin production default for each injected port after.
- * `runOpencodeExec` is the process-level entry point: before-start refusal,
- * the per-attempt environment, load-record acceptance, the live stream, and
- * the post-session attestation/drift comparison, assembled from the pure
- * pieces below.
+ * `runOpencodeExec` assembles before-start refusal, the per-attempt
+ * environment, load-record acceptance, the live stream, and the post-session
+ * attestation/drift comparison from the pure pieces below; the CLI `exec`
+ * entry at the bottom of this file wires its real ports and is the actual
+ * process-level entry point.
  *
  * Pinned by `test/template/runner-opencode-dispatch.test.ts`,
- * `test/template/runner-opencode-before-start.test.ts` and
- * `test/template/runner-opencode-session.test.ts` (absent in a generated
+ * `test/template/runner-opencode-before-start.test.ts`,
+ * `test/template/runner-opencode-session.test.ts`,
+ * `test/template/runner-opencode-tree-snapshot.test.ts` and
+ * `test/template/runner-opencode-exec.test.ts` (absent in a generated
  * rig) — see each file's own header for the exact surface.
  */
 
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, closeSync, mkdirSync, openSync, readFileSync, writeFileSync } from 'node:fs';
-import { userInfo } from 'node:os';
-import { join } from 'node:path';
-import { ATTESTATION_FILE, ACCEPTANCE_FILE } from './opencode-guard.mjs';
+import {
+  chmodSync,
+  closeSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir, userInfo } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { loadRunnerConfig } from './config.mjs';
+import { ATTESTATION_FILE, ACCEPTANCE_FILE, resolveGuardedPaths } from './opencode-guard.mjs';
 
 export { ATTESTATION_FILE, ACCEPTANCE_FILE };
 
@@ -30,9 +49,7 @@ export { ATTESTATION_FILE, ACCEPTANCE_FILE };
  * The closed, exactly-eleven-name session environment Decision 8 gives an
  * OpenCode session: nothing ambient reaches it outside this list.
  */
-// Not frozen: a caller (the test suite included) sorts this array in
-// place. `readonly` above is the type-level contract; nothing here needs a
-// frozen array to hold it.
+// Not frozen: a caller (the test suite included) sorts this array in place.
 export const OPENCODE_SESSION_ENV_NAMES = [
   'PATH',
   'TMPDIR',
@@ -59,22 +76,25 @@ export function buildOpencodeArgv(config) {
 }
 
 /**
- * @param {{ attemptDir: string, source?: NodeJS.ProcessEnv }} options
+ * @param {{ attemptDir: string, source?: NodeJS.ProcessEnv, homeRoot?: string }} options
  * @returns {Record<string, string>}
  */
-export function buildOpencodeSessionEnv({ attemptDir, source = process.env }) {
+export function buildOpencodeSessionEnv({ attemptDir, source = process.env, homeRoot = attemptDir }) {
   const env = {};
   for (const name of ['PATH', 'TMPDIR', 'LANG', 'USER']) {
     env[name] = typeof source[name] === 'string' ? source[name] : '';
   }
   // Five distinct attempt-owned directories, never the ambient HOME — the
   // operator's own OpenCode login and configuration never reach this
-  // environment (Decision 8, results 26/28).
-  env.HOME = join(attemptDir, 'opencode-home');
-  env.XDG_CONFIG_HOME = join(attemptDir, 'opencode-xdg-config');
-  env.XDG_DATA_HOME = join(attemptDir, 'opencode-xdg-data');
-  env.XDG_STATE_HOME = join(attemptDir, 'opencode-xdg-state');
-  env.XDG_CACHE_HOME = join(attemptDir, 'opencode-xdg-cache');
+  // environment (Decision 8, results 26/28). `homeRoot` defaults to
+  // `attemptDir`; `runOpencodeExec` always passes a freshly `mkdtemp`'d
+  // directory outside both it and the checkout instead (see
+  // `createOpencodeHomeRoot` below).
+  env.HOME = join(homeRoot, 'opencode-home');
+  env.XDG_CONFIG_HOME = join(homeRoot, 'opencode-xdg-config');
+  env.XDG_DATA_HOME = join(homeRoot, 'opencode-xdg-data');
+  env.XDG_STATE_HOME = join(homeRoot, 'opencode-xdg-state');
+  env.XDG_CACHE_HOME = join(homeRoot, 'opencode-xdg-cache');
   env.RIG_RUN_DIR = attemptDir;
   env.GIT_CONFIG_GLOBAL = join(attemptDir, 'opencode-git-config');
   return env;
@@ -154,16 +174,12 @@ const hasControlChar = (text) => {
 /**
  * Writes `path` through `git config --file <path> <key> <value>` via
  * `execFile` (no shell), after refusing — before `execFile` is ever called —
- * a `name`/`email` carrying a control character or a line break.
- *
- * Limit: the file is pre-created at mode 0600 (`openSync` with the `wx`
- * flag) before the two `execFile` calls, so there is no window where a
- * default-umask file sits on disk before it is locked down. That
- * pre-creation is best-effort and its failure is swallowed — it cannot
- * succeed when the parent directory does not exist (a test double with an
- * unwritable path, or a caller that has not created the attempt directory
- * yet), and in that same situation nothing is written to disk by the two
- * `execFile` calls either when `execFile` is itself a stub.
+ * a `name`/`email` carrying a control character or a line break. Best-effort
+ * pre-creation at mode 0600 (`openSync` with the `wx` flag); its failure is
+ * swallowed — it cannot succeed when the parent directory does not exist (a
+ * test double with an unwritable path, or a caller that has not created the
+ * attempt directory yet), and in that same situation nothing is written to
+ * disk by the two `execFile` calls either when `execFile` is itself a stub.
  *
  * @param {{ path: string, name: string, email: string, execFile: (cmd: string, args: string[]) => unknown }} options
  * @returns {void}
@@ -270,6 +286,105 @@ export function guardedPathsChanged(before, after) {
   return { changed: paths.length > 0, paths };
 }
 
+/**
+ * sha256 hex of the real file at `root/<path>`, for each `paths` entry; a
+ * missing file is simply absent from the result, never a thrown error or a
+ * null entry. See `test/template/runner-opencode-tree-snapshot.test.ts`
+ * (absent in a generated rig).
+ * @param {{ root: string, paths: string[] }} options
+ * @returns {Record<string, string>}
+ */
+export function snapshotFileHashes({ root, paths }) {
+  const result = {};
+  for (const relPath of paths) {
+    let bytes;
+    try {
+      bytes = readFileSync(join(root, relPath));
+    } catch {
+      continue;
+    }
+    result[relPath] = createHash('sha256').update(bytes).digest('hex');
+  }
+  return result;
+}
+
+/**
+ * Reads a `.rig-manifest.json`-shaped file's `files` map, filtered to keys
+ * starting with `prefix`. A missing or unreadable manifest, or one with no
+ * entry under `prefix`, is an empty object, never thrown. See
+ * `test/template/runner-opencode-tree-snapshot.test.ts` (absent in a
+ * generated rig).
+ * @param {{ manifestPath: string, prefix: string }} options
+ * @returns {Record<string, string>}
+ */
+export function readRigManifestHashes({ manifestPath, prefix }) {
+  let parsed;
+  try {
+    parsed = JSON.parse(readFileSync(manifestPath, 'utf8'));
+  } catch {
+    return {};
+  }
+  const files =
+    typeof parsed === 'object' && parsed !== null && typeof parsed.files === 'object' && parsed.files !== null
+      ? parsed.files
+      : {};
+  const result = {};
+  for (const [key, value] of Object.entries(files)) {
+    if (typeof value === 'string' && key.startsWith(prefix)) result[key] = value;
+  }
+  return result;
+}
+
+/**
+ * Every file under `root/<sub>`, as a `sub/...` relative path — a missing
+ * `sub` directory is simply no files, never thrown.
+ * @param {string} root
+ * @param {string} sub
+ * @returns {string[]}
+ */
+function listFilesUnder(root, sub) {
+  const out = [];
+  const walk = (dir, relBase) => {
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const rel = relBase ? `${relBase}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        walk(join(dir, entry.name), rel);
+      } else if (entry.isFile()) {
+        out.push(`${sub}/${rel}`);
+      }
+    }
+  };
+  walk(join(root, sub), '');
+  return out;
+}
+
+/**
+ * A fresh, random HOME/XDG root under the real tmp dir for one attempt —
+ * `mkdtempSync` under `tmpdir()` itself, never derived from `attemptDir`:
+ * two attempts sharing the same `attemptDir` get independently random
+ * roots, and neither can predict the other's. `tmpdir()` is passed as
+ * given, never pre-resolved through `realpathSync` — `mkdtempSync` returns
+ * its own prefix verbatim plus the random suffix, so resolving the prefix
+ * first would make the returned path disagree with a caller's own
+ * unresolved `tmpdir()` wherever the OS places a symlink in it (macOS's
+ * `/tmp` and `/var` both do); a caller that needs the real path can still
+ * take `realpathSync` of what this returns. See
+ * `test/template/runner-opencode-session.test.ts` (absent in a generated
+ * rig) › "two clean attempts sharing the same attemptDir get
+ * independently-random HOME roots under the real tmp dir, mode 0700, each
+ * removed after its own success".
+ * @returns {string}
+ */
+function createOpencodeHomeRoot() {
+  return mkdtempSync(join(tmpdir(), 'rig-opencode-session-'));
+}
+
 const finiteOrZero = (value) => (typeof value === 'number' && Number.isFinite(value) ? value : 0);
 
 /**
@@ -368,15 +483,15 @@ const OPENCODE_CHECK_MAX_OUTPUT_BYTES = 64 * 1024;
  * a timeout and an output cap, converting a spawn error, a timeout or a
  * `maxBuffer` overrun into a failing `status` rather than throwing — the
  * same "never throw, always answer with a status" shape `gitInCheckoutPort`
- * above uses. Not exercised by a test in this change — no caller wires it
- * yet (see this change's own report).
+ * above uses.
  * @param {string[]} argv
- * @param {{ env?: NodeJS.ProcessEnv }} [options]
+ * @param {{ cwd?: string, env?: NodeJS.ProcessEnv }} [options]
  * @returns {{ status: number, stdout: string }}
  */
-export function execOpencodeCheck(argv, { env } = {}) {
+export function execOpencodeCheck(argv, { cwd, env } = {}) {
   try {
     const stdout = execFileSync(argv[0], argv.slice(1), {
+      cwd,
       env,
       timeout: OPENCODE_CHECK_TIMEOUT_MS,
       maxBuffer: OPENCODE_CHECK_MAX_OUTPUT_BYTES,
@@ -432,7 +547,18 @@ export function checkOpencodeModels({ exec }) {
     .map((line) => line.trim())
     .filter((line) => line.length > 0);
   if (lines.length === 0) return { ok: false, reason: 'opencode-models-unverified' };
-  const everyModelIsOpencode = lines.every((line) => line.slice(0, line.indexOf('/')) === 'opencode');
+  // A line with no "/" at all has `indexOf('/') === -1`; `slice(0, -1)` then
+  // drops only the line's own last character rather than refusing outright,
+  // which let a 9-character line with no slash, "opencodeX", slice down to
+  // "opencode" and pass by accident. `slashIndex <= 0` refuses both that case
+  // and a line starting with "/". See
+  // `test/template/runner-opencode-before-start.test.ts` (absent in a
+  // generated rig) › "a model line with no "/" at all holds, even one that
+  // slices down to "opencode" by accident".
+  const everyModelIsOpencode = lines.every((line) => {
+    const slashIndex = line.indexOf('/');
+    return slashIndex > 0 && line.slice(0, slashIndex) === 'opencode';
+  });
   if (!everyModelIsOpencode) return { ok: false, reason: 'opencode-models-unverified' };
   return { ok: true };
 }
@@ -486,35 +612,76 @@ export function checkWorktreeMatchesCheckout({ checkout, worktree }) {
   return changed ? { ok: false, reason: 'opencode-worktree-mismatch' } : { ok: true };
 }
 
+const CONFIG_SOURCES_MISMATCH = { ok: false, reason: 'opencode-config-sources-mismatch' };
+
+/**
+ * The measured `opencode debug config --standalone` shape
+ * (`tools/experiments/rp680/raw/probe7-H/J/K`, generator evidence, absent in
+ * a generated rig) is a top-level array of `{ type: 'directory' | 'document',
+ * path }` entries — never an object carrying `directories`/`documents`
+ * fields, which this function rejects outright. See
+ * `test/template/runner-opencode-before-start.test.ts` (absent in a
+ * generated rig) › "the exact three expected directories, in the invented
+ * object shape, holds rather than passing".
+ * @param {unknown} parsed
+ * @returns {{ directories: string[], hasDocument: boolean } | null}
+ */
+function readConfigSourceEntries(parsed) {
+  if (!Array.isArray(parsed)) return null;
+  const directories = [];
+  let hasDocument = false;
+  for (const entry of parsed) {
+    if (typeof entry !== 'object' || entry === null) return null;
+    if (entry.type === 'document') {
+      hasDocument = true;
+      continue;
+    }
+    if (entry.type !== 'directory' || typeof entry.path !== 'string') return null;
+    directories.push(entry.path);
+  }
+  return { directories, hasDocument };
+}
+
 /**
  * @param {{ exec: (argv: string[]) => { status: number, stdout: string }, expectedDirs: string[] }} options
  * @returns {{ ok: true } | { ok: false, reason: string }}
  */
 export function checkConfigSources({ exec, expectedDirs }) {
   const result = exec(['opencode', 'debug', 'config', '--standalone']);
-  if (result.status !== 0) return { ok: false, reason: 'opencode-config-sources-mismatch' };
+  if (result.status !== 0) return CONFIG_SOURCES_MISMATCH;
 
   let parsed;
   try {
     parsed = JSON.parse(result.stdout);
   } catch {
-    return { ok: false, reason: 'opencode-config-sources-mismatch' };
-  }
-  if (typeof parsed !== 'object' || parsed === null) {
-    return { ok: false, reason: 'opencode-config-sources-mismatch' };
-  }
-  if (!Array.isArray(parsed.documents) || parsed.documents.length > 0) {
-    return { ok: false, reason: 'opencode-config-sources-mismatch' };
-  }
-  if (!Array.isArray(parsed.directories)) {
-    return { ok: false, reason: 'opencode-config-sources-mismatch' };
+    return CONFIG_SOURCES_MISMATCH;
   }
 
-  const actual = [...parsed.directories].sort();
-  const expected = [...expectedDirs].sort();
+  const entries = readConfigSourceEntries(parsed);
+  if (entries === null || entries.hasDocument) return CONFIG_SOURCES_MISMATCH;
+
+  // Normalized through the real path, not compared as literal strings:
+  // `process.cwd()` is always OS-resolved (the kernel's own `getcwd()`
+  // never returns a symlink component), while a directory this module
+  // derives from its own invocation argv is not — the two disagree on
+  // spelling alone wherever the OS places a symlink in a temp root (macOS's
+  // `/tmp`, and the realpath of `os.tmpdir()` itself, both do), with no
+  // actual drift between what each one names. A path that does not yet
+  // exist is compared as given, never dropped. See
+  // `test/template/runner-opencode-exec.test.ts` (absent in a generated
+  // rig) › "debug config reporting an extra source holds before run".
+  const normalize = (dir) => {
+    try {
+      return realpathSync(dir);
+    } catch {
+      return dir;
+    }
+  };
+  const actual = entries.directories.map(normalize).sort();
+  const expected = expectedDirs.map(normalize).sort();
   const sameLength = actual.length === expected.length;
   const sameEntries = sameLength && actual.every((dir, index) => dir === expected[index]);
-  if (!sameEntries) return { ok: false, reason: 'opencode-config-sources-mismatch' };
+  if (!sameEntries) return CONFIG_SOURCES_MISMATCH;
 
   return { ok: true };
 }
@@ -589,35 +756,51 @@ const OPENCODE_TRUSTED_INIT = Object.freeze({ trusted: true, servers: [], count:
 const OPENCODE_ACCEPTANCE_POLL_MS = 10;
 const MAX_OPENCODE_STREAM_LINE_BYTES = 64 * 1024;
 const MAX_OPENCODE_STREAM_EVENTS = 10_000;
+const MAX_OPENCODE_ATTESTATION_FILE_BYTES = 10 * 1024 * 1024;
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-/** Best-effort JSONL read: a missing file is no records; an unreadable line is skipped, never thrown. */
+/**
+ * Best-effort JSONL read: a missing file is no records. An unreadable line
+ * is reported via `hadUnparseableLine`, never silently skipped — the caller
+ * treats it as a violation rather than judging only the lines it could
+ * parse. See `test/template/runner-opencode-session.test.ts` (absent in a
+ * generated rig) › "a load record on one line and an unparseable line on
+ * another holds".
+ */
 function readOpencodeAttestationRecords(attemptDir) {
+  const path = join(attemptDir, ATTESTATION_FILE);
   let text;
   try {
-    text = readFileSync(join(attemptDir, ATTESTATION_FILE), 'utf8');
+    // Checked before the read, not after — the file is never loaded fully
+    // into memory only to be discarded; a file over the bound is read as
+    // the same "unparseable" violation a bad line already is, never as a
+    // missing file.
+    if (statSync(path).size > MAX_OPENCODE_ATTESTATION_FILE_BYTES) {
+      return { records: [], hadUnparseableLine: true };
+    }
+    text = readFileSync(path, 'utf8');
   } catch {
-    return [];
+    return { records: [], hadUnparseableLine: false };
   }
   const records = [];
+  let hadUnparseableLine = false;
   for (const line of text.split('\n')) {
     const trimmed = line.trim();
     if (trimmed === '') continue;
     try {
       records.push(JSON.parse(trimmed));
     } catch {
-      // an unreadable line is skipped, not fatal — the caller judges the
-      // records it could read.
+      hadUnparseableLine = true;
     }
   }
-  return records;
+  return { records, hadUnparseableLine };
 }
 
 /**
  * Runs before-start, spawns the `opencode run` child, waits for the plugin's
  * load record, and judges the finished session against the attestation and
- * the checkout's guarded paths. Never throws: every exit is `{ ok, reason }`.
+ * the checkout's guarded paths.
  *
  * @param {{
  *   worktree: string,
@@ -634,7 +817,7 @@ function readOpencodeAttestationRecords(attemptDir) {
  *     accountName: string,
  *     checkoutManifest: Record<string, string>,
  *     checkoutActual: Record<string, string>,
- *     expectedConfigDirs: string[],
+ *     expectedConfigDirs: string[] | ((sessionEnv: Record<string, string>) => string[]),
  *     checkoutSnapshot: () => Record<string, string>,
  *     worktreeSnapshot: () => Record<string, string>,
  *     git: (args: string[]) => { status: number, stdout: string },
@@ -656,268 +839,602 @@ export async function runOpencodeExec({
   // Taken once: the before-start worktree-match check and the post-session
   // drift check both compare against THIS snapshot, never a second fresh
   // read of the same moment (`invariants.md`, "one mechanism, one
-  // implementation").
-  const checkoutBefore = ports.checkoutSnapshot();
-  const worktreeSnap = ports.worktreeSnapshot();
-  const sessionEnv = buildOpencodeSessionEnv({ attemptDir });
-
-  const beforeStart = await runOpencodeBeforeStartChecks({
-    host: ports.host,
-    exec: ports.exec,
-    exists: ports.exists,
-    accountName: ports.accountName,
-    checkoutManifest: ports.checkoutManifest,
-    checkoutActual: ports.checkoutActual,
-    checkoutSnapshot: checkoutBefore,
-    worktreeSnapshot: worktreeSnap,
-    expectedConfigDirs: ports.expectedConfigDirs,
-    sessionEnv,
-  });
-  if (!beforeStart.ok) return beforeStart;
-
-  const identity = readCheckoutGitIdentity({ git: ports.git });
-  if (!identity.ok) return identity;
-
-  for (const dir of [
-    sessionEnv.HOME,
-    sessionEnv.XDG_CONFIG_HOME,
-    sessionEnv.XDG_DATA_HOME,
-    sessionEnv.XDG_STATE_HOME,
-    sessionEnv.XDG_CACHE_HOME,
-  ]) {
-    mkdirSync(dir, { recursive: true });
+  // implementation"). A throwing port here holds with a named reason,
+  // rather than rejecting this call outright — nothing attempt-owned has
+  // been created yet, so there is nothing for a `finally` to clean up.
+  let checkoutBefore;
+  let worktreeSnap;
+  try {
+    checkoutBefore = ports.checkoutSnapshot();
+    worktreeSnap = ports.worktreeSnapshot();
+  } catch (error) {
+    return { ok: false, reason: `opencode-snapshot-port-failed: ${error?.message ?? error}` };
   }
-  writeAttemptGitConfig({
-    path: sessionEnv.GIT_CONFIG_GLOBAL,
-    name: identity.name,
-    email: identity.email,
-    execFile: (cmd, args) => {
+
+  // Created fresh for THIS call, every time — never nested inside
+  // `attemptDir` or `checkoutDir`, and never reused across two attempts that
+  // happen to share an `attemptDir`. See
+  // `test/template/runner-opencode-session.test.ts` (absent in a generated
+  // rig) › "two clean attempts sharing the same attemptDir get
+  // independently-random HOME roots under the real tmp dir, mode 0700, each
+  // removed after its own success".
+  const homeRoot = createOpencodeHomeRoot();
+  const sessionEnv = buildOpencodeSessionEnv({ attemptDir, homeRoot });
+
+  try {
+    // Created, and mode-restricted, before any before-start check runs —
+    // the four exec-based checks below run with `HOME`/the XDG directories
+    // already on disk. See `test/template/runner-opencode-session.test.ts`
+    // (absent in a generated rig) › "each of the four opencode exec calls
+    // receives { cwd: worktree, env: <closed session env> }, after HOME/XDG
+    // exist" and › "an attemptDir nested inside the checkout still gets
+    // HOME/XDG directories outside the checkout, mode 0700, removed
+    // afterward".
+    for (const dir of [
+      sessionEnv.HOME,
+      sessionEnv.XDG_CONFIG_HOME,
+      sessionEnv.XDG_DATA_HOME,
+      sessionEnv.XDG_STATE_HOME,
+      sessionEnv.XDG_CACHE_HOME,
+    ]) {
       try {
-        execFileSync(cmd, args);
-      } catch {
-        // best-effort — see writeAttemptGitConfig's own limit comment above.
+        mkdirSync(dir, { recursive: true });
+      } catch (error) {
+        return { ok: false, reason: `opencode-home-dir-create-failed: ${error?.message ?? error}` };
       }
+      try {
+        chmodSync(dir, 0o700);
+      } catch {
+        // best-effort — a umask-widened mode here still leaves the
+        // directory attempt-owned, which is this limit's own floor.
+      }
+    }
+
+    // Every before-start check that shells out does so with the worktree as
+    // `cwd` and the closed session environment, never the dispatcher's own
+    // ambient one. See `test/template/runner-opencode-session.test.ts`
+    // (absent in a generated rig) › "each of the four opencode exec calls
+    // receives { cwd: worktree, env: <closed session env> }, after HOME/XDG
+    // exist".
+    const execInSession = (argv) => ports.exec(argv, { cwd: worktree, env: sessionEnv });
+
+    // A before-start check's own port (exec/exists/git) throwing — rather
+    // than answering with its own failing status — holds with a named
+    // reason instead of rejecting this call outright.
+    let beforeStart;
+    try {
+      beforeStart = await runOpencodeBeforeStartChecks({
+        host: ports.host,
+        exec: execInSession,
+        exists: ports.exists,
+        accountName: ports.accountName,
+        checkoutManifest: ports.checkoutManifest,
+        checkoutActual: ports.checkoutActual,
+        checkoutSnapshot: checkoutBefore,
+        worktreeSnapshot: worktreeSnap,
+        // `ports.expectedConfigDirs` is a plain array in every test fixture;
+        // the CLI entry below passes a function instead, because its own
+        // attempt-config entry can only be known once `homeRoot` — created a
+        // moment ago, fresh and random — is. Resolved here, after it exists.
+        expectedConfigDirs:
+          typeof ports.expectedConfigDirs === 'function'
+            ? ports.expectedConfigDirs(sessionEnv)
+            : ports.expectedConfigDirs,
+        sessionEnv,
+      });
+    } catch (error) {
+      return { ok: false, reason: `opencode-before-start-port-failed: ${error?.message ?? error}` };
+    }
+    if (!beforeStart.ok) return beforeStart;
+
+    // The checkout's own git identity, read from the checkout — never the
+    // worktree. See `test/template/runner-opencode-session.test.ts` (absent
+    // in a generated rig) › "readCheckoutGitIdentity reads with cwd:
+    // checkoutDir, never the worktree or no cwd at all".
+    const gitInCheckout = (args) => ports.git(args, { cwd: checkoutDir });
+    let identity;
+    try {
+      identity = readCheckoutGitIdentity({ git: gitInCheckout });
+    } catch (error) {
+      return { ok: false, reason: `opencode-git-port-failed: ${error?.message ?? error}` };
+    }
+    if (!identity.ok) return identity;
+
+    // A pre-existing acceptance file is leftover from a prior attempt, or an
+    // injected fake, never something this call could have written itself —
+    // refused before any spawn. See
+    // `test/template/runner-opencode-session.test.ts` (absent in a
+    // generated rig) › "an acceptance file already on disk before
+    // runOpencodeExec is ever called holds, and the child is never spawned".
+    if (existsSync(join(attemptDir, ACCEPTANCE_FILE))) {
+      return { ok: false, reason: 'opencode-acceptance-preexisting' };
+    }
+
+    // A pre-existing attestation record is leftover from a prior attempt, or
+    // an injected fake, the same way a pre-existing acceptance file above
+    // is — this call cannot have written one yet, since it has not spawned.
+    // See `test/template/runner-opencode-session.test.ts` (absent in a
+    // generated rig) › "a load record already on disk before
+    // runOpencodeExec is ever called holds, and the child is never
+    // spawned".
+    const preExisting = readOpencodeAttestationRecords(attemptDir);
+    if (preExisting.records.length > 0 || preExisting.hadUnparseableLine) {
+      return { ok: false, reason: 'opencode-attestation-preexisting' };
+    }
+
+    // The expected digest is read from the CHECKOUT's own plugin file, never
+    // trusted from the load record itself — the record's digest only has to
+    // match what this process independently computed.
+    const expectedPluginFile = join(checkoutDir, '.opencode', 'plugins', 'rig-guard', 'index.js');
+    let expectedDigest;
+    try {
+      expectedDigest = createHash('sha256').update(readFileSync(expectedPluginFile)).digest('hex');
+    } catch {
+      return { ok: false, reason: 'opencode-guard-plugin-unreadable' };
+    }
+
+    // A failure writing the attempt's own git identity — e.g. GIT_CONFIG_GLOBAL
+    // already existing as a directory — holds before any spawn, rather than
+    // being swallowed. See `test/template/runner-opencode-session.test.ts`
+    // (absent in a generated rig) › "GIT_CONFIG_GLOBAL already existing as a
+    // directory (so git config --file cannot write it) holds, and the child
+    // is never spawned".
+    let gitConfigWriteFailed = false;
+    try {
+      writeAttemptGitConfig({
+        path: sessionEnv.GIT_CONFIG_GLOBAL,
+        name: identity.name,
+        email: identity.email,
+        execFile: (cmd, args) => {
+          try {
+            execFileSync(cmd, args, { timeout: GIT_PORT_TIMEOUT_MS });
+          } catch {
+            gitConfigWriteFailed = true;
+          }
+        },
+      });
+    } catch {
+      gitConfigWriteFailed = true;
+    }
+    if (gitConfigWriteFailed) {
+      return { ok: false, reason: 'opencode-git-config-write-failed' };
+    }
+
+    // `buildOpencodeArgv` throwing on an invalid model is a real,
+    // pre-existing throw path this call never turns into a hold — see
+    // `test/template/runner-opencode-session.test.ts` (absent in a
+    // generated rig) › "an attempt that throws before completing still
+    // removes the HOME directory it already created". `ports.spawn` itself
+    // throwing is a different case — an unexpected port failure, held with
+    // a named reason rather than rejected.
+    const argv = buildOpencodeArgv(config);
+    let child;
+    try {
+      child = ports.spawn(argv, { cwd: worktree, env: sessionEnv });
+    } catch (error) {
+      return { ok: false, reason: `opencode-spawn-port-failed: ${error?.message ?? error}` };
+    }
+    if (child.stdin) {
+      try {
+        child.stdin.end(prompt);
+      } catch {
+        // best-effort — the fixture/production child may not pipe stdin at all.
+      }
+    }
+
+    let settled = false;
+    let settleValue;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      settleValue = result;
+      child.kill('SIGKILL');
+    };
+
+    const sessionTimer = setTimeout(
+      () => finish({ ok: false, reason: 'opencode-session-timeout' }),
+      sessionTimeoutMs,
+    );
+
+    try {
+      let firstLineArrived = false;
+      const events = [];
+      let pendingLine = Buffer.alloc(0);
+
+      const handleLine = (lineBuf) => {
+        firstLineArrived = true;
+        if (lineBuf.length > MAX_OPENCODE_STREAM_LINE_BYTES) {
+          finish({ ok: false, reason: 'opencode-stream-line-too-long' });
+          return;
+        }
+        let event;
+        try {
+          event = JSON.parse(lineBuf.toString('utf8'));
+        } catch {
+          finish({ ok: false, reason: 'opencode-stream-unparseable' });
+          return;
+        }
+        if (events.length >= MAX_OPENCODE_STREAM_EVENTS) {
+          finish({ ok: false, reason: 'opencode-stream-events-exceeded' });
+          return;
+        }
+        events.push(event);
+        // Usage is only ever carried by `step_finish` events
+        // (`usageOfOpencode`'s own contract) — recomputed as each one arrives
+        // so a ceiling breach ends a hanging child immediately, rather than
+        // waiting for the session timeout to do it.
+        if (event && typeof event === 'object' && event.type === 'step_finish') {
+          const ceiling = exceedsOpencodeCeiling(usageOfOpencode(events), config);
+          if (ceiling.exceeded) finish({ ok: false, reason: ceiling.reason });
+        }
+      };
+
+      child.stdout.on('data', (chunk) => {
+        if (settled) return;
+        let start = 0;
+        while (start < chunk.length) {
+          const newlineIndex = chunk.indexOf(0x0a, start);
+          if (newlineIndex === -1) {
+            const remainder = chunk.subarray(start);
+            // Capped BEFORE concatenating — an unbounded, newline-less
+            // stream ends the session with a named reason rather than
+            // growing `pendingLine` without limit. See
+            // `test/template/runner-opencode-session.test.ts` (absent in a
+            // generated rig) › "200 KiB fed in 10 KiB newline-less chunks
+            // ends with a bounded-stream reason well before the session
+            // timeout".
+            if (pendingLine.length + remainder.length > MAX_OPENCODE_STREAM_LINE_BYTES) {
+              finish({ ok: false, reason: 'opencode-stream-line-too-long' });
+            } else {
+              pendingLine = Buffer.concat([pendingLine, remainder]);
+            }
+            return;
+          }
+          const segment = chunk.subarray(start, newlineIndex);
+          const line = pendingLine.length > 0 ? Buffer.concat([pendingLine, segment]) : segment;
+          pendingLine = Buffer.alloc(0);
+          handleLine(line);
+          if (settled) return;
+          start = newlineIndex + 1;
+        }
+      });
+
+      let childClosed = false;
+      let exitCode = null;
+      const recordExit = (code) => {
+        childClosed = true;
+        if (exitCode === null) exitCode = code;
+      };
+      child.once('exit', recordExit);
+      child.once('close', recordExit);
+      child.once('error', () => recordExit(1));
+
+      // Decision 8, "At the start": accepted the moment a readable load record
+      // matches; a readable but WRONG record (count or field mismatch) is
+      // final the moment it is read — it will not improve on the next poll.
+      // Only "no record at all yet" keeps waiting, bounded by
+      // `shouldEndSessionForMissingAcceptance`. An unparseable line is never
+      // silently skipped — it ends the attempt the moment it is read. See
+      // `test/template/runner-opencode-session.test.ts` (absent in a
+      // generated rig) › "a load record on one line and an unparseable line
+      // on another holds".
+      const acceptanceStartedAt = Date.now();
+      let acceptance = null;
+      while (!settled) {
+        const { records, hadUnparseableLine } = readOpencodeAttestationRecords(attemptDir);
+        if (hadUnparseableLine) {
+          acceptance = { accepted: false, reason: 'opencode-attestation-unparseable' };
+          break;
+        }
+        if (records.length > 0) {
+          acceptance = acceptLoadRecord({ records, expectedPluginFile, expectedDigest, expectedCwd: worktree });
+          break;
+        }
+        const waitedMs = Date.now() - acceptanceStartedAt;
+        if (
+          shouldEndSessionForMissingAcceptance({
+            firstLineArrived,
+            acceptanceWritten: false,
+            waitedMs,
+            timeoutMs: acceptanceTimeoutMs,
+          })
+        ) {
+          acceptance = acceptLoadRecord({ records: [], expectedPluginFile, expectedDigest, expectedCwd: worktree });
+          break;
+        }
+        await delay(OPENCODE_ACCEPTANCE_POLL_MS);
+      }
+      if (settled) return settleValue;
+
+      if (!acceptance.accepted) {
+        finish({ ok: false, reason: acceptance.reason });
+        return settleValue;
+      }
+
+      try {
+        writeFileSync(join(attemptDir, ACCEPTANCE_FILE), '');
+      } catch {
+        // best-effort — a write failure here still leaves the plugin refusing
+        // every call, which is the fail-closed side of this one.
+      }
+
+      // Bounded wait for the child to end: a grandchild that inherits the
+      // child's stdout pipe (e.g. a detached, long-lived process) keeps that
+      // pipe's write end open after the direct child itself has already
+      // exited, so Node never emits `close` for it. Racing a short grace
+      // timer (well under `sessionTimeoutMs`) against `exit`/`close` is what
+      // lets this function still return promptly in that case. See
+      // `test/template/runner-opencode-session.test.ts` (absent in a
+      // generated rig) › "a child that spawns a long-lived grandchild
+      // inheriting its stdout, then exits itself, still lets
+      // runOpencodeExec return promptly".
+      if (!childClosed) {
+        await new Promise((resolve) => {
+          let waited = false;
+          const done = () => {
+            if (waited) return;
+            waited = true;
+            resolve(undefined);
+          };
+          child.once('exit', done);
+          child.once('close', done);
+          setTimeout(done, Math.min(200, Math.max(0, sessionTimeoutMs - 50)));
+        });
+      }
+      if (settled) return settleValue;
+      // A grandchild may still hold the stdout pipe open — stop reading it
+      // explicitly rather than leaving the handle (and this function's
+      // caller) waiting on data that will never end.
+      child.stdout?.destroy();
+
+      if (pendingLine.length > 0) {
+        handleLine(pendingLine);
+        pendingLine = Buffer.alloc(0);
+      }
+      if (settled) return settleValue;
+
+      if (exitCode !== 0) {
+        finish({ ok: false, reason: `opencode-child-exit-${String(exitCode)}` });
+        return settleValue;
+      }
+
+      // Decision 8, "After the session": the comparison runs one way — a
+      // stream call with no record is a violation; a record with no stream
+      // entry is a subagent call and is never flagged here.
+      const { records: postRecords, hadUnparseableLine: postHadUnparseableLine } =
+        readOpencodeAttestationRecords(attemptDir);
+      if (postHadUnparseableLine) {
+        finish({ ok: false, reason: 'opencode-attestation-unparseable' });
+        return settleValue;
+      }
+
+      // Exactly the one load record this attempt accepted — a second one
+      // written after acceptance (a late or duplicate plugin load) is never
+      // re-trusted just because the first one matched. See
+      // `test/template/runner-opencode-session.test.ts` (absent in a
+      // generated rig) › "one accepted load record, a second one appended
+      // 50ms into the session, a clean exit — still holds".
+      const postLoadRecords = postRecords.filter(
+        (record) => record && typeof record === 'object' && record.kind === 'load',
+      );
+      if (postLoadRecords.length !== 1) {
+        finish({ ok: false, reason: 'opencode-load-record-count-invalid' });
+        return settleValue;
+      }
+
+      const callRecords = postRecords.filter((record) => record && typeof record === 'object' && record.kind === 'call');
+      const streamToolUseEvents = events.filter(
+        (event) => event && typeof event === 'object' && event.type === 'tool_use',
+      );
+      // A tool_use event whose part carries no string id is never silently
+      // excluded from the comparison below — it is itself a violation. See
+      // `test/template/runner-opencode-session.test.ts` (absent in a
+      // generated rig) › "a tool_use event whose part carries no id at all,
+      // with no matching call record, holds".
+      const hasToolUseWithoutId = streamToolUseEvents.some(
+        (event) => !(event.part && typeof event.part === 'object' && typeof event.part.id === 'string'),
+      );
+      if (hasToolUseWithoutId) {
+        finish({ ok: false, reason: 'opencode-stream-tool-use-missing-id' });
+        return settleValue;
+      }
+      const streamToolCallIds = [...new Set(streamToolUseEvents.map((event) => event.part.id))];
+
+      const missing = missingCallRecords({ streamToolCallIds, callRecords });
+      if (missing.length > 0) {
+        finish({ ok: false, reason: 'opencode-stream-call-missing-record' });
+        return settleValue;
+      }
+
+      const disallowed = disallowedToolCalls({ callRecords });
+      if (disallowed.length > 0) {
+        finish({ ok: false, reason: 'opencode-call-record-tool-disallowed' });
+        return settleValue;
+      }
+
+      const completedIds = new Set(
+        streamToolUseEvents
+          .filter((event) => event.part.state && event.part.state.status === 'completed')
+          .map((event) => event.part.id),
+      );
+      const refusedButCompleted = callRecords.some(
+        (record) => record.verdict !== 'allow' && completedIds.has(record.id),
+      );
+      if (refusedButCompleted) {
+        finish({ ok: false, reason: 'opencode-refused-call-completed' });
+        return settleValue;
+      }
+
+      const drift = guardedPathsChanged(checkoutBefore, ports.checkoutSnapshot());
+      if (drift.changed) {
+        finish({ ok: false, reason: 'opencode-guard-files-changed' });
+        return settleValue;
+      }
+
+      const usage = usageOfOpencode(events);
+      // A failed digest write is never reported as `ok: true` — the digest
+      // is the terminal record of a trusted session. See
+      // `test/template/runner-opencode-session.test.ts` (absent in a
+      // generated rig) › "session-digest.json pre-existing as a directory
+      // (so the write fails) turns an otherwise-clean session into a
+      // failure".
+      let digestWritten = true;
+      try {
+        writeFileSync(
+          join(attemptDir, 'session-digest.json'),
+          JSON.stringify({ init: OPENCODE_TRUSTED_INIT, usage }),
+          'utf8',
+        );
+      } catch {
+        digestWritten = false;
+      }
+      if (!digestWritten) {
+        finish({ ok: false, reason: 'opencode-session-digest-write-failed' });
+        return settleValue;
+      }
+
+      finish({ ok: true, reason: null });
+      return settleValue;
+    } finally {
+      clearTimeout(sessionTimer);
+    }
+  } finally {
+    // Always removed — on a clean exit, a before-start hold, or a thrown
+    // error — since this call always created `homeRoot` itself, fresh, a
+    // moment ago. See `test/template/runner-opencode-session.test.ts`
+    // (absent in a generated rig) › "a failing before-start check still
+    // removes the HOME directory it already created" and › "an attempt
+    // that throws before completing still removes the HOME directory it
+    // already created".
+    try {
+      rmSync(homeRoot, { recursive: true, force: true });
+    } catch {
+      // best-effort cleanup of an attempt-scoped temp directory.
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// exec CLI entry (Decision 8) — the same argv shape as `claude-dispatch.mjs
+// exec`: `--attempt-dir <dir> --config <path> --prompt-file <path>`, no
+// `--token-stdin` (OpenCode reads no credential). Exit 0 on success, 3 on a
+// hold (the reason on stderr), 2 on bad argv/config.
+// ---------------------------------------------------------------------------
+
+async function runOpencodeExecCli(attemptDir, configPath, promptFile, scriptPath) {
+  let configText;
+  try {
+    configText = readFileSync(configPath, 'utf8');
+  } catch {
+    return 2;
+  }
+  const loaded = loadRunnerConfig(configText);
+  if (!loaded.ok) return 2;
+  const { config } = loaded;
+
+  let prompt;
+  try {
+    prompt = readFileSync(promptFile, 'utf8');
+  } catch {
+    return 2;
+  }
+
+  mkdirSync(attemptDir, { recursive: true });
+
+  // Derived from this script's own invocation path (`scriptPath`, the exact
+  // `process.argv[1]` the caller used) — three directories up from
+  // `.claude/scripts/runner/opencode-dispatch.mjs` — never from `cwd` (that
+  // is the worktree, which `check-run.mjs`'s spawn already sets), and never
+  // from `import.meta.url`: that URL is always the fully-resolved real
+  // path, which disagrees with an unresolved invocation path wherever the
+  // OS places a symlink in it (macOS's `/tmp` and the realpath of
+  // `os.tmpdir()` itself both do).
+  const checkoutDir = resolve(dirname(scriptPath), '..', '..', '..');
+  const worktree = process.cwd();
+
+  const checkoutManifest = readRigManifestHashes({
+    manifestPath: join(checkoutDir, '.claude', '.rig-manifest.json'),
+    prefix: '.opencode/',
+  });
+  const checkoutActual = snapshotFileHashes({
+    root: checkoutDir,
+    paths: listFilesUnder(checkoutDir, '.opencode'),
+  });
+
+  // Derived from the checkout's own `.claude/settings.json`, never a
+  // hard-coded list — every guard script wired for Bash/Write/Edit, plus
+  // every module each one statically imports. `null` (settings unreadable,
+  // a matcher this plugin cannot parse, or a cap hit) holds before any
+  // spawn, the same as every other before-start refusal.
+  const guardedPaths = resolveGuardedPaths(checkoutDir);
+  if (guardedPaths === null) {
+    process.stderr.write('opencode-guarded-paths-unresolved\n');
+    return 3;
+  }
+
+  // The attempt's own config-source entry can only be known once
+  // `runOpencodeExec` has created its random `homeRoot` and built the
+  // session env from it — resolved as a function of that env, not a value
+  // precomputed here (see `runOpencodeExec`'s own `expectedConfigDirs`
+  // handling, just above its call to `runOpencodeBeforeStartChecks`).
+  const expectedConfigDirs = (sessionEnv) => [
+    join(sessionEnv.XDG_CONFIG_HOME, 'opencode'),
+    join(checkoutDir, '.opencode'),
+    join(worktree, '.opencode'),
+  ];
+
+  const result = await runOpencodeExec({
+    worktree,
+    checkoutDir,
+    attemptDir,
+    prompt,
+    config,
+    acceptanceTimeoutMs: 30_000,
+    sessionTimeoutMs: (config.timeoutS ?? 600) * 1000,
+    ports: {
+      host: { platform: process.platform, arch: process.arch },
+      exec: (argv, options) => execOpencodeCheck(argv, options),
+      exists: existsSync,
+      accountName: defaultAccountName(),
+      checkoutManifest,
+      checkoutActual,
+      expectedConfigDirs,
+      checkoutSnapshot: () => snapshotFileHashes({ root: checkoutDir, paths: guardedPaths }),
+      worktreeSnapshot: () => snapshotFileHashes({ root: worktree, paths: guardedPaths }),
+      git: (args, options) => gitInCheckoutPort(args, options),
+      spawn: (argv, options) => spawn('opencode', argv, { ...options, stdio: ['pipe', 'pipe', 'ignore'] }),
     },
   });
 
-  // The expected digest is read from the CHECKOUT's own plugin file, never
-  // trusted from the load record itself — the record's digest only has to
-  // match what this process independently computed.
-  const expectedPluginFile = join(checkoutDir, '.opencode', 'plugins', 'rig-guard', 'index.js');
-  let expectedDigest;
+  if (!result.ok) {
+    process.stderr.write(`${result.reason}\n`);
+    return 3;
+  }
+  return 0;
+}
+
+// `realpathSync` on `process.argv[1]`, not a literal equality with it: a
+// script invoked through an unresolved symlink (e.g. macOS's `/tmp` ->
+// `/private/tmp`) has an argv[1] that never matches `import.meta.url`'s own
+// already-resolved path. See
+// `test/template/runner-opencode-exec.test.ts` (absent in a generated rig) ›
+// "a clean attempt exits 0, writes a trusted digest, and invokes the fake
+// opencode run once with the closed session environment".
+const isOpencodeExecMain = (() => {
   try {
-    expectedDigest = createHash('sha256').update(readFileSync(expectedPluginFile)).digest('hex');
+    return typeof process.argv[1] === 'string' && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url);
   } catch {
-    return { ok: false, reason: 'opencode-guard-plugin-unreadable' };
+    return false;
   }
-
-  const child = ports.spawn(buildOpencodeArgv(config), { cwd: worktree, env: sessionEnv });
-  if (child.stdin) {
-    try {
-      child.stdin.end(prompt);
-    } catch {
-      // best-effort — the fixture/production child may not pipe stdin at all.
-    }
-  }
-
-  let settled = false;
-  let settleValue;
-  const finish = (result) => {
-    if (settled) return;
-    settled = true;
-    settleValue = result;
-    child.kill('SIGKILL');
-  };
-
-  const sessionTimer = setTimeout(
-    () => finish({ ok: false, reason: 'opencode-session-timeout' }),
-    sessionTimeoutMs,
-  );
-
-  try {
-    let firstLineArrived = false;
-    const events = [];
-    let pendingLine = Buffer.alloc(0);
-
-    const handleLine = (lineBuf) => {
-      firstLineArrived = true;
-      if (lineBuf.length > MAX_OPENCODE_STREAM_LINE_BYTES) {
-        finish({ ok: false, reason: 'opencode-stream-line-too-long' });
-        return;
-      }
-      let event;
-      try {
-        event = JSON.parse(lineBuf.toString('utf8'));
-      } catch {
-        finish({ ok: false, reason: 'opencode-stream-unparseable' });
-        return;
-      }
-      if (events.length >= MAX_OPENCODE_STREAM_EVENTS) {
-        finish({ ok: false, reason: 'opencode-stream-events-exceeded' });
-        return;
-      }
-      events.push(event);
-      // Usage is only ever carried by `step_finish` events
-      // (`usageOfOpencode`'s own contract) — recomputed as each one arrives
-      // so a ceiling breach ends a hanging child immediately, rather than
-      // waiting for the session timeout to do it.
-      if (event && typeof event === 'object' && event.type === 'step_finish') {
-        const ceiling = exceedsOpencodeCeiling(usageOfOpencode(events), config);
-        if (ceiling.exceeded) finish({ ok: false, reason: ceiling.reason });
-      }
-    };
-
-    child.stdout.on('data', (chunk) => {
-      if (settled) return;
-      let start = 0;
-      while (start < chunk.length) {
-        const newlineIndex = chunk.indexOf(0x0a, start);
-        if (newlineIndex === -1) {
-          pendingLine = Buffer.concat([pendingLine, chunk.subarray(start)]);
-          return;
-        }
-        const segment = chunk.subarray(start, newlineIndex);
-        const line = pendingLine.length > 0 ? Buffer.concat([pendingLine, segment]) : segment;
-        pendingLine = Buffer.alloc(0);
-        handleLine(line);
-        if (settled) return;
-        start = newlineIndex + 1;
-      }
-    });
-
-    let childClosed = false;
-    let exitCode = null;
-    child.once('close', (code) => {
-      childClosed = true;
-      exitCode = code;
-    });
-    child.once('error', () => {
-      childClosed = true;
-      if (exitCode === null) exitCode = 1;
-    });
-
-    // Decision 8, "At the start": accepted the moment a readable load record
-    // matches; a readable but WRONG record (count or field mismatch) is
-    // final the moment it is read — it will not improve on the next poll.
-    // Only "no record at all yet" keeps waiting, bounded by
-    // `shouldEndSessionForMissingAcceptance`.
-    const acceptanceStartedAt = Date.now();
-    let acceptance = null;
-    while (!settled) {
-      const records = readOpencodeAttestationRecords(attemptDir);
-      if (records.length > 0) {
-        acceptance = acceptLoadRecord({ records, expectedPluginFile, expectedDigest, expectedCwd: worktree });
-        break;
-      }
-      const waitedMs = Date.now() - acceptanceStartedAt;
-      if (
-        shouldEndSessionForMissingAcceptance({
-          firstLineArrived,
-          acceptanceWritten: false,
-          waitedMs,
-          timeoutMs: acceptanceTimeoutMs,
-        })
-      ) {
-        acceptance = acceptLoadRecord({ records: [], expectedPluginFile, expectedDigest, expectedCwd: worktree });
-        break;
-      }
-      await delay(OPENCODE_ACCEPTANCE_POLL_MS);
-    }
-    if (settled) return settleValue;
-
-    if (!acceptance.accepted) {
-      finish({ ok: false, reason: acceptance.reason });
-      return settleValue;
-    }
-
-    try {
-      writeFileSync(join(attemptDir, ACCEPTANCE_FILE), '');
-    } catch {
-      // best-effort — a write failure here still leaves the plugin refusing
-      // every call, which is the fail-closed side of this one.
-    }
-
-    // A kill from any trigger above still ends with a real `close` event —
-    // waiting on it, rather than racing it with a second timer, is what
-    // lets this same wait serve the ceiling/timeout/malformed-stream paths
-    // too, without a second bespoke race.
-    if (!childClosed) {
-      await new Promise((resolve) => child.once('close', resolve));
-    }
-    if (settled) return settleValue;
-
-    if (pendingLine.length > 0) {
-      handleLine(pendingLine);
-      pendingLine = Buffer.alloc(0);
-    }
-    if (settled) return settleValue;
-
-    if (exitCode !== 0) {
-      finish({ ok: false, reason: `opencode-child-exit-${String(exitCode)}` });
-      return settleValue;
-    }
-
-    // Decision 8, "After the session": the comparison runs one way — a
-    // stream call with no record is a violation; a record with no stream
-    // entry is a subagent call and is never flagged here.
-    const postRecords = readOpencodeAttestationRecords(attemptDir);
-    const callRecords = postRecords.filter((record) => record && typeof record === 'object' && record.kind === 'call');
-    const streamToolUseEvents = events.filter(
-      (event) =>
-        event &&
-        typeof event === 'object' &&
-        event.type === 'tool_use' &&
-        event.part &&
-        typeof event.part.id === 'string',
-    );
-    const streamToolCallIds = [...new Set(streamToolUseEvents.map((event) => event.part.id))];
-
-    const missing = missingCallRecords({ streamToolCallIds, callRecords });
-    if (missing.length > 0) {
-      finish({ ok: false, reason: 'opencode-stream-call-missing-record' });
-      return settleValue;
-    }
-
-    const disallowed = disallowedToolCalls({ callRecords });
-    if (disallowed.length > 0) {
-      finish({ ok: false, reason: 'opencode-call-record-tool-disallowed' });
-      return settleValue;
-    }
-
-    const completedIds = new Set(
-      streamToolUseEvents
-        .filter((event) => event.part.state && event.part.state.status === 'completed')
-        .map((event) => event.part.id),
-    );
-    const refusedButCompleted = callRecords.some(
-      (record) => record.verdict !== 'allow' && completedIds.has(record.id),
-    );
-    if (refusedButCompleted) {
-      finish({ ok: false, reason: 'opencode-refused-call-completed' });
-      return settleValue;
-    }
-
-    const drift = guardedPathsChanged(checkoutBefore, ports.checkoutSnapshot());
-    if (drift.changed) {
-      finish({ ok: false, reason: 'opencode-guard-files-changed' });
-      return settleValue;
-    }
-
-    const usage = usageOfOpencode(events);
-    try {
-      writeFileSync(
-        join(attemptDir, 'session-digest.json'),
-        JSON.stringify({ init: OPENCODE_TRUSTED_INIT, usage }),
-        'utf8',
-      );
-    } catch {
-      // best-effort — see claude-dispatch.mjs's own digest write for the
-      // same shape of limit.
-    }
-
-    finish({ ok: true, reason: null });
-    return settleValue;
-  } finally {
-    clearTimeout(sessionTimer);
-  }
+})();
+if (isOpencodeExecMain && process.argv[2] === 'exec') {
+  const execArgs = process.argv.slice(3);
+  const validArgs =
+    execArgs.length === 6 &&
+    execArgs[0] === '--attempt-dir' &&
+    execArgs[2] === '--config' &&
+    execArgs[4] === '--prompt-file';
+  process.exitCode = validArgs
+    ? await runOpencodeExecCli(execArgs[1], execArgs[3], execArgs[5], process.argv[1])
+    : 2;
 }

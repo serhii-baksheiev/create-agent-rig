@@ -33,10 +33,9 @@ import { describe, expect, it } from 'vitest';
  *
  * `runAttempt`'s CLI wiring itself (`runCliAttempt`, same file) is not
  * exercised here — selecting which dispatch module to spawn by
- * `config.harness` is a wiring decision with no ports-level seam today, and
- * a real end-to-end check needs the runner-layer `.opencode/` tree and
- * install manifest slice A has not shipped yet in this worktree. That gap is
- * named, not silently assumed closed, in this change's own report.
+ * `config.harness` is a wiring decision with no ports-level seam today; see
+ * `test/template/runner-opencode-runner.test.ts` for the CLI-level wiring
+ * coverage instead.
  */
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');

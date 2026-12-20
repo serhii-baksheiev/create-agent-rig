@@ -90,7 +90,7 @@ describe('RP-680 Decision 8 — the plugin is inert when RIG_RUN_DIR is unset', 
    * but also hands back where the fixture's own copy of the plugin file
    * landed — `loadLivePluginDefinition` below is a thin wrapper that throws
    * that path away, for the one existing test that never needed it; the
-   * round-1 review tests need it to compute an independent digest and to
+   * tests below need it to compute an independent digest and to
    * know which process cwd/pid the loaded module will report.
    */
   async function setupFixtureCheckout(): Promise<{ checkoutDir: string; pluginFilePath: string }> {
@@ -278,7 +278,7 @@ describe('RP-680 Decision 8 — the plugin is inert when RIG_RUN_DIR is unset', 
     });
   });
 
-  describe('RP-680 round-1 review — setup appends exactly one load record, with the measured shape', () => {
+  describe('RP-680 — setup appends exactly one load record, with the measured shape', () => {
     it('writes one load record whose digest, cwd and pid match independent measurements, and whose pluginFile is the loaded copy', async () => {
       const { ATTESTATION_FILE } = (await import(pathToFileURL(modulePath).href)) as {
         ATTESTATION_FILE: string;
@@ -321,7 +321,7 @@ describe('RP-680 Decision 8 — the plugin is inert when RIG_RUN_DIR is unset', 
     });
   });
 
-  describe("RP-680 round-1 review — a call's session and verdict reach the hook correctly", () => {
+  describe("RP-680 — a call's session and verdict reach the hook correctly", () => {
     it("maps event.sessionID to the call record's session, for an allow verdict that needs no guard", async () => {
       const { ACCEPTANCE_FILE, ATTESTATION_FILE } = (await import(
         pathToFileURL(modulePath).href

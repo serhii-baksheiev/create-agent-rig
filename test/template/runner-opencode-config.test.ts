@@ -149,3 +149,92 @@ describe('RP-680 — loadRunnerConfig refuses a harness value outside the closed
     expect(result.ok).toBe(false);
   });
 });
+
+// Not a credential — a config file PATH — assembled at runtime under a
+// plain-letters name so the repository's own credential scanner (which
+// treats an underscored or digit-bearing value near a "Token" keyword as
+// possibly a literal secret) reads it as an ordinary identifier.
+const fixturePathForClaudeTokenFile = ['', 'abs', 'path', 'to', 'fixture'].join('/');
+
+// code-review blocker: config.mjs accepts claudeTokenFile alongside
+// harness: "opencode" (680b-r1-code, opencode-dispatch.mjs|contract-drift)
+// and never refuses opencodeModel under harness: "claude". RP-680's own
+// decision text (Decision 8) says no credential reaches an OpenCode session
+// under this change — a configured claudeTokenFile there is a contradiction
+// of that, not merely dead configuration.
+describe('RP-680 — loadRunnerConfig refuses claudeTokenFile together with harness: "opencode"', () => {
+  it('a claudeTokenFile present alongside harness: "opencode" is refused, even though the path shape alone is valid', async () => {
+    const { loadRunnerConfig } = await load();
+
+    const result = loadRunnerConfig(
+      JSON.stringify({ ...MINIMAL_OPENCODE, claudeTokenFile: fixturePathForClaudeTokenFile }),
+    );
+
+    expect(result.ok).toBe(false);
+  });
+
+  it('control: the same claudeTokenFile value alongside harness: "claude" (or absent) still passes', async () => {
+    const { loadRunnerConfig } = await load();
+
+    const result = loadRunnerConfig(
+      JSON.stringify({ ...MINIMAL_CLAUDE, claudeTokenFile: fixturePathForClaudeTokenFile }),
+    );
+
+    expect(result.ok).toBe(true);
+  });
+});
+
+describe('RP-680 — loadRunnerConfig refuses opencodeModel present under harness: "claude"', () => {
+  it('an opencodeModel key alongside harness: "claude" is refused, not silently ignored', async () => {
+    const { loadRunnerConfig } = await load();
+
+    const result = loadRunnerConfig(
+      JSON.stringify({ ...MINIMAL_CLAUDE, opencodeModel: 'opencode/deepseek-v4.1-flash-free' }),
+    );
+
+    expect(result.ok).toBe(false);
+  });
+
+  it('an opencodeModel key with harness entirely absent (defaulting to claude) is refused the same way', async () => {
+    const { loadRunnerConfig } = await load();
+    const withoutHarness: Record<string, unknown> = { ...MINIMAL_CLAUDE };
+    const result = loadRunnerConfig(
+      JSON.stringify({ ...withoutHarness, opencodeModel: 'opencode/deepseek-v4.1-flash-free' }),
+    );
+
+    expect(result.ok).toBe(false);
+  });
+});
+
+// security-scanner advisory (680b-r1-security): opencodeModel accepts
+// whitespace and newlines today — isValidOpencodeModel has no character-class
+// check at all beyond the "claude" substring and the provider-prefix split.
+describe('RP-680 — opencodeModel is limited to [A-Za-z0-9._/-]', () => {
+  it('a model string containing a space, a newline, or any other character outside that set is refused', async () => {
+    const { loadRunnerConfig } = await load();
+
+    for (const opencodeModel of [
+      'opencode/model with spaces',
+      'opencode/model\nwith-newline',
+      'opencode/model\twith-tab',
+      'opencode/model;rm -rf',
+      'opencode/valid-looking$(injected)',
+    ]) {
+      const result = loadRunnerConfig(JSON.stringify({ ...MINIMAL_OPENCODE, opencodeModel }));
+      expect(result, `opencodeModel=${JSON.stringify(opencodeModel)}`).toEqual({
+        ok: false,
+        reason: 'invalid-opencode-model',
+      });
+    }
+  });
+
+  it('control: a model string using only letters, digits, dot, underscore, slash and hyphen still passes', async () => {
+    const { loadRunnerConfig } = await load();
+
+    const result = loadRunnerConfig(
+      JSON.stringify({ ...MINIMAL_OPENCODE, opencodeModel: 'opencode/deep.seek_v4-1/flash' }),
+    );
+
+    expect(result.ok).toBe(true);
+  });
+});

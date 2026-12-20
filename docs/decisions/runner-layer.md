@@ -146,8 +146,9 @@ The runner's v0 scope is narrow on purpose:
 - no Codex runner, no OpenCode runner, no Windows runner, no PR/gate
   automation, no multi-host.
 
-Decision 8 below decides an OpenCode executor. Until it ships, the list
-above is still what a rig has.
+Decision 8 below decides an OpenCode executor, now shipped; the list above
+still holds for every other client (Codex, Windows, PR/gate automation,
+multi-host).
 
 ## Decision 6 — the runner owns none of the gate vocabulary (RP-604)
 
@@ -162,13 +163,12 @@ The preview therefore does not open a PR or run a gate.
   stops, return to native harness loops.
 - No token-savings claim.
 
-## Decision 8 — an OpenCode executor under the same contract (RP-680; the plugin ships, the dispatcher does not)
+## Decision 8 — an OpenCode executor under the same contract (RP-680)
 
 Owner decision RP-535 c26163 brings the runner to OpenCode in 1.9.0. This
-section is the design that decision is built to. The plugin and its decision
-module are on disk; the dispatcher and the configuration key are not, so
-nothing starts an OpenCode session yet. A reader who needs to know what a rig
-can do today reads Decisions 2 and 5, not this one.
+section is the design that decision is built to. The plugin, its decision
+module, the dispatcher and the `harness`/`opencodeModel` configuration keys
+are on disk, so `harness: "opencode"` starts a session under this contract.
 
 **What was measured first.** Decision 7 allows no runner for a client whose
 headless protections cannot be proven, and RP-538 and RP-615 found that
@@ -295,7 +295,7 @@ a thing is there, the limits at the end say so by name.
   judges no call, and writes nothing; that session is not refused by this
   plugin and not protected by it either. A session whose plugin did not
   load, inside a real runner attempt, is the dispatcher's own acceptance
-  gate's job to stop, not this plugin's; this slice ships no dispatcher.
+  gate's job to stop, not this plugin's.
 - The dispatcher starts a fresh `opencode run --standalone --format json`
   session in the attempt worktree. Its environment is exactly this, and
   nothing ambient: `PATH`, `TMPDIR`, `LANG` and `USER` as the Claude

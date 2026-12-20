@@ -534,6 +534,26 @@ describe('guard-rulebook: an unattended run edits the rulebook only where its it
   });
 });
 
+describe('guard-rulebook: a file allow entry never authorizes a longer path', () => {
+  it('allows the exact file the entry names', async () => {
+    await armed(['.claude/rules/a.md']);
+    const result = await run(write(`${root}/.claude/rules/a.md`));
+    expect(result.code, result.stderr).toBe(0);
+  });
+
+  // RP-685 round 1 (code finding): '.claude/rules/ab.md' was dropped here —
+  // the old prefix rule also blocked it (no string-prefix relation to
+  // 'a.md' either), so it never discriminated exact-match from prefix-match.
+  it.each(['.claude/rules/a.md.bak', '.claude/rules/a.md/x'])(
+    'blocks %s, which the entry does not name exactly',
+    async (rel) => {
+      await armed(['.claude/rules/a.md']);
+      const result = await run(write(`${root}/${rel}`));
+      expect(result.code, result.stderr).toBe(2);
+    },
+  );
+});
+
 describe('guard-rulebook: every edit surface reaches it', () => {
   it('refuses a MultiEdit beyond the fragment cap when its known path is in the rulebook', async () => {
     await armed([]);

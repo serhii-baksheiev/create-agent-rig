@@ -287,7 +287,7 @@ process.exit(0);
   });
 });
 
-// RP-680 round-1 review — a guard that never takes its own payload is a
+// RP-680 — a guard that never takes its own payload is a
 // refusal, not a silent allow, and writing a payload it never reads must
 // never crash the host process. `defaultRunGuard` writes the payload to
 // `child.stdin` with only a synchronous try/catch around `.write()`/`.end()`;
@@ -304,7 +304,7 @@ interface GuardResult {
   guard?: string;
 }
 
-describe('RP-680 round-1 review — a guard that does not take its payload is a refusal, and the host process survives', () => {
+describe('RP-680 — a guard that does not take its payload is a refusal, and the host process survives', () => {
   // Several MiB: comfortably over any OS pipe buffer, so the write cannot
   // silently finish inside the kernel's own buffer before the guard exits
   // or is killed.

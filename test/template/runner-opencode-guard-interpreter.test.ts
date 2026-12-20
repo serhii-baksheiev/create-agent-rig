@@ -82,7 +82,7 @@ async function withExecPath<T>(value: string, run: () => Promise<T>): Promise<T>
 const canRunThisFile = process.platform !== 'win32' && nonNodeBinaryAvailable();
 
 describe.skipIf(!canRunThisFile)(
-  'RP-680 round-2 security review — a guard child is started with node on PATH, never process.execPath',
+  'RP-680 — a guard child is started with node on PATH, never process.execPath',
   () => {
     it('defaultRunGuard still runs the guard and allows it, even when process.execPath names a real binary that exits non-zero', async () => {
       const checkoutDir = await scratchDir('rig-opencode-checkout-');
@@ -125,7 +125,7 @@ describe.skipIf(!canRunThisFile)(
   },
 );
 
-describe('RP-680 round-2 security review — no node resolvable on PATH', () => {
+describe('RP-680 — no node resolvable on PATH', () => {
   it('refuses the call as a spawn failure when PATH holds no node binary', async () => {
     const checkoutDir = await scratchDir('rig-opencode-checkout-');
     const worktreeDir = await scratchDir('rig-opencode-worktree-');
@@ -148,7 +148,7 @@ describe('RP-680 round-2 security review — no node resolvable on PATH', () => 
   });
 });
 
-describe('RP-680 round-2 security review — source check: no spawn() call forwards process.execPath', () => {
+describe('RP-680 — source check: no spawn() call forwards process.execPath', () => {
   it.each([
     ['template', templateModulePath],
     ['synced root copy', rootModulePath],
@@ -162,7 +162,7 @@ describe('RP-680 round-2 security review — source check: no spawn() call forwa
   );
 });
 
-// RP-680 round-3 review — a stub `node` placed by a relative, empty or
+// RP-680 — a stub `node` placed by a relative, empty or
 // in-worktree PATH entry must never run instead of the real interpreter.
 describe('RP-680 — the guard child PATH drops relative, empty and in-worktree entries', () => {
   beforeEach((ctx) =>

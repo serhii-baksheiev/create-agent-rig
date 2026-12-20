@@ -1,9 +1,9 @@
-// RP-680 round-2 reviews — prose claims about the `rig-guard` plugin that
+// RP-680 — prose claims about the `rig-guard` plugin that
 // need either direct evidence (`.claude/rules/invariants.md`, "State the
 // limits — and test them": a normative/refusal/limit assertion is a
 // `prose-reviewer` blocker by rule when it cites no test) or a correction
 // because the measured facts moved past them. Each `describe` below pins
-// one finding from the round-2 security/code/prose reports.
+// one finding from the security/code/prose reports.
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -30,13 +30,13 @@ describe('RP-680 — the module header cites the test for a guard that cannot be
   });
 });
 
-// RP-680 round-2 code review (blocker B3) — "'No guard shipped here does'
+// RP-680 code review (blocker B3) — "'No guard shipped here does'
 // spawn a grandchild" is false: `probity-gate.mjs` spawns the Probity
 // launcher detached, and `hooks/lib/edit-input.mjs` runs git. The limit
 // comment above `GUARD_TIMEOUT_MS` needs correcting, not merely softening —
 // the false absolute claim is gone, and the guard whose own child can
 // outlive the kill is named.
-describe('RP-680 round-2 code review — the GUARD_TIMEOUT_MS limit no longer claims no shipped guard spawns a grandchild', () => {
+describe('RP-680 code review — the GUARD_TIMEOUT_MS limit no longer claims no shipped guard spawns a grandchild', () => {
   it('removes the false "No guard shipped here does" sentence and names probity-gate as a guard whose own child can outlive the kill', async () => {
     const source = await readFile(modulePath, 'utf8');
 
@@ -51,14 +51,14 @@ describe('RP-680 round-2 code review — the GUARD_TIMEOUT_MS limit no longer cl
   });
 });
 
-// RP-680 round-2 code review advisory — "calls refused before acceptance /
+// RP-680 code review advisory — "calls refused before acceptance /
 // without RIG_RUN_DIR / on load error write no call record, vs Decision 8
 // 'one per call'". Decision 8's own "The plugin attests" bullet claims one
 // call record per call with no exception named; the exception (a call
 // refused before the dispatcher has accepted the load record writes no
 // record at all — there is nowhere to attest to yet) needs to be stated
 // next to that claim.
-describe('RP-680 round-2 code review — Decision 8 states the before-acceptance exception to "one record ... per call"', () => {
+describe('RP-680 code review — Decision 8 states the before-acceptance exception to "one record ... per call"', () => {
   it('names "refused before acceptance" near the "one record ... per call" attestation claim', async () => {
     const adr = await readFile(runnerLayerAdrPath, 'utf8');
 
@@ -70,13 +70,13 @@ describe('RP-680 round-2 code review — Decision 8 states the before-acceptance
   });
 });
 
-// RP-680 round-2 code review (blocker B2) — installing the runner layer
+// RP-680 code review (blocker B2) — installing the runner layer
 // makes the plugin refuse every OpenCode tool call in the checkout outside
 // a runner attempt; this was undocumented in all three places an operator
 // or a reader of the contract would look. One exact phrase, required in all
 // three, so the implementer has one target and a drifted copy is visible by
 // grep: "inert outside a runner attempt".
-describe('RP-680 round-2 code review — "inert outside a runner attempt" is documented everywhere the runner layer is', () => {
+describe('RP-680 code review — "inert outside a runner attempt" is documented everywhere the runner layer is', () => {
   it('Decision 8 of runner-layer.md says the plugin is inert outside a runner attempt', async () => {
     const adr = await readFile(runnerLayerAdrPath, 'utf8');
     const decision8Start = adr.indexOf(

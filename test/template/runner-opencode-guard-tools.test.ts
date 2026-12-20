@@ -19,8 +19,7 @@
 // below is this repository's own `templates/agent-os/universal` — not a
 // fixture copy. That is deliberate: if `settings.json`'s wiring ever
 // changes, this test's expectations have to change with it, which is the
-// point of reading it live instead of — as the round-2 code review
-// corrected this paragraph to say — DUPLICATING its guard-chain-per-tool
+// point of reading it live instead of DUPLICATING its guard-chain-per-tool
 // WIRING in a second place `opencode-guard.mjs` would have to keep in sync
 // by hand (`.claude/rules/invariants.md`, "one mechanism, one
 // implementation"). The per-tool EXPECTATIONS below are still hard-coded,
@@ -170,7 +169,7 @@ describe('RP-680 Decision 8 — judgeToolCall: the closed tool list', () => {
     expect(calls).toEqual([]);
   });
 
-  // RP-680 round-1 review — Decision 8's "Shape" bullet states the input-field
+  // RP-680 — Decision 8's "Shape" bullet states the input-field
   // rule once, as a general rule ("The plugin accepts a call only with the
   // input fields it was measured with, and refuses a call that carries any
   // other"), before spelling out `shell`'s own fields as the example. `read`
@@ -666,27 +665,25 @@ describe('RP-680 Decision 8 — wiring that cannot be read fails closed', () => 
       expect(calls).toEqual([]);
     });
 
-    // RP-680 round-1 review corrects the comment that used to sit here. It
-    // read: a hook command's trailing-args group matches everything after
-    // the closing quote — `&& rm -rf /` included — and because that text is
+    // A hook command's trailing-args group matches everything after the
+    // closing quote — `&& rm -rf /` included — and because that text is
     // never handed to a shell (`shell: false`), a shell operator there is
-    // inert by construction and not a case worth refusing. The review
-    // narrowed that: the wiring is a SECOND thing worth distrusting on its
-    // own terms, independent of whether the forwarded text can ever run a
+    // inert by construction and not, on its own, a case worth refusing.
+    // The wiring is still a SECOND thing worth distrusting on its own
+    // terms, independent of whether the forwarded text can ever run a
     // shell — a settings.json this plugin cannot read as a closed set of
     // literal tokens is wiring it should not trust at all. See "wiring
-    // arguments are literal tokens only" below, which pins the refusal this
-    // comment used to rule out.
+    // arguments are literal tokens only" below, which pins that refusal.
   }
 });
 
-// RP-680 round-1 review — every matching wiring entry runs, not merely the
+// RP-680 — every matching wiring entry runs, not merely the
 // first one `Array.prototype.find` would return for a matcher word. Claude
 // Code itself runs every `PreToolUse` entry whose matcher names the tool, in
 // array order; `loadChain`'s `.find()` stops at the first one, which is
 // invisible while a real settings.json only ever wires one entry per word
 // and visible the moment it wires two.
-describe('RP-680 round-1 review — every matching wiring entry runs', () => {
+describe('RP-680 — every matching wiring entry runs', () => {
   /** A settings.json with exactly the given PreToolUse entries, in order. */
   function settingsWithEntries(entries: Array<{ matcher: string; hooks: unknown[] }>): string {
     return JSON.stringify({ hooks: { PreToolUse: entries } });
@@ -753,13 +750,13 @@ describe('RP-680 round-1 review — every matching wiring entry runs', () => {
   });
 });
 
-// RP-680 round-1 review — the tool's own Claude Code name selects which
+// RP-680 — the tool's own Claude Code name selects which
 // wiring entry runs: `edit` reads the entry whose matcher names `Edit`,
 // never a hard-coded `Write` lookup reused for both tools. The real
 // settings.json wires one entry matching both words
 // (`Write|Edit|MultiEdit|NotebookEdit|apply_patch`), which hides a lookup
 // that reused the wrong word; these fixtures wire each word on its own.
-describe("RP-680 round-1 review — the tool's own Claude name selects the wiring entry", () => {
+describe("RP-680 — the tool's own Claude name selects the wiring entry", () => {
   it('runs an Edit-only entry for an edit call, and refuses it', async () => {
     const { judgeToolCall } = await load();
     const checkoutDir = await scratchCheckoutWithSettings(
@@ -859,14 +856,14 @@ describe("RP-680 round-1 review — the tool's own Claude name selects the wirin
   });
 });
 
-// RP-680 round-1 review — a matcher the plugin cannot read exactly refuses
+// RP-680 — a matcher the plugin cannot read exactly refuses
 // EVERY call, not only calls for the tool whose word the malformed entry was
 // supposed to name. `.find()`'s predicate only ever asks "does this one
 // entry's matcher include my word", so a malformed entry elsewhere in the
 // array was invisible as long as some OTHER entry still matched — this pins
 // that the whole wiring is distrusted once any one entry's matcher cannot be
 // read as names-joined-by-`|`.
-describe('RP-680 round-1 review — an unreadable matcher refuses every call, even beside a well-formed entry', () => {
+describe('RP-680 — an unreadable matcher refuses every call, even beside a well-formed entry', () => {
   const malformedMatchers: Array<[string, unknown]> = [
     ['is absent', undefined],
     ['is empty', ''],
@@ -902,7 +899,7 @@ describe('RP-680 round-1 review — an unreadable matcher refuses every call, ev
   }
 });
 
-// RP-680 round-1 review — wiring arguments are literal tokens only. A hook
+// RP-680 — wiring arguments are literal tokens only. A hook
 // command's trailing args are split on whitespace and forwarded as argv
 // (`runner-opencode-guard-wiring.test.ts`'s "no shell ever starts a guard"),
 // but that no longer makes every character in them trustworthy wiring: a
@@ -910,7 +907,7 @@ describe('RP-680 round-1 review — an unreadable matcher refuses every call, ev
 // expansion or variable, `;`, `&&`, a backtick — makes the WHOLE command
 // line unreadable, refusing the call before any guard starts, the same way
 // an unreadable matcher or an interpreter other than `node` does.
-describe('RP-680 round-1 review — wiring arguments are literal tokens only', () => {
+describe('RP-680 — wiring arguments are literal tokens only', () => {
   const badArgCommands: Array<[string, string]> = [
     [
       'a quoted token',

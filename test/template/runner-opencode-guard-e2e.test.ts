@@ -1,4 +1,4 @@
-// RP-680 round-1 review — one end-to-end case through `judgeToolCall` +
+// RP-680 — one end-to-end case through `judgeToolCall` +
 // `defaultRunGuard` with the REAL shipped guards, not a fixture guard and
 // not a stub `runGuard`. Every other file in this `runner-opencode-guard-*`
 // family deliberately isolates one concern (dispatch, wiring, the verdict
@@ -75,7 +75,7 @@ async function scratchDir(prefix: string): Promise<string> {
   return dir;
 }
 
-describe('RP-680 round-1 review — end to end, through the REAL shipped guards and the REAL settings.json', () => {
+describe('RP-680 — end to end, through the REAL shipped guards and the REAL settings.json', () => {
   it('refuses a shell call that tries to bypass pre-commit with --no-verify', async () => {
     const { judgeToolCall, defaultRunGuard, ACCEPTANCE_FILE } = await load();
     const checkoutDir = await scratchRealCheckout();
@@ -157,7 +157,7 @@ describe('RP-680 round-1 review — end to end, through the REAL shipped guards 
     expect(verdict.decision).toBe('allow');
   });
 
-  // RP-680 round-2 code review advisory — "no e2e test of the edit tool
+  // code review advisory — "no e2e test of the edit tool
   // through the real chain". Every case above exercises `shell` and
   // `write`; `edit` dispatches to the identical real guard chain
   // (`guard-secret-file`, `guard-rulebook`, `probity-gate`) but had no
@@ -209,7 +209,7 @@ describe('RP-680 round-1 review — end to end, through the REAL shipped guards 
 // file builds really does carry the files the dispatch above depends on —
 // if this ever fails, the four tests above are not exercising what they
 // claim to.
-describe('RP-680 round-1 review — the hermetic scratch checkout fixture itself', () => {
+describe('RP-680 — the hermetic scratch checkout fixture itself', () => {
   it('copies real settings.json wiring and the real hook scripts it names', async () => {
     const checkoutDir = await scratchRealCheckout();
 

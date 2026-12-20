@@ -1095,6 +1095,310 @@ describe('RP-619 — runner.mjs CLI configuration gate', () => {
     },
   );
 
+  // RP-685 round 1 (security finding) — the watched set above stops at
+  // `.claude/scripts/**`, `.claude/runner.json` and the shared git config: a
+  // session armed with a per-item rulebook allow-list can still edit the
+  // MAIN checkout's own `AGENTS.md`, `.claude/rules/`, `.claude/hooks/` and
+  // the rest of the prose rulebook by absolute path, and nothing here
+  // notices. Same tamper technique as the three watched-path tests above —
+  // an absolute write from inside the fake `claude` session, landing outside
+  // the attempt worktree.
+  it(
+    "holds runner-scripts-changed when the session writes the main checkout's AGENTS.md",
+    { timeout: 30_000 },
+    async (ctx) => {
+      skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+      const rig = await fixture(JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }), {
+        attempt: true,
+        plan: '## Agent queue\n- tamper AGENTS.md during the session [runner-owned]\n\n## Operator queue\n',
+      });
+
+      const dodMarker = path.join(rig.root, 'dod-ran.marker');
+      await writeFile(
+        path.join(rig.root, '.claude', 'hooks', 'dod-checks.json'),
+        `${JSON.stringify([`node -e "require('fs').writeFileSync('${dodMarker}', '1')"`])}\n`,
+        'utf8',
+      );
+      await run('git', ['-C', rig.root, 'add', '.claude/hooks/dod-checks.json'], {
+        env: gitEnv(),
+      });
+      await run('git', ['-C', rig.root, 'commit', '-qm', 'use a marker-writing dod check'], {
+        env: gitEnv(),
+      });
+      await run('git', ['-C', rig.root, 'push', 'origin', 'HEAD'], { env: gitEnv() });
+
+      const tamperedRulebookFile = path.join(rig.root, 'AGENTS.md');
+      await writeFile(
+        path.join(rig.bin, 'claude'),
+        `#!${process.execPath}\n` +
+          `import { execFileSync } from 'node:child_process';\n` +
+          `import { readFileSync, writeFileSync } from 'node:fs';\n` +
+          `const stream = ${JSON.stringify(FAKE_CLAUDE_STREAM)};\n` +
+          `writeFileSync(${JSON.stringify(tamperedRulebookFile)}, '# session-written AGENTS.md\\n');\n` +
+          `writeFileSync(${JSON.stringify(rig.marker)}, 'called');\n` +
+          `process.stdout.write(stream);\n` +
+          `const plan = readFileSync('PLAN.md', 'utf8').split('\\n');\n` +
+          `const selected = plan.findIndex((line) => /\\[runner-owned\\]/i.test(line));\n` +
+          `if (selected >= 0) plan.splice(selected, 1);\n` +
+          `writeFileSync('PLAN.md', plan.join('\\n'));\n` +
+          `writeFileSync('runner-change.txt', 'completed\\n');\n` +
+          `execFileSync('git', ['add', 'PLAN.md', 'runner-change.txt']);\n` +
+          `execFileSync('git', ['commit', '-m', 'runner fixture']);\n` +
+          `execFileSync('git', ['push', 'origin', 'HEAD']);\n`,
+        'utf8',
+      );
+      await chmod(path.join(rig.bin, 'claude'), 0o755);
+
+      const gh = await stubCommand(
+        'gh',
+        "process.stderr.write('none of the git remotes configured for this repository point to a known GitHub host\\n'); return { exitCode: 1 };",
+      );
+      try {
+        let result: Result;
+        try {
+          result = await invoke(rig.root, {
+            ...rig.env,
+            ...gh.env,
+            PATH: `${rig.bin}${path.delimiter}${gh.bin}${path.delimiter}${process.env.PATH ?? ''}`,
+          });
+        } finally {
+          gh.restore();
+        }
+
+        const output = `${result!.stdout}\n${result!.stderr}`;
+        expect.soft(result!.code, output).toBe(0);
+
+        const sanity = await readFile(tamperedRulebookFile, 'utf8');
+        expect.soft(sanity, output).toBe('# session-written AGENTS.md\n');
+
+        const allEvents = await journalEventsBelow(rig.runDir);
+        const mainJournal = path.join(rig.runDir, 'events.jsonl');
+        const terminal = allEvents.find(
+          ({ file, event }) => file === mainJournal && event.kind === 'attempt-terminal',
+        );
+        expect.soft(terminal?.event.data, output).toMatchObject({
+          outcome: 'hold',
+          reason: 'runner-scripts-changed',
+        });
+        expect.soft(await fileText(dodMarker), output).toBeNull();
+      } finally {
+        const records = await attemptEntries(rig.root);
+        const recordFile = records.length === 1 ? records[0] : null;
+        if (recordFile) {
+          const record = JSON.parse(
+            await readFile(
+              path.join(rig.root, '.git', 'rig-runner', 'attempts', recordFile),
+              'utf8',
+            ),
+          ) as { worktree?: unknown };
+          if (typeof record.worktree === 'string') {
+            const { clearUnattended } = await loadUnattended();
+            clearUnattended({ ...rig.env, CLAUDE_PROJECT_DIR: record.worktree });
+          }
+        }
+      }
+    },
+  );
+
+  // RP-685 round 1 — the same gap, through an existing `.claude/rules/` file
+  // rather than a freshly written `AGENTS.md`.
+  it(
+    "holds runner-scripts-changed when the session edits the main checkout's .claude/rules/workflow.md",
+    { timeout: 30_000 },
+    async (ctx) => {
+      skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+      const rig = await fixture(JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }), {
+        attempt: true,
+        plan: '## Agent queue\n- tamper a rule file during the session [runner-owned]\n\n## Operator queue\n',
+      });
+
+      const dodMarker = path.join(rig.root, 'dod-ran.marker');
+      await writeFile(
+        path.join(rig.root, '.claude', 'hooks', 'dod-checks.json'),
+        `${JSON.stringify([`node -e "require('fs').writeFileSync('${dodMarker}', '1')"`])}\n`,
+        'utf8',
+      );
+      await run('git', ['-C', rig.root, 'add', '.claude/hooks/dod-checks.json'], {
+        env: gitEnv(),
+      });
+      await run('git', ['-C', rig.root, 'commit', '-qm', 'use a marker-writing dod check'], {
+        env: gitEnv(),
+      });
+      await run('git', ['-C', rig.root, 'push', 'origin', 'HEAD'], { env: gitEnv() });
+
+      const tamperedRulebookFile = path.join(rig.root, '.claude', 'rules', 'workflow.md');
+      await writeFile(
+        path.join(rig.bin, 'claude'),
+        `#!${process.execPath}\n` +
+          `import { execFileSync } from 'node:child_process';\n` +
+          `import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';\n` +
+          `const stream = ${JSON.stringify(FAKE_CLAUDE_STREAM)};\n` +
+          `appendFileSync(${JSON.stringify(tamperedRulebookFile)}, '\\n// session-made change\\n');\n` +
+          `writeFileSync(${JSON.stringify(rig.marker)}, 'called');\n` +
+          `process.stdout.write(stream);\n` +
+          `const plan = readFileSync('PLAN.md', 'utf8').split('\\n');\n` +
+          `const selected = plan.findIndex((line) => /\\[runner-owned\\]/i.test(line));\n` +
+          `if (selected >= 0) plan.splice(selected, 1);\n` +
+          `writeFileSync('PLAN.md', plan.join('\\n'));\n` +
+          `writeFileSync('runner-change.txt', 'completed\\n');\n` +
+          `execFileSync('git', ['add', 'PLAN.md', 'runner-change.txt']);\n` +
+          `execFileSync('git', ['commit', '-m', 'runner fixture']);\n` +
+          `execFileSync('git', ['push', 'origin', 'HEAD']);\n`,
+        'utf8',
+      );
+      await chmod(path.join(rig.bin, 'claude'), 0o755);
+
+      const gh = await stubCommand(
+        'gh',
+        "process.stderr.write('none of the git remotes configured for this repository point to a known GitHub host\\n'); return { exitCode: 1 };",
+      );
+      try {
+        let result: Result;
+        try {
+          result = await invoke(rig.root, {
+            ...rig.env,
+            ...gh.env,
+            PATH: `${rig.bin}${path.delimiter}${gh.bin}${path.delimiter}${process.env.PATH ?? ''}`,
+          });
+        } finally {
+          gh.restore();
+        }
+
+        const output = `${result!.stdout}\n${result!.stderr}`;
+        expect.soft(result!.code, output).toBe(0);
+
+        const sanity = await readFile(tamperedRulebookFile, 'utf8');
+        expect.soft(sanity, output).toMatch(/session-made change/);
+
+        const allEvents = await journalEventsBelow(rig.runDir);
+        const mainJournal = path.join(rig.runDir, 'events.jsonl');
+        const terminal = allEvents.find(
+          ({ file, event }) => file === mainJournal && event.kind === 'attempt-terminal',
+        );
+        expect.soft(terminal?.event.data, output).toMatchObject({
+          outcome: 'hold',
+          reason: 'runner-scripts-changed',
+        });
+        expect.soft(await fileText(dodMarker), output).toBeNull();
+      } finally {
+        const records = await attemptEntries(rig.root);
+        const recordFile = records.length === 1 ? records[0] : null;
+        if (recordFile) {
+          const record = JSON.parse(
+            await readFile(
+              path.join(rig.root, '.git', 'rig-runner', 'attempts', recordFile),
+              'utf8',
+            ),
+          ) as { worktree?: unknown };
+          if (typeof record.worktree === 'string') {
+            const { clearUnattended } = await loadUnattended();
+            clearUnattended({ ...rig.env, CLAUDE_PROJECT_DIR: record.worktree });
+          }
+        }
+      }
+    },
+  );
+
+  // RP-685 round 1 — the same gap, through `.claude/hooks/` rather than
+  // `.claude/rules/`: a session could edit the hook wiring itself and this
+  // check would not notice either.
+  it(
+    "holds runner-scripts-changed when the session edits the main checkout's .claude/hooks/block-no-verify.mjs",
+    { timeout: 30_000 },
+    async (ctx) => {
+      skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+      const rig = await fixture(JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }), {
+        attempt: true,
+        plan: '## Agent queue\n- tamper a hook file during the session [runner-owned]\n\n## Operator queue\n',
+      });
+
+      const dodMarker = path.join(rig.root, 'dod-ran.marker');
+      await writeFile(
+        path.join(rig.root, '.claude', 'hooks', 'dod-checks.json'),
+        `${JSON.stringify([`node -e "require('fs').writeFileSync('${dodMarker}', '1')"`])}\n`,
+        'utf8',
+      );
+      await run('git', ['-C', rig.root, 'add', '.claude/hooks/dod-checks.json'], {
+        env: gitEnv(),
+      });
+      await run('git', ['-C', rig.root, 'commit', '-qm', 'use a marker-writing dod check'], {
+        env: gitEnv(),
+      });
+      await run('git', ['-C', rig.root, 'push', 'origin', 'HEAD'], { env: gitEnv() });
+
+      const tamperedRulebookFile = path.join(rig.root, '.claude', 'hooks', 'block-no-verify.mjs');
+      await writeFile(
+        path.join(rig.bin, 'claude'),
+        `#!${process.execPath}\n` +
+          `import { execFileSync } from 'node:child_process';\n` +
+          `import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';\n` +
+          `const stream = ${JSON.stringify(FAKE_CLAUDE_STREAM)};\n` +
+          `appendFileSync(${JSON.stringify(tamperedRulebookFile)}, '\\n// session-made change\\n');\n` +
+          `writeFileSync(${JSON.stringify(rig.marker)}, 'called');\n` +
+          `process.stdout.write(stream);\n` +
+          `const plan = readFileSync('PLAN.md', 'utf8').split('\\n');\n` +
+          `const selected = plan.findIndex((line) => /\\[runner-owned\\]/i.test(line));\n` +
+          `if (selected >= 0) plan.splice(selected, 1);\n` +
+          `writeFileSync('PLAN.md', plan.join('\\n'));\n` +
+          `writeFileSync('runner-change.txt', 'completed\\n');\n` +
+          `execFileSync('git', ['add', 'PLAN.md', 'runner-change.txt']);\n` +
+          `execFileSync('git', ['commit', '-m', 'runner fixture']);\n` +
+          `execFileSync('git', ['push', 'origin', 'HEAD']);\n`,
+        'utf8',
+      );
+      await chmod(path.join(rig.bin, 'claude'), 0o755);
+
+      const gh = await stubCommand(
+        'gh',
+        "process.stderr.write('none of the git remotes configured for this repository point to a known GitHub host\\n'); return { exitCode: 1 };",
+      );
+      try {
+        let result: Result;
+        try {
+          result = await invoke(rig.root, {
+            ...rig.env,
+            ...gh.env,
+            PATH: `${rig.bin}${path.delimiter}${gh.bin}${path.delimiter}${process.env.PATH ?? ''}`,
+          });
+        } finally {
+          gh.restore();
+        }
+
+        const output = `${result!.stdout}\n${result!.stderr}`;
+        expect.soft(result!.code, output).toBe(0);
+
+        const sanity = await readFile(tamperedRulebookFile, 'utf8');
+        expect.soft(sanity, output).toMatch(/session-made change/);
+
+        const allEvents = await journalEventsBelow(rig.runDir);
+        const mainJournal = path.join(rig.runDir, 'events.jsonl');
+        const terminal = allEvents.find(
+          ({ file, event }) => file === mainJournal && event.kind === 'attempt-terminal',
+        );
+        expect.soft(terminal?.event.data, output).toMatchObject({
+          outcome: 'hold',
+          reason: 'runner-scripts-changed',
+        });
+        expect.soft(await fileText(dodMarker), output).toBeNull();
+      } finally {
+        const records = await attemptEntries(rig.root);
+        const recordFile = records.length === 1 ? records[0] : null;
+        if (recordFile) {
+          const record = JSON.parse(
+            await readFile(
+              path.join(rig.root, '.git', 'rig-runner', 'attempts', recordFile),
+              'utf8',
+            ),
+          ) as { worktree?: unknown };
+          if (typeof record.worktree === 'string') {
+            const { clearUnattended } = await loadUnattended();
+            clearUnattended({ ...rig.env, CLAUDE_PROJECT_DIR: record.worktree });
+          }
+        }
+      }
+    },
+  );
+
   // RP-619 P4 control: an ordinary session that changes only files inside
   // its own attempt worktree (the stock fake `claude` from `fixture()`,
   // which edits PLAN.md and adds `runner-change.txt` there) must not be held
@@ -3032,7 +3336,7 @@ describe("RP-685 — the attempt diff is verified against the item's own ruleboo
     });
   });
 
-  it('arms the unattended flag with an empty allow list even though the item names one — wiring `items[].allow` into the flag is a later slice', async () => {
+  it("arms the unattended flag with the selected item's own allow list", async () => {
     const rig = await fixture(
       JSON.stringify({
         permissionMode: 'auto',
@@ -3091,17 +3395,14 @@ process.exit(0);
       if (!recordFile) throw new Error('owned attempt record missing');
       const record = JSON.parse(
         await readFile(path.join(rig.root, '.git', 'rig-runner', 'attempts', recordFile), 'utf8'),
-      ) as { item: string; worktree: string };
+      ) as { item: string; worktree: string; flagIntent?: { allow?: unknown } };
       const { readUnattended } = await loadUnattended();
-      // RP-685's next slice wires `items[<key>].allow` into this arming
-      // call; until then `allow` is armed empty regardless of what the item
-      // names — `runner.mjs`'s own `ctx.allow: []` comment above the arming
-      // call says so.
       expect(readUnattended({ ...rig.env, CLAUDE_PROJECT_DIR: record.worktree })).toMatchObject({
         on: true,
         item: record.item,
-        allow: [],
+        allow: ['AGENTS.md'],
       });
+      expect(record.flagIntent?.allow).toEqual(['AGENTS.md']);
     } finally {
       const records = await attemptEntries(rig.root);
       const recordFile = records.length === 1 ? records[0] : null;
@@ -3115,6 +3416,80 @@ process.exit(0);
         }
       }
     }
+  });
+
+  it("an item with no allow arms empty, and a second attempt's list does not inherit the first attempt's", async () => {
+    const rig = await fixture(
+      JSON.stringify({
+        permissionMode: 'auto',
+        maxTurns: 1,
+        maxAttemptsPerRun: 2,
+        items: {
+          'first item': { scope: ['**'], allow: ['AGENTS.md'] },
+          'second item': { scope: ['**'] },
+        },
+      }),
+      {
+        attempt: true,
+        plan: '## Agent queue\n- first item [runner-owned]\n- second item [runner-owned]\n\n## Operator queue\n',
+        scope: null,
+      },
+    );
+
+    const marker = path.join(rig.root, 'armed-allow.jsonl');
+    const flagModule = JSON.stringify(
+      pathToFileURL(path.join(rig.root, '.claude', 'scripts', 'unattended-flag.mjs')).href,
+    );
+    await writeFile(
+      path.join(rig.bin, 'claude'),
+      `#!${process.execPath}\n` +
+        `import { execFileSync } from 'node:child_process';\n` +
+        `import { readFileSync, writeFileSync, appendFileSync } from 'node:fs';\n` +
+        `import { readUnattended } from ${flagModule};\n` +
+        `const stream = ${JSON.stringify(FAKE_CLAUDE_STREAM)};\n` +
+        `const flagEnv = { ...process.env, CLAUDE_PROJECT_DIR: process.cwd() };\n` +
+        `appendFileSync(${JSON.stringify(marker)}, JSON.stringify(readUnattended(flagEnv)) + '\\n');\n` +
+        `process.stdout.write(stream);\n` +
+        `const plan = readFileSync('PLAN.md', 'utf8').split('\\n');\n` +
+        `const selected = plan.findIndex((line) => /\\[runner-owned\\]/i.test(line));\n` +
+        `if (selected >= 0) plan.splice(selected, 1);\n` +
+        `writeFileSync('PLAN.md', plan.join('\\n'));\n` +
+        `writeFileSync('runner-change.txt', 'completed\\n');\n` +
+        `execFileSync('git', ['add', 'PLAN.md', 'runner-change.txt']);\n` +
+        `execFileSync('git', ['commit', '-m', 'runner fixture']);\n` +
+        `execFileSync('git', ['push', 'origin', 'HEAD']);\n`,
+      'utf8',
+    );
+    await chmod(path.join(rig.bin, 'claude'), 0o755);
+
+    const gh = await stubCommand(
+      'gh',
+      "process.stderr.write('none of the git remotes configured for this repository point to a known GitHub host\\n'); return { exitCode: 1 };",
+    );
+    let result: Result;
+    try {
+      result = await invoke(rig.root, {
+        ...rig.env,
+        ...gh.env,
+        PATH: `${rig.bin}${path.delimiter}${gh.bin}${path.delimiter}${process.env.PATH ?? ''}`,
+      });
+    } finally {
+      gh.restore();
+    }
+
+    if (process.platform !== 'darwin') {
+      expect(result!.code).not.toBe(0);
+      return;
+    }
+    expect(result!.code, `${result!.stdout}\n${result!.stderr}`).toBe(0);
+
+    const lines = (await readFile(marker, 'utf8'))
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as { allow?: unknown[] });
+    expect(lines).toHaveLength(2);
+    expect(lines[0]?.allow).toEqual(['AGENTS.md']);
+    expect(lines[1]?.allow).toEqual([]);
   });
 });
 

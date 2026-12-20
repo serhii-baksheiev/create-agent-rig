@@ -64,7 +64,7 @@
 // generated rig) › "refuses, with no uncaughtException in this process, a
 // guard that exits immediately without ever reading stdin".
 
-import { appendFileSync, existsSync, readFileSync, realpathSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 
@@ -201,6 +201,96 @@ function loadChain(checkoutDir, matcherWord) {
 
 /** Repo-relative, POSIX-style guard path for a bare hook name — the spelling attestation records persist. */
 const guardPathOf = (hookName) => `${HOOKS_DIR}/${hookName}.mjs`;
+
+/** The three Claude Code tool words `planCall` ever dispatches a chain for. */
+const PLUGIN_MATCHER_WORDS = Object.freeze(['Bash', 'Write', 'Edit']);
+
+const MAX_GUARDED_IMPORT_FILES = 64;
+const MAX_GUARDED_IMPORT_FILE_BYTES = 256 * 1024;
+
+// One forward scan per file, no backtracking across the excluded-char
+// classes (`invariants.md`, "no recursion over input... one forward
+// pass"). Matches both `import {…} from '…'` (including a specifier spread
+// over several lines, since the negated class also matches `\n`) and the
+// bare side-effect form `import '…'`; never `import.meta` (no whitespace
+// follows `import`) or a dynamic `import(…)` call (same reason).
+const STATIC_IMPORT_RE = /\bimport\s+(?:[^'";]*?\sfrom\s+)?['"]([^'"]+)['"]/g;
+
+function staticImportSpecifiers(source) {
+  const specifiers = [];
+  STATIC_IMPORT_RE.lastIndex = 0;
+  let match;
+  while ((match = STATIC_IMPORT_RE.exec(source))) {
+    specifiers.push(match[1]);
+  }
+  return specifiers;
+}
+
+/**
+ * Every guard script `checkoutDir`'s own `.claude/settings.json` wires for
+ * the tools `planCall` ever dispatches to (Bash, Write, Edit), plus every
+ * module each of those scripts statically imports, transitively —
+ * repo-relative, POSIX-style paths under `checkoutDir`, always including
+ * `.claude/settings.json` itself. Reuses `loadChain`'s own settings parsing
+ * rather than a second one (`.claude/rules/invariants.md`, "one mechanism,
+ * one implementation"): any matcher word `loadChain` cannot resolve fails
+ * this closed (`null`) the same way it fails `planCall`.
+ *
+ * Only a RELATIVE specifier (`./x`, `../x`) is followed; a bare or `node:`
+ * specifier is left alone — it is not a file this checkout owns. Bounded:
+ * at most `MAX_GUARDED_IMPORT_FILES` files, each capped at
+ * `MAX_GUARDED_IMPORT_FILE_BYTES` — a cap hit, or a file that cannot be
+ * read, also fails this closed rather than returning a partial set. See
+ * `test/template/runner-opencode-exec.test.ts` (absent in a generated rig)
+ * › "an extra hook wired in settings.json for Write holds when only the
+ * worktree copy of its script changes" and › "a module an already-wired
+ * guard script imports (shell-tools.mjs, used by guard-bash.mjs) holds when
+ * only the worktree copy changes".
+ * @param {string} checkoutDir
+ * @returns {string[] | null}
+ */
+export function resolveGuardedPaths(checkoutDir) {
+  const seedScripts = new Set();
+  for (const word of PLUGIN_MATCHER_WORDS) {
+    const chain = loadChain(checkoutDir, word);
+    if (!chain) return null;
+    for (const step of chain) seedScripts.add(guardPathOf(step.hookName));
+  }
+
+  const result = new Set(['.claude/settings.json']);
+  const visited = new Set();
+  const queue = [...seedScripts];
+  while (queue.length > 0) {
+    const relPath = queue.shift();
+    if (visited.has(relPath)) continue;
+    if (visited.size >= MAX_GUARDED_IMPORT_FILES) return null;
+    visited.add(relPath);
+    result.add(relPath);
+
+    const absPath = path.join(checkoutDir, ...relPath.split('/'));
+    let size;
+    try {
+      size = statSync(absPath).size;
+    } catch {
+      return null;
+    }
+    if (size > MAX_GUARDED_IMPORT_FILE_BYTES) return null;
+    let text;
+    try {
+      text = readFileSync(absPath, 'utf8');
+    } catch {
+      return null;
+    }
+
+    for (const specifier of staticImportSpecifiers(text)) {
+      if (!specifier.startsWith('./') && !specifier.startsWith('../')) continue;
+      const importedAbs = path.resolve(path.dirname(absPath), specifier);
+      const importedRel = path.relative(checkoutDir, importedAbs).split(path.sep).join('/');
+      if (!visited.has(importedRel)) queue.push(importedRel);
+    }
+  }
+  return [...result].sort();
+}
 
 const resolveAgainstWorktree = (worktreeDir, candidate) =>
   path.isAbsolute(candidate) ? candidate : path.join(worktreeDir, candidate);

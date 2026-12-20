@@ -792,3 +792,26 @@ describe('RP-685 round 2 — loadRunnerConfig refuses a backslash or a leading s
     expect(canonical.ok).toBe(true);
   });
 });
+
+describe("RP-685 — loadRunnerConfig caps items[].allow at the flag writer's own MAX_ALLOW_ENTRIES", () => {
+  it('matches the exported constant unattended-flag.mjs caps writes at', async () => {
+    const { MAX_ALLOW_ENTRIES } = await import(
+      pathToFileURL(path.join(runnerDir, '..', 'unattended-flag.mjs')).href
+    );
+    expect(MAX_ALLOW_ENTRIES).toBe(64);
+  });
+
+  it('refuses an allow list one entry past the cap, and accepts one at the cap', async () => {
+    const { loadRunnerConfig } = await load();
+    const { MAX_ALLOW_ENTRIES } = await import(
+      pathToFileURL(path.join(runnerDir, '..', 'unattended-flag.mjs')).href
+    );
+    const listOf = (n: number) => Array.from({ length: n }, (_, i) => `.claude/rules/r${i}.md`);
+
+    const atCap = loadRunnerConfig(withAllow(listOf(MAX_ALLOW_ENTRIES)));
+    expect(atCap.ok).toBe(true);
+
+    const overCap = loadRunnerConfig(withAllow(listOf(MAX_ALLOW_ENTRIES + 1)));
+    expect(overCap).toEqual({ ok: false, reason: 'invalid-items' });
+  });
+});

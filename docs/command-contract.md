@@ -2513,6 +2513,15 @@ provider ownership`); the only delivery path this contract covers is a
   installs (RP-680) is inert outside a runner attempt — with no
   `RIG_RUN_DIR` set, as in an operator's own OpenCode session opened by hand
   in the checkout, it registers no hook and judges no call.
+  `runner.json`'s optional `harness` key (RP-680) selects `"claude"` (the
+  default) or `"opencode"`; an unrecognised value is `invalid-harness`.
+  `harness: "opencode"` requires `opencodeModel`, an `opencode/<model>`
+  string restricted to `[A-Za-z0-9._/-]` whose model name never contains
+  `claude` in any letter case — `invalid-opencode-model` otherwise, under
+  either harness (present and invalid under `"opencode"`, or present at all
+  under `"claude"`) — and refuses `claudeTokenFile` with
+  `invalid-claude-token-file`, since no credential ever reaches an OpenCode
+  session.
 - **Basic Memory.** A wiring-only preview (`## setup integrations
 (RP-22)`); outside the guarantee until it graduates.
 

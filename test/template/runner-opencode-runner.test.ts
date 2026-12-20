@@ -1,10 +1,11 @@
 import { spawn } from 'node:child_process';
-import { cp, mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { chmod, cp, mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { gitEnv } from '../../packages/cli/src/lib/git-env.js';
+import { onlyOnDarwin, skipUnless } from '../helpers/env.js';
 import { removeFixture } from '../helpers/remove-fixture.js';
 import { stubCommand } from '../helpers/stub-command.js';
 
@@ -54,7 +55,9 @@ const run = (cmd: string, args: string[], options: Record<string, unknown> = {})
     );
   });
 
-const fixture = async (runnerConfig: Record<string, unknown>) => {
+const fixture = async (
+  runnerConfig: Record<string, unknown>,
+): Promise<{ root: string; env: NodeJS.ProcessEnv }> => {
   const root = await mkdtemp(path.join(tmpdir(), 'runner-opencode-cli-'));
   roots.push(root);
   await run('git', ['init', '-q', root], { env: gitEnv() });
@@ -167,5 +170,63 @@ describe('RP-680 — effectStarted.harness follows config.harness', () => {
     }
 
     expect(harness).toBe('claude');
+  });
+});
+
+// findings (680b-r1-code, 680b-r1-security, 680b-r1-prose) — harness:
+// "opencode" still spawns claude-dispatch.mjs exec regardless of config, and
+// opencode-dispatch.mjs has no CLI exec entry for it to spawn instead. Fake
+// `claude` AND `opencode` binaries are installed on a controlled PATH so
+// neither call reaches a real executable; this test's own point is the
+// NEGATIVE assertion — the fake claude binary is never invoked.
+const FAKE_CLAUDE_STREAM_FOR_RUNNER = `${JSON.stringify({ type: 'system', subtype: 'init', mcp_servers: [], tools: [] })}\n${JSON.stringify({ type: 'result', subtype: 'success', usage: { input_tokens: 1, output_tokens: 1 }, num_turns: 1 })}\n`;
+
+describe('RP-680 — harness: opencode never spawns the real claude binary, and no Claude token is read', () => {
+  it('a fake claude binary on a controlled PATH is never invoked when harness is opencode', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    const rig = await fixture({
+      permissionMode: 'auto',
+      maxTurns: 1,
+      harness: 'opencode',
+      opencodeModel: 'opencode/test-model',
+    });
+    const gh = await stubCommand('gh', NOT_GITHUB_HOST);
+    const claudeMarker = path.join(rig.root, 'claude-invoked-marker');
+    const fakeBin = path.join(rig.root, 'fake-bin-for-opencode-wiring-test');
+    await mkdir(fakeBin);
+    // A brief delay before exiting: a near-instant fake claude can finish
+    // (and let the attempt reconcile/delete its own record) faster than
+    // effectStartedHarness's poll loop ever reads the record at all, which
+    // would make this test flake on the race rather than on the bug.
+    await writeFile(
+      path.join(fakeBin, 'claude'),
+      `#!${process.execPath}\nimport { writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(claudeMarker)}, 'called');\nprocess.stdout.write(${JSON.stringify(FAKE_CLAUDE_STREAM_FOR_RUNNER)});\nawait new Promise((resolve) => setTimeout(resolve, 3000));\n`,
+      'utf8',
+    );
+    await chmod(path.join(fakeBin, 'claude'), 0o755);
+    // No fake `opencode` binary is installed on purpose — Decision 8's own
+    // before-start check holds the attempt on a missing/unexpected opencode
+    // binary rather than ever reaching `opencode run`, so the assertion
+    // below (claude never invoked) must hold whether or not the dispatcher
+    // itself is wired in yet.
+    const envWithFakeClaude = {
+      ...rig.env,
+      ...gh.env,
+      // `gh.env.PATH` already carries gh's own stub directory ahead of the
+      // rest of PATH — prepend fakeBin to THAT, never to `rig.env.PATH`
+      // alone, or gh itself stops resolving and the run never reaches the
+      // attempt phase at all.
+      PATH: `${fakeBin}${path.delimiter}${gh.env['PATH'] ?? rig.env.PATH ?? process.env.PATH ?? ''}`,
+    };
+
+    let harness: unknown;
+    try {
+      harness = await effectStartedHarness(rig.root, envWithFakeClaude);
+    } finally {
+      gh.restore();
+    }
+
+    expect(harness).toBe('opencode');
+    await expect(readFile(claudeMarker, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
   });
 });

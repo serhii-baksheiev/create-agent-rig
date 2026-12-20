@@ -28,9 +28,10 @@ import { describe, expect, it } from 'vitest';
  *   checkWorktreeMatchesCheckout({ checkout: Record<string,string>,
  *     worktree: Record<string,string> })
  *   checkConfigSources({ exec, expectedDirs: string[] })
- *     (parses `opencode debug config --standalone`'s JSON; the directories
- *     named are read from the `response.directories` field the exec stub
- *     below returns)
+ *     (parses `opencode debug config --standalone`'s JSON — the measured
+ *     top-level array of `{ type: 'directory' | 'document', path }` entries,
+ *     per probe7-H/J/K, below; the invented `{directories, documents}` object
+ *     shape is no longer a recognised shape at all)
  *   checkSessionEnvNames(env: Record<string,string>)
  *
  *   runOpencodeBeforeStartChecks(ports) -> { ok: true } | { ok: false, reason: string }
@@ -180,6 +181,22 @@ describe('RP-680 — checkOpencodeModels holds unless every printed model has th
 
     expect(calls).toEqual([['opencode', 'models', '--standalone']]);
   });
+
+  // code-review blocker (680b-r1-code, opencode-dispatch.mjs|contract-drift|
+  // models provider check without slash): `line.slice(0, line.indexOf('/'))`
+  // on a line with NO slash computes `indexOf('/') === -1`, and
+  // `line.slice(0, -1)` drops only the LAST character rather than refusing
+  // outright — so a 9-character line with no slash at all, "opencodeX",
+  // slices down to "opencode" and passes this check by accident.
+  it('a model line with no "/" at all holds, even one that slices down to "opencode" by accident', async () => {
+    const { checkOpencodeModels } = await load();
+
+    const result = checkOpencodeModels({
+      exec: () => ({ status: 0, stdout: 'opencodeX\n' }),
+    });
+
+    expect(result.ok).toBe(false);
+  });
 });
 
 describe('RP-680 — opencodeSystemWidePaths names exactly the seven measured paths, two of them per-account', () => {
@@ -235,6 +252,52 @@ describe('RP-680 — opencodeSystemWidePaths names exactly the seven measured pa
 
     const accountScoped = seenPaths.filter((p) => p.includes('account-under-test-only'));
     expect(accountScoped.length).toBeGreaterThan(0);
+  });
+});
+
+// code-review blocker (680b-r1-code, opencode-dispatch.mjs|contract-drift|
+// independent-oracle): the existing "none existing passes; any one existing
+// holds" test above derives its 7 targets by CALLING opencodeSystemWidePaths
+// itself, so a two-path mutation in that function is invisible to it — the
+// test and the code it checks are the same computation run twice. This block
+// is the independent oracle: every path is written out literally, from
+// REPORT.md result 27, never read back out of the production function.
+describe('RP-680 — checkSystemWidePaths holds on each of the seven measured paths, named literally (independent oracle)', () => {
+  const LITERAL_SYSTEM_WIDE_PATHS = [
+    '/Library/Application Support/opencode',
+    '/etc/opencode',
+    '/Library/Managed Preferences/ai.opencode.managed.plist',
+    '/Library/Managed Preferences/runner-account/ai.opencode.managed.plist',
+    '/Library/Application Support/ClaudeCode',
+    '/Library/Managed Preferences/com.anthropic.claudecode.plist',
+    '/Library/Managed Preferences/runner-account/com.anthropic.claudecode.plist',
+  ];
+
+  it('has exactly these seven literal paths, written here rather than derived from production', () => {
+    expect(LITERAL_SYSTEM_WIDE_PATHS).toHaveLength(7);
+  });
+
+  it('each literal path alone existing holds checkSystemWidePaths, one at a time', async () => {
+    const { checkSystemWidePaths } = await load();
+
+    for (const target of LITERAL_SYSTEM_WIDE_PATHS) {
+      const result = checkSystemWidePaths({
+        exists: (p: string) => p === target,
+        accountName: 'runner-account',
+      });
+      expect(result.ok, `target=${target}`).toBe(false);
+    }
+  });
+
+  it('none of the seven literal paths existing passes', async () => {
+    const { checkSystemWidePaths } = await load();
+
+    const result = checkSystemWidePaths({
+      exists: (p: string) => LITERAL_SYSTEM_WIDE_PATHS.includes(p) === false && false,
+      accountName: 'runner-account',
+    });
+
+    expect(result).toEqual({ ok: true });
   });
 });
 
@@ -342,8 +405,17 @@ describe('RP-680 — checkWorktreeMatchesCheckout holds on any byte difference i
   });
 });
 
-describe('RP-680 — checkConfigSources holds unless OpenCode names exactly the three expected directories, with no configuration document', () => {
-  it('exactly the three directories, no document, passes', async () => {
+// (this file's own header, and the production comment at
+// opencode-dispatch.mjs's `readConfigSourceEntries`) — the `{directories,
+// documents}` object this describe block used to assert was ACCEPTED was
+// never a shape any probe measured; it was invented for an earlier set of
+// fixtures. The measured shape is the array-of-{type,path} form the next
+// describe block below exercises verbatim (probe7-H/J/K); this block now
+// pins that the invented object shape holds, under every variation the old
+// tests gave it, rather than being silently recognised as config-source
+// data.
+describe('RP-680 — checkConfigSources rejects the invented {directories, documents} object shape outright', () => {
+  it('the exact three expected directories, in the invented object shape, holds rather than passing', async () => {
     const { checkConfigSources } = await load();
 
     const expectedDirs = ['/attempt/opencode-config', '/checkout/.opencode', '/worktree/.opencode'];
@@ -355,10 +427,10 @@ describe('RP-680 — checkConfigSources holds unless OpenCode names exactly the 
       expectedDirs,
     });
 
-    expect(result).toEqual({ ok: true });
+    expect(result.ok).toBe(false);
   });
 
-  it('a configuration document in the list holds', async () => {
+  it('the object shape with a configuration document present also holds', async () => {
     const { checkConfigSources } = await load();
 
     const expectedDirs = ['/attempt/opencode-config', '/checkout/.opencode', '/worktree/.opencode'];
@@ -368,24 +440,6 @@ describe('RP-680 — checkConfigSources holds unless OpenCode names exactly the 
         stdout: JSON.stringify({
           directories: expectedDirs,
           documents: ['/checkout/opencode.jsonc'],
-        }),
-      }),
-      expectedDirs,
-    });
-
-    expect(result.ok).toBe(false);
-  });
-
-  it('any other directory in the list holds', async () => {
-    const { checkConfigSources } = await load();
-
-    const expectedDirs = ['/attempt/opencode-config', '/checkout/.opencode', '/worktree/.opencode'];
-    const result = checkConfigSources({
-      exec: () => ({
-        status: 0,
-        stdout: JSON.stringify({
-          directories: [...expectedDirs, '/Users/operator/.config/opencode'],
-          documents: [],
         }),
       }),
       expectedDirs,
@@ -408,7 +462,7 @@ describe('RP-680 — checkConfigSources holds unless OpenCode names exactly the 
     expect(unparsable.ok).toBe(false);
   });
 
-  it('calls opencode debug config --standalone', async () => {
+  it('calls opencode debug config --standalone, even though its answer here holds', async () => {
     const { checkConfigSources } = await load();
     const calls: string[][] = [];
     const expectedDirs = ['/a', '/b', '/c'];
@@ -422,6 +476,85 @@ describe('RP-680 — checkConfigSources holds unless OpenCode names exactly the 
     });
 
     expect(calls).toEqual([['opencode', 'debug', 'config', '--standalone']]);
+  });
+});
+
+// code-review blocker (680b-r1-code, opencode-dispatch.mjs|contract-drift|
+// debug config shape invented): the measured `opencode debug config
+// --standalone` output (tools/experiments/rp680/raw/probe7-H/J/K) is a
+// top-level ARRAY of `{ type: 'directory' | 'document', path }` entries, never
+// an object with `directories`/`documents` keys. checkConfigSources today
+// requires the invented object shape, so every probe fixture below is
+// unparsable to it.
+describe('RP-680 — checkConfigSources parses the measured array-of-{type,path} shape (probe7-H/J/K, verbatim)', () => {
+  it('probe7-H verbatim — three directories, no document — passes when the three match expectedDirs', async () => {
+    const { checkConfigSources } = await load();
+    const expectedDirs = [
+      '/fixture/xdg/config/opencode',
+      '/fixture/checkout/.opencode',
+      '/fixture/checkout/.claude/worktrees/att/.opencode',
+    ];
+    // Exactly probe7-H.config-sources.json, with <fixture> substituted.
+    const probe7H = [
+      { type: 'directory', path: '/fixture/xdg/config/opencode' },
+      { type: 'directory', path: '/fixture/checkout/.opencode' },
+      { type: 'directory', path: '/fixture/checkout/.claude/worktrees/att/.opencode' },
+    ];
+
+    const result = checkConfigSources({
+      exec: () => ({ status: 0, stdout: JSON.stringify(probe7H) }),
+      expectedDirs,
+    });
+
+    expect(result).toEqual({ ok: true });
+  });
+
+  it('probe7-K verbatim — an extra document and an extra directory beyond the checkout/worktree pair — holds', async () => {
+    const { checkConfigSources } = await load();
+    const expectedDirs = [
+      '/fixture/xdg/config/opencode',
+      '/fixture/checkout/.opencode',
+      '/fixture/checkout/.claude/worktrees/att/.opencode',
+    ];
+    // Exactly probe7-K.config-sources.json, with <fixture> substituted.
+    const probe7K = [
+      { type: 'directory', path: '/fixture/xdg/config/opencode' },
+      { type: 'document', path: '/fixture/extra.json', info: { mcp: {} } },
+      { type: 'document', path: '/fixture/checkout/opencode.jsonc', info: {} },
+      { type: 'directory', path: '/fixture/checkout/.opencode' },
+      { type: 'directory', path: '/fixture/checkout/.claude/worktrees/att/.opencode' },
+    ];
+
+    const result = checkConfigSources({
+      exec: () => ({ status: 0, stdout: JSON.stringify(probe7K) }),
+      expectedDirs,
+    });
+
+    expect(result.ok).toBe(false);
+  });
+
+  it('probe7-J verbatim — an extra source directory with an MCP-server-bearing document — holds', async () => {
+    const { checkConfigSources } = await load();
+    const expectedDirs = ['/fixture2/xdgA/config/opencode', '/fixture2/.opencode'];
+    // Exactly probe7-J.config-sources.json, with <fixture2> substituted.
+    const probe7J = [
+      { type: 'directory', path: '/fixture2/xdgA/config/opencode' },
+      {
+        type: 'document',
+        path: '/fixture2/outer/nest/repo/opencode.json',
+        info: { mcp: { servers: { 'probe-server': { type: 'local', command: ['node'] } } } },
+      },
+      { type: 'directory', path: '/fixture2/.opencode' },
+      { type: 'directory', path: '/fixture2/outer/.opencode' },
+      { type: 'directory', path: '/fixture2/outer/nest/repo/.opencode' },
+    ];
+
+    const result = checkConfigSources({
+      exec: () => ({ status: 0, stdout: JSON.stringify(probe7J) }),
+      expectedDirs,
+    });
+
+    expect(result.ok).toBe(false);
   });
 });
 
@@ -452,7 +585,13 @@ describe('RP-680 — checkSessionEnvNames holds on any name outside the session 
   });
 });
 
-/** A ports bundle every check in `runOpencodeBeforeStartChecks` passes with. */
+/**
+ * A ports bundle every check in `runOpencodeBeforeStartChecks` passes with.
+ * The config-source answer is the MEASURED array-of-{type,path} shape
+ * (probe7-H/J/K) — the invented `{directories, documents}` object
+ * shape is no longer a recognised answer at all (see the describe block
+ * above that rejects it).
+ */
 const passingPorts = () => {
   const expectedDirs = ['/attempt/opencode-config', '/checkout/.opencode', '/worktree/.opencode'];
   return {
@@ -466,7 +605,10 @@ const passingPorts = () => {
       if (joined === 'opencode models --standalone')
         return { status: 0, stdout: 'opencode/model-a\n' };
       if (joined === 'opencode debug config --standalone') {
-        return { status: 0, stdout: JSON.stringify({ directories: expectedDirs, documents: [] }) };
+        return {
+          status: 0,
+          stdout: JSON.stringify(expectedDirs.map((dir) => ({ type: 'directory', path: dir }))),
+        };
       }
       throw new Error(`unexpected exec: ${joined}`);
     },
@@ -569,12 +711,78 @@ describe('RP-680 — runOpencodeBeforeStartChecks holds on each check failing al
         argv.join(' ') === 'opencode debug config --standalone'
           ? {
               status: 0,
-              stdout: JSON.stringify({
-                directories: [...base.expectedConfigDirs, '/Users/operator/.config/opencode'],
-                documents: [],
-              }),
+              stdout: JSON.stringify(
+                [...base.expectedConfigDirs, '/Users/operator/.config/opencode'].map((dir) => ({
+                  type: 'directory',
+                  path: dir,
+                })),
+              ),
             }
           : base.exec(argv),
+    };
+    const result = await runOpencodeBeforeStartChecks(ports);
+
+    expect(result.ok).toBe(false);
+  });
+
+  // code-review blocker (680b-r1-code, opencode-dispatch.mjs|test-integrity|
+  // untested composition): dropping the auth step, the models step, the
+  // worktree-match step, or the env-name step from runOpencodeBeforeStartChecks'
+  // own `steps` array survives the suite unnoticed. These four close that gap,
+  // one step at a time, matching the pattern every other step above already
+  // has.
+  it('a failing auth check holds, with every other check still passing', async () => {
+    const { runOpencodeBeforeStartChecks } = await load();
+    const base = passingPorts();
+
+    const ports = {
+      ...base,
+      exec: (argv: string[]) =>
+        argv.join(' ') === 'opencode auth list --standalone'
+          ? { status: 0, stdout: 'anthropic   logged in\n' }
+          : base.exec(argv),
+    };
+    const result = await runOpencodeBeforeStartChecks(ports);
+
+    expect(result.ok).toBe(false);
+  });
+
+  it('a failing models check holds, with every other check still passing', async () => {
+    const { runOpencodeBeforeStartChecks } = await load();
+    const base = passingPorts();
+
+    const ports = {
+      ...base,
+      exec: (argv: string[]) =>
+        argv.join(' ') === 'opencode models --standalone'
+          ? { status: 0, stdout: '' }
+          : base.exec(argv),
+    };
+    const result = await runOpencodeBeforeStartChecks(ports);
+
+    expect(result.ok).toBe(false);
+  });
+
+  it('a worktree whose guarded paths differ from the checkout holds, with every other check still passing', async () => {
+    const { runOpencodeBeforeStartChecks } = await load();
+    const base = passingPorts();
+
+    const ports = {
+      ...base,
+      worktreeSnapshot: { ...base.worktreeSnapshot, '.claude/settings.json': 'edited-in-worktree' },
+    };
+    const result = await runOpencodeBeforeStartChecks(ports);
+
+    expect(result.ok).toBe(false);
+  });
+
+  it('a session environment carrying an unlisted name holds, with every other check still passing', async () => {
+    const { runOpencodeBeforeStartChecks } = await load();
+    const base = passingPorts();
+
+    const ports = {
+      ...base,
+      sessionEnv: { ...base.sessionEnv, OPENCODE_DISABLE_CLAUDE_CODE_PROMPT: '1' },
     };
     const result = await runOpencodeBeforeStartChecks(ports);
 
