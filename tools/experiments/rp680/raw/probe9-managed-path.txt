@@ -4,6 +4,9 @@
 $ grep -o -E 'function Ip\(e="darwin",o=mp\)\{[^}]{0,220}\}' | sort | uniq -c
    1 function Ip(e="darwin",o=mp){if(e==="darwin")return je.make("/Library/Application Support/opencode");if(e==="win32")return je.make(xt.win32.join(xt.win32.parse(o()).root,"ProgramData","opencode"));return je.make("/etc/opencode")}
 
+$ grep -o -E 'je\.make\("/Library/Managed Preferences/ai\.opencode\.managed\.plist"\)' | sort | uniq -c
+   1 je.make("/Library/Managed Preferences/ai.opencode.managed.plist")
+
 $ grep -o -E 'posix\.join\("/Library/Managed Preferences"[^)]{0,60}\)' | sort | uniq -c
    1 posix.join("/Library/Managed Preferences",e,"ai.opencode.managed.plist")
 

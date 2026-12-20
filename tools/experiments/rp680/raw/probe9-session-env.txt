@@ -14,7 +14,7 @@ opencode/nemotron-3.5-super-vl-free
 opencode/subq-savant-1.4-free
 exit=0
 
-$ opencode auth list --standalone | <strip colour codes>; echo "exit=$?"
+$ opencode auth list --standalone | <strip colour codes>; echo "exit=${pipestatus[1]}"   # zsh: the status of the first command of the pipe
 No authenticated integrations
 exit=0
 
@@ -23,7 +23,7 @@ opencode v2.5.1
 exit=0
 
 # the operator's own environment, nothing relocated. The listing names the operator's accounts and is not kept:
-$ opencode auth list --standalone | <strip colour codes> | grep -c "No authenticated integrations"; echo "exit of auth list=$?"
+$ opencode auth list --standalone | <strip colour codes> | grep -c "No authenticated integrations"; echo "exit of auth list=${pipestatus[1]}"   # zsh: the status of the first command of the pipe
 0
 exit of auth list=0
 

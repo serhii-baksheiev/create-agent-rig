@@ -250,12 +250,16 @@ The git commands in result 29 were run directly, not by a session.
     Result 27 gives seven paths to look at and nothing about how they are
     read, so the existence of any one is a reason to hold, not to inspect.
 13. **Where the session's home directory is decides which instruction
-    files it reads.** Result 28: with the operator's home directory, a
-    session reads the operator's own instruction file and every one from
-    the worktree up to that directory; with an empty home directory
-    outside the checkout it reads the worktree's and no other.
-14. **An empty home directory takes git's identity with it, and one
-    variable gives it back.** Result 29.
+    files it reads.** Result 28, in a fixture: a home directory above the
+    checkout gave the session every instruction file from the worktree up
+    to it, one outside the checkout that held `.claude/CLAUDE.md` gave it
+    that file, and an empty one outside the checkout gave it the
+    worktree's and no other.
+14. **An empty home directory takes git's identity with it, and a file of
+    two keys gives it back.** Result 29 measured a file holding
+    `user.name` and `user.email` and nothing else, named by
+    `GIT_CONFIG_GLOBAL`. A real global configuration, with included files
+    or paths written against the home directory, was not measured.
 
 ## Not measured
 

@@ -200,9 +200,11 @@ from. The result numbers in this section are that report's.
   outside the checkout, a session has none of the operator's stored logins
   and is offered only the models that need none (result 26).
 - Which instruction files a session reads depends on where its home
-  directory is. With the operator's, it reads the operator's own file and
-  every one from the worktree up to that directory; with an empty one
-  outside the checkout, only the worktree's (result 28).
+  directory is. In a fixture, a home directory above the checkout gave the
+  session every instruction file from the worktree up to it; one outside
+  the checkout that held `.claude/CLAUDE.md` gave it that file; an empty
+  one outside the checkout gave it only the worktree's (result 28). The
+  operator's real home directory was not tried.
 
 Nothing is claimed for any other version or host. The design holds an
 attempt on one rather than running it, with the one exception the next
@@ -229,8 +231,9 @@ a thing is there, the limits at the end say so by name.
   that file gives them. The wiring names each guard under the project
   directory; the plugin runs the checkout's copy of that file, not the
   worktree's. A guard child gets
-  the minimal environment, not the session's, with the worktree as its
-  working directory and as its project directory.
+  `PATH`, `TMPDIR`, `LANG`, `USER` and the session's `HOME` and no other
+  variable, with the worktree as its working directory and as its project
+  directory.
 - The plugin accepts a call only with the input fields it was measured
   with, and refuses a call that carries any other. For `shell` those are
   `command` and `workdir` (result 25). A `workdir` reaches the guards as a
@@ -279,12 +282,16 @@ a thing is there, the limits at the end say so by name.
   directory the attempt owns, outside the checkout; `XDG_CONFIG_HOME`,
   `XDG_DATA_HOME`, `XDG_STATE_HOME` and `XDG_CACHE_HOME`, set to four more
   empty directories the attempt owns; `RIG_RUN_DIR`, the attempt directory,
-  as the Claude dispatcher sets it; and `GIT_CONFIG_GLOBAL`, naming the
-  operator's own global git configuration file, because an empty home
-  directory takes git's identity with it (result 29). This is the one place
-  the session differs from the Claude dispatcher's in what `HOME` is, and
-  results 26 and 28 were measured with `HOME` and the four directories set
-  this way.
+  as the Claude dispatcher sets it; and `GIT_CONFIG_GLOBAL`, naming a file
+  the attempt owns that holds two keys and nothing else, `user.name` and
+  `user.email`. The dispatcher reads those two values before the start, for
+  the checkout, in its own environment, and holds the attempt if either is
+  empty. An empty home directory takes git's identity with it, and a file
+  of that shape gave it back (result 29). The operator's own global git
+  configuration is not named: it was not measured, and a session could
+  write to it. `HOME`, the four directories and `GIT_CONFIG_GLOBAL` are
+  where this environment differs from the Claude dispatcher's; results 26
+  and 28 were measured with `HOME` and the four directories set this way.
 - **Before the start**, the dispatcher holds the attempt unless all of this
   is true. What a session loads is settled here, because nothing the
   session reports about itself showed it.
@@ -327,7 +334,7 @@ a thing is there, the limits at the end say so by name.
     all, which is what the Claude dispatcher's server list does when it is
     left at its empty default.
   - The session's environment holds the names listed above and no other,
-    so no variable OpenCode reads as configuration is among them.
+    so none whose name begins `OPENCODE_` is among them.
 - `.opencode/` joins the protected rulebook paths, so an unattended session
   may not edit it.
 - **At the start**, the dispatcher reads the load record. It expects
@@ -410,12 +417,23 @@ client.
     the report found. The check before the start looks at those seven and
     nothing else, and the search that found them is a set of patterns over
     the client's strings, not a reading of how it finds configuration.
-  - Skill directories. Which ones a session finds was not measured; a
-    skill call is refused, so a skill's text is not loaded by one.
-  - A push that needs something only the operator's home directory holds.
-    Git gets the operator's global configuration by name; a credential
-    helper or key that is found through `HOME` is not found, the push
-    fails, and the attempt ends as one that did not push.
+  - Skill directories. Which ones a session finds was not measured. A
+    skill call is refused, so a skill's text is not loaded by one; whether
+    the names and descriptions of the skills the client finds reach the
+    session's prompt without a call was not measured either.
+  - What git no longer gets from the operator's global configuration. The
+    session's git has the two identity keys and nothing else of it: no
+    included file, no global ignore file, no global hooks directory, no
+    credential helper or URL rewrite or signing setting that file sets. A
+    file only a global ignore kept out of a commit is a candidate for one,
+    and a hook the operator runs on every commit does not run; the search
+    over the pushed diff is what is left. An identity the operator's
+    configuration gives only to some repositories is the one read for the
+    checkout before the start.
+  - A push. Only a push to a local repository was measured (result 29).
+    Whether a push that needs a key or a stored credential still finds it
+    from a session whose home directory is empty was not; if it does not,
+    the push fails and the attempt ends as one that did not push.
   - The macOS version, which the rule above leaves unpinned.
   - The calls judged between a guard file being replaced during the session
     and the session's end. The comparison after the session holds the
