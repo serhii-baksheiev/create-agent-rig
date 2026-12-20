@@ -64,12 +64,14 @@ const isBusyRemoval = (code: string | undefined): boolean =>
   code === 'EBUSY' || (code === 'EPERM' && process.platform === 'win32');
 
 /**
- * Removes exactly ONE occurrence of `entry` from the DELIMITED list `current`
+ * Removes EVERY occurrence of `entry` from the DELIMITED list `current`
  * (never a stale snapshot) and returns the result, or `undefined` when
  * nothing is left — so "unset" stays unset rather than becoming an empty
  * string. For `PATH`, where no entry ever contains the delimiter itself, a
  * plain split/filter/join is exact — this is how `restore()` removes this
- * stub's own `bin` directory, below.
+ * stub's own `bin` directory, below; `entry` is always that one unique
+ * directory, so removing every occurrence and removing one read the same in
+ * practice, but the filter itself keeps none of them.
  */
 const removePathEntry = (current: string | undefined, entry: string): string | undefined => {
   if (current === undefined) return undefined;

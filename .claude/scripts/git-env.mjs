@@ -63,7 +63,18 @@ export const withoutGitLocation = (env = process.env) => {
 //
 // All upstream test pointers in this script name the generator suite, absent
 // in a generated rig: `test/template/duplicate-work-git-child-bound.test.ts`
-// pins the hang/timeout behaviour this unblocks.
+// (absent in a generated rig) › "currentBranch: a hung "git rev-parse
+// --abbrev-ref HEAD" still exits within the bound, not this test's own kill
+// (no-origin fixture stays clean — same expectation duplicate-work.test.ts
+// already pins for "no origin remote at all")" pins the hang/timeout
+// behaviour this unblocks. The same file's "git-env.mjs:
+// GIT_CHILD_TIMEOUT_MS default and override validation (review round 1,
+// item 1)" describe block pins the default and the override validation
+// directly: › "defaults to 10_000 when RIG_GIT_CHILD_TIMEOUT_MS is unset"
+// and › "honours a valid strict-positive-integer override (250)" — every
+// other shape (`0`, empty, negative, non-numeric, a leading space) falls
+// back to the default too, pinned by the same describe block's ›
+// "falls back to the 10_000 default for an invalid override …" cases.
 const STRICT_POSITIVE_INTEGER = /^[1-9]\d*$/;
 
 const gitTimeoutOverride = process.env.RIG_GIT_CHILD_TIMEOUT_MS;
@@ -72,3 +83,24 @@ export const GIT_CHILD_TIMEOUT_MS =
   typeof gitTimeoutOverride === 'string' && STRICT_POSITIVE_INTEGER.test(gitTimeoutOverride)
     ? Number(gitTimeoutOverride)
     : 10_000;
+
+/**
+ * Did a bounded `git`/`gh` child time out, rather than merely exit non-zero
+ * or fail to spawn? One shared check rather than a copy at each of the five
+ * call sites this round touches (`duplicate-work.mjs`'s three, plus
+ * `queue/checkout.mjs`'s `mainCheckoutRoot`, `commonDirOf` and the receipt's
+ * `check-ref-format` call) — the two node shapes a timed-out `execFileSync`/
+ * `spawnSync` call is reported with: a synchronous timeout carries
+ * `error.code === 'ETIMEDOUT'`; a child explicitly killed on the configured
+ * timeout signal (the async `child_process.execFile` shape, `killed: true`
+ * with a `signal` set) is read the same way. Neither an ordinary non-zero
+ * exit (`error.status` a number, `error.signal` `null`) nor a spawn error
+ * (`error.code === 'ENOENT'`, no `signal`) matches either branch — see
+ * `test/template/duplicate-work-git-child-bound.test.ts` (absent in a
+ * generated rig) › "receipt check: names "check-ref-format" and the
+ * configured bound, never the checkout directory", which exercises this
+ * through `readHandedBackReceipt`'s own distinct-exit-vs-timeout branch.
+ */
+export const isGitChildTimeout = (error) =>
+  Boolean(error) &&
+  (error.code === 'ETIMEDOUT' || (error.killed === true && typeof error.signal === 'string'));

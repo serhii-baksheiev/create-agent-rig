@@ -159,14 +159,46 @@
 //   "reports unverifiable, never clean, for a receipted own branch whose
 //   origin head moved past the receipt".
 // - Every `git` child this script spawns (`currentBranch`, `originStatus`,
-//   `remoteBranches`, and `commonDirOf` behind it) is bounded by the shared
-//   `GIT_CHILD_TIMEOUT_MS` from `git-env.mjs`, the same shape RP-531 already
-//   gave the `gh` child above — a hung `git` is killed and read exactly like
-//   any other git failure the same call already handles (closed for
-//   `currentBranch`/`originStatus`/`remoteBranches`; re-thrown and forced
-//   `unverifiable` for `commonDirOf`), never left to hang this CLI —
+//   `remoteBranches`, and — behind `queue/checkout.mjs` — `commonDirOf` and
+//   the hand-back receipt's own `check-ref-format` call) is bounded by the
+//   shared `GIT_CHILD_TIMEOUT_MS` from `git-env.mjs`, the same shape RP-531
+//   already gave the `gh` child above — a hung `git` is killed and read
+//   exactly like any other git failure the same call already handles
+//   (closed for `currentBranch`/`originStatus`/`remoteBranches`; re-thrown
+//   and forced `unverifiable` for `commonDirOf`/the receipt check), never
+//   left to hang this CLI — see
 //   `test/template/duplicate-work-git-child-bound.test.ts` (absent in a
-//   generated rig).
+//   generated rig) › "currentBranch: a hung "git rev-parse --abbrev-ref
+//   HEAD" still exits within the bound, not this test's own kill (no-origin
+//   fixture stays clean — same expectation duplicate-work.test.ts already
+//   pins for "no origin remote at all")".
+// - The same bound applies to `queue/checkout.mjs`'s own git children behind
+//   `commonDirOf` and the hand-back receipt's `check-ref-format` call — see
+//   `test/template/duplicate-work-git-child-bound.test.ts` (absent in a
+//   generated rig) › "queue/checkout.mjs commonDirOf: a hung "git rev-parse
+//   --path-format=absolute --git-common-dir" still forces verdict
+//   unverifiable (exit 3) within the bound — same expectation
+//   duplicate-work.test.ts's own "RP-619 regression" test already pins for
+//   an immediate (non-hanging) failure of the same call".
+// - A timed-out hand-back receipt check (the `check-ref-format` call behind
+//   `readHandedBackReceipt`) is never read as "no receipt": it throws rather
+//   than returning `null`, which forces `receiptReadFailed`/`unverifiable`
+//   below exactly like any other unreadable receipt, never `clean` — see
+//   `test/template/duplicate-work-git-child-bound.test.ts` (absent in a
+//   generated rig) › "reports unverifiable (exit 3), never clean (exit 0),
+//   for a receipted own branch whose origin head moved past the receipt,
+//   when the receipt's own check-ref-format call hangs".
+// - A bounded `git` child that times out names itself on stderr with its own
+//   subcommand and the configured bound — one fixed, path-free and
+//   URL-free label per call, never the checkout directory or a remote URL —
+//   see `test/template/duplicate-work-git-child-bound.test.ts` (absent in a
+//   generated rig) › "originStatus: names "remote"/"get-url" and the
+//   configured bound, never the origin URL or the checkout directory".
+// - The bound ends the direct `git` child this script (or `queue/checkout.mjs`
+//   behind it) spawns. Whether a GRANDCHILD that git itself started — a
+//   remote helper (`git-remote-https`, a credential helper) left running
+//   past the kill — also exits on Windows was not measured: an untested
+//   design limit.
 import { execFileSync } from 'node:child_process';
 import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -174,7 +206,7 @@ import { fileURLToPath } from 'node:url';
 // reimplemented — `git-env.mjs`'s own header has the incident this guards
 // against. All upstream test pointers in this script name the generator
 // suite, absent in a generated rig.
-import { GIT_CHILD_TIMEOUT_MS, withoutGitLocation } from './git-env.mjs';
+import { GIT_CHILD_TIMEOUT_MS, isGitChildTimeout, withoutGitLocation } from './git-env.mjs';
 import { GH_CHILD_TIMEOUT_MS } from './lib/gh.mjs';
 import { commonDirOf, readHandedBackReceipt } from './queue/checkout.mjs';
 
@@ -296,6 +328,22 @@ const EXIT_CODES = Object.freeze({ clean: 0, 'duplicate-work': 2, unverifiable: 
 
 // --- Acquisition -----------------------------------------------------------
 
+/**
+ * One line to stderr, naming a timed-out bounded `git` child and the bound it
+ * hit — never when `error` is any other kind of failure (review round 1,
+ * item 4). `label` is a FIXED, path-free, URL-free string per call site —
+ * never the cwd, a branch name or a remote URL — so the one shared format
+ * (`duplicate-work: git <call> did not finish within <N> ms`) can never leak
+ * either, however it is called. Detection is the one shared
+ * `isGitChildTimeout` from `git-env.mjs`, not a copy per call site.
+ */
+const reportGitChildTimeout = (error, label) => {
+  if (!isGitChildTimeout(error)) return;
+  process.stderr.write(
+    `duplicate-work: git ${label} did not finish within ${GIT_CHILD_TIMEOUT_MS} ms\n`,
+  );
+};
+
 /** The checkout's own current branch, or `null` when it cannot be told
  *  (including a detached HEAD, which answers the literal string `HEAD` — see
  *  the Limits note on why that is not recognised as "own" either). */
@@ -308,7 +356,8 @@ const currentBranch = (cwd) => {
       env: withoutGitLocation(),
       timeout: GIT_CHILD_TIMEOUT_MS,
     }).trim();
-  } catch {
+  } catch (error) {
+    reportGitChildTimeout(error, 'rev-parse --abbrev-ref');
     return null;
   }
 };
@@ -335,6 +384,7 @@ const originStatus = (cwd) => {
     }).trim();
     return { ok: true, noOrigin: false, url };
   } catch (error) {
+    reportGitChildTimeout(error, 'remote get-url');
     return { ok: false, noOrigin: error?.status === NO_ORIGIN_EXIT_CODE };
   }
 };
@@ -380,7 +430,8 @@ const remoteBranches = (cwd, origin) => {
     const refs = parseHeads(raw);
     if (refs.length > MAX_REFS) return { status: 'unavailable', refs: [] };
     return { status: 'read', refs, heads: headMapOf(raw) };
-  } catch {
+  } catch (error) {
+    reportGitChildTimeout(error, 'ls-remote');
     return { status: 'unavailable', refs: [] };
   }
 };
@@ -556,13 +607,36 @@ if (invokedDirectly()) {
   // `readHandedBackReceipt` can throw (see Limits above): a failed read is
   // tracked separately and forces `unverifiable` below, rather than being
   // handed to `classify` indistinguishably from "never handed back".
-  let handedBackReceipt;
+  //
+  // Kept as two separate `try`s, deliberately: each git child this reaches
+  // (`commonDirOf`'s own `--git-common-dir`, then the receipt's own
+  // `check-ref-format`) is bounded and named separately on stderr (review
+  // round 1, item 4) — a single combined `try` could not tell which of the
+  // two timed out, and the stderr line is printed HERE, in this CLI, rather
+  // than inside `queue/checkout.mjs`: both `commonDirOf` and
+  // `readHandedBackReceipt` have other callers (`runner/runner.mjs`,
+  // `queue/index.mjs`) that must never be made to print a `duplicate-work:`
+  // line of their own.
+  let handedBackReceipt = null;
   let receiptReadFailed = false;
+  let commonDir = null;
   try {
-    handedBackReceipt = readHandedBackReceipt({ commonDir: commonDirOf(cwd), item: parsed.ticket });
-  } catch {
-    handedBackReceipt = null;
+    commonDir = commonDirOf(cwd);
+  } catch (error) {
+    // The thrown Error wraps the original git-child error in `.cause` (see
+    // `commonDirOf`) — the recognisable timeout marker this catches without
+    // either function needing a second, bespoke signal.
+    reportGitChildTimeout(error?.cause, 'rev-parse --git-common-dir');
     receiptReadFailed = true;
+  }
+  if (!receiptReadFailed) {
+    try {
+      handedBackReceipt = readHandedBackReceipt({ commonDir, item: parsed.ticket });
+    } catch (error) {
+      reportGitChildTimeout(error, 'check-ref-format');
+      handedBackReceipt = null;
+      receiptReadFailed = true;
+    }
   }
   const result = classify({ ticket: parsed.ticket, ownBranch, branches, prs, handedBackReceipt });
   if (receiptReadFailed) result.verdict = 'unverifiable';

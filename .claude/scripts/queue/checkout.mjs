@@ -26,6 +26,17 @@ import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 // read path: importing one there broke every fixture that copies only `queue/`.
 import { GIT_CHILD_TIMEOUT_MS, withoutGitLocation } from '../git-env.mjs';
 
+// Every `git` child this file spawns carries the same `GIT_CHILD_TIMEOUT_MS`
+// bound (review round 1, item 2) — `mainCheckoutRoot`, `commonDirOf`, the
+// hand-back receipt's own `check-ref-format` call, and `checkoutIsShippable`'s
+// two calls, never a fifth spelling of the same literal. A scan over both
+// this file and `duplicate-work.mjs` requires exactly `timeout:
+// GIT_CHILD_TIMEOUT_MS` at every discovered git-spawn site — see
+// `test/template/duplicate-work-git-child-bound.test.ts` (absent in a
+// generated rig) › "every discovered git spawn site carries exactly
+// `timeout: GIT_CHILD_TIMEOUT_MS` — never a missing bound or a numeric
+// literal".
+
 /**
  * The root of the MAIN checkout, from anywhere — main, a linked worktree, or a
  * subdirectory of either.
@@ -75,6 +86,7 @@ export const mainCheckoutRoot = (startDir) => {
         stdio: ['ignore', 'pipe', 'pipe'],
         // `LC_ALL: 'C'` — see the note on classifying stderr, above.
         env: { ...withoutGitLocation(), LC_ALL: 'C', LANGUAGE: '' },
+        timeout: GIT_CHILD_TIMEOUT_MS,
       },
     ).trim();
     // `resolve`, because git answers with forward slashes on Windows
@@ -254,35 +266,49 @@ export const writeHandedBackReceipt = ({ commonDir, item, receipt }, io = receip
 
 export const readHandedBackReceipt = ({ commonDir, item }) => {
   const file = handedBackReceiptPathOf(commonDir, item);
+  let receipt;
   try {
     const dir = dirname(file);
     if (!receiptDirectoriesAreSafe(dirname(dir), dir, lstatSync)) return null;
     const stat = lstatSync(file);
     if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) return null;
-    const receipt = JSON.parse(readFileSync(file, 'utf8'));
+    const candidate = JSON.parse(readFileSync(file, 'utf8'));
     if (
-      receipt === null ||
-      typeof receipt !== 'object' ||
-      Array.isArray(receipt) ||
-      Object.keys(receipt).sort().join(',') !== 'branch,headSha' ||
-      typeof receipt.branch !== 'string' ||
-      !receipt.branch.includes(item) ||
-      typeof receipt.headSha !== 'string' ||
-      !/^[0-9a-f]{40}$/i.test(receipt.headSha)
+      candidate === null ||
+      typeof candidate !== 'object' ||
+      Array.isArray(candidate) ||
+      Object.keys(candidate).sort().join(',') !== 'branch,headSha' ||
+      typeof candidate.branch !== 'string' ||
+      !candidate.branch.includes(item) ||
+      typeof candidate.headSha !== 'string' ||
+      !/^[0-9a-f]{40}$/i.test(candidate.headSha)
     ) return null;
-    try {
-      execFileSync('git', ['check-ref-format', '--branch', receipt.branch], {
-        encoding: 'utf8',
-        stdio: ['ignore', 'ignore', 'ignore'],
-        env: withoutGitLocation(),
-      });
-    } catch {
-      return null;
-    }
-    return receipt;
+    receipt = candidate;
   } catch {
     return null;
   }
+  // The branch-name confirmation runs OUTSIDE the read/parse try above, and
+  // on purpose (review round 1, item 3): a timed-out or otherwise-unreached
+  // `check-ref-format` must not read as "no receipt", which `null` is
+  // everywhere else in this function. Distinguished by what the child
+  // itself reports — `error.status` a number means git ran and answered
+  // (an invalid branch name, the existing behaviour, read as `null`);
+  // anything else — killed on the shared timeout, a spawn error — means the
+  // check was never actually confirmed either way, so it is re-thrown
+  // rather than swallowed. The caller (`duplicate-work.mjs`) already forces
+  // `unverifiable` on any throw here — see that file's Limits section.
+  try {
+    execFileSync('git', ['check-ref-format', '--branch', receipt.branch], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'ignore', 'ignore'],
+      env: withoutGitLocation(),
+      timeout: GIT_CHILD_TIMEOUT_MS,
+    });
+  } catch (error) {
+    if (typeof error?.status === 'number') return null;
+    throw error;
+  }
+  return receipt;
 };
 
 /**
@@ -327,10 +353,12 @@ const currentCounterArtifact = (root, counterPath) => {
  * upstream, and commits the upstream has not seen. `{ ok: true }` otherwise; a git that cannot answer
  * is reported as such, never as clean.
  *
- * Bounded: two git calls, each with a timeout, and the porcelain output is
- * read only for lines other than that entry or an explicitly supplied current
- * counter's lock, exact reclaim marker, or decimal-PID temp. The upstream question has
- * one catch for three states — a detached HEAD, a branch with no upstream, an upstream that is
+ * Bounded: two git calls, each with the shared `GIT_CHILD_TIMEOUT_MS` (review
+ * round 1, item 2 — this previously carried its own, unshared `30_000`
+ * literal), and the porcelain output is read only for lines other than that
+ * entry or an explicitly supplied current counter's lock, exact reclaim
+ * marker, or decimal-PID temp. The upstream question has one catch for three
+ * states — a detached HEAD, a branch with no upstream, an upstream that is
  * gone — and names none of them apart; the refusal is right for all three.
  */
 export const checkoutIsShippable = (root, { counterPath } = {}) => {
@@ -340,7 +368,7 @@ export const checkoutIsShippable = (root, { counterPath } = {}) => {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
       env: withoutGitLocation(),
-      timeout: 30_000,
+      timeout: GIT_CHILD_TIMEOUT_MS,
     }).trim();
   let status;
   try {
