@@ -24,14 +24,23 @@ attempt store, the two 1.x selector refusals, the hand-back sequence and
 (RP-619, RP-612) — the native runner loop itself, an experimental preview:
 one fresh `claude -p` session per operator-chosen `runner-owned` item, on
 macOS and Claude Code only. The session pushes its attempt branch; the runner
-verifies the pushed diff (the item's operator-authored file scope, a
+verifies the pushed diff — the item's operator-authored file scope, a
 credential sweep over paths and whole blobs with full object ids, size and
-changed-entry bounds, replace objects off), runs the configured outside
-checks on the verified head, and records the terminal outcome; with no
-configured Definition-of-Done list the attempt is reported `unchecked`, never
-passed. An operator may set `claudeTokenFile` to a `claude setup-token`
-token; its value reaches only the session child. The preview ends at a pushed
-branch: it creates no PR and runs no review gate. Its stated limit, printed
+changed-entry bounds, replace objects off (`runner-verify.test.ts` ›
+"refuses a change whose path is outside the item scope" and › "refuses a
+blob the secret sweep cannot read, whether the cause is sheer size (oversize
+blob + swept secret) or outright corruption (unreadable blob, no secret at
+all)", absent in a generated rig) — runs the configured outside checks on
+the verified head, and records the terminal outcome; with no configured
+Definition-of-Done list the attempt is reported `unchecked`, never passed
+(`runner-observer.test.ts` › "a pushed branch with no outside checks run is
+unchecked, never completed", absent in a generated rig). An operator may set
+`claudeTokenFile` to a `claude setup-token` token; its value reaches only
+the session child (`runner-exec.test.ts` › "only the claude child receives
+the token from claudeTokenFile; an ambient CLAUDE_CODE_OAUTH_TOKEN never
+passes", absent in a generated rig). The preview ends at a pushed branch: it
+creates no PR and runs no review gate — a recorded boundary of the preview
+(`docs/decisions/runner-layer.md`, "what the runner does not own"). Its stated limit, printed
 at every start: the runner is not a sandbox — sessions run with the
 operator's privileges and can reach what the operator's user can reach; use
 it only for runner-owned items the operator chose, never for items from an
@@ -45,7 +54,7 @@ the owner's consolidation decision for RP-535 (comment 25517, label
 a bounded `gh` child timeout (RP-531), a higher `duplicate-work` open-PR
 bound (RP-607), admission checks before a tracker claim (RP-554), the second
 half of the heredoc-masking work (RP-522, previously deferred to 1.7.3 — see
-below), two gate-round counter fixes (RP-649, RP-652) and a recovery path for
+below), a gate-round counter fix (RP-649), a `queue list --json` stdout-flush fix (RP-652) and a recovery path for
 an orphaned gate-round counter lock (RP-544). The pre-commit/CI
 correspondence limits are stated more exactly in the rulebook (RP-638). A
 large share of the merged history behind this release is test-only CI
@@ -58,13 +67,18 @@ repository's own `pnpm test` and `pnpm test:unit` now run through
 temporary root per run, cleanup on success, failure and supported interrupts
 with the process tree stopped, owner-verified reclaim of stale roots, bounded
 failing-run diagnostics, and a free-space preflight that refuses with an
-ENOSPC diagnosis before any test starts. It ships to no generated project.
+ENOSPC diagnosis before any test starts (`test-launcher.test.ts` › "refuses
+with ENOSPC, naming the volume and the measured/required bytes, before
+spawning the child" — generator repository only). It ships to no generated
+project.
 
-### Added (opt-in workflow layer, `--layer runner`)
+### Added (opt-in `runner` layer)
 
-- **An opt-in `runner` layer the generator can install, with no dispatch
-  behaviour yet.** `Layer` is now `process | workflow | runner`; `layers.json`
-  ships `"runner": []`; `--layer runner` (and `withRunner` for
+- **An opt-in `runner` layer the generator can install.** `Layer` is now
+  `process | workflow | runner`; it was introduced as plumbing with an empty
+  payload (RP-617) and by this release `layers.json` ships the layer's twelve
+  files — the runner loop, its dispatcher, configuration, verification and
+  decision record; `--layer runner` (and `withRunner` for
   `create`/`init`/`planInit`) implies `workflow`. A manifest with no `layers`
   key reads as the fixed legacy payload (`process`, `workflow` only) and never
   widens to include `runner` on upgrade. `effectiveLayers` keeps the layers a
@@ -85,8 +99,8 @@ ENOSPC diagnosis before any test starts. It ships to no generated project.
   a path-traversal item id, and never creates a file outside the store"). A
   rig with no attempt store at all behaves exactly as it did before this
   change. `doctor.mjs` now recognizes `runner` as a known layer. The
-  `hand-back <item>` CLI command itself is deferred — no queue adapter yet
-  exposes label removal — and is in scope for RP-619 (RP-618). **Declared
+  `hand-back <item>` CLI command, deferred from RP-618, shipped with RP-619
+  (PR #583), and the queue adapters expose the label removal it needs. **Declared
   limit:** the store does not protect two clones on one machine against each
   other (`runner-attempts.test.ts` › "states the two-clones-on-one-machine
   limit verbatim, and the behaviour matches: both clones win").
@@ -120,24 +134,27 @@ ENOSPC diagnosis before any test starts. It ships to no generated project.
   hanging indefinitely (`gh-child-bound.test.ts` › "duplicate-work.mjs: a hung
   gh fails the pr source closed as \`unavailable\` (exit 3, verdict
   unverifiable) within the bound, not this test's own kill") (RP-531).
-- **The credential sweep detects a credential split by a NUL after an ASCII
-  word prefix without widening its intact word-boundary rule.** Its staged
-  scan also reads literal stage-0 index paths, including paths that begin with
-  a stage-like prefix (RP-601).
+- **The credential sweep's NUL handling and staged-path reading were
+  reworked** so a credential split by a NUL after an ASCII word prefix is
+  detected without widening the intact word-boundary rule, and the staged
+  scan reads literal stage-0 index paths (RP-601; pinned in
+  `validate-no-secrets.test.ts`).
 - **Generator repository only: the dogfooded Codex Probity control now uses
   `@openai/codex-sdk` 0.177.4 and records a semantic TDD-denial control
   against it.** This does not change the generated-project payload (RP-655).
-- **`duplicate-work`'s open-PR search now looks across up to 1000 open pull
-  requests (11 pages) instead of about 100**, and still fails closed —
-  `unavailable` — rather than silently reading only the first page when the
-  repository has more open PRs than that bound, or when the page bound is
-  reached without seeing a short page (RP-607).
+- **`duplicate-work`'s open-PR search bound was raised about tenfold**, and
+  reaching the bound without a short page reads as `unavailable` rather than
+  a silently truncated answer (RP-607; the fail-closed cap behaviour is
+  pinned in `duplicate-work.test.ts` › 'exit 3, verdict unverifiable — branch
+  source hits the ref cap and fails closed, never a silent slice').
 - **A Jira or GitHub claim now requires fresh, scoped admission evidence
   before its first tracker mutation**: a live native SELECT, a fresh
   duplicate-work receipt tied to the selected task and checkout, and the
   original selected-baseline Git object. Selection, unresolved detections,
   unattended scope, tracker state and ownership are rechecked after the
-  native child runs (RP-554).
+  native child runs (RP-554; the refusal protocol is pinned in
+  `claim-admission-protocol.test.ts` › "refuses an exit-1 native
+  duplicate-work invocation with a closed diagnostic and no tracker write").
 - **The heredoc-masking half of RP-522 that the 1.7.2 entry deferred to 1.7.3
   ships in 1.8.0 instead.** `block-no-verify` now masks exactly two
   whole-command heredoc forms (`git commit -F - <<DELIM` and
@@ -162,8 +179,9 @@ ENOSPC diagnosis before any test starts. It ships to no generated project.
   existing count" and › "fails closed after a finite sequence of persistent
   %s refusals") (RP-649).
 - **`queue list --json` now waits for its stdout write to finish before the
-  process exits**, so a large piped response can no longer exit successfully
-  with truncated JSON (RP-652).
+  process exits**, so a large piped response is delivered whole
+  (RP-652; pinned in `queue-json-output.test.ts` › "streams a complete large
+  queue document with its public selection shape and source order").
 - **A gate-round writer lock left behind by a terminated process can be
   recovered without losing the counter, receipt, reservation or remaining
   cap.** Recovery requires the previous owner's confirmed absence; a live,
