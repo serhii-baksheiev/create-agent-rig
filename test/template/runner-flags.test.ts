@@ -106,6 +106,61 @@ describe('RP-619 G10 — arming an unattended runner attempt', () => {
     expect(calls).toEqual([]);
   });
 
+  it("records the attempt's allow list in the flag intent", async () => {
+    const { runUnattendedAttempt } = await loadRunner();
+    const ctx = context();
+    let flagIntent: unknown;
+    await runUnattendedAttempt(ctx, {
+      attempts: {
+        recordFlagIntent: (entry: { flagIntent: unknown }) => (flagIntent = entry.flagIntent),
+      },
+      unattended: { read: () => ({ on: false }), write: () => [], clear: () => [] },
+      run: () => {},
+      realpath: async (candidate: string) => candidate,
+    });
+
+    expect(flagIntent).toEqual({ item: ctx.item, runDir: ctx.runDir, allow: ctx.allow });
+  });
+
+  it('records an empty allow list in the flag intent when the attempt has none', async () => {
+    const { runUnattendedAttempt } = await loadRunner();
+    const ctx = { ...context(), allow: [] };
+    let flagIntent: unknown;
+    await runUnattendedAttempt(ctx, {
+      attempts: {
+        recordFlagIntent: (entry: { flagIntent: unknown }) => (flagIntent = entry.flagIntent),
+      },
+      unattended: { read: () => ({ on: false }), write: () => [], clear: () => [] },
+      run: () => {},
+      realpath: async (candidate: string) => candidate,
+    });
+
+    expect(flagIntent).toEqual({ item: ctx.item, runDir: ctx.runDir, allow: [] });
+  });
+
+  it('never arms or dispatches when writing the flag throws', async () => {
+    const { runUnattendedAttempt } = await loadRunner();
+    const ctx = context();
+    let runs = 0;
+    const result = await runUnattendedAttempt(ctx, {
+      attempts: { recordFlagIntent: () => {} },
+      unattended: {
+        read: () => ({ on: false }),
+        write: () => {
+          throw new Error('disk full');
+        },
+        clear: () => [],
+      },
+      run: () => {
+        runs += 1;
+      },
+      realpath: async (candidate: string) => candidate,
+    });
+
+    expect(result.verdict).not.toBe('armed');
+    expect(runs).toBe(0);
+  });
+
   it('holds when its post-write verification names a different flag owner', async () => {
     const { runUnattendedAttempt } = await loadRunner();
     const ctx = context();
@@ -131,6 +186,63 @@ describe('RP-619 G10 — arming an unattended runner attempt', () => {
 
     expect(result).toMatchObject({ verdict: 'hold' });
     expect(runs).toBe(0);
+  });
+});
+
+describe('RP-619 G10 — a failed arming ends the attempt without dispatching', () => {
+  it('runAttempt holds with a named reason and never spawns check-run when writing the flag throws', async () => {
+    const { runAttempt } = await loadRunner();
+    const ctx = {
+      commonDir: '/fake/common',
+      item: 'RP619-write-fails',
+      token: 'tok',
+      baseSha: 'base-sha',
+      branch: 'runner/RP619-write-fails',
+      worktree: '/fake/worktree',
+      runDir: '/fake/run',
+      attemptDir: '/fake/attempt',
+      config: { timeoutS: 30, graceS: 5, maxTurns: 4, maxBudgetUsd: null },
+      allow: ['AGENTS.md'],
+    };
+    let checkRunCalls = 0;
+
+    const result = await runAttempt(ctx, {
+      child: {
+        run: (command: string, args: string[]) => {
+          if (command === 'node' && args.includes('duplicate-work.mjs')) return { status: 0 };
+          checkRunCalls += 1;
+          return { status: 0, pid: 1 };
+        },
+      },
+      git: () => ({ status: 0, stdout: '' }),
+      adapter: { comment: () => ({ ok: true }) },
+      attempts: {
+        acquire: () => ({ ok: true }),
+        recordFlagIntent: () => {},
+        recordTerminal: () => {},
+        reconcileTerminal: () => {},
+      },
+      unattended: {
+        read: () => ({ on: false }),
+        write: () => {
+          throw new Error('disk full');
+        },
+        clear: () => [],
+      },
+      realpath: async (candidate: string) => candidate,
+      observer: {
+        snapshot: () => ({ refs: {}, defaultBranch: 'master', defaultSha: ctx.baseSha }),
+      },
+      now: () => '2026-12-20T00:00:00.000Z',
+      journal: { recordEvent: () => {} },
+      env: {},
+    });
+
+    expect(result.outcome).toBe('hold');
+    expect(typeof result.reason).toBe('string');
+    expect(result.reason).not.toBe('');
+    expect(result.stop).toBe(true);
+    expect(checkRunCalls).toBe(0);
   });
 });
 

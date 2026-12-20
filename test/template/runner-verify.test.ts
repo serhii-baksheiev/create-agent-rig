@@ -1610,6 +1610,48 @@ describe('RP-685 round 1 — verifyAttemptDiff: a symlink or gitlink at an allow
   });
 });
 
+describe('RP-685 — verifyAttemptDiff: an allow-listed rulebook path pushed with an unexpected mode', () => {
+  it('refuses an allow-listed rule file pushed with its exec bit set', async (ctx) => {
+    skipUnless(ctx, process.platform !== 'win32', WIN32_REASON);
+    const available = modeBitsExist();
+    skipUnless(ctx, available.ok, available.reason);
+    await withRoot(async (root) => {
+      const token = 'd9e0f1a2';
+      const { origin, clone, base } = await setupRepo(root);
+      await mkdir(path.join(clone, '.claude', 'rules'), { recursive: true });
+      await writeFile(
+        path.join(clone, '.claude', 'rules', 'workflow.md'),
+        'ordinary rule text\n',
+        'utf8',
+      );
+      await chmod(path.join(clone, '.claude', 'rules', 'workflow.md'), 0o755);
+      gitOk(['add', '-A'], clone);
+      gitOk(['commit', '-q', '-m', 'add an executable rule file'], clone);
+      const treeEntry = gitOk(['ls-tree', 'HEAD', '--', '.claude/rules/workflow.md'], clone).split(
+        /\s+|\t/,
+      );
+      expect(treeEntry[0]).toBe('100755');
+      const head = pushAttempt(clone, origin, `attempt-${token}`);
+
+      const compiled = await compileScope(['src/**']);
+      if (!compiled.ok) throw new Error(`fixture scope failed to compile: ${compiled.reason}`);
+
+      const { verifyAttemptDiff } = await load();
+      const result = await verifyAttemptDiff({
+        gitDir: origin,
+        base,
+        head,
+        scope: compiled.scope,
+        tokenValues: [token],
+        allow: ['.claude/rules/workflow.md'],
+      });
+
+      expect(result.refused).toBeTruthy();
+      expect(result.refused).not.toBe('rulebook-outside-allow');
+    });
+  });
+});
+
 /**
  * RP-685 round-1 review finding (B) — these pin behaviour the suite above
  * does not demonstrate: the rulebook-allow loop runs and refuses BEFORE

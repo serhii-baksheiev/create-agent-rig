@@ -157,8 +157,12 @@ export const runUnattendedAttempt = async (ctx, ports) => {
   const { item, runDir, allow } = ctx;
   if (ports.unattended.read().on) return { verdict: 'hold' };
 
-  await ports.attempts.recordFlagIntent({ ...ctx, flagIntent: { item, runDir } });
-  await ports.unattended.write({ item, runDir, allow });
+  await ports.attempts.recordFlagIntent({ ...ctx, flagIntent: { item, runDir, allow } });
+  try {
+    await ports.unattended.write({ item, runDir, allow });
+  } catch {
+    return { verdict: 'hold' };
+  }
 
   const armed = ports.unattended.read();
   if (armed.on !== true || armed.item !== item || armed.runDir !== runDir) {
@@ -1203,6 +1207,14 @@ const runCliAttempt = async ({
   mkdirSync(attemptDir, { recursive: true });
   mkdirSync(dirname(worktree), { recursive: true });
 
+  // RP-685: the scope key is the tracker ticket id for every adapter except
+  // `plan-md`, which has none — there the key is the item's own TITLE (owner
+  // ruling RP-619 c25930 (c)). Looked up once and shared with
+  // `verifyAttemptDiffPort` below, rather than two expressions.
+  const scopeKey = queueAdapter.name === 'plan-md' ? ticket.title : ticket.id;
+  const itemConfig = config.items?.[scopeKey];
+  const allow = Array.isArray(itemConfig?.allow) ? itemConfig.allow : [];
+
   const ctx = {
     commonDir,
     item: ticket.id,
@@ -1213,11 +1225,7 @@ const runCliAttempt = async ({
     runDir: attemptDir,
     attemptDir,
     config,
-    // RP-685: `config.allow` no longer exists — the per-item allow list
-    // (`config.items[<key>].allow`) is not yet wired into the unattended
-    // flag here; that is the next slice. Arming with an empty list for now
-    // keeps this run no more permissive than before RP-685.
-    allow: [],
+    allow,
   };
   const prompt = buildPrompt(ticket.body ?? ticket.title, branch);
   const promptFile = join(attemptDir, 'runner-prompt.txt');
@@ -1411,16 +1419,11 @@ const runCliAttempt = async ({
   // RP-619 P8 — the pushed attempt diff, verified against the item's
   // configured scope and swept for a credential shape before any outside
   // check runs (`runAttempt`'s own `ports.verifyAttemptDiff` seam, above).
-  // The scope key is the tracker ticket id for every adapter except
-  // `plan-md`, which has none — there the key is the item's own TITLE
-  // (owner ruling RP-619 c25930 (c)), the same title `parsePlan` already
-  // computed for `ticket.title`.
+  // `scopeKey`/`itemConfig` are the same lookup `ctx.allow` above already made.
   const verifyAttemptDiffPort = async () => {
-    const scopeKey = queueAdapter.name === 'plan-md' ? ticket.title : ticket.id;
-    const entry = config.items?.[scopeKey];
-    if (!entry) return { refused: 'item-scope-missing', stop: false };
+    if (!itemConfig) return { refused: 'item-scope-missing', stop: false };
 
-    const compiled = compileScope(entry.scope);
+    const compiled = compileScope(itemConfig.scope);
     if (!compiled.ok) return { refused: compiled.reason, stop: true };
 
     // The expected head is read from a fresh `ls-remote` snapshot (the same
@@ -1457,7 +1460,7 @@ const runCliAttempt = async ({
       // RP-685: the selected item's own allow list, or none at all —
       // `verifyAttemptDiff` itself refuses any rulebook path when this is
       // empty, never defaulting one open.
-      allow: Array.isArray(entry.allow) ? entry.allow : [],
+      allow,
     });
     if (verification.refused) {
       return { refused: verification.refused, stop: verification.refused === 'secret-in-diff' };

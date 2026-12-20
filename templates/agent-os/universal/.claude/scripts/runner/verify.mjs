@@ -282,6 +282,14 @@ export async function verifyAttemptDiff({
           reason: "a changed rulebook path is not on the item's allow list",
         };
       }
+      // RP-685: an allow-listed rulebook path keeps its ordinary file mode —
+      // an executable rule file is refused even though its path is allowed.
+      if (entry.newMode !== '100644') {
+        return {
+          refused: 'rulebook-unexpected-mode',
+          reason: 'an allow-listed rulebook path was pushed with an unexpected file mode',
+        };
+      }
     }
   }
 

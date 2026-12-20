@@ -175,8 +175,13 @@ export const relativeTo = (root, filePath) => {
   return file.replace(/^\.\//, '');
 };
 
+// RP-685: a file entry (no trailing slash) authorizes only that exact path —
+// never a longer one sharing it as a text prefix. A directory entry (trailing
+// slash) keeps matching the prefix itself or anything under it.
 export const isAllowed = (rel, allow) =>
-  (Array.isArray(allow) ? allow : []).some((prefix) => prefix !== '' && (rel === prefix || rel.startsWith(prefix)));
+  (Array.isArray(allow) ? allow : []).some(
+    (entry) => entry !== '' && (entry.endsWith('/') ? rel === entry || rel.startsWith(entry) : rel === entry),
+  );
 
 // RP-60: `rawFilePath` is the lexical spelling `apply_patch` fragments carry
 // alongside the realpath-resolved `filePath` (`edit-input.mjs`,

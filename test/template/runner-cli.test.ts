@@ -3032,7 +3032,7 @@ describe("RP-685 — the attempt diff is verified against the item's own ruleboo
     });
   });
 
-  it('arms the unattended flag with an empty allow list even though the item names one — wiring `items[].allow` into the flag is a later slice', async () => {
+  it("arms the unattended flag with the selected item's own allow list", async () => {
     const rig = await fixture(
       JSON.stringify({
         permissionMode: 'auto',
@@ -3091,17 +3091,14 @@ process.exit(0);
       if (!recordFile) throw new Error('owned attempt record missing');
       const record = JSON.parse(
         await readFile(path.join(rig.root, '.git', 'rig-runner', 'attempts', recordFile), 'utf8'),
-      ) as { item: string; worktree: string };
+      ) as { item: string; worktree: string; flagIntent?: { allow?: unknown } };
       const { readUnattended } = await loadUnattended();
-      // RP-685's next slice wires `items[<key>].allow` into this arming
-      // call; until then `allow` is armed empty regardless of what the item
-      // names — `runner.mjs`'s own `ctx.allow: []` comment above the arming
-      // call says so.
       expect(readUnattended({ ...rig.env, CLAUDE_PROJECT_DIR: record.worktree })).toMatchObject({
         on: true,
         item: record.item,
-        allow: [],
+        allow: ['AGENTS.md'],
       });
+      expect(record.flagIntent?.allow).toEqual(['AGENTS.md']);
     } finally {
       const records = await attemptEntries(rig.root);
       const recordFile = records.length === 1 ? records[0] : null;
@@ -3115,6 +3112,80 @@ process.exit(0);
         }
       }
     }
+  });
+
+  it("an item with no allow arms empty, and a second attempt's list does not inherit the first attempt's", async () => {
+    const rig = await fixture(
+      JSON.stringify({
+        permissionMode: 'auto',
+        maxTurns: 1,
+        maxAttemptsPerRun: 2,
+        items: {
+          'first item': { scope: ['**'], allow: ['AGENTS.md'] },
+          'second item': { scope: ['**'] },
+        },
+      }),
+      {
+        attempt: true,
+        plan: '## Agent queue\n- first item [runner-owned]\n- second item [runner-owned]\n\n## Operator queue\n',
+        scope: null,
+      },
+    );
+
+    const marker = path.join(rig.root, 'armed-allow.jsonl');
+    const flagModule = JSON.stringify(
+      pathToFileURL(path.join(rig.root, '.claude', 'scripts', 'unattended-flag.mjs')).href,
+    );
+    await writeFile(
+      path.join(rig.bin, 'claude'),
+      `#!${process.execPath}\n` +
+        `import { execFileSync } from 'node:child_process';\n` +
+        `import { readFileSync, writeFileSync, appendFileSync } from 'node:fs';\n` +
+        `import { readUnattended } from ${flagModule};\n` +
+        `const stream = ${JSON.stringify(FAKE_CLAUDE_STREAM)};\n` +
+        `const flagEnv = { ...process.env, CLAUDE_PROJECT_DIR: process.cwd() };\n` +
+        `appendFileSync(${JSON.stringify(marker)}, JSON.stringify(readUnattended(flagEnv)) + '\\n');\n` +
+        `process.stdout.write(stream);\n` +
+        `const plan = readFileSync('PLAN.md', 'utf8').split('\\n');\n` +
+        `const selected = plan.findIndex((line) => /\\[runner-owned\\]/i.test(line));\n` +
+        `if (selected >= 0) plan.splice(selected, 1);\n` +
+        `writeFileSync('PLAN.md', plan.join('\\n'));\n` +
+        `writeFileSync('runner-change.txt', 'completed\\n');\n` +
+        `execFileSync('git', ['add', 'PLAN.md', 'runner-change.txt']);\n` +
+        `execFileSync('git', ['commit', '-m', 'runner fixture']);\n` +
+        `execFileSync('git', ['push', 'origin', 'HEAD']);\n`,
+      'utf8',
+    );
+    await chmod(path.join(rig.bin, 'claude'), 0o755);
+
+    const gh = await stubCommand(
+      'gh',
+      "process.stderr.write('none of the git remotes configured for this repository point to a known GitHub host\\n'); return { exitCode: 1 };",
+    );
+    let result: Result;
+    try {
+      result = await invoke(rig.root, {
+        ...rig.env,
+        ...gh.env,
+        PATH: `${rig.bin}${path.delimiter}${gh.bin}${path.delimiter}${process.env.PATH ?? ''}`,
+      });
+    } finally {
+      gh.restore();
+    }
+
+    if (process.platform !== 'darwin') {
+      expect(result!.code).not.toBe(0);
+      return;
+    }
+    expect(result!.code, `${result!.stdout}\n${result!.stderr}`).toBe(0);
+
+    const lines = (await readFile(marker, 'utf8'))
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as { allow?: unknown[] });
+    expect(lines).toHaveLength(2);
+    expect(lines[0]?.allow).toEqual(['AGENTS.md']);
+    expect(lines[1]?.allow).toEqual([]);
   });
 });
 
