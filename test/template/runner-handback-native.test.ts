@@ -98,7 +98,7 @@ const ownedFixture = async (): Promise<OwnedFixture> => {
   const attemptRunDir = path.join(runDir, 'attempts', 'owned-token');
   const bin = path.join(root, 'bin');
   const providerMarker = path.join(root, 'provider-called');
-  await run('git', ['init', '-q', root], { env: gitEnv() });
+  await run('git', ['init', '-q', '-b', 'master', root], { env: gitEnv() });
   await cp(
     path.join(repoRoot, 'templates', 'agent-os', 'universal', '.claude'),
     path.join(root, '.claude'),
@@ -297,7 +297,7 @@ describe('RP-619 PR3b — native hand-back command contract', () => {
     const ownedWorktree = path.join(root, 'owned-attempt');
     const runDir = path.join(root, '.claude', 'runs', 'hand-back');
     const attemptRunDir = path.join(runDir, 'attempts', 'owned-token');
-    await run('git', ['init', '-q', root], { env: gitEnv() });
+    await run('git', ['init', '-q', '-b', 'master', root], { env: gitEnv() });
     await cp(
       path.join(repoRoot, 'templates', 'agent-os', 'universal', '.claude'),
       path.join(root, '.claude'),
