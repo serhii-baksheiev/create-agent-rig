@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { removeFixture } from '../helpers/remove-fixture.js';
+import { stubCommand } from '../helpers/stub-command.js';
 
 /**
  * RP-619 PR3b receipt trust boundary. A hand-back receipt admits exactly one
@@ -261,6 +262,127 @@ describe('RP-619 receipt security', () => {
 
       expect(readHandedBackReceipt({ commonDir, item })).toBeNull();
     } finally {
+      await removeFixture(parent);
+    }
+  });
+
+  // --- RP-684 review round 2 (code/security, blocker B1) --------------------
+  //
+  // `writeHandedBackReceipt`'s own `catch (error) { if (error?.code !== 'ENOENT')
+  // throw error; }` (around checkout.mjs:245-247) is meant to tell "the file
+  // genuinely does not exist yet" apart from everything else. But the ONE
+  // `readHandedBackReceipt` call this guards (line ~233) can ALSO throw a git
+  // spawn ENOENT when git itself cannot be found — a completely different
+  // failure that happens to carry the identical `error.code === 'ENOENT'` —
+  // and the catch cannot tell them apart. Measured directly (probe scripts,
+  // not asserted from production's own logic): with PATH stripped of git and
+  // an existing receipt for branch A/head X on disk, writing a receipt for a
+  // DIFFERENT branch B/head Y silently OVERWRITES the existing one on the
+  // current head, while the identical scenario run against `origin/master`'s
+  // own copy of this file throws (the normal "already exists" refusal) and
+  // leaves the file untouched.
+  it('never overwrites an existing receipt for a different branch/head when git cannot be spawned at all (RP-684 review round 2 B1)', async () => {
+    const parent = await mkdtemp(path.join(tmpdir(), 'runner-receipt-writer-git-missing-'));
+    const commonDir = path.join(parent, 'common');
+    const item = 'RP-684';
+    const receiptPath = path.join(commonDir, 'rig-runner', 'handed-back', `${item}.json`);
+    const { writeHandedBackReceipt } = await import(
+      `${checkoutUrl}?${Date.now()}-${Math.random()}`
+    );
+    const receipt = { branch: 'runner/RP-684-owned-A', headSha: 'a'.repeat(40) };
+    const different = { branch: 'runner/RP-684-owned-B', headSha: 'b'.repeat(40) };
+    const savedPath = process.env['PATH'];
+
+    try {
+      // The legitimate first write, with a real git still on PATH.
+      writeHandedBackReceipt({ commonDir, item, receipt });
+      await expect(readFile(receiptPath, 'utf8')).resolves.toBe(`${JSON.stringify(receipt)}\n`);
+
+      // git becomes unreachable — a PATH naming only an empty directory, the
+      // exact shape of spawn failure `readHandedBackReceipt`'s own
+      // `check-ref-format` call hits. The write for a DIFFERENT branch/head
+      // must still refuse, never silently replace the existing receipt
+      // because the confirmation check itself could not even start.
+      const emptyBin = path.join(parent, 'empty-path-dir');
+      await mkdir(emptyBin, { recursive: true });
+      process.env['PATH'] = emptyBin;
+
+      expect(() => writeHandedBackReceipt({ commonDir, item, receipt: different })).toThrow();
+      await expect(readFile(receiptPath, 'utf8')).resolves.toBe(`${JSON.stringify(receipt)}\n`);
+    } finally {
+      if (savedPath === undefined) delete process.env['PATH'];
+      else process.env['PATH'] = savedPath;
+      await removeFixture(parent);
+    }
+  });
+
+  // The sibling failure mode — a timed-out (rather than missing) git — is
+  // already read correctly today: `readHandedBackReceipt`'s check-ref-format
+  // call rethrows a timeout (`error.status` is not a number for an
+  // `ETIMEDOUT` error), so `writeHandedBackReceipt`'s `error?.code !==
+  // 'ENOENT'` catch already rethrows it too (`'ETIMEDOUT' !== 'ENOENT'`).
+  // Pinned here as a GREEN regression guard, not a red finding — measured
+  // directly: a probe against this exact scenario already throws on today's
+  // head.
+  it('still refuses the same write when check-ref-format times out past the bound — a timed-out confirmation is never read as "no receipt" either (pin: already correct today)', async () => {
+    const parent = await mkdtemp(path.join(tmpdir(), 'runner-receipt-writer-git-hang-'));
+    const commonDir = path.join(parent, 'common');
+    const item = 'RP-684';
+    const receiptPath = path.join(commonDir, 'rig-runner', 'handed-back', `${item}.json`);
+    const { writeHandedBackReceipt } = await import(
+      `${checkoutUrl}?${Date.now()}-${Math.random()}`
+    );
+    const receipt = { branch: 'runner/RP-684-owned-A', headSha: 'a'.repeat(40) };
+    const different = { branch: 'runner/RP-684-owned-B', headSha: 'b'.repeat(40) };
+
+    try {
+      writeHandedBackReceipt({ commonDir, item, receipt });
+      await expect(readFile(receiptPath, 'utf8')).resolves.toBe(`${JSON.stringify(receipt)}\n`);
+
+      const stub = await stubCommand(
+        'git',
+        'Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15000); return {};',
+      );
+      try {
+        expect(() => writeHandedBackReceipt({ commonDir, item, receipt: different })).toThrow();
+      } finally {
+        stub.restore();
+      }
+      await expect(readFile(receiptPath, 'utf8')).resolves.toBe(`${JSON.stringify(receipt)}\n`);
+    } finally {
+      await removeFixture(parent);
+    }
+  }, 20_000);
+
+  // The THIRD combination the review named: no receipt file at all, and git
+  // unreachable. Here `io.lstatSync(file)` itself throws the legitimate
+  // ENOENT (no file — `readHandedBackReceipt` is never even reached), so the
+  // write must succeed exactly as it does with a real git on PATH, and
+  // exactly as `origin/master`'s own copy of this file already behaves —
+  // measured directly, by running `origin/master`'s `checkout.mjs` against
+  // the identical scenario (PATH stripped, no existing file): it writes
+  // without throwing too. This is a GREEN pin, not a red finding.
+  it("writes a fresh receipt when none exists yet, even with git unreachable — matching origin/master's own behaviour for this combination (pin)", async () => {
+    const parent = await mkdtemp(path.join(tmpdir(), 'runner-receipt-writer-git-missing-nofile-'));
+    const commonDir = path.join(parent, 'common');
+    const item = 'RP-684';
+    const receiptPath = path.join(commonDir, 'rig-runner', 'handed-back', `${item}.json`);
+    const { writeHandedBackReceipt } = await import(
+      `${checkoutUrl}?${Date.now()}-${Math.random()}`
+    );
+    const receipt = { branch: 'runner/RP-684-owned', headSha: 'c'.repeat(40) };
+    const savedPath = process.env['PATH'];
+
+    try {
+      const emptyBin = path.join(parent, 'empty-path-dir');
+      await mkdir(emptyBin, { recursive: true });
+      process.env['PATH'] = emptyBin;
+
+      expect(() => writeHandedBackReceipt({ commonDir, item, receipt })).not.toThrow();
+      await expect(readFile(receiptPath, 'utf8')).resolves.toBe(`${JSON.stringify(receipt)}\n`);
+    } finally {
+      if (savedPath === undefined) delete process.env['PATH'];
+      else process.env['PATH'] = savedPath;
       await removeFixture(parent);
     }
   });

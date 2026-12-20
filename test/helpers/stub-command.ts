@@ -38,11 +38,29 @@ export type StubHandle = {
   /** The environment additions the stub needs (PATH prefix, NODE_OPTIONS on win32). */
   env: Record<string, string>;
   /**
-   * Restore process.env to what it was, then remove the stub directory
-   * (`bin`) this call created, including the Windows executable link
-   * (RP-348: an unreleased `bin` per lifetime drove the shared node
-   * binary's link count to the filesystem's limit). A busy executable leaves
-   * the directory whole instead — see `leftover`.
+   * Removes only THIS stub's own PATH entry — and, on win32, its own
+   * NODE_OPTIONS token — from whatever `process.env` holds AT RESTORE TIME,
+   * never a reapplied snapshot of what `process.env` held before this call
+   * installed the stub (RP-684 review round 2 prose finding: this JSDoc
+   * previously said "restore process.env to what it was", which is the
+   * OPPOSITE contract from the one the implementation below actually keeps —
+   * see `removePathEntry`/`removeNodeOptionsToken`, above, and their own
+   * comments for why a reapplied snapshot would reintroduce another stub's
+   * already-deleted directory or drop one a differently-ordered restore
+   * already removed). Order-independent: two stubs restored out of their
+   * creation order each still remove exactly their own contribution. Then
+   * removes the stub directory (`bin`) this call created, including the
+   * Windows executable link (RP-348: an unreleased `bin` per lifetime drove
+   * the shared node binary's link count to the filesystem's limit). A busy
+   * executable leaves the directory whole instead — see `leftover`.
+   *
+   * ⚠ Limit, measured directly against this file's own `removePathEntry`
+   * (RP-684 review round 2): a pre-stub `PATH` that was already the literal
+   * empty string `''` comes back UNSET after restore, never restored to
+   * `''` — `removePathEntry` returns `undefined` for an empty join result
+   * regardless of whether the caller's PATH was unset or merely empty
+   * before this call. No caller here relies on an empty (as opposed to
+   * unset) `PATH` surviving a restore.
    */
   restore: () => void;
   /**

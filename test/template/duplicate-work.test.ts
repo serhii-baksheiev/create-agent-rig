@@ -183,13 +183,42 @@ const runCli = (
     : runCliOperation(cwd, args, env);
 };
 
+// RP-684 review round 2, item B3 (code-reviewer): a hung `duplicate-work.mjs`
+// git child used to end at the bound and either parse an empty/partial
+// stdout (a bare `SyntaxError` with no clue why) or — worse — the bound and
+// an actual, syntactically-valid-looking verdict could coexist, and every
+// caller below asserts on the PARSED verdict alone, never stderr. So a hang
+// that happened to still leave a parseable JSON object on stdout would pass
+// the test silently. This helper is the one place that can close that gap
+// for every caller at once: any stderr line naming a git child that hit its
+// own bound (`duplicate-work: git <call> did not finish within <N> ms`,
+// `reportGitChildTimeout` in duplicate-work.mjs) is NEVER a normal verdict in
+// this file — nothing here deliberately hangs a child — so it throws here,
+// with that line included, rather than quietly returning a result whatever
+// the hang happened to leave on stdout.
+const DID_NOT_FINISH_WITHIN = /did not finish within \d+ ms/;
+
 const runCliJson = async (
   cwd: string,
   ticket: string,
   env: NodeJS.ProcessEnv,
 ): Promise<DuplicateWorkResult> => {
   const result = await runCli(cwd, ['--ticket', ticket, '--json'], env);
-  return JSON.parse(result.stdout.trim()) as DuplicateWorkResult;
+  if (DID_NOT_FINISH_WITHIN.test(result.stderr)) {
+    throw new Error(
+      `duplicate-work's own git child hit its bound — never a normal verdict in this file:\n` +
+        `stderr: ${result.stderr}\nstdout: ${result.stdout}`,
+    );
+  }
+  try {
+    return JSON.parse(result.stdout.trim()) as DuplicateWorkResult;
+  } catch (error) {
+    throw new Error(
+      `duplicate-work did not print valid JSON (${(error as Error).message}):\n` +
+        `stdout: ${JSON.stringify(result.stdout)}\nstderr: ${JSON.stringify(result.stderr)}`,
+      { cause: error },
+    );
+  }
 };
 
 const REST_PAGE_SIZE = 100;
@@ -381,6 +410,49 @@ const gitOnlyPath = async (root: string): Promise<string> => {
   if (process.platform !== 'win32') await chmod(dest, 0o755);
   return bin;
 };
+
+// RP-684 review round 2, item B3: proves the helper change above actually
+// does what it claims — narrow-hangs ONE git call (`currentBranch`'s own
+// `rev-parse --abbrev-ref HEAD`) while every other git call in the run still
+// behaves normally (same "delegate to the real binary unless the argv
+// matches" trick `duplicate-work-git-child-bound.test.ts`'s own
+// `narrowGitHang` uses), and checks that `runCliJson` rejects — naming the
+// hung call — rather than resolving with whatever a partially-run CLI left
+// on stdout.
+describe('runCliJson: a hung git child fails the test with the line that names it, not a bare JSON-parse error (RP-684 review round 2, item B3)', () => {
+  const narrowGitHangOnCurrentBranch = (originalPath: string): string => `
+    if (args[0] === 'rev-parse' && args.includes('--abbrev-ref')) {
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15000);
+      return {};
+    }
+    const cp = require('node:child_process');
+    const result = cp.spawnSync('git', args, {
+      cwd: process.cwd(),
+      env: { ...process.env, PATH: ${JSON.stringify(originalPath)} },
+      encoding: 'utf8',
+    });
+    if (result.error) {
+      process.stderr.write(String(result.error) + '\\n');
+      return { exitCode: 1 };
+    }
+    if (result.stderr) process.stderr.write(result.stderr);
+    return { stdout: result.stdout || '', exitCode: result.status ?? 0 };
+  `;
+
+  it('rejects with a message naming "did not finish within" when duplicate-work\'s own git child hits its bound (one call narrow-hung, every other git call behaves normally) — likely green already: production already writes this line on a hang (round 1), this test only pins that the HELPER now surfaces it instead of silently resolving', async () => {
+    const repo = await mkdtemp(path.join(tmpdir(), 'rp684-runclijson-helper-'));
+    await git(['init', '-q', '-b', 'master'], repo);
+    const originalPath = process.env['PATH'] ?? '';
+    const stub = await stubCommand('git', narrowGitHangOnCurrentBranch(originalPath));
+    try {
+      await expect(runCliJson(repo, 'RP-96843', hermeticEnv())).rejects.toThrow(
+        /did not finish within/,
+      );
+    } finally {
+      stub.restore();
+    }
+  }, 20_000);
+});
 
 describe('matchesTicket — a token match bounded by non-alphanumerics, never fuzzy', () => {
   it.each([

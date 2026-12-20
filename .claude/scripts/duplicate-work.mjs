@@ -613,10 +613,11 @@ if (invokedDirectly()) {
   // `check-ref-format`) is bounded and named separately on stderr (review
   // round 1, item 4) — a single combined `try` could not tell which of the
   // two timed out, and the stderr line is printed HERE, in this CLI, rather
-  // than inside `queue/checkout.mjs`: both `commonDirOf` and
-  // `readHandedBackReceipt` have other callers (`runner/runner.mjs`,
-  // `queue/index.mjs`) that must never be made to print a `duplicate-work:`
-  // line of their own.
+  // than inside `queue/checkout.mjs`: `commonDirOf` has other callers
+  // (`runner/runner.mjs`, `queue/index.mjs`) that must never be made to
+  // print a `duplicate-work:` line of their own, and `readHandedBackReceipt`
+  // has its own other caller in that same file — `writeHandedBackReceipt` —
+  // which must never print one either.
   let handedBackReceipt = null;
   let receiptReadFailed = false;
   let commonDir = null;

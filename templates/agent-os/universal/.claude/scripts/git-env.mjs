@@ -84,23 +84,40 @@ export const GIT_CHILD_TIMEOUT_MS =
     ? Number(gitTimeoutOverride)
     : 10_000;
 
+// `checkoutIsShippable`'s (`queue/checkout.mjs`) own, longer bound — the one
+// exception to the shared `GIT_CHILD_TIMEOUT_MS` above (review round 2, item
+// 3). A `git status --porcelain` over a whole working tree is legitimately
+// slower than the ref lookups every other call in this pair of files makes,
+// so it gets its own constant rather than inheriting a bound sized for those.
+// No `RIG_…` override variable, deliberately: this is the one spelling of
+// the fact, and a second knob here would be the "two files enforcing one
+// invariant" shape `invariants.md` names as the failure mode.
+export const GIT_STATUS_TIMEOUT_MS = 30_000;
+
 /**
  * Did a bounded `git`/`gh` child time out, rather than merely exit non-zero
- * or fail to spawn? One shared check rather than a copy at each of the five
- * call sites this round touches (`duplicate-work.mjs`'s three, plus
- * `queue/checkout.mjs`'s `mainCheckoutRoot`, `commonDirOf` and the receipt's
- * `check-ref-format` call) — the two node shapes a timed-out `execFileSync`/
- * `spawnSync` call is reported with: a synchronous timeout carries
- * `error.code === 'ETIMEDOUT'`; a child explicitly killed on the configured
- * timeout signal (the async `child_process.execFile` shape, `killed: true`
- * with a `signal` set) is read the same way. Neither an ordinary non-zero
- * exit (`error.status` a number, `error.signal` `null`) nor a spawn error
- * (`error.code === 'ENOENT'`, no `signal`) matches either branch — see
+ * or fail to spawn? `error.code === 'ETIMEDOUT'` is the only shape this
+ * needs to recognise — measured directly on this Node (v22.24.0,
+ * `execFileSync`): a real timeout, a spawn `ENOENT`, an ordinary non-zero
+ * exit, and a child killed by its own external signal all report
+ * `error.killed === undefined`, never `true`, so a second `killed && signal`
+ * disjunct could never fire for any of these calls and was removed (review
+ * round 2, item 5).
+ *
+ * One shared check rather than a copy at each call site. Its own single
+ * caller is `duplicate-work.mjs`'s `reportGitChildTimeout`, which this
+ * function lets decide whether to print the one stderr line; that helper is
+ * itself called from five places, all inside `duplicate-work.mjs`:
+ * `currentBranch`, `originStatus`, `remoteBranches`, and the two inline
+ * catches (around `commonDirOf` and `readHandedBackReceipt`) in this CLI's
+ * own top-level block. `queue/checkout.mjs`'s `mainCheckoutRoot` and
+ * `readHandedBackReceipt` carry the same `GIT_CHILD_TIMEOUT_MS` bound but
+ * never call this function themselves — a timeout there is an ordinary
+ * thrown/propagated error, with no `duplicate-work: …` stderr line printed
+ * from inside `queue/checkout.mjs` itself — see
  * `test/template/duplicate-work-git-child-bound.test.ts` (absent in a
  * generated rig) › "receipt check: names "check-ref-format" and the
  * configured bound, never the checkout directory", which exercises this
  * through `readHandedBackReceipt`'s own distinct-exit-vs-timeout branch.
  */
-export const isGitChildTimeout = (error) =>
-  Boolean(error) &&
-  (error.code === 'ETIMEDOUT' || (error.killed === true && typeof error.signal === 'string'));
+export const isGitChildTimeout = (error) => Boolean(error) && error.code === 'ETIMEDOUT';
