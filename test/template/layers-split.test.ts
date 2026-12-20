@@ -161,8 +161,10 @@ describe('layers.json — the core/workflow split (RP-180)', () => {
   // the controller's decision for RP-537. RP-619 P6 adds `scope.mjs` (the
   // operator scope glob grammar `runner.json`'s `items[].scope` compiles
   // against). RP-619 P7 adds `verify.mjs` (the scope/credential/bound check
-  // over an attempt's pushed diff).
-  it('ships `runner` as exactly its own twelve files, overlapping neither other layer', async () => {
+  // over an attempt's pushed diff). RP-680 adds `opencode-guard.mjs` (the
+  // pure decision module behind the OpenCode executor) and the thin plugin
+  // shell that delegates to it, `.opencode/plugins/rig-guard/index.js`.
+  it('ships `runner` as exactly its own fourteen files, overlapping neither other layer', async () => {
     const manifest = await layers();
     expect(manifest.runner).toEqual([
       '.claude/scripts/runner/attempts.mjs',
@@ -175,6 +177,8 @@ describe('layers.json — the core/workflow split (RP-180)', () => {
       '.claude/scripts/runner/scope.mjs',
       '.claude/scripts/runner/stop-class.mjs',
       '.claude/scripts/runner/verify.mjs',
+      '.claude/scripts/runner/opencode-guard.mjs',
+      '.opencode/plugins/rig-guard/index.js',
       '.claude/runner.json',
       'docs/decisions/runner-layer.md',
     ]);

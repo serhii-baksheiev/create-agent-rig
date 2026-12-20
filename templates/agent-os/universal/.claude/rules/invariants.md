@@ -77,8 +77,25 @@ Probity launcher timeout without relaying its partial answer and kills it", and
 › "keeps a completed empty response from a selected required Probity launcher
 as an upstream allow". Optional availability handling and unreadable-declaration
 handling are pinned separately in that file's "probity-gate: selected Probity
-availability" describe block. This exception does not change other guards'
-error handling.
+availability" describe block.
+
+**A second, fail-closed availability exception: the OpenCode `rig-guard`
+plugin.** It refuses a tool call when a guard it runs cannot be
+started, times out, exits with any code other than 0 or 2, or prints a
+decision it cannot read — taken for the same reason Probity's exception is
+taken: the record of a judged call is what the attempt is trusted on, so an
+unavailable guard has to read as a refusal, never as silence that an
+unattended attempt would count as allow. See
+`test/template/runner-opencode-guard-verdict.test.ts` (absent in a generated
+rig) › "refuses any exit code other than 0 or 2", › "refuses a guard that
+never exits, once its own bounded timeout elapses", › "refuses a printed ask
+decision — there is nobody to ask in a headless session", and › "refuses
+stdout the plugin cannot read, even on exit 0"; and
+`test/template/runner-opencode-guard-attestation.test.ts` (absent in a
+generated rig) › "refuses the call when its own call record cannot be
+written, even though every guard allowed it".
+
+These two exceptions change no other guard's error handling.
 
 **Refusing to inspect is a third outcome, not a match and not an error** — and it
 has two members, which the first version of this rule collapsed into one.

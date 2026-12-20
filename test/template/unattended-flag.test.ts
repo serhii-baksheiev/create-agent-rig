@@ -676,6 +676,10 @@ describe('readUnattended: what the flag file says, or that it cannot be read', (
       ['.claude/rules/', false],
       ['.claude/skills/', false],
       ['.codex/', true],
+      // RP-680: the OpenCode guard plugin's own tree — an ordinary rulebook
+      // prefix, same treatment as `.claude/hooks/` above, not one of the
+      // three roots withheld from an allow-list outright.
+      ['.opencode/', false],
       ['AGENTS.md', false],
       ['CLAUDE.md', false],
       ['.rig/revalidation.json', false],

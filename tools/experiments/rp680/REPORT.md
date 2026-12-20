@@ -188,6 +188,22 @@ evidence than a present one; each configuration was run once.
 
 The git commands in result 29 were run directly, not by a session.
 
+## Probe 11 — a checkout plugin that imports a checkout module, for a session in a worktree
+
+Same OpenCode and model as probes 2 to 8, run once. The fixture checkout held
+a plugin at `.opencode/plugins/rig-guard/index.js` whose source imports
+`../../../.claude/scripts/runner/probe-module.mjs`; the session ran in a
+worktree of that checkout, in the session environment of Decision 8. The
+plugin source is `raw/probe11-import.plugin-source.txt` and its whole log is
+`raw/probe11-plugin-import.plugin.log`.
+
+| #   | Question                                                                                                                    | Observed                                                                                                                                                                                                                                  |
+| --- | --------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 30  | Does a plugin of the checkout load for a session whose directory is a worktree, and where does its relative import resolve? | It loaded: the `setup` record names the checkout's plugin file and the worktree as the working directory. The import resolved to the checkout's copy of the module, and the `execute.before` hook used it for the session's `shell` call. |
+
+What this does not show: a worktree that carries its own `.opencode/` tree
+was not part of the fixture, so which copy would load then is unmeasured.
+
 ## What follows for a dispatcher
 
 1. **The guards can be the existing scripts.** A plugin that hands each call

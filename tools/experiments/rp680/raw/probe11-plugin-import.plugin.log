@@ -1,0 +1,8 @@
+# Fixture: <fixture>/top/proj is a git checkout; the session ran in its worktree <fixture>/top/proj/.claude/worktrees/att,
+# with an empty HOME outside the checkout and the four XDG directories relocated (the session environment of Decision 8).
+# The plugin <fixture>/top/proj/.opencode/plugins/rig-guard/index.js imports
+#   import { where, answer } from '../../../.claude/scripts/runner/probe-module.mjs';
+# and logs at setup and at each execute.before call. Prompt: "Run the shell command: echo probe11. Then reply done."
+# Below: the plugin log, whole.
+{"at":"setup","src":"file://<fixture>/top/proj/.opencode/plugins/rig-guard/index.js","module":"file://<fixture>/top/proj/.claude/scripts/runner/probe-module.mjs","cwd":"<fixture>/top/proj/.claude/worktrees/att"}
+{"at":"call","tool":"shell","answer":"judged:shell"}

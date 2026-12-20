@@ -127,6 +127,10 @@ export const RULEBOOK_PREFIXES = Object.freeze([
   '.claude/rules/',
   '.claude/skills/',
   '.codex/',
+  // RP-680: the OpenCode guard plugin ships here (runner layer only) — an
+  // unattended run must not be able to edit its own guard out of the way
+  // any more than it can edit `.claude/hooks/`.
+  '.opencode/',
   'AGENTS.md',
   'CLAUDE.md',
   // the detection contract preflight and claim-records both read: it decides
