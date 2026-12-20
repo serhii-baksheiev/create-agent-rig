@@ -446,6 +446,26 @@ pnpm lint
 pnpm typecheck
 ```
 
+Both `pnpm test` and `pnpm test:unit` run through `scripts/test-launcher.mjs`,
+which gives the run an isolated, launcher-owned temp root under a base
+directory — the OS temp directory by default — instead of the shared OS
+TMPDIR directly, and refuses to start (named `ENOSPC` diagnosis, nonzero
+exit) when that base volume has less than `DEFAULT_MIN_FREE_BYTES` free —
+see `test/template/test-launcher.test.ts` › "refuses with ENOSPC, naming the
+volume and the measured/required bytes, before spawning the child".
+`RIG_TEST_MIN_FREE_BYTES` overrides that threshold and
+`RIG_TEST_LAUNCHER_BASE` overrides the base directory itself.
+`RIG_TEST_MIN_FREE_BYTES`, when set, must be a non-negative integer: empty
+or negative is refused rather than the preflight silently disabled — see ›
+"an empty or negative RIG_TEST_MIN_FREE_BYTES is refused, never disables the
+preflight". A failing or interrupted run's stderr tail — or, when none was
+captured, a line saying so — lands at `<base>/rig-test-diagnostics/<id>.log`,
+outside the disposable root so it survives the run's own cleanup — see ›
+"propagates the child exit code on failure, removes the root, and writes
+bounded diagnostics outside it", › "an interrupted run writes diagnostics",
+and › "a failing child that writes nothing to stderr still leaves a
+diagnostics file".
+
 This repository uses its own rig: changes go through a branch, tests first, and
 review before merge. [`AGENTS.md`](AGENTS.md) is the working agreement.
 

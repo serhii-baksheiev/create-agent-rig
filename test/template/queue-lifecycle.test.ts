@@ -97,7 +97,7 @@ describe('the lifecycle vocabulary is one frozen list, read the same way by ever
   // adapter pipeline (toTicket -> selectionOf), exactly as the loop would see
   // it — deliberately not pinning WHERE the rejection is implemented
   // (`DEFERRAL_LABELS`, a jira-local check, or inside `selectionOf` itself).
-  it('selectionOf rejects an item labelled runner-owned, like parked or later (RP-618 refusal 1)', async () => {
+  it('selectionOf rejects an item labelled runner-owned, like parked or later', async () => {
     const { toTicket } = await load('jira.mjs');
     const { selectionOf } = await load('core.mjs');
     const issue = (labels: string[]) => ({

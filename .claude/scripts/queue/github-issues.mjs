@@ -24,6 +24,14 @@ import { GH_CHILD_TIMEOUT_MS } from '../lib/gh.mjs';
 export const name = 'github-issues';
 export const claimedState = 'in-progress';
 
+const RUNNER_OWNED_LABEL = 'runner-owned';
+const GITHUB_ISSUE_ID = /^[1-9]\d*$/;
+
+const runnerLabelRemovalOf = (ticket, label) => {
+  const id = String(ticket?.id ?? '');
+  return GITHUB_ISSUE_ID.test(id) && label === RUNNER_OWNED_LABEL ? id : null;
+};
+
 /**
  * A dependency line, and everything after the keyword on it.
  *
@@ -608,6 +616,13 @@ export const close = async (ticket, { prUrl = null, env = process.env } = {}) =>
 export const comment = (ticket, body) => {
   ghText(['issue', 'comment', ticket.id, '--body', body]);
   rebaseline(ticket);
+  return { ok: true };
+};
+
+export const removeLabel = (ticket, label) => {
+  const id = runnerLabelRemovalOf(ticket, label);
+  if (!id) return { ok: false, reason: 'remove-label-refused' };
+  ghText(['api', '--method', 'DELETE', `repos/{owner}/{repo}/issues/${id}/labels/${encodeURIComponent(RUNNER_OWNED_LABEL)}`]);
   return { ok: true };
 };
 

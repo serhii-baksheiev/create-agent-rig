@@ -853,16 +853,39 @@ describe('`--help` no longer claims the runner layer carries no files (RP-618 D8
     expect(run.code, run.stderr).toBe(0);
     expect(run.stdout).not.toMatch(/carries no files/i);
   });
+
+  it('top-level --help describes the runner limits and does not advertise the deferred hand-back CLI', async () => {
+    const run = await runCli(repo, ['--help']);
+
+    expect(run.code, run.stderr).toBe(0);
+    const start = run.stdout.indexOf('  --layer runner');
+    const end = run.stdout.indexOf('  --preset <name>', start);
+    expect(start).toBeGreaterThanOrEqual(0);
+    expect(end).toBeGreaterThan(start);
+    const runnerOption = run.stdout.slice(start, end).replace(/\s+/g, ' ');
+
+    expect(runnerOption).toMatch(/Claude Code/i);
+    expect(runnerOption).toMatch(/macOS.*preview/i);
+    expect(runnerOption).toMatch(/win32|Windows/i);
+    expect(runnerOption).not.toMatch(/macOS-only/i);
+    expect(runnerOption).toMatch(/successful completion.*pushed branch/i);
+    expect(runnerOption).toMatch(/successful completion.*green outside checks/i);
+    expect(runnerOption).toMatch(/Attempts can also end without completion/i);
+    expect(runnerOption).not.toMatch(/other outcomes hold or fail/i);
+    expect(runnerOption).toMatch(/hold|failure/i);
+    expect(runnerOption).not.toMatch(/two files/i);
+    expect(runnerOption).not.toMatch(/hand-back/i);
+  });
 });
 
 // RP-537: `--layer runner` now also installs its own decision record
-// (`docs/decisions/runner-layer.md`) alongside the two runner scripts — three
-// files of its own, not two. Scoped to the `--layer runner` paragraph, up to
-// the next option, because `--help` is hard-wrapped across several lines and
-// the count this test pins belongs to that one option, not to the page as a
-// whole.
+// (`docs/decisions/runner-layer.md`) alongside the layer's scripts and
+// configuration — twelve files of its own, not two. Scoped to the `--layer
+// runner` paragraph, up to the next option, because `--help` is hard-wrapped
+// across several lines and the count this test pins belongs to that one
+// option, not to the page as a whole.
 describe("`--help` counts the runner layer's own files correctly (RP-537)", () => {
-  it("top-level --help names the runner layer's own files as three, not two", async () => {
+  it("top-level --help names the runner layer's own files as twelve, not two", async () => {
     const run = await runCli(repo, ['--help']);
 
     expect(run.code, run.stderr).toBe(0);
@@ -873,7 +896,7 @@ describe("`--help` counts the runner layer's own files correctly (RP-537)", () =
     const runnerParagraph = run.stdout.slice(start, end).replace(/\s+/g, ' ');
 
     expect(runnerParagraph).not.toMatch(/its own two files/i);
-    expect(runnerParagraph).toMatch(/three files/i);
+    expect(runnerParagraph).toMatch(/twelve files/i);
   });
 });
 

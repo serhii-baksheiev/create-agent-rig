@@ -15,7 +15,214 @@ and this paragraph deliberately does not restate them — a numbering rule with
 two copies of its exceptions is the shape 0.8.0 exists to remove. 1.2.1 is the
 third, recorded the same way.
 
-## 1.7.2 (release candidate)
+## 1.9.0 (release candidate)
+
+**1.9.0 is being prepared on top of the published 1.8.0; nothing in this
+entry has shipped.** The heading keeps the candidate form the release
+tooling reads for the version in `package.json`; it does not say the release
+is accepted or frozen. Entries are added here as their changes merge.
+
+## 1.8.0
+
+**1.8.0 — "Runner Preview & Stabilization" — is additive on the 1.7 line.**
+The additive surface is an opt-in `runner` layer: the plumbing (RP-617), the
+attempt store, the two 1.x selector refusals, the hand-back sequence and
+`doctor`'s recognition of the new layer (RP-618), and — merged in PR #583
+(RP-619, RP-612) — the native runner loop itself, an experimental preview:
+one fresh `claude -p` session per operator-chosen `runner-owned` item, on
+macOS and Claude Code only. The session pushes its attempt branch; the runner
+verifies the pushed diff — the item's operator-authored file scope, a
+credential sweep over paths and whole blobs with full object ids, size and
+changed-entry bounds, replace objects off (`runner-verify.test.ts` ›
+"refuses a change whose path is outside the item scope" and › "refuses a
+blob the secret sweep cannot read, whether the cause is sheer size (oversize
+blob + swept secret) or outright corruption (unreadable blob, no secret at
+all)", absent in a generated rig) — runs the configured outside checks on
+the verified head, and records the terminal outcome; with no configured
+Definition-of-Done list the attempt is reported `unchecked`, never passed
+(`runner-observer.test.ts` › "a pushed branch with no outside checks run is
+unchecked, never completed", absent in a generated rig). An operator may set
+`claudeTokenFile` to a `claude setup-token` token; its value reaches only
+the session child (`runner-exec.test.ts` › "only the claude child receives
+the token from claudeTokenFile; an ambient CLAUDE_CODE_OAUTH_TOKEN never
+passes", absent in a generated rig). The preview ends at a pushed branch: it
+creates no PR and runs no review gate — a recorded boundary of the preview
+(`docs/decisions/runner-layer.md`, Decision 6: "The preview therefore does
+not open a PR or run a gate"). Its stated limit, printed
+at every start: the runner is not a sandbox — sessions run with the
+operator's privileges and can reach what the operator's user can reach; use
+it only for runner-owned items the operator chose, never for items from an
+untrusted source (threat model: `docs/decisions/runner-layer.md`).
+Acceptance was recorded on a real item: the runner took RP-673 to pushed
+branch `runner/RP-673-e2aca22a` with green outside checks and handed it back
+(RP-619 comment 26166). RP-537's boundary decision is merged. The rest of
+the release is hardening merged under
+the owner's consolidation decision for RP-535 (comment 25517, label
+`delegated-review`): `check-run`'s graceful stop (RP-611, RP-616, RP-621),
+a bounded `gh` child timeout (RP-531), a higher `duplicate-work` open-PR
+bound (RP-607), admission checks before a tracker claim (RP-554), the second
+half of the heredoc-masking work (RP-522, previously deferred to 1.7.3 — see
+below), a gate-round counter fix (RP-649), a `queue list --json` stdout-flush fix (RP-652) and a recovery path for
+an orphaned gate-round counter lock (RP-544). The pre-commit/CI
+correspondence limits are stated more exactly in the rulebook (RP-638). A
+large share of the merged history behind this release is test-only CI
+stabilization (bounded fixtures and failure-only diagnostics for flaky
+Windows/macOS timing) and research reports under `tools/experiments/`; neither
+changes what a newly scaffolded project receives, so neither is itemized
+below. One such developer-facing change is still worth naming: this
+repository's own `pnpm test` and `pnpm test:unit` now run through
+`scripts/test-launcher.mjs` (PR #595, RP-666) — an isolated, launcher-owned
+temporary root per run, cleanup on success, failure and supported interrupts
+with the process tree stopped, owner-verified reclaim of stale roots, bounded
+failing-run diagnostics, and a free-space preflight that refuses with an
+ENOSPC diagnosis before any test starts (`test-launcher.test.ts` › "refuses
+with ENOSPC, naming the volume and the measured/required bytes, before
+spawning the child" — generator repository only). It ships to no generated
+project.
+
+### Added (opt-in `runner` layer)
+
+- **An opt-in `runner` layer the generator can install.** `Layer` is now
+  `process | workflow | runner`; it was introduced as plumbing with an empty
+  payload (RP-617) and by this release `layers.json` ships the layer's twelve
+  files — the runner loop, its dispatcher, configuration, verification and
+  decision record; `--layer runner` (and `withRunner` for
+  `create`/`init`/`planInit`) implies `workflow`. A manifest with no `layers`
+  key reads as the fixed legacy payload (`process`, `workflow` only) and never
+  widens to include `runner` on upgrade. `effectiveLayers` keeps the layers a
+  rig already had and adds `workflow` whenever `runner` is requested
+  (RP-617). A no-flag `init`/`create`, and `init --layer workflow`, install
+  the same bytes as before this change.
+- **The runner attempt store, two 1.x refusals, and hand-back.** The store is
+  `<git-common-dir>/rig-runner/attempts/<item>.json`, located through the
+  worktree's common dir so it survives `git worktree remove`
+  (`runner-attempts.test.ts` › "acquiring from inside a linked worktree lands
+  the record under the MAIN repo, and it survives \`git worktree remove\`").
+  `queue/core.mjs` now rejects the label `runner-owned` from 1.x selection
+  like `parked`/`later`, and `queue/index.mjs next` refuses an item that has
+  an attempt record before the SELECT write
+  (`queue-runner-refusal.test.ts` › "skips the item an attempt record names —
+  never AR-1, and never its SELECT write"); an invalid item id is refused and
+  never joined into a store path (`runner-attempts.test.ts` › "acquire refuses
+  a path-traversal item id, and never creates a file outside the store"). A
+  rig with no attempt store at all behaves exactly as it did before this
+  change. `doctor.mjs` now recognizes `runner` as a known layer. The
+  `hand-back <item>` CLI command, deferred from RP-618, shipped with RP-619
+  (PR #583), and the queue adapters expose the label removal it needs. **Declared
+  limit:** the store does not protect two clones on one machine against each
+  other (`runner-attempts.test.ts` › "states the two-clones-on-one-machine
+  limit verbatim, and the behaviour matches: both clones win").
+
+### Fixed
+
+- **`check-run --grace <seconds>`: a timeout stops the checked command
+  gracefully before killing it, and survivors are reported honestly.** Opt-in,
+  only together with `--timeout`: on a timeout, SIGTERM to the process group,
+  a wait of at most the grace period, then the existing SIGKILL (on Windows: a
+  non-forced `taskkill /T`, then the existing `/T /F`). A timed-out check never
+  exits 0, even when the child's own TERM handler exits 0. Without `--grace`
+  the default path — record keys, immediate kill, stderr output — is
+  unchanged (RP-611). The same survivor report now also runs after a command
+  that exits on its own, keyed by `survivors.after: 'exit' | 'timeout'`; no
+  `stop` record is written when nothing was stopped, and without `--grace`
+  nothing changes on the normal-exit path either (RP-616). Survivors are
+  identified by holding this run's capture file as fd 1 or 2 and reaped by
+  exact pid only, never pid ≤ 1 and never `check-run` itself
+  (`check-run-graceful.test.ts` › "identifies only fd 1 or 2 holders, and
+  never pid 1 or itself"). The underlying `lsof` scan now kills its own
+  helper with SIGKILL rather than the default SIGTERM at its own timeout, so
+  an `lsof` that ignores TERM can no longer hold the scan past its bound
+  (RP-621).
+- **Every `gh` child process this project's own scripts spawn is bounded by
+  one shared timeout**, `GH_CHILD_TIMEOUT_MS` (default 10000 ms, overridable
+  only for tests via `RIG_GH_CHILD_TIMEOUT_MS`), across `duplicate-work.mjs`,
+  `detect-missed-gate.mjs`, `reconcile-external-prs.mjs`, `preflight.mjs`,
+  `queue/github-issues.mjs` and `queue/spec-kit-import.mjs`. A hung `gh` now
+  fails each script's existing closed path within that bound instead of
+  hanging indefinitely (`gh-child-bound.test.ts` › "duplicate-work.mjs: a hung
+  gh fails the pr source closed as \`unavailable\` (exit 3, verdict
+  unverifiable) within the bound, not this test's own kill") (RP-531).
+- **The credential sweep's NUL handling and staged-path reading were
+  reworked** so a credential split by a NUL after an ASCII word prefix is
+  detected without widening the intact word-boundary rule, and the staged
+  scan reads literal stage-0 index paths (RP-601; pinned in
+  `validate-no-secrets.test.ts` › "rejects a NUL-split credential shape after
+  an ASCII word prefix without widening an intact boundary" and › "reads a
+  literal index path beginning with a stage-like prefix without falling
+  through to its clean alias when Git accepts it").
+- **Generator repository only: the dogfooded Codex Probity control now uses
+  `@openai/codex-sdk` 0.177.4 and records a semantic TDD-denial control
+  against it.** This does not change the generated-project payload (RP-655).
+- **`duplicate-work`'s open-PR search bound was raised about tenfold**, and
+  reaching the bound without a short page reads as `unavailable` rather than
+  a silently truncated answer (RP-607; pinned in `duplicate-work.test.ts` ›
+  'exit 3, verdict unverifiable — the page bound is reached without a short
+  page, so the end of the list is unconfirmed').
+- **A Jira or GitHub claim now requires fresh, scoped admission evidence
+  before its first tracker mutation**: a live native SELECT, a fresh
+  duplicate-work receipt tied to the selected task and checkout, and the
+  original selected-baseline Git object. Selection, unresolved detections,
+  unattended scope, tracker state and ownership are rechecked after the
+  native child runs (RP-554; the refusal protocol is pinned in
+  `claim-admission-protocol.test.ts` › "refuses an exit-1 native
+  duplicate-work invocation with a closed diagnostic and no tracker write").
+- **The heredoc-masking half of RP-522 that the 1.7.2 entry deferred to 1.7.3
+  ships in 1.8.0 instead.** `block-no-verify` now masks exactly two
+  whole-command heredoc forms (`git commit -F - <<DELIM` and
+  `cat [> plainname] <<DELIM`, first line only, with a supported delimiter and
+  an exact terminator) so that heredoc _body_ text mentioning `--no-verify`
+  no longer trips the guard; any other heredoc spelling, and a real
+  `--no-verify`/`-n` flag outside a masked body, still scans and still
+  refuses. An oversized command refuses before scanning, with a
+  split-and-retry remedy, rather than being scanned. Masking is disabled by
+  any ASCII C0 control character other than tab/newline, or ASCII DEL,
+  anywhere in the command. Nested shell strings and a heredoc body written to
+  a file and executed in a later tool call remain stated, tested limits, not
+  silently covered (`no-verify-drift-scope.test.ts` › "still refuses a real
+  --no-verify/-n flag that sits outside the heredoc body" and › "masks only
+  the two tested first-line spellings; any other spelling scans the heredoc
+  whole").
+- **A transient `EPERM`/`EBUSY` reading the gate-round counter file no longer
+  aborts the caller on the first read.** It is retried for up to 20 attempts
+  with 10 ms pauses before failing closed; other errors, exhaustion and
+  malformed content still fail closed immediately
+  (`gate-rounds.test.ts` › "retries a finite %s refusal and preserves the
+  existing count" and › "fails closed after a finite sequence of persistent
+  %s refusals") (RP-649).
+- **`queue list --json` now waits for its stdout write to finish before the
+  process exits**, so a large piped response is delivered whole
+  (RP-652; pinned in `queue-json-output.test.ts` › "streams a complete large
+  queue document with its public selection shape and source order").
+- **A gate-round writer lock left behind by a terminated process can be
+  recovered without losing the counter, receipt, reservation or remaining
+  cap.** Recovery requires the previous owner's confirmed absence; a live,
+  unknown, concurrent or replaced owner still leaves the lock refused
+  (`gate-rounds.test.ts` › "recovers a killed writer lock without losing the
+  counter, receipt, reservation, or remaining cap" and › "lets two reclaimers
+  recover the same dead canonical owner without losing counter state or
+  either receipt") (RP-544).
+
+### Changed (rulebook)
+
+- **The pre-commit/CI boundary is stated exactly, not asserted.**
+  `AGENTS.md` and `.claude/rules/workflow.md` now say plainly that
+  `block-no-verify` is a limited text/drift guard — it cannot prove what
+  arbitrary shell text executes or that a local hook ran — and that the
+  dependable PR boundary is whole-tree CI covering every local pre-commit
+  check plus the owner's configured required statuses; a generated rig ships
+  no CI workflow by default, and its owner must add one (RP-638).
+
+### Not in this release
+
+By owner decision, recorded on the tickets named:
+
+- RP-531 part 2, the Stop-check diet — blocked on RP-536, which is still open.
+- RP-536, owner-configured required-status / branch-protection binding —
+  separate scope, not touched here.
+- RP-654, the Doctor false-wired contract decision raised by RP-545 — still
+  open.
+
+## 1.7.2
 
 **1.7.2 is the stabilization release the owner directed for the 1.7 line.** It
 also carries additive surface — command contract 1.1, the `gate-round`

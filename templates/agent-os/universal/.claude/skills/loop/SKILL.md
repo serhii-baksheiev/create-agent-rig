@@ -92,6 +92,71 @@ memory, to a stale copy, or to "what I remember was next". A remembered queue is
 how a loop works items that no longer exist, and it is exactly the rot the
 state-vs-queue split exists to prevent.
 
+### Returning a runner-owned item to this loop
+
+A runner-owned item does not acquire a 1.x claim. With the runner layer
+installed, use its native control command from the main checkout:
+
+```bash
+RIG_RUN_DIR="$RIG_RUN_DIR" node .claude/scripts/runner/runner.mjs hand-back <item>
+```
+
+It requires an existing, unreleased attempt record, the recorded branch in its
+own linked worktree, a dead registered check-run process and its owned clean
+survivor receipt — `runner-handback-native.test.ts` (absent in a generated
+rig) › "refuses unsafe native ownership evidence and preserves the owned
+label, attempt record, and any foreign flag". A foreign flag or unverifiable
+ownership stops hand-back — same file, same test.
+
+The command uses the configured queue adapter without changing task status:
+journal the stop, prove cleanup, comment the branch and observed head,
+durably write `<git-common-dir>/rig-runner/handed-back/<item>.json` as
+`{branch, headSha}`, remove only `runner-owned`, then release the attempt
+record — `runner-handback-native.test.ts` (absent in a generated rig) ›
+"hands back an owned PLAN attempt only after writing its exact branch/head
+receipt, then removes the runner label and releases its record". The receipt
+write itself is fsynced before rename and its directory only after the
+receipt is visible — `runner-receipt-durability.test.ts` (absent in a
+generated rig) › "fsyncs the receipt before rename and fsyncs its POSIX
+directory only after the receipt is visible". The adapter removes only the
+`runner-owned` marker and never transitions the task —
+`runner-adapter-remove-label.test.ts` (absent in a generated rig) › "GitHub
+deletes the exact encoded runner-owned issue label", › "PLAN removes only
+the selected trailing runner-owned marker", › "PLAN refuses labels other
+than the exact runner-owned marker without changing bytes", and › "Jira
+removes only runner-owned, preserving every other label and never
+transitions the issue". The existing worktree and progress stay in place. An
+absent or released record is a refusal, not permission to reconstruct an
+attempt from a branch name — `runner-handback-native.test.ts` (absent in a
+generated rig) › "refuses an item whose attempt record was already released
+without entering the ordinary runner loop".
+
+A completed attempt keeps its record and stays out of both selectors until
+hand-back: the native dispatch loop does not reselect it —
+`runner-round2-recovery.test.ts` (absent in a generated rig) › "keeps a
+journaled completed item awaiting owner hand-back while dispatching the next
+eligible item once" — and the ordinary 1.x `SELECT` refuses any item still
+labelled `runner-owned` — `queue-lifecycle.test.ts` (absent in a generated
+rig) › "selectionOf rejects an item labelled runner-owned, like parked or
+later". Hand-back itself requires the exact origin branch
+head — `runner-handback-native.test.ts` (absent in a generated rig) ›
+"refuses a native hand-back when its owned local head was not pushed to
+origin" and › "refuses a native hand-back when origin has a different head
+for the owned branch".
+
+After successful hand-back, ordinary SELECT and claim admission still require
+their original checkout and run binding — `runner-resume-admission.test.ts`
+(absent in a generated rig) › "admits a tracked native SELECT in the same
+checkout after an exact hand-back receipt" and › "refuses a native SELECT
+when the declared run belongs to another checkout". `duplicate-work`
+excludes only the receipted branch at that exact remote head; a moved branch or
+another branch for the same item remains a duplicate — same file › "excludes
+only the receipt branch at its recorded remote head from duplicate-work" and
+› "keeps a receipted branch as duplicate-work after its remote head moves".
+Do not rename the branch, switch
+checkouts to evade admission, or create a replacement claim to make a refusal
+disappear.
+
 ## 1. Preflight — once, before the first task
 
 **The launch intent is two words, and both are the operator's.** `--unattended`
