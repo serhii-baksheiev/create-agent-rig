@@ -231,9 +231,10 @@ a thing is there, the limits at the end say so by name.
   that file gives them. The wiring names each guard under the project
   directory; the plugin runs the checkout's copy of that file, not the
   worktree's. A guard child gets
-  `PATH`, `TMPDIR`, `LANG`, `USER` and the session's `HOME` and no other
-  variable, with the worktree as its working directory and as its project
-  directory.
+  `PATH`, `TMPDIR`, `LANG`, `USER`, the session's `HOME`, and
+  `CLAUDE_PROJECT_DIR` set to the worktree, which is where the guards read
+  their project directory from, and no other variable. Its working
+  directory is the worktree.
 - The plugin accepts a call only with the input fields it was measured
   with, and refuses a call that carries any other. For `shell` those are
   `command` and `workdir` (result 25). A `workdir` reaches the guards as a
@@ -290,7 +291,8 @@ a thing is there, the limits at the end say so by name.
   of that shape gave it back (result 29). The operator's own global git
   configuration is not named: it was not measured, and a session could
   write to it. `HOME`, the four directories and `GIT_CONFIG_GLOBAL` are
-  where this environment differs from the Claude dispatcher's; results 26
+  where this environment differs from the Claude dispatcher's, apart from
+  the token that one passes when it is configured with one; results 26
   and 28 were measured with `HOME` and the four directories set this way.
 - **Before the start**, the dispatcher holds the attempt unless all of this
   is true. What a session loads is settled here, because nothing the
