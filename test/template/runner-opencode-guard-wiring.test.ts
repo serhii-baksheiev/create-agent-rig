@@ -242,10 +242,7 @@ process.exit(0);
         ...new Set(['HOME', 'CLAUDE_PROJECT_DIR', 'PATH', 'TMPDIR', 'LANG', 'USER', ...baseline]),
       ].filter(
         (key) =>
-          key === 'HOME' ||
-          key === 'CLAUDE_PROJECT_DIR' ||
-          baseline.includes(key) ||
-          process.env[key] !== undefined,
+          key === 'CLAUDE_PROJECT_DIR' || baseline.includes(key) || process.env[key] !== undefined,
       );
       expect(Object.keys(env).sort()).toEqual([...new Set(expectedKeys)].sort());
       expect(env[ambientKey]).toBeUndefined();
