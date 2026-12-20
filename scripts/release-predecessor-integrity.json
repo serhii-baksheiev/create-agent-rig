@@ -54,5 +54,9 @@
   "1.7.1": {
     "integrity": "sha512-rWnbMafZkzm/hoKdKSzgINCMlH0h6BugdouPaBTJxs8z2Lb2TEtA2RlYuwEWXmXiYlOU3DEzsDzn5YFuRd9qAQ==",
     "shasum": "d395dd3f3ff58a03ede96e7922081190a4419797"
+  },
+  "1.7.2": {
+    "integrity": "sha512-P59/h40GK2z3HROHZzprjLrvDHbRWR1h0gX2rrr4gsHktckyB/PAOUlVXTf9UoJ3n3lTOIbEp0vx7RAWZ3BoPQ==",
+    "shasum": "ddd130347c3e6e1afef00f0b344fc30cb3b65681"
   }
 }
