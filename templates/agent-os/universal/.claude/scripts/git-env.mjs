@@ -48,3 +48,76 @@ export const withoutGitLocation = (env = process.env) => {
   for (const key of GIT_LOCATION_VARS) delete sanitised[key];
   return sanitised;
 };
+
+// The one timeout every `git` child `duplicate-work.mjs` and
+// `queue/checkout.mjs` spawn is given — the same shape `lib/gh.mjs`'s
+// `GH_CHILD_TIMEOUT_MS` already bounds a `gh` child with (RP-531), applied to
+// `git` (RP-684). Placed here rather than a new `lib/` sibling of `gh.mjs`:
+// both call sites already import this module (`withoutGitLocation`, above),
+// and this module ships in the `process` layer — present whenever the
+// `workflow` layer that `duplicate-work.mjs`/`checkout.mjs` ship in is
+// installed — so no new file needs adding to `layers.json`'s workflow set,
+// which `test/template/layers-split.test.ts` (absent in a generated rig) ›
+// "the workflow layer is exactly the named set RP-180 decided on" pins as a
+// closed list a new file would fall outside of.
+//
+// All upstream test pointers in this script name the generator suite, absent
+// in a generated rig: `test/template/duplicate-work-git-child-bound.test.ts`
+// (absent in a generated rig) › "currentBranch: a hung "git rev-parse
+// --abbrev-ref HEAD" still exits within the bound, not this test's own kill
+// (no-origin fixture stays clean — same expectation duplicate-work.test.ts
+// already pins for "no origin remote at all")" pins the hang/timeout
+// behaviour this unblocks. The same file's "git-env.mjs:
+// GIT_CHILD_TIMEOUT_MS default and override validation (review round 1,
+// item 1)" describe block pins the default and the override validation
+// directly: › "defaults to 10_000 when RIG_GIT_CHILD_TIMEOUT_MS is unset"
+// and › "honours a valid strict-positive-integer override (250)" — every
+// other shape (`0`, empty, negative, non-numeric, a leading space) falls
+// back to the default too, pinned by the same describe block's ›
+// "falls back to the 10_000 default for an invalid override …" cases.
+const STRICT_POSITIVE_INTEGER = /^[1-9]\d*$/;
+
+const gitTimeoutOverride = process.env.RIG_GIT_CHILD_TIMEOUT_MS;
+
+export const GIT_CHILD_TIMEOUT_MS =
+  typeof gitTimeoutOverride === 'string' && STRICT_POSITIVE_INTEGER.test(gitTimeoutOverride)
+    ? Number(gitTimeoutOverride)
+    : 10_000;
+
+// `checkoutIsShippable`'s (`queue/checkout.mjs`) own, longer bound — the one
+// exception to the shared `GIT_CHILD_TIMEOUT_MS` above (review round 2, item
+// 3). A `git status --porcelain` over a whole working tree is legitimately
+// slower than the ref lookups every other call in this pair of files makes,
+// so it gets its own constant rather than inheriting a bound sized for those.
+// No `RIG_…` override variable, deliberately: this is the one spelling of
+// the fact, and a second knob here would be the "two files enforcing one
+// invariant" shape `invariants.md` names as the failure mode.
+export const GIT_STATUS_TIMEOUT_MS = 30_000;
+
+/**
+ * Did a bounded `git`/`gh` child time out, rather than merely exit non-zero
+ * or fail to spawn? `error.code === 'ETIMEDOUT'` is the only shape this
+ * needs to recognise — measured directly on this Node (v22.24.0,
+ * `execFileSync`): a real timeout, a spawn `ENOENT`, an ordinary non-zero
+ * exit, and a child killed by its own external signal all report
+ * `error.killed === undefined`, never `true`, so a second `killed && signal`
+ * disjunct could never fire for any of these calls and was removed (review
+ * round 2, item 5).
+ *
+ * One shared check rather than a copy at each call site. Its own single
+ * caller is `duplicate-work.mjs`'s `reportGitChildTimeout`, which this
+ * function lets decide whether to print the one stderr line; that helper is
+ * itself called from five places, all inside `duplicate-work.mjs`:
+ * `currentBranch`, `originStatus`, `remoteBranches`, and the two inline
+ * catches (around `commonDirOf` and `readHandedBackReceipt`) in this CLI's
+ * own top-level block. `queue/checkout.mjs`'s `mainCheckoutRoot` and
+ * `readHandedBackReceipt` carry the same `GIT_CHILD_TIMEOUT_MS` bound but
+ * never call this function themselves — a timeout there is an ordinary
+ * thrown/propagated error, with no `duplicate-work: …` stderr line printed
+ * from inside `queue/checkout.mjs` itself — see
+ * `test/template/duplicate-work-git-child-bound.test.ts` (absent in a
+ * generated rig) › "receipt check: names "check-ref-format" and the
+ * configured bound, never the checkout directory", which exercises this
+ * through `readHandedBackReceipt`'s own distinct-exit-vs-timeout branch.
+ */
+export const isGitChildTimeout = (error) => Boolean(error) && error.code === 'ETIMEDOUT';
