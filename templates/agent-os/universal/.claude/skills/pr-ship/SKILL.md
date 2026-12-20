@@ -321,6 +321,8 @@ blockers.
    - an infrastructure review when it touches infrastructure (the stack layer
      names the agent).
 
+   **Where it comes from:** the threat model comes from the item, or the design note it cites — never from `security-scanner`'s own guess. See `.claude/agents/security-scanner.md`, "Threat model", for what a finding inside or outside that model means and what stays a blocker regardless of it.
+
    **Before launching a non-empty reviewer set, atomically reserve capacity:**
 
    ```sh

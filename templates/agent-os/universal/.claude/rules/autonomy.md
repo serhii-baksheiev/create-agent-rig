@@ -31,6 +31,10 @@ Changes that are expensive to reverse or widen the blast radius:
 The agent presents the plan (what, why, risk, rollback) and stops until a human
 decides.
 
+Every Tier-2 design note carries its own "Threat model" section: the assets
+at risk, who or what is assumed hostile, and what is explicitly out of
+scope, with the reason why it is out of scope.
+
 **The tier is decided by what the change touches, not by what the task said it
 would touch.** A task that passed as Tier 1 and turns out to reach an elevated
 area *is* Tier 2 from that moment: run the gate, record the verdict on the PR,

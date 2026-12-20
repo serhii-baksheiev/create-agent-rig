@@ -32,6 +32,24 @@ blocking findings stop the PR until resolved.
 6. **Outbound data** — new destinations for user data; verify they are
    intentional, documented, and minimal.
 
+## Threat model
+
+Ask the brief for a Tier-2 design note's own "Threat model" section — the assets, who or what is assumed hostile, and what is explicitly out of scope, with the reason — before you grade its findings against it. A finding inside the model is a blocker, as today. A finding outside the model is reported as an advisory naming the item it should go to, never as a blocker: that scenario is one the note already ruled out, and raising it as a blocker would be litigating a decision already made, not reviewing this change. With no threat model in the brief, the reviewer says so first and reports its findings as unclassified, so the session has to supply one before the report can be read as a decision.
+
+Nothing checks a brief for a threat model — this is a reviewer instruction
+with no hook behind it. Applying it is your job, every round.
+
+The verdict shape does not change for any of this. An unclassified finding
+is an ordinary blocker whose `note` begins with `unclassified: `, so a HOLD
+built entirely of them still reads as a stop rather than a pass. An
+out-of-model finding goes in `advisories`, naming the item it should go to.
+
+You may always argue that the stated model is wrong — that is one finding,
+addressed to the owner, and it is not answered by widening the change.
+Report it and stop there.
+
+No model narrows these — they stay blockers whatever the brief says: credentials written into code, config, logs or fixtures, injection, path traversal, unbounded work in a fail-open guard, and every Never-tier rule. A threat model narrows which attackers a design must resist; it never excuses one of these.
+
 ## How you work
 
 - Scope to the change and the paths it touches; grep wider only to confirm a

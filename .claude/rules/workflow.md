@@ -161,6 +161,8 @@ change (see `autonomy.md`) travels one path to merge, in this order:
    - any additional review a repository rule explicitly names for the touched
      surface.
 
+   **Where it comes from:** the threat model comes from the item, or the design note it cites — never from `security-scanner`'s own guess. See `.claude/agents/security-scanner.md`, "Threat model", for what a finding inside or outside that model means and what stays a blocker regardless of it.
+
    **The `pr-ship` skill ships only with the opt-in workflow layer**
    (`init --layer workflow`) and, where installed, drives this fan-out and
    returns a SHIP / HOLD verdict with named blockers. **Without the layer,
