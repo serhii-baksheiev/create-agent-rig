@@ -91,7 +91,8 @@ synchronous throw — refuses the same way, and that failure never reaches the
 host process as an uncaught exception, including one arriving after the
 call's own promise has already settled. See
 `test/template/runner-opencode-guard-verdict.test.ts` (absent in a generated
-rig) › "refuses any exit code other than 0 or 2", › "refuses a guard that
+rig) › "refuses a guard script that does not exist, as a spawn/stat failure"
+(the "cannot be started" case), › "refuses any exit code other than 0 or 2", › "refuses a guard that
 never exits, once its own bounded timeout elapses, and leaves no child
 behind", › "refuses a printed ask decision — there is nobody to ask in a
 headless session", and › "refuses stdout the plugin cannot read, even on

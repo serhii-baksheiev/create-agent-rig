@@ -272,3 +272,46 @@ loop();
     expect(result.reason).toBe(`guard output exceeded ${MAX_GUARD_OUTPUT_BYTES} bytes`);
   });
 });
+
+// RP-680 round-2 code review advisory — "GUARD_TIMEOUT_MS 5s vs probity-gate
+// 50s". `probity-gate.mjs` (the third guard the real Write/Edit chain runs)
+// has its own internal bound of 50 seconds
+// (`RIG_PROBITY_GATE_TIMEOUT_MS`, default `DEFAULT_TIMEOUT_MS`) before IT
+// gives up on the Probity launcher — a harness this plugin's own
+// `GUARD_TIMEOUT_MS` (5 seconds, unchanged since RP-680's first slice) kills
+// five times sooner, so an edit OpenCode refuses today for timing out is one
+// Claude Code would still be waiting to allow. The fix is not a specific
+// number this test invents — it is the relationship: this module's own
+// timeout must outlast the slowest guard it is known to dispatch to.
+describe("RP-680 round-2 review — the guard timeout outlasts probity-gate's own bound", () => {
+  /**
+   * `probity-gate.mjs`'s own default timeout, read from its SOURCE TEXT with
+   * a regex this file owns — never by importing the hook (which would run
+   * its module-level code) and never by re-deriving the number from
+   * `opencode-guard.mjs` itself. An independent oracle, per
+   * `.claude/rules/invariants.md`'s "independent-oracle invariant": this
+   * test must not ask the module under test what the right answer is.
+   */
+  async function probityGateDefaultTimeoutMs(): Promise<number> {
+    const probityGatePath = path.join(universal, '.claude', 'hooks', 'probity-gate.mjs');
+    const source = await readFile(probityGatePath, 'utf8');
+    const match = source.match(/const\s+DEFAULT_TIMEOUT_MS\s*=\s*([\d_]+)\s*;/);
+    const digits = match?.[1];
+    if (!digits) throw new Error('could not find DEFAULT_TIMEOUT_MS in probity-gate.mjs');
+    return Number(digits.replace(/_/g, ''));
+  }
+
+  it('GUARD_TIMEOUT_MS is 60000', async () => {
+    const { GUARD_TIMEOUT_MS } = await load();
+
+    expect(GUARD_TIMEOUT_MS).toBe(60_000);
+  });
+
+  it("GUARD_TIMEOUT_MS is strictly greater than probity-gate's own default timeout", async () => {
+    const { GUARD_TIMEOUT_MS } = await load();
+    const probityTimeoutMs = await probityGateDefaultTimeoutMs();
+
+    expect(probityTimeoutMs).toBeGreaterThan(0);
+    expect(GUARD_TIMEOUT_MS).toBeGreaterThan(probityTimeoutMs);
+  });
+});

@@ -156,6 +156,53 @@ describe('RP-680 round-1 review — end to end, through the REAL shipped guards 
 
     expect(verdict.decision).toBe('allow');
   });
+
+  // RP-680 round-2 code review advisory — "no e2e test of the edit tool
+  // through the real chain". Every case above exercises `shell` and
+  // `write`; `edit` dispatches to the identical real guard chain
+  // (`guard-secret-file`, `guard-rulebook`, `probity-gate`) but had no
+  // end-to-end case of its own.
+  it('allows an ordinary edit', async () => {
+    const { judgeToolCall, defaultRunGuard, ACCEPTANCE_FILE } = await load();
+    const checkoutDir = await scratchRealCheckout();
+    const worktreeDir = await scratchDir('rig-opencode-e2e-worktree-');
+    const runDir = await scratchDir('rig-opencode-e2e-rundir-');
+    await writeFile(path.join(runDir, ACCEPTANCE_FILE), '{}');
+    const ctx = {
+      checkoutDir,
+      worktreeDir,
+      runDir,
+      runGuard: defaultRunGuard({ checkoutDir, worktreeDir }),
+    };
+
+    const verdict = await judgeToolCall(
+      { tool: 'edit', input: { path: 'notes.txt', oldString: 'one', newString: 'two' } },
+      ctx,
+    );
+
+    expect(verdict.decision).toBe('allow');
+  });
+
+  it('refuses an edit of a file named .env', async () => {
+    const { judgeToolCall, defaultRunGuard, ACCEPTANCE_FILE } = await load();
+    const checkoutDir = await scratchRealCheckout();
+    const worktreeDir = await scratchDir('rig-opencode-e2e-worktree-');
+    const runDir = await scratchDir('rig-opencode-e2e-rundir-');
+    await writeFile(path.join(runDir, ACCEPTANCE_FILE), '{}');
+    const ctx = {
+      checkoutDir,
+      worktreeDir,
+      runDir,
+      runGuard: defaultRunGuard({ checkoutDir, worktreeDir }),
+    };
+
+    const verdict = await judgeToolCall(
+      { tool: 'edit', input: { path: '.env', oldString: 'one', newString: 'two' } },
+      ctx,
+    );
+
+    expect(verdict.decision).toBe('refuse');
+  });
 });
 
 // A plain sanity read, independent of `judgeToolCall`, that the fixture this

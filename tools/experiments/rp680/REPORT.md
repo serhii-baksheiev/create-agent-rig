@@ -204,6 +204,26 @@ plugin source is `raw/probe11-import.plugin-source.txt` and its whole log is
 What this does not show: a worktree that carries its own `.opencode/` tree
 was not part of the fixture, so which copy would load then is unmeasured.
 
+## Probe 14 — the host's own interpreter, and an asynchronous refusal
+
+Same conditions as the rest of this report: OpenCode 2.5.1, macOS on Apple
+silicon, `--standalone --auto`, isolated `HOME` and `XDG_*` directories, model
+`opencode/deepseek-v4.1-flash-free`, one session. The fixture plugin
+(`plugins/probe14-async-hook-and-interpreter.js`) registers one asynchronous
+`execute.before` hook. For every `shell` call it runs a guard
+(`plugins/probe14-guard.mjs`, which reads stdin and prints
+`{"decision":"allow", ...}`) twice, once started with the bare command
+`node` and once with `process.execPath` — except when the command contains
+the marker `FORBID`, where only the `node` run happens, so the probe never
+races a real refusal against the one run known to fail. It then awaits 400
+ms before deciding, and throws for a command carrying that marker. The whole
+log is `raw/probe14-async-hook-and-interpreter.plugin.log`.
+
+| #   | Question                                                                                                                                                                  | Observed                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               | Evidence                                                                                   |
+| --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| 31  | Inside the plugin host, is `process.execPath` a `node` interpreter?                                                                                                       | No. `setup` logged `execPath: "/opt/homebrew/Cellar/opencode-v2/2.5.1/bin/opencode"` — the `opencode` binary itself. The same guard script started with that path exited 1 and printed OpenCode's own usage text (`"DESCRIPTION\n  OpenCode command line interface\n\nUSAGE\n  opencode <subcommand> [fl…"`). Started with the bare command `node` instead, found on PATH, it exited 0 and printed the guard's own answer (`{"decision":"allow","saw":7}`).                                                                                                                                                                                                                                                            | `raw/probe14-async-hook-and-interpreter.plugin.log` lines 1, 5                             |
+| 32  | Does an asynchronous `execute.before` callback that awaits before rejecting still refuse the call it rejects, without letting it run, and leave the next call unaffected? | Yes. The call carrying `FORBID` logged `before-await`, ran only the `node` guard (the `process.execPath` run is skipped for that call, by the fixture's own design, so the probe never raced a real refusal against the one run already known to fail), awaited 400 ms, logged `after-await`, and only then threw `"probe14: refused asynchronously"` — the asynchronous rejection reached the host after the await, and the file the marked command would have written was not created: the refused command did not run. The very next call, carrying no marker, logged its own `before-await`/`after-await` pair, its own file was created, and it completed normally — the earlier rejection held no state over it. | `raw/probe14-async-hook-and-interpreter.plugin.log` lines 2–4; target-file check, not kept |
+
 ## What follows for a dispatcher
 
 1. **The guards can be the existing scripts.** A plugin that hands each call
@@ -316,3 +336,8 @@ was not part of the fixture, so which copy would load then is unmeasured.
   is empty.
 - Stop behaviour: whether an interrupted session ends its child processes.
   RP-615 measured that for 2.4.4 on Windows and found survivors.
+- The shipped `rig-guard` plugin itself, run inside this host. Probe 14 used
+  its own fixture plugin and guard; the shipped plugin's own run follows this
+  fix, once it ships.
+- Whether a guard's own stdin write can hit the `EPIPE` path under this
+  host's runtime. No probe here forced one.

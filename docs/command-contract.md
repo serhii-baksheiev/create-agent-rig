@@ -2509,7 +2509,10 @@ provider ownership`); the only delivery path this contract covers is a
   The CLI prints the owner's threat-model limits for this layer (RP-619 owner
   decision c25903) once at start, exported as `RUNNER_LIMITS_LINE` (`.claude/scripts/runner/runner.mjs`): rig runner: not a sandbox — sessions run with the operator's privileges and can reach what the operator's user can reach; use it only for runner-owned items the operator chose, never for items from an untrusted source.
   Rationale: `docs/decisions/runner-layer.md`,
-  "Threat model and limits".
+  "Threat model and limits". The `rig-guard` OpenCode plugin this layer
+  installs (RP-680) is inert outside a runner attempt — with no
+  `RIG_RUN_DIR` set, as in an operator's own OpenCode session opened by hand
+  in the checkout, it registers no hook and judges no call.
 - **Basic Memory.** A wiring-only preview (`## setup integrations
 (RP-22)`); outside the guarantee until it graduates.
 

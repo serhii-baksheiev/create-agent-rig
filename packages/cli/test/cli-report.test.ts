@@ -901,6 +901,27 @@ describe("`--help` counts the runner layer's own files correctly (RP-537)", () =
   });
 });
 
+// RP-680 round-2 code review (blocker: "--layer runner installs the plugin,
+// which refuses every OpenCode tool call in the checkout when RIG_RUN_DIR is
+// unset; not stated here, in --help..., or in Decision 8"). One exact
+// phrase, required here and in the two documentation locations
+// `runner-opencode-prose-citations.test.ts` pins, so a drifted copy of any
+// one of the three is visible by grep: "inert outside a runner attempt".
+describe('`--help` says the rig-guard plugin is inert outside a runner attempt (RP-680 round-2)', () => {
+  it('the --layer runner paragraph says the plugin is inert outside a runner attempt', async () => {
+    const run = await runCli(repo, ['--help']);
+
+    expect(run.code, run.stderr).toBe(0);
+    const start = run.stdout.indexOf('  --layer runner');
+    const end = run.stdout.indexOf('  --preset <name>', start);
+    expect(start).toBeGreaterThanOrEqual(0);
+    expect(end).toBeGreaterThan(start);
+    const runnerOption = run.stdout.slice(start, end).replace(/\s+/g, ' ');
+
+    expect(runnerOption).toMatch(/inert outside a runner attempt/i);
+  });
+});
+
 // RP-239 (onboarding-friction triage, comment 20140), finding A1: no
 // subcommand accepts `--help` today — each one falls through to whatever
 // that subcommand does with an argument it does not recognise (a

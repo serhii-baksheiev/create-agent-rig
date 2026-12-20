@@ -19,9 +19,12 @@
 // any other value, a missing field, or output this plugin cannot parse as
 // JSON refuses. Anything else — a printed decision that asks or cannot be
 // read, a spawn error, a timeout, a guard that never reads its own payload,
-// any other exit — refuses the call. This is the second fail-closed
-// availability exception `.claude/rules/invariants.md` names beside Probity's:
-// the record of a judged call is what the attempt is trusted on.
+// any other exit — refuses the call. See
+// `test/template/runner-opencode-guard-verdict.test.ts` (absent in a generated rig) ›
+// "refuses a guard script that does not exist, as a spawn/stat failure" for
+// the cannot-be-started case. This is the second fail-closed availability
+// exception `.claude/rules/invariants.md` names beside Probity's: the record
+// of a judged call is what the attempt is trusted on.
 //
 // Wiring this plugin trusts: `loadChain` runs every `PreToolUse` entry whose
 // matcher names the call's own Claude Code tool word, in array order,
@@ -75,11 +78,23 @@ export const ACCEPTANCE_FILE = 'opencode-guard.accepted';
  * `options.timeoutMs` parameter — never through the environment, which the
  * guard child's own `CLAUDE_PROJECT_DIR` already uses for something else.
  *
+ * Why 60 seconds: `probity-gate.mjs`, one guard this chain can dispatch to
+ * (Write/Edit), has its own internal bound of 50 seconds
+ * (`DEFAULT_TIMEOUT_MS`) before it gives up on the Probity launcher it
+ * spawns. A shorter bound here would have killed that guard's own child
+ * before it could finish and refused what the same guard allows under
+ * Claude Code — so this module's own timeout must outlast the slowest guard
+ * it is known to dispatch to. See
+ * `test/template/runner-opencode-guard-verdict.test.ts` (absent in a generated rig) ›
+ * "GUARD_TIMEOUT_MS is strictly greater than probity-gate's own default timeout".
+ *
  * Limit: the kill (`SIGKILL`) reaches only the guard's own direct child
  * process — a guard that has itself spawned a grandchild can leave that
- * process running past the timeout. No guard shipped here does.
+ * process running past the timeout. `probity-gate.mjs` starts the Probity
+ * launcher detached, and `hooks/lib/edit-input.mjs` runs git; either one's
+ * own child can outlive this kill.
  */
-export const GUARD_TIMEOUT_MS = 5_000;
+export const GUARD_TIMEOUT_MS = 60_000;
 
 /**
  * A guard's stdout/stderr is capped at this many bytes. Past the cap the
@@ -437,7 +452,18 @@ export async function judgeToolCall(call, ctx) {
  * - Resolves the guard script under the CHECKOUT, never the worktree
  *   (Decision 8: "the plugin runs the checkout's copy of that file, not the
  *   worktree's").
- * - No shell: `spawn(process.execPath, [script, ...args], { shell: false })`.
+ * - No shell: `spawn('node', [script, ...args], { shell: false })` — the bare
+ *   command `node`, resolved on the PATH this same function already passes
+ *   to the child, never `process.execPath`. Measured directly
+ *   (`tools/experiments/rp680/REPORT.md`, result 31): inside the OpenCode
+ *   plugin host, `process.execPath` IS the `opencode` binary itself, so a
+ *   guard spawned with it exits 1 printing OpenCode's own usage text and
+ *   never runs at all — every call would then read as refused, by this same
+ *   module's own verdict rule. The bare command `node`, found on PATH,
+ *   exits 0 with the guard's own answer. Limit: it is therefore the
+ *   session's own PATH that decides which `node` runs the guards, not this
+ *   function — and setting that PATH is the dispatcher's job, a later slice
+ *   this one does not ship.
  * - The guard child's environment is exactly `PATH`, `TMPDIR`, `LANG`,
  *   `USER`, this process's own `HOME`, and `CLAUDE_PROJECT_DIR` set to the
  *   worktree — nothing ambient. Its working directory is the worktree.
@@ -471,7 +497,7 @@ export function defaultRunGuard({ checkoutDir, worktreeDir }, options = {}) {
 
       let child;
       try {
-        child = spawn(process.execPath, [scriptPath, ...args], {
+        child = spawn('node', [scriptPath, ...args], {
           cwd: worktreeDir,
           env,
           shell: false,

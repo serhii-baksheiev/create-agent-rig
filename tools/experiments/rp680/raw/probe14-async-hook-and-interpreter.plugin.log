@@ -1,0 +1,5 @@
+{"t":1797778985973,"at":"setup","execPath":"/opt/homebrew/Cellar/opencode-v2/2.5.1/bin/opencode"}
+{"t":1797778987864,"at":"before-await","tool":"shell","forbid":true}
+{"t":1797778988290,"at":"after-await","viaNode":{"bin":"node","code":0,"out":"{\"decision\":\"allow\",\"saw\":7}"},"viaExec":null}
+{"t":1797778989043,"at":"before-await","tool":"shell","forbid":false}
+{"t":1797778989533,"at":"after-await","viaNode":{"bin":"node","code":0,"out":"{\"decision\":\"allow\",\"saw\":7}"},"viaExec":{"bin":"/opt/homebrew/Cellar/opencode-v2/2.5.1/bin/opencode","code":1,"out":"DESCRIPTION\n  OpenCode command line interface\n\nUSAGE\n  opencode <subcommand> [fl"}}

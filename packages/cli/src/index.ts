@@ -76,7 +76,8 @@ Options
                     and every other non-macOS platform are refused.
                     Successful completion requires a pushed branch with green
                     outside checks. Attempts can also end without completion,
-                    including holds or failures.
+                    including holds or failures. The rig-guard OpenCode
+                    plugin it installs is inert outside a runner attempt.
                     "workflow" and "runner" are the accepted names — process/
                     Core installs unconditionally and is never named.
                     Repeatable; repeating the same name is harmless.

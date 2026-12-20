@@ -17,10 +17,19 @@
 // `.claude/settings.json` (Decision 8: "the guards it runs are the ones the
 // checkout's `.claude/settings.json` wires for that name"), so `checkoutDir`
 // below is this repository's own `templates/agent-os/universal` — not a
-// fixture copy. That is deliberate: if `settings.json`'s wiring ever changes,
-// this test's expectations have to change with it, which is the point of
-// reading it live instead of hard-coding a guard list twice
-// (`.claude/rules/invariants.md`, "one mechanism, one implementation").
+// fixture copy. That is deliberate: if `settings.json`'s wiring ever
+// changes, this test's expectations have to change with it, which is the
+// point of reading it live instead of — as the round-2 code review
+// corrected this paragraph to say — DUPLICATING its guard-chain-per-tool
+// WIRING in a second place `opencode-guard.mjs` would have to keep in sync
+// by hand (`.claude/rules/invariants.md`, "one mechanism, one
+// implementation"). The per-tool EXPECTATIONS below are still hard-coded,
+// on purpose: a test that re-derived its own expectation from the same
+// `loadChain` it is testing would be the "same computation run twice"
+// defect `invariants.md`'s "independent-oracle invariant" names — this file
+// hard-codes what `templates/agent-os/universal/.claude/settings.json`
+// wires TODAY and goes red the day that wiring changes without this file
+// changing too, which is the point.
 //
 // Pinned surface this file requires of `opencode-guard.mjs`:
 //   judgeToolCall(call: {tool, input, id?, session?}, ctx: {

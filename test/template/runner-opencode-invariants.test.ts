@@ -50,3 +50,26 @@ describe('RP-680 Decision 8 — invariants.md names rig-guard as a second availa
     expect(window).toMatch(/fail.?closed|fail-open/i);
   });
 });
+
+// RP-680 round-2 prose review (blocker: "the refusal clause 'cannot be
+// started' / 'a spawn error' has no test pointer though a test exists")
+// — `invariants.md`'s own rule, "State the limits — and test them", requires
+// direct evidence for exactly this kind of refusal assertion: a pointer to
+// the test that proves it, by its whole, quoted name, so a reader can grep
+// it. The amendment names four tests by their whole names already
+// (`refuses any exit code other than 0 or 2`, the two timeout/wiring cases,
+// and the unreadable-stdout case) but never the one that proves "cannot be
+// started" itself — `runner-opencode-guard-verdict.test.ts`'s own `refuses a
+// guard script that does not exist, as a spawn/stat failure`.
+describe('RP-680 round-2 prose review — "cannot be started" cites the spawn/stat-failure test', () => {
+  it('cites runner-opencode-guard-verdict.test.ts\'s "refuses a guard script that does not exist, as a spawn/stat failure" test, by its whole quoted name', async () => {
+    const text = await readFile(invariantsPath, 'utf8');
+
+    const start = text.indexOf('a guard it runs cannot be\nstarted');
+    expect(start, 'the "cannot be started" refusal clause was not found').toBeGreaterThanOrEqual(0);
+
+    const window = text.slice(start, start + 2500);
+    expect(window).toMatch(/runner-opencode-guard-verdict\.test\.ts/);
+    expect(window).toContain('refuses a guard script that does not exist, as a spawn/stat failure');
+  });
+});
