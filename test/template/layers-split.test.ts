@@ -163,8 +163,10 @@ describe('layers.json — the core/workflow split (RP-180)', () => {
   // against). RP-619 P7 adds `verify.mjs` (the scope/credential/bound check
   // over an attempt's pushed diff). RP-680 adds `opencode-guard.mjs` (the
   // pure decision module behind the OpenCode executor) and the thin plugin
-  // shell that delegates to it, `.opencode/plugins/rig-guard/index.js`.
-  it('ships `runner` as exactly its own fourteen files, overlapping neither other layer', async () => {
+  // shell that delegates to it, `.opencode/plugins/rig-guard/index.js`,
+  // and `opencode-dispatch.mjs` (the executor's pure/injectable core,
+  // Decision 8).
+  it('ships `runner` as exactly its own fifteen files, overlapping neither other layer', async () => {
     const manifest = await layers();
     expect(manifest.runner).toEqual([
       '.claude/scripts/runner/attempts.mjs',
@@ -173,6 +175,7 @@ describe('layers.json — the core/workflow split (RP-180)', () => {
       '.claude/scripts/runner/claude-dispatch.mjs',
       '.claude/scripts/runner/config.mjs',
       '.claude/scripts/runner/observer.mjs',
+      '.claude/scripts/runner/opencode-dispatch.mjs',
       '.claude/scripts/runner/runner.mjs',
       '.claude/scripts/runner/scope.mjs',
       '.claude/scripts/runner/stop-class.mjs',

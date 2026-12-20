@@ -47,6 +47,7 @@ import { attributeDefaultMove } from './attribution.mjs';
 import { argvDigest, buildClaudeArgv, buildPrompt, exceedsCeiling, minimalChildEnv, readClaudeToken } from './claude-dispatch.mjs';
 import { runOutsideChecks } from './checks.mjs';
 import { loadRunnerConfig } from './config.mjs';
+import { buildOpencodeArgv, exceedsOpencodeCeiling } from './opencode-dispatch.mjs';
 import { outcomeOf } from './observer.mjs';
 import { compileScope } from './scope.mjs';
 import { release } from './attempts.mjs';
@@ -431,7 +432,12 @@ export const runAttempt = async (ctx, ports) => {
           init,
         };
       } else {
-        const ceiling = exceedsCeiling(digest.usage, ctx.config);
+        // RP-680 (Decision 8): an OpenCode-shaped `usageOfOpencode` digest
+        // carries `source: 'steps'`, unrecognised by `exceedsCeiling`'s own
+        // `KNOWN_USAGE_SOURCES` — select the harness's own ceiling check
+        // rather than teach the Claude one a second source.
+        const ceilingCheck = ctx.config.harness === 'opencode' ? exceedsOpencodeCeiling : exceedsCeiling;
+        const ceiling = ceilingCheck(digest.usage, ctx.config);
         if (ceiling.exceeded) terminalOutcome = { outcome: 'hold', reason: ceiling.reason };
       }
       if (!terminalOutcome && stopClass.action !== 'continue') {
@@ -1219,16 +1225,25 @@ const runCliAttempt = async ({
   const promptFile = join(attemptDir, 'runner-prompt.txt');
   writeFileSync(promptFile, prompt, { encoding: 'utf8', mode: 0o600 });
   chmodSync(promptFile, 0o600);
-  const effectStarted = {
-    harness: 'claude',
-    permissionMode: config.permissionMode,
-    argvDigest: argvDigest(
-      buildClaudeArgv(config, {
-        mcpConfigPath: join(attemptDir, 'empty-mcp.json'),
-      }),
-    ),
-    maxTurns: config.maxTurns,
-  };
+  // One selection point (same pattern as the ceiling check above): the
+  // recorded harness follows `config.harness`, never a hardcoded literal.
+  const effectStarted =
+    config.harness === 'opencode'
+      ? {
+          harness: 'opencode',
+          argvDigest: argvDigest(buildOpencodeArgv(config)),
+          maxTurns: config.maxTurns,
+        }
+      : {
+          harness: 'claude',
+          permissionMode: config.permissionMode,
+          argvDigest: argvDigest(
+            buildClaudeArgv(config, {
+              mcpConfigPath: join(attemptDir, 'empty-mcp.json'),
+            }),
+          ),
+          maxTurns: config.maxTurns,
+        };
   const git = (args, options = {}) => {
     if (args[0] === 'worktree' && args[1] === 'add') {
       // `ctx.baseSha` came from the `ls-remote` snapshot above, which reads

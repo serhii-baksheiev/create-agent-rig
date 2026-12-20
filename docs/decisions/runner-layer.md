@@ -20,7 +20,7 @@ generator evidence (absent in a generated rig): `test/e2e/init.test.ts`
 given --layer runner". A rig that never asks for `runner` has no runner
 file, and the `process` array in `layers.json` is unchanged by this
 layer existing — `test/template/layers-split.test.ts` (absent in a
-generated rig) › "ships `runner` as exactly its own fourteen files,
+generated rig) › "ships `runner` as exactly its own fifteen files,
 overlapping neither other layer".
 
 ## Decision 1 — a thin loop over this project's own parts, not an adopted orchestrator
