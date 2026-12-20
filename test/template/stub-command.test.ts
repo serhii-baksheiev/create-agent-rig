@@ -1,11 +1,11 @@
-import { execFileSync, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { constants as fsConstants } from 'node:fs';
 import { copyFile, link, mkdtemp, readFile, stat, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { stubCommand } from '../helpers/stub-command.js';
 import { removeFixture } from '../helpers/remove-fixture.js';
 import { onlyOnWindows, skipUnless } from '../helpers/env.js';
@@ -590,6 +590,98 @@ describe('test/helpers/stub-command', () => {
         }
         await removeFixture(stub.bin);
       }
+    });
+  });
+
+  // RP-684: `restore()` puts back a COPY of PATH/NODE_OPTIONS captured at
+  // the moment its own `stubCommand()` call was made — not whatever is
+  // current at the moment `restore()` runs. Two stubs restored in the wrong
+  // order (the shape a timed-out test's `finally` running late produces, or
+  // simply two `try`/`finally` blocks nested the "wrong" way) therefore walk
+  // process.env back to a STALE snapshot instead of the true original: the
+  // later restore re-applies whatever PATH/NODE_OPTIONS looked like when ITS
+  // OWN stub was created, which already names the earlier stub's directory —
+  // a directory the earlier restore has, by then, already deleted from disk.
+  // On win32 this is not just a stale string: NODE_OPTIONS carries a
+  // `--require "<preload>"` for a file that no longer exists, and node
+  // refuses to start ANY later child under it.
+  //
+  // Independent oracle (`invariants.md`): the desired end state is simply
+  // "equal to what process.env held before either stub was created" — read
+  // directly off `process.env` before the first `stubCommand()` call, never
+  // computed from the stub's own saved/restore logic.
+  describe('restore() order sensitivity', () => {
+    // However a case above goes red, this still restores process.env to what
+    // it was before this describe block ran, so a failure here cannot poison
+    // an unrelated, later test in the same worker.
+    let baseline: { PATH: string | undefined; NODE_OPTIONS: string | undefined };
+    beforeEach(() => {
+      baseline = { PATH: process.env['PATH'], NODE_OPTIONS: process.env['NODE_OPTIONS'] };
+    });
+    afterEach(() => {
+      if (baseline.PATH === undefined) delete process.env['PATH'];
+      else process.env['PATH'] = baseline.PATH;
+      if (baseline.NODE_OPTIONS === undefined) delete process.env['NODE_OPTIONS'];
+      else process.env['NODE_OPTIONS'] = baseline.NODE_OPTIONS;
+    });
+
+    it('restoring stub A then stub B OUT OF creation order leaves PATH referencing neither directory', async () => {
+      const before = process.env['PATH'];
+      const a = await stubCommand('rp684patha', 'return {};');
+      const b = await stubCommand('rp684pathb', 'return {};');
+      // Out of order: the FIRST one created is restored FIRST (LIFO would
+      // restore B first) — the exact shape a late `finally` produces.
+      a.restore();
+      b.restore();
+      expect(process.env['PATH'], "must not still name stub A's directory").not.toContain(a.bin);
+      expect(process.env['PATH'], "must not still name stub B's directory").not.toContain(b.bin);
+      expect(process.env['PATH']).toBe(before);
+    });
+
+    it('restoring stub B then stub A in correct (LIFO) nested order still ends with the original PATH/NODE_OPTIONS', async () => {
+      const before = { PATH: process.env['PATH'], NODE_OPTIONS: process.env['NODE_OPTIONS'] };
+      const c = await stubCommand('rp684nestc', 'return {};');
+      const d = await stubCommand('rp684nestd', 'return {};');
+      // Correct order: the LAST one created is restored FIRST.
+      d.restore();
+      c.restore();
+      expect(process.env['PATH']).toBe(before.PATH);
+      expect(process.env['NODE_OPTIONS']).toBe(before.NODE_OPTIONS);
+    });
+
+    it('win32: an out-of-order restore does not leave NODE_OPTIONS requiring a deleted preload, and a plain node child still exits 0', async (ctx) => {
+      // POSIX never writes to process.env.NODE_OPTIONS at all (see this
+      // file's own header: the POSIX stub is a `#!/bin/sh` wrapper that sets
+      // NODE_OPTIONS only for the one exec call inside the script, never on
+      // the real process.env) — so the crash this test pins cannot arise
+      // there, and there is nothing of this specific shape to measure.
+      skipUnless(ctx, onlyOnWindows().ok, onlyOnWindows().reason);
+
+      const a = await stubCommand('rp684nodeopta', 'return {};');
+      const b = await stubCommand('rp684nodeoptb', 'return {};');
+      a.restore();
+      b.restore();
+
+      const aBinForward = a.bin.replace(/\\/g, '/');
+      const bBinForward = b.bin.replace(/\\/g, '/');
+      const nodeOptions = process.env['NODE_OPTIONS'] ?? '';
+      expect(nodeOptions, "must not still --require stub A's deleted preload").not.toContain(
+        aBinForward,
+      );
+      expect(nodeOptions, "must not still --require stub B's deleted preload").not.toContain(
+        bBinForward,
+      );
+
+      const child = await new Promise<{ code: number | null; out: string }>((resolve) => {
+        execFile(process.execPath, ['-e', 'process.exit(0)'], (error, stdout, stderr) => {
+          const err = error as (Error & { code?: unknown }) | null;
+          resolve({
+            code: err ? (typeof err.code === 'number' ? err.code : 1) : 0,
+            out: stdout + stderr,
+          });
+        });
+      });
+      expect(child.code, `NODE_OPTIONS=${nodeOptions}: ${child.out}`).toBe(0);
     });
   });
 });

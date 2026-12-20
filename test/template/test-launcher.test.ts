@@ -69,12 +69,23 @@ const LAUNCHER = path.join(repoRoot, 'scripts', 'test-launcher.mjs');
 
 const DIAGNOSTICS_BOUND_BYTES = 64 * 1024;
 
+// RP-686 — how long the signal-window fixtures below stall the launcher's
+// own main thread, synchronously, right after its one child_process.spawn()
+// call returns and before it would reach its signal-handler registration.
+// Large enough that the fixture child (a fresh `node` process) has always
+// finished starting and written both its pid files well before the stall
+// ends, so the test's own poll-then-signal sequence lands inside the stall
+// deterministically rather than by a timing coincidence.
+const SIGNAL_WINDOW_STALL_MS = 1000;
+
 type LaunchOutcome = {
   code: number | null;
   signal: NodeJS.Signals | null;
   stdout: string;
   stderr: string;
 };
+
+type ExitRecord = { code: number | null; signal: NodeJS.Signals | null; at: number };
 
 /** Caps what this TEST retains of the launcher's own stdout/stderr — the
  * child's own flood (case 2) is bounded by the launcher's diagnostics file,
@@ -95,7 +106,16 @@ function capture(stream: NodeJS.ReadableStream): () => string {
 function spawnLauncher(
   args: string[],
   env: NodeJS.ProcessEnv,
-): { child: ReturnType<typeof spawn>; done: Promise<LaunchOutcome> } {
+): {
+  child: ReturnType<typeof spawn>;
+  done: Promise<LaunchOutcome>;
+  /** The launcher's own `exit` event (code, signal, and when it fired),
+   * recorded independently of `done` — which resolves on `close` and can be
+   * held open indefinitely by an orphaned descendant still holding the
+   * inherited stdio pipes. `undefined` until the launcher process itself
+   * has exited. */
+  getExit: () => ExitRecord | undefined;
+} {
   const child = spawn(process.execPath, [LAUNCHER, ...args], {
     cwd: repoRoot,
     env,
@@ -103,12 +123,16 @@ function spawnLauncher(
   });
   const stdout = capture(child.stdout!);
   const stderr = capture(child.stderr!);
+  let exitRecord: ExitRecord | undefined;
+  child.on('exit', (code, signal) => {
+    exitRecord = { code, signal, at: Date.now() };
+  });
   const done = new Promise<LaunchOutcome>((resolve) => {
     child.on('close', (code, signal) =>
       resolve({ code, signal, stdout: stdout(), stderr: stderr() }),
     );
   });
-  return { child, done };
+  return { child, done, getExit: () => exitRecord };
 }
 
 const runLauncher = (args: string[], env: NodeJS.ProcessEnv): Promise<LaunchOutcome> =>
@@ -185,6 +209,72 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string)
       setTimeout(() => reject(new Error(message)), timeoutMs);
     }),
   ]);
+}
+
+/**
+ * Composes a diagnostic message for a launcher that failed to react to a
+ * signal within a deadline: the launcher's own exit (code, signal, and how
+ * long after the signal it exited — or, when it has not exited at all, how
+ * long it has been since the signal with no exit), whether the direct child
+ * is still alive, and whether a `rig-test-run-*` root remains under `base`.
+ * These are exactly the facts that tell apart a launcher defect (the signal
+ * took no effect; the child and root are still there) from a runner-side
+ * stall (the launcher process itself — not just its handling of the signal
+ * — was held up, but is otherwise intact) — see RP-686's diagnosis.
+ */
+async function describeSignalTimeout(options: {
+  getExit: () => ExitRecord | undefined;
+  killedAt: number;
+  childPid: number | undefined;
+  base: string;
+  label: string;
+}): Promise<string> {
+  const exit = options.getExit();
+  const exitPart = exit
+    ? `launcher exited (code=${exit.code}, signal=${exit.signal}) ${exit.at - options.killedAt}ms after the signal`
+    : `launcher has not exited ${Date.now() - options.killedAt}ms after the signal`;
+  const childAlivePart =
+    options.childPid === undefined
+      ? 'direct child pid unknown'
+      : `direct child alive=${isAlive(options.childPid)}`;
+  const rootPart = `rig-test-run-* root present=${(await rootEntries(options.base)).length > 0}`;
+  return `${options.label}: ${exitPart}; ${childAlivePart}; ${rootPart}`;
+}
+
+/** Like `withTimeout`, but on timeout rejects with a message computed by
+ * `describe()` instead of a fixed string — so a recurrence of this timeout
+ * carries the diagnostic facts `describeSignalTimeout` names. */
+function withTimeoutDiagnostics<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  describe: () => Promise<string>,
+): Promise<T> {
+  return Promise.race([
+    promise,
+    new Promise<T>((_, reject) => {
+      setTimeout(() => {
+        describe()
+          .then((message) => reject(new Error(message)))
+          .catch(reject);
+      }, timeoutMs);
+    }),
+  ]);
+}
+
+/** Like `waitUntil`, but on timeout rejects with a message computed by
+ * `describe()` instead of a fixed string — the predicate-polling counterpart
+ * to `withTimeoutDiagnostics`, for a test that tracks the launcher's exit
+ * itself rather than racing a promise. */
+async function waitUntilOrDiagnose(
+  predicate: () => boolean,
+  timeoutMs: number,
+  describe: () => Promise<string>,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() >= deadline) throw new Error(await describe());
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
 }
 
 /** Every `rig-test-run-*` entry directly under `dir` (lstat — never resolves a symlink). */
@@ -337,13 +427,55 @@ if (config.waitForFile) {
 }
 `;
 
+/**
+ * RP-686 — a `--import` preload for the LAUNCHER process alone. It blocks
+ * the launcher's own main thread, synchronously, for `RIG_TEST_STALL_MS`
+ * immediately after the launcher's first `child_process.spawn()` call
+ * returns — i.e. for exactly the gap between the launcher creating the
+ * wrapped child and (before the RP-686 fix) registering its
+ * SIGTERM/SIGINT/SIGHUP handlers. A signal delivered to the launcher while
+ * it is blocked in `Atomics.wait` only takes JS-visible effect once the
+ * event loop resumes, so a signal sent during the stall necessarily lands
+ * inside that gap — this does not depend on winning a sub-millisecond race.
+ *
+ * `NODE_OPTIONS` (and so this preload) is inherited by the wrapped fixture
+ * child too, because the launcher spawns it with `...process.env` — see
+ * `scripts/test-launcher.mjs`. The guard below keeps this a no-op there:
+ * only the launcher's own entry script matches `RIG_TEST_LAUNCHER_ENTRY`,
+ * exactly the pattern the pre-existing preloaders in this file already use.
+ */
+const SIGNAL_WINDOW_PRELOAD_SOURCE = `
+import childProcess from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
+
+if (process.argv[1] === process.env.RIG_TEST_LAUNCHER_ENTRY) {
+  const originalSpawn = childProcess.spawn;
+  let stalled = false;
+  childProcess.spawn = function stallOnceAfterFirstSpawn(command, args, options) {
+    const child = originalSpawn.call(this, command, args, options);
+    if (!stalled) {
+      stalled = true;
+      const stallMs = Number(process.env.RIG_TEST_STALL_MS || 0);
+      if (stallMs > 0) {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, stallMs);
+      }
+    }
+    return child;
+  };
+  syncBuiltinESMExports();
+}
+`;
+
 let fixtureRoot: string;
 let childScript: string;
+let signalWindowPreloadPath: string;
 
 beforeAll(async () => {
   fixtureRoot = await mkdtemp(path.join(await realpath(tmpdir()), 'rp666-fixtures-'));
   childScript = path.join(fixtureRoot, 'child.mjs');
   await writeFile(childScript, FIXTURE_CHILD_SOURCE);
+  signalWindowPreloadPath = path.join(fixtureRoot, 'stall-after-spawn.mjs');
+  await writeFile(signalWindowPreloadPath, SIGNAL_WINDOW_PRELOAD_SOURCE);
 });
 
 afterAll(async () => {
@@ -800,7 +932,7 @@ if (process.argv[1] === process.env.RIG_TEST_LAUNCHER_ENTRY) {
 
     const pidFile = path.join(workDir, 'child.pid');
     const grandchildPidFile = path.join(workDir, 'grandchild.pid');
-    const { child, done } = spawnLauncher(
+    const { child, done, getExit } = spawnLauncher(
       ['--', ...childCommand({ pidFile, grandchildPidFile, ignoreTerm: true, sleepMs: 60_000 })],
       launcherEnv({ RIG_TEST_LAUNCHER_BASE: base }),
     );
@@ -817,11 +949,16 @@ if (process.argv[1] === process.env.RIG_TEST_LAUNCHER_ENTRY) {
       expect(isAlive(childPid), 'the direct child must be alive before the signal').toBe(true);
       expect(isAlive(grandchildPid), 'the grandchild must be alive before the signal').toBe(true);
 
+      const killedAt = Date.now();
       child.kill('SIGTERM');
-      const outcome = await withTimeout(
-        done,
-        5000,
-        'launcher did not close within 5s of receiving SIGTERM',
+      const outcome = await withTimeoutDiagnostics(done, 5000, () =>
+        describeSignalTimeout({
+          getExit,
+          killedAt,
+          childPid,
+          base,
+          label: 'launcher did not close within 5s of receiving SIGTERM',
+        }),
       );
 
       expect(outcome.code, outcome.stderr).toBe(143);
@@ -841,6 +978,77 @@ if (process.argv[1] === process.env.RIG_TEST_LAUNCHER_ENTRY) {
       // Kill only a pid the assertions above did NOT already prove dead — a
       // pid already proven dead gets SIGKILLed against a possibly-reused
       // number otherwise.
+      for (const [file, provenDead] of [
+        [pidFile, childProvenDead],
+        [grandchildPidFile, grandchildProvenDead],
+      ] as const) {
+        if (provenDead || !existsSync(file)) continue;
+        try {
+          process.kill(safePid(await readFile(file, 'utf8')), 'SIGKILL');
+        } catch {
+          // already gone, or the pid was never safe to begin with
+        }
+      }
+    }
+  });
+
+  it('a SIGTERM that reaches the launcher while it is stalled between spawning the child and registering its signal handlers still stops the tree, removes the root, and exits 143', async (ctx) => {
+    skipUnless(ctx, process.platform !== 'win32', 'SIGTERM/process-tree semantics are POSIX-only');
+
+    const pidFile = path.join(workDir, 'child.pid');
+    const grandchildPidFile = path.join(workDir, 'grandchild.pid');
+    const { child, done, getExit } = spawnLauncher(
+      ['--', ...childCommand({ pidFile, grandchildPidFile, ignoreTerm: true, sleepMs: 60_000 })],
+      launcherEnv({
+        RIG_TEST_LAUNCHER_BASE: base,
+        RIG_TEST_LAUNCHER_ENTRY: LAUNCHER,
+        RIG_TEST_STALL_MS: String(SIGNAL_WINDOW_STALL_MS),
+        NODE_OPTIONS: `--import=${pathToFileURL(signalWindowPreloadPath).href}`,
+      }),
+    );
+
+    let childProvenDead = false;
+    let grandchildProvenDead = false;
+
+    try {
+      // The launcher's main thread cannot make progress — and so cannot
+      // reach its signal-handler registration — until the preload's stall
+      // ends. The fixture child is a separate OS process and keeps running
+      // throughout, so by the time its pid files exist the launcher is
+      // still, deterministically, inside the stalled window.
+      await waitForOrExit(() => existsSync(pidFile) && existsSync(grandchildPidFile), done, 3000);
+      const childPid = safePid(await readFile(pidFile, 'utf8'));
+      const grandchildPid = safePid(await readFile(grandchildPidFile, 'utf8'));
+      expect(isAlive(childPid), 'the direct child must be alive before the signal').toBe(true);
+      expect(isAlive(grandchildPid), 'the grandchild must be alive before the signal').toBe(true);
+
+      const killedAt = Date.now();
+      child.kill('SIGTERM');
+      const outcome = await withTimeoutDiagnostics(done, 5000, () =>
+        describeSignalTimeout({
+          getExit,
+          killedAt,
+          childPid,
+          base,
+          label:
+            'launcher did not close within 5s of a SIGTERM delivered during the pre-handler-registration stall',
+        }),
+      );
+
+      expect(outcome.code, outcome.stderr).toBe(143);
+      expect(outcome.signal).toBeNull();
+
+      await waitUntil(() => !isAlive(childPid) && !isAlive(grandchildPid), 3000);
+      childProvenDead = true;
+      grandchildProvenDead = true;
+      expect(isAlive(childPid), 'the direct child must be dead after the signal').toBe(false);
+      expect(
+        isAlive(grandchildPid),
+        'the grandchild must be dead too — a tree stop, not one pid',
+      ).toBe(false);
+
+      expect(await rootEntries(base)).toEqual([]);
+    } finally {
       for (const [file, provenDead] of [
         [pidFile, childProvenDead],
         [grandchildPidFile, grandchildProvenDead],
@@ -1060,7 +1268,7 @@ if (process.argv[1] === process.env.RIG_TEST_LAUNCHER_ENTRY) {
 
     const pidFile = path.join(workDir, 'child.pid');
     const grandchildPidFile = path.join(workDir, 'grandchild.pid');
-    const { child, done } = spawnLauncher(
+    const { child, done, getExit } = spawnLauncher(
       ['--', ...childCommand({ pidFile, grandchildPidFile, ignoreTerm: true, sleepMs: 60_000 })],
       launcherEnv({ RIG_TEST_LAUNCHER_BASE: base }),
     );
@@ -1075,11 +1283,82 @@ if (process.argv[1] === process.env.RIG_TEST_LAUNCHER_ENTRY) {
       expect(isAlive(childPid), 'the direct child must be alive before the signal').toBe(true);
       expect(isAlive(grandchildPid), 'the grandchild must be alive before the signal').toBe(true);
 
+      const killedAt = Date.now();
       child.kill('SIGINT');
-      const outcome = await withTimeout(
-        done,
-        5000,
-        'launcher did not close within 5s of receiving SIGINT',
+      const outcome = await withTimeoutDiagnostics(done, 5000, () =>
+        describeSignalTimeout({
+          getExit,
+          killedAt,
+          childPid,
+          base,
+          label: 'launcher did not close within 5s of receiving SIGINT',
+        }),
+      );
+
+      expect(outcome.code, outcome.stderr).toBe(130);
+      expect(outcome.signal).toBeNull();
+
+      await waitUntil(() => !isAlive(childPid) && !isAlive(grandchildPid), 3000);
+      childProvenDead = true;
+      grandchildProvenDead = true;
+      expect(isAlive(childPid), 'the direct child must be dead after the signal').toBe(false);
+      expect(
+        isAlive(grandchildPid),
+        'the grandchild must be dead too — a tree stop, not one pid',
+      ).toBe(false);
+
+      expect(await rootEntries(base)).toEqual([]);
+    } finally {
+      for (const [file, provenDead] of [
+        [pidFile, childProvenDead],
+        [grandchildPidFile, grandchildProvenDead],
+      ] as const) {
+        if (provenDead || !existsSync(file)) continue;
+        try {
+          process.kill(safePid(await readFile(file, 'utf8')), 'SIGKILL');
+        } catch {
+          // already gone, or the pid was never safe to begin with
+        }
+      }
+    }
+  });
+
+  it('a SIGINT that reaches the launcher while it is stalled between spawning the child and registering its signal handlers still stops the tree, removes the root, and exits 130', async (ctx) => {
+    skipUnless(ctx, process.platform !== 'win32', 'SIGINT/process-tree semantics are POSIX-only');
+
+    const pidFile = path.join(workDir, 'child.pid');
+    const grandchildPidFile = path.join(workDir, 'grandchild.pid');
+    const { child, done, getExit } = spawnLauncher(
+      ['--', ...childCommand({ pidFile, grandchildPidFile, ignoreTerm: true, sleepMs: 60_000 })],
+      launcherEnv({
+        RIG_TEST_LAUNCHER_BASE: base,
+        RIG_TEST_LAUNCHER_ENTRY: LAUNCHER,
+        RIG_TEST_STALL_MS: String(SIGNAL_WINDOW_STALL_MS),
+        NODE_OPTIONS: `--import=${pathToFileURL(signalWindowPreloadPath).href}`,
+      }),
+    );
+
+    let childProvenDead = false;
+    let grandchildProvenDead = false;
+
+    try {
+      await waitForOrExit(() => existsSync(pidFile) && existsSync(grandchildPidFile), done, 3000);
+      const childPid = safePid(await readFile(pidFile, 'utf8'));
+      const grandchildPid = safePid(await readFile(grandchildPidFile, 'utf8'));
+      expect(isAlive(childPid), 'the direct child must be alive before the signal').toBe(true);
+      expect(isAlive(grandchildPid), 'the grandchild must be alive before the signal').toBe(true);
+
+      const killedAt = Date.now();
+      child.kill('SIGINT');
+      const outcome = await withTimeoutDiagnostics(done, 5000, () =>
+        describeSignalTimeout({
+          getExit,
+          killedAt,
+          childPid,
+          base,
+          label:
+            'launcher did not close within 5s of a SIGINT delivered during the pre-handler-registration stall',
+        }),
       );
 
       expect(outcome.code, outcome.stderr).toBe(130);
@@ -1123,9 +1402,9 @@ if (process.argv[1] === process.env.RIG_TEST_LAUNCHER_ENTRY) {
     // Not `done` (it resolves on 'close', which an orphaned child still
     // holding the inherited stdout pipe open can delay indefinitely): the
     // launcher's own exit, captured directly and independently of its stdio.
-    let exitInfo: { code: number | null; signal: NodeJS.Signals | null } | undefined;
+    let exitInfo: { code: number | null; signal: NodeJS.Signals | null; at: number } | undefined;
     child.once('exit', (code, signal) => {
-      exitInfo = { code, signal };
+      exitInfo = { code, signal, at: Date.now() };
     });
     done.catch(() => {});
 
@@ -1139,8 +1418,98 @@ if (process.argv[1] === process.env.RIG_TEST_LAUNCHER_ENTRY) {
       expect(isAlive(childPid), 'the direct child must be alive before the signal').toBe(true);
       expect(isAlive(grandchildPid), 'the grandchild must be alive before the signal').toBe(true);
 
+      const killedAt = Date.now();
       child.kill('SIGHUP');
-      await waitUntil(() => exitInfo !== undefined, 5000);
+      await waitUntilOrDiagnose(
+        () => exitInfo !== undefined,
+        5000,
+        () =>
+          describeSignalTimeout({
+            getExit: () => exitInfo,
+            killedAt,
+            childPid,
+            base,
+            label: 'launcher did not close within 5s of receiving SIGHUP',
+          }),
+      );
+
+      expect(exitInfo?.code, JSON.stringify(exitInfo)).toBe(129);
+      expect(exitInfo?.signal).toBeNull();
+
+      await waitUntil(() => !isAlive(childPid) && !isAlive(grandchildPid), 3000);
+      childProvenDead = true;
+      grandchildProvenDead = true;
+      expect(isAlive(childPid), 'the direct child must be dead after SIGHUP').toBe(false);
+      expect(
+        isAlive(grandchildPid),
+        'the grandchild must be dead too — a tree stop, not one pid',
+      ).toBe(false);
+
+      expect(await rootEntries(base)).toEqual([]);
+    } finally {
+      for (const [file, provenDead] of [
+        [pidFile, childProvenDead],
+        [grandchildPidFile, grandchildProvenDead],
+      ] as const) {
+        if (provenDead || !existsSync(file)) continue;
+        try {
+          process.kill(safePid(await readFile(file, 'utf8')), 'SIGKILL');
+        } catch {
+          // already gone, or the pid was never safe to begin with
+        }
+      }
+    }
+  });
+
+  it('a SIGHUP that reaches the launcher while it is stalled between spawning the child and registering its signal handlers still stops the tree, removes the root, and exits 129', async (ctx) => {
+    skipUnless(ctx, process.platform !== 'win32', 'SIGHUP/process-tree semantics are POSIX-only');
+
+    const pidFile = path.join(workDir, 'child.pid');
+    const grandchildPidFile = path.join(workDir, 'grandchild.pid');
+    const { child, done } = spawnLauncher(
+      ['--', ...childCommand({ pidFile, grandchildPidFile, ignoreTerm: true, sleepMs: 60_000 })],
+      launcherEnv({
+        RIG_TEST_LAUNCHER_BASE: base,
+        RIG_TEST_LAUNCHER_ENTRY: LAUNCHER,
+        RIG_TEST_STALL_MS: String(SIGNAL_WINDOW_STALL_MS),
+        NODE_OPTIONS: `--import=${pathToFileURL(signalWindowPreloadPath).href}`,
+      }),
+    );
+
+    // Not `done` (it resolves on 'close', which an orphaned child still
+    // holding the inherited stdout pipe open can delay indefinitely): the
+    // launcher's own exit, captured directly and independently of its stdio.
+    let exitInfo: { code: number | null; signal: NodeJS.Signals | null; at: number } | undefined;
+    child.once('exit', (code, signal) => {
+      exitInfo = { code, signal, at: Date.now() };
+    });
+    done.catch(() => {});
+
+    let childProvenDead = false;
+    let grandchildProvenDead = false;
+
+    try {
+      await waitForOrExit(() => existsSync(pidFile) && existsSync(grandchildPidFile), done, 3000);
+      const childPid = safePid(await readFile(pidFile, 'utf8'));
+      const grandchildPid = safePid(await readFile(grandchildPidFile, 'utf8'));
+      expect(isAlive(childPid), 'the direct child must be alive before the signal').toBe(true);
+      expect(isAlive(grandchildPid), 'the grandchild must be alive before the signal').toBe(true);
+
+      const killedAt = Date.now();
+      child.kill('SIGHUP');
+      await waitUntilOrDiagnose(
+        () => exitInfo !== undefined,
+        5000,
+        () =>
+          describeSignalTimeout({
+            getExit: () => exitInfo,
+            killedAt,
+            childPid,
+            base,
+            label:
+              'launcher did not close within 5s of a SIGHUP delivered during the pre-handler-registration stall',
+          }),
+      );
 
       expect(exitInfo?.code, JSON.stringify(exitInfo)).toBe(129);
       expect(exitInfo?.signal).toBeNull();
@@ -2409,6 +2778,59 @@ describe('scripts/test-launcher.mjs: diagnostics directory safety', () => {
         .toBe(0);
     } finally {
       await removeFixture(normalBase);
+    }
+  });
+});
+
+describe('scripts/test-launcher.mjs test helpers: the signal-timeout diagnostic', () => {
+  it('names the launcher’s own exit, the elapsed time since the signal, the direct child’s liveness, and whether a root remains', async () => {
+    const diagBase = await mkdtemp(path.join(await realpath(tmpdir()), 'rp686-diag-base-'));
+    try {
+      await mkdir(path.join(diagBase, 'rig-test-run-cheap-stub'), { recursive: true });
+      const deadChildPid = await deadPid();
+      const killedAt = 5_000;
+      const exitRecord: ExitRecord = { code: 143, signal: null, at: killedAt + 1500 };
+
+      // A never-settling promise and a short deadline: this drives the
+      // timeout branch of `withTimeoutDiagnostics` cheaply, with no real
+      // launcher, child or signal involved.
+      await expect(
+        withTimeoutDiagnostics(new Promise<void>(() => {}), 10, () =>
+          describeSignalTimeout({
+            getExit: () => exitRecord,
+            killedAt,
+            childPid: deadChildPid,
+            base: diagBase,
+            label: 'stub timeout',
+          }),
+        ),
+      ).rejects.toThrow(
+        /code=143.*signal=null.*1500ms after the signal.*alive=false.*root present=true/s,
+      );
+    } finally {
+      await removeFixture(diagBase);
+    }
+  });
+
+  it('reports that the launcher has not exited, and names how long it has been, when getExit still returns nothing at the deadline', async () => {
+    const diagBase = await mkdtemp(path.join(await realpath(tmpdir()), 'rp686-diag-base-'));
+    try {
+      const deadChildPid = await deadPid();
+      const killedAt = Date.now() - 2_000;
+
+      await expect(
+        withTimeoutDiagnostics(new Promise<void>(() => {}), 10, () =>
+          describeSignalTimeout({
+            getExit: () => undefined,
+            killedAt,
+            childPid: deadChildPid,
+            base: diagBase,
+            label: 'stub timeout',
+          }),
+        ),
+      ).rejects.toThrow(/has not exited \d+ms after the signal.*alive=false.*root present=false/s);
+    } finally {
+      await removeFixture(diagBase);
     }
   });
 });
