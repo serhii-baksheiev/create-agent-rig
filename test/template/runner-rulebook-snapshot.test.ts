@@ -84,6 +84,7 @@ const PREFIX_TO_REPRESENTATIVE_PATH: Record<string, string> = {
   '.claude/rules/': '.claude/rules/r.md',
   '.claude/skills/': '.claude/skills/k/SKILL.md',
   '.codex/': '.codex/config.toml',
+  '.opencode/': '.opencode/plugins/p/index.js',
   'AGENTS.md': 'AGENTS.md',
   'CLAUDE.md': 'CLAUDE.md',
   '.rig/revalidation.json': '.rig/revalidation.json',
