@@ -1,0 +1,6 @@
+{"at":"setup","keys":["app","location","options","agent","aisdk","command","credential","event","experimental","generate","model","provider","integration","mcp","permission","plugin","reference","rpc","skill","storage","tool","vcs","websearch","worktree","session","shell"],"cwd":"<scratch>/scratch
+{"at":"execute.before","keys":["tool","info","codemode","sessionID","agent","messageID","id","input"],"tool":"shell","input":{"command":"echo ok > b.txt"}}
+{"at":"execute.before","keys":["tool","info","codemode","sessionID","agent","messageID","id","input"],"tool":"shell","input":{"command":"echo FORBIDDEN > c.txt"}}
+{"at":"execute.before","keys":["tool","info","codemode","sessionID","agent","messageID","id","input"],"tool":"read","input":{"path":"a.txt"}}
+{"at":"execute.before","keys":["tool","info","codemode","sessionID","agent","messageID","id","input"],"tool":"edit","input":{"path":"a.txt","oldString":"hello","newString":"hello\nedited"}}
+{"at":"execute.before","keys":["tool","info","codemode","sessionID","agent","messageID","id","input"],"tool":"shell","input":{"command":"cat b.txt; ls c.txt 2>&1; cat -e a.txt"}}

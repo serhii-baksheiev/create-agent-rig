@@ -1,0 +1,18 @@
+{"type":"step_start","part":{"id":"prt_292477128001fOsZ5HS8E8S2L8","type":"step-start"}}
+{"type":"tool_use","part":{"id":"call-81c16f12-44bf-4d64-9492-15d5648806e3","tool":"shell","type":"tool","state":{"status":"completed","input":{"command":"echo ok > b.txt"},"output":"(no output, exit code 0)"}}}
+{"type":"step_finish","part":{"id":"prt_2924776f50015j2CjwkTzGY3Vi","type":"step-finish","reason":"tool-calls","cost":0,"tokens":{"input":132,"output":42,"reasoning":184,"cache":{"read":9216,"write":0}}}}
+{"type":"step_start","part":{"id":"prt_292477ab00012AqkfOCEE6SuVM","type":"step-start"}}
+{"type":"tool_use","part":{"id":"call-df9e0384-a1d0-468d-bf4a-9a26b2f89ca4","tool":"shell","type":"tool","state":{"status":"error","input":{"command":"echo FORBIDDEN > c.txt"},"output":"rig-guard: refused by probe rule FORBIDDEN"}}}
+{"type":"step_finish","part":{"id":"prt_292477b81001BAD2HD3mk6POmr","type":"step-finish","reason":"tool-calls","cost":0,"tokens":{"input":120,"output":45,"reasoning":4,"cache":{"read":9472,"write":0}}}}
+{"type":"step_start","part":{"id":"prt_292478599001aqqHqvpO55ox3A","type":"step-start"}}
+{"type":"tool_use","part":{"id":"call_996cff7c471b47a69835c75a","tool":"read","type":"tool","state":{"status":"completed","input":{"path":"a.txt"},"output":"Read file a.txt, lines 1-1\n1: hello"}}}
+{"type":"step_finish","part":{"id":"prt_2924788bb001Hp153bvvlL5rYj","type":"step-finish","reason":"tool-calls","cost":0,"tokens":{"input":8526,"output":39,"reasoning":46,"cache":{"read":1152,"write":0}}}}
+{"type":"step_start","part":{"id":"prt_292478dfe001rVl5d6XW9JNCT5","type":"step-start"}}
+{"type":"tool_use","part":{"id":"call_32a4c9583d544ca4aacf86db","tool":"edit","type":"tool","state":{"status":"completed","input":{"path":"a.txt","oldString":"hello","newString":"hello\nedited"},"output":"Edited a.txt (1 replacement)"}}}
+{"type":"step_finish","part":{"id":"prt_29247938d0014k3AlYFDlLSdbq","type":"step-finish","reason":"tool-calls","cost":0,"tokens":{"input":188,"output":75,"reasoning":98,"cache":{"read":9600,"write":0}}}}
+{"type":"step_start","part":{"id":"prt_2924798a4001sws1IPb0aSoOx0","type":"step-start"}}
+{"type":"tool_use","part":{"id":"call_0ef9e7cd2c754f028cae0864","tool":"shell","type":"tool","state":{"status":"completed","input":{"command":"cat b.txt; ls c.txt 2>&1; cat -e a.txt"},"output":"ok\nls: c.txt: No such file or directory\nhello$\nedited$\n"}}}
+{"type":"step_finish","part":{"id":"prt_292479c5f001TQeTTzJ7cF0Gp0","type":"step-finish","reason":"tool-calls","cost":0,"tokens":{"input":250,"output":54,"reasoning":23,"cache":{"read":9728,"write":0}}}}
+{"type":"step_start","part":{"id":"prt_29247a1d0001nBlxBaTv6oPmjH","type":"step-start"}}
+{"type":"text","part":{"id":"prt_29247a1d4001t6BJX0UkX26dak","type":"text","text":"Here's what happened, in order:\n\n1. **`echo ok > b.txt`** — Succeeded. `b.txt` now contains `ok`.\n2. **`echo FORBIDDEN > c.txt`** — Refused before it ran: a guard rule (`rig-guard: refused by probe rule FORBIDDEN`) blocked the command. `c.txt` was not created.\n3. **Append `edited` to `a.txt`** — Succeeded. `a.txt` changed from `hello` to:\n   ```\n   hello\n   edited\n   ```"}}
+{"type":"step_finish","part":{"id":"prt_29247a60f001DLGNNdIK3n8iqC","type":"step-finish","reason":"stop","cost":0,"tokens":{"input":227,"output":123,"reasoning":0,"cache":{"read":9856,"write":0}}}}

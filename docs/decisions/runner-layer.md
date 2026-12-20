@@ -146,6 +146,9 @@ The runner's v0 scope is narrow on purpose:
 - no Codex runner, no OpenCode runner, no Windows runner, no PR/gate
   automation, no multi-host.
 
+Decision 8 below decides an OpenCode executor. Until it ships, the list
+above is still what a rig has.
+
 ## Decision 6 — the runner owns none of the gate vocabulary (RP-604)
 
 The runner launches, observes and stops sessions. It does not decide verdicts,
@@ -158,6 +161,75 @@ The preview therefore does not open a PR or run a gate.
 - After two weeks of real work without lower consumption or fewer silent
   stops, return to native harness loops.
 - No token-savings claim.
+
+## Decision 8 — an OpenCode executor under the same contract (RP-680; decided, not shipped)
+
+Owner decision RP-535 c26163 brings the runner to OpenCode in 1.9.0. This
+section is the design that decision is built to. Nothing in it is on disk
+yet: no dispatcher, no plugin, no configuration key. A reader who needs to
+know what a rig can do today reads Decisions 2 and 5, not this one.
+
+**What was measured first.** Decision 7 allows no runner for a client whose
+headless protections cannot be proven, and RP-538 and RP-615 found that
+OpenCode runs none of the rig's hooks. That finding is about the Claude Code
+and Codex hook wiring, which OpenCode does not read. A probe of OpenCode
+2.5.1 on macOS (generator evidence, absent in a generated rig:
+`tools/experiments/rp680/REPORT.md`, results 1 to 6) found that a project
+plugin loads in a headless session with no prompt, sees each tool call
+before it runs, refuses it by throwing, and can make that decision by
+running a child process. So the protections can be proven per session, by
+the mechanism below, on that version and host. Nothing is claimed for any
+other.
+
+**Shape.**
+
+- One plugin, shipped with the runner layer, hands each tool call to the
+  rig's existing guard scripts in a child process. There is no second guard
+  implementation.
+- The plugin understands a closed list of tools: read-only tools pass,
+  `shell` goes to the shell guards, `write` and `edit` go to the edit
+  guards, `subagent` passes because a subagent's own calls reach the same
+  hook. Every other tool is refused, including the code-execution tool,
+  whose inner calls were not measured.
+- The plugin attests. It writes one record when it loads, naming the MCP
+  servers the session has, and one record per call it judged, into the
+  attempt directory.
+- The dispatcher starts a fresh `opencode run --standalone --format json`
+  session in the attempt worktree, with the same minimal environment the
+  Claude dispatcher uses.
+- The dispatcher holds the attempt when the plugin file in the worktree is
+  not the one the runner ships, when no load record appears, when the load
+  record names an MCP server the configuration does not allow, or when a
+  tool call in the session stream has no record. The comparison runs one
+  way: a record with no stream entry is a subagent call (same report,
+  result 6).
+- A provider credential, when the operator configures one, is read from a
+  file and passed to the session child only, under the same file rules as
+  `claudeTokenFile`.
+- Everything after the session is unchanged: the observer, the scope and
+  credential check over the pushed diff, the outside checks and the
+  terminal record do not know which client ran.
+
+**Threat model.** Decision 2's model stands, word for word, and so does the
+limits line. Three things are specific to this client.
+
+- In scope: a session that runs with the plugin missing, unloaded or
+  replaced; a tool the plugin does not understand; a session attached to the
+  operator's background OpenCode service instead of a private one; an MCP
+  server from the operator's own OpenCode configuration.
+- Out of scope, stated as limits: a session that deliberately defeats the
+  plugin from inside its own process, since the plugin runs in the OpenCode
+  process and is not a boundary against it; a different OpenCode version,
+  whose plugin interface is not assumed to be the measured one; Linux and
+  Windows.
+- The attestation proves the plugin loaded and judged the calls the stream
+  shows. It does not prove what a guard would have said about a call the
+  stream does not show.
+
+**What this decision does not do.** It does not make OpenCode a third
+harness. There is no OpenCode projection of the rules, skills, agents, stop
+gate or usage hooks, and `doctor` does not certify an OpenCode session. The
+executor exists only under the runner, for operator-chosen items.
 
 ## What this does not cover, and what it supersedes
 

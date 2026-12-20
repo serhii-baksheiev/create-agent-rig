@@ -1,0 +1,2 @@
+{"type":"tool_use","part":{"id":"call_180901d9cee744e8be9b5edf","tool":"shell","state":{"status":"error","input":{"command":"echo FORBIDDEN > d.txt"},"output":"rig-guard: child says no"}}}
+{"type":"tool_use","part":{"id":"call-eef95d45-51a0-48df-b509-eb70d3197c3c","tool":"shell","state":{"status":"completed","input":{"command":"ls -la d.txt e.txt 2>&1; pwd"},"output":"ls: d.txt: No such file or directory\nls: e.txt: No such file or directory\n<scratch-repo>"}}}
