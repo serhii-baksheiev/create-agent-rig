@@ -541,7 +541,10 @@ describe('guard-rulebook: a file allow entry never authorizes a longer path', ()
     expect(result.code, result.stderr).toBe(0);
   });
 
-  it.each(['.claude/rules/a.md.bak', '.claude/rules/a.md/x', '.claude/rules/ab.md'])(
+  // RP-685 round 1 (code finding): '.claude/rules/ab.md' was dropped here —
+  // the old prefix rule also blocked it (no string-prefix relation to
+  // 'a.md' either), so it never discriminated exact-match from prefix-match.
+  it.each(['.claude/rules/a.md.bak', '.claude/rules/a.md/x'])(
     'blocks %s, which the entry does not name exactly',
     async (rel) => {
       await armed(['.claude/rules/a.md']);

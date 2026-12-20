@@ -161,7 +161,7 @@ export const runUnattendedAttempt = async (ctx, ports) => {
   try {
     await ports.unattended.write({ item, runDir, allow });
   } catch {
-    return { verdict: 'hold' };
+    return { verdict: 'hold', reason: 'unattended-flag-write-failed' };
   }
 
   const armed = ports.unattended.read();
@@ -173,12 +173,18 @@ export const runUnattendedAttempt = async (ctx, ports) => {
   return { verdict: 'armed' };
 };
 
+const sameAllowList = (a, b) => a.length === b.length && a.every((entry, index) => entry === b[index]);
+
 export const clearUnattendedAttempt = async (ctx, ports) => {
   const armed = ports.unattended.read();
   if (armed.on !== true || armed.item !== ctx.item) return { verdict: 'hold' };
 
   const [flagRunDir, attemptRunDir] = await Promise.all([ports.realpath(armed.runDir), ports.realpath(ctx.runDir)]);
   if (flagRunDir !== attemptRunDir) return { verdict: 'hold' };
+
+  if (!sameAllowList(armed.allow ?? [], ctx.allow ?? [])) {
+    return { verdict: 'hold', reason: 'unattended-flag-allow-changed' };
+  }
 
   await ports.unattended.clear();
   return { verdict: 'cleared' };
@@ -255,7 +261,8 @@ export const runAttempt = async (ctx, ports) => {
   // only: `projectComment`'s tracker-comment calls keep `commentEnv` above.
   const duplicateWorkChildEnv = minimalChildEnv({}, ports.env ?? process.env);
   delete duplicateWorkChildEnv.RIG_RUN_DIR;
-  const retainTerminal = async (outcome) => {
+  const retainTerminal = async (outcomeIn) => {
+    const outcome = { ...outcomeIn, allow: ctx.allow ?? [] };
     await ports.attempts.recordTerminal({
       commonDir: ctx.commonDir,
       item: ctx.item,
@@ -299,7 +306,7 @@ export const runAttempt = async (ctx, ports) => {
     // `worktree add` — see `runCliAttempt`'s `git` wrapper below), and names
     // the reason on the result it returns. Only a bare git failure with no
     // such reason falls back to the generic one.
-    const outcome = { outcome: 'hold', reason: worktreeAdded.reason ?? 'worktree-add-failed' };
+    const outcome = { outcome: 'hold', reason: worktreeAdded.reason ?? 'worktree-add-failed', allow: ctx.allow ?? [] };
     await ports.attempts.recordTerminal({
       commonDir: ctx.commonDir,
       item: ctx.item,
@@ -387,7 +394,7 @@ export const runAttempt = async (ctx, ports) => {
     },
   });
   if (armed.verdict !== 'armed') {
-    const outcome = { outcome: 'hold', reason: 'unattended-flag-not-owned' };
+    const outcome = { outcome: 'hold', reason: armed.reason ?? 'unattended-flag-not-owned' };
     await retainTerminal(outcome);
     return { ...outcome, stop: true };
   }
@@ -995,8 +1002,11 @@ const handBackNativeAttempt = async ({ root, commonDir, item, journal, queueAdap
 // deliberate credential reading/network stays out of scope.
 //
 // `snapshotRunnerScripts(root)` hashes every regular file under
-// `<root>/.claude/scripts/**` and `<root>/.claude/runner.json` by content,
-// plus the shared `<git-common-dir>/config`'s own entries (read through
+// `<root>/.claude/scripts/**`, `<root>/.claude/rules/**`,
+// `<root>/.claude/hooks/**`, `<root>/.claude/skills/**`,
+// `<root>/.claude/agents/**`, `<root>/.claude/runner.json`,
+// `<root>/AGENTS.md`, `<root>/CLAUDE.md` and `<root>/.claude/settings.json`
+// by content, plus the shared `<git-common-dir>/config`'s own entries (read through
 // `git config --file <path> --list --null`, never the raw file bytes — see
 // `sharedGitConfigEntries`, below) into one sha256 digest, taken once at
 // CLI start (`runCli`, below, right after the runner config is confirmed
@@ -1039,10 +1049,10 @@ const handBackNativeAttempt = async ({ root, commonDir, item, journal, queueAdap
 // enumerates the runner layer's files exactly, and a second test there
 // requires every payload file on disk to be listed under some layer).
 //
-// Limit: this watches exactly the three paths named above. A session that
-// tampers a file OUTSIDE them — a hook script elsewhere in `.claude/`, an
-// environment variable, a binary on `PATH` — is out of scope for this
-// check, same as the threat model's own boundary.
+// Limit: this watches exactly the paths named above. A session that
+// tampers anything OUTSIDE them — an environment variable, a binary on
+// `PATH` — is out of scope for this check, same as the threat model's own
+// boundary.
 const MAX_RUNNER_SCRIPT_FILES = 20_000;
 const MAX_RUNNER_SCRIPT_BYTES = 200 * 1024 * 1024;
 
@@ -1106,16 +1116,30 @@ const sharedGitConfigEntries = (root) => {
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
 };
 
+const RULEBOOK_SNAPSHOT_DIRS = ['rules', 'hooks', 'skills', 'agents'];
+const RULEBOOK_SNAPSHOT_FILES = ['AGENTS.md', 'CLAUDE.md', join('.claude', 'settings.json')];
+
 const snapshotRunnerScripts = (root) => {
   const scriptsDir = join(root, '.claude', 'scripts');
   const runnerConfigPath = join(root, '.claude', 'runner.json');
 
   const files = [];
   collectRunnerScriptFiles(scriptsDir, files);
+  for (const dir of RULEBOOK_SNAPSHOT_DIRS) {
+    collectRunnerScriptFiles(join(root, '.claude', dir), files);
+  }
   try {
     if (statSync(runnerConfigPath).isFile()) files.push(runnerConfigPath);
   } catch (error) {
     if (error?.code !== 'ENOENT') throw error;
+  }
+  for (const relPath of RULEBOOK_SNAPSHOT_FILES) {
+    const filePath = join(root, relPath);
+    try {
+      if (statSync(filePath).isFile()) files.push(filePath);
+    } catch (error) {
+      if (error?.code !== 'ENOENT') throw error;
+    }
   }
   if (files.length > MAX_RUNNER_SCRIPT_FILES) {
     throw new Error(`refusing to hash more than ${MAX_RUNNER_SCRIPT_FILES} runner script files under ${root}`);

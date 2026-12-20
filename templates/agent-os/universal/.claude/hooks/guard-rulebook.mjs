@@ -17,11 +17,13 @@
 //      attended session → exit 0 for everything. A human at the keyboard edits
 //      the rulebook on purpose.
 //   2. Flag present and readable → every edit fragment whose repo-relative path
-//      sits under a rulebook prefix is refused (exit 2) unless it also sits
-//      under one of the item's `allow` prefixes. A known path outside the
-//      rulebook is never judged — › "allows a MultiEdit beyond the fragment cap
-//      when its known path is outside the rulebook". A pathless global refusal
-//      for an oversized or unsupported `apply_patch` payload is blocked while
+//      sits under a rulebook prefix is refused (exit 2) unless an item `allow`
+//      entry covers it — a directory entry (trailing slash) covers itself and
+//      everything under it; a file entry matches only that exact path. A known
+//      path outside the rulebook is never judged — › "allows a MultiEdit beyond
+//      the fragment cap when its known path is outside the rulebook". A pathless
+//      global refusal for an oversized or unsupported `apply_patch` payload is
+//      blocked while
 //      armed because its scope cannot be proved — › "states the pathless
 //      global-refusal limit for oversized and unsupported apply_patch payloads".
 //   3. Flag present and UNREADABLE → a rulebook edit is refused and the reason
@@ -58,11 +60,10 @@
 //     carries that spelling alongside the realpath-resolved one, RP-60 — ›
 //     "refuses an apply_patch through a guarded prefix junctioned to a target
 //     inside the checkout";
-//   - an `allow` prefix is a string prefix of the repo-relative path and may
-//     not widen the rulebook — an entry that is itself a prefix of a rulebook
-//     prefix (`.`, `.claude/`, `.claude/scripts/`) makes the flag unreadable
-//     and the guard refuses — › "a flag whose allow-list widens the rulebook is
-//     unreadable, so `--allow .` cannot disarm it";
+//   - an `allow` entry may not widen the rulebook — an entry that is itself a
+//     prefix of a rulebook prefix (`.`, `.claude/`, `.claude/scripts/`) makes
+//     the flag unreadable and the guard refuses — › "a flag whose allow-list
+//     widens the rulebook is unreadable, so `--allow .` cannot disarm it";
 //   - a miscased payload path is judged against the rulebook's CANONICAL
 //     spelling (`unattended-flag.mjs`'s `canonicalRulebookPath`), but an
 //     `allow` entry never is — a miscased entry authorizes nothing, including
@@ -175,9 +176,6 @@ export const relativeTo = (root, filePath) => {
   return file.replace(/^\.\//, '');
 };
 
-// RP-685: a file entry (no trailing slash) authorizes only that exact path —
-// never a longer one sharing it as a text prefix. A directory entry (trailing
-// slash) keeps matching the prefix itself or anything under it.
 export const isAllowed = (rel, allow) =>
   (Array.isArray(allow) ? allow : []).some(
     (entry) => entry !== '' && (entry.endsWith('/') ? rel === entry || rel.startsWith(entry) : rel === entry),

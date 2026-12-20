@@ -44,8 +44,7 @@
  * `test/template/runner-config.test.ts` (absent in a generated rig), the
  * `RP-685` describe blocks, for every refused and accepted shape. Every
  * violation here is the same `invalid-items` reason every other `items`
- * shape violation already uses. `allow` is also capped at the flag writer's
- * own `MAX_ALLOW_ENTRIES` (`unattended-flag.mjs`) — one spelling of the number.
+ * shape violation already uses.
  *
  * RP-685 round 1 — "one exact file" is enforced, not just claimed.
  * `isAllowEligiblePath` below refuses, before the family-prefix test ever

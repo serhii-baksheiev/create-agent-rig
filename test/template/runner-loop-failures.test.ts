@@ -1403,7 +1403,10 @@ describe('RP-619 G11 — duplicate-work admission', () => {
 describe('RP-619 review remediation — worktree admission failure', () => {
   it('terminalizes a failed worktree add before any comment, flag arm, or check-run dispatch', async () => {
     const { runAttempt } = await loadRunner();
-    const ctx = context('RP-619-worktree-add-failed');
+    // RP-685 round 1 (code finding): this terminal is written before the
+    // unattended flag is ever armed, so it is the one case the design note
+    // names explicitly — the item's own allow list still has to reach it.
+    const ctx = { ...context('RP-619-worktree-add-failed'), allow: ['AGENTS.md'] };
     const comments: string[] = [];
     const terminal: unknown[] = [];
     const journaled: unknown[] = [];
@@ -1474,12 +1477,14 @@ describe('RP-619 review remediation — worktree admission failure', () => {
     expect(checkRuns).toBe(0);
     expect(snapshots).toBe(0);
     expect(terminal).toEqual([
-      expect.objectContaining({ outcome: expect.objectContaining({ outcome: 'hold' }) }),
+      expect.objectContaining({
+        outcome: expect.objectContaining({ outcome: 'hold', allow: ['AGENTS.md'] }),
+      }),
     ]);
     expect(journaled).toEqual([
       expect.objectContaining({
         terminal: expect.objectContaining({
-          outcome: expect.objectContaining({ outcome: 'hold' }),
+          outcome: expect.objectContaining({ outcome: 'hold', allow: ['AGENTS.md'] }),
         }),
       }),
     ]);
