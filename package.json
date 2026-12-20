@@ -38,8 +38,8 @@
     "lint": "eslint . && prettier --check .",
     "format": "prettier --write .",
     "typecheck": "tsc -p packages/cli/tsconfig.json && tsc -p tsconfig.json",
-    "test": "pnpm build && vitest run",
-    "test:unit": "vitest run --project unit --project template",
+    "test": "pnpm build && node scripts/test-launcher.mjs -- node ./node_modules/vitest/vitest.mjs run",
+    "test:unit": "node scripts/test-launcher.mjs -- node ./node_modules/vitest/vitest.mjs run --project unit --project template",
     "test:smoke": "vitest run --project unit",
     "test:e2e": "pnpm build && vitest run --project e2e"
   },

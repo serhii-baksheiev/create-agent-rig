@@ -1,4 +1,4 @@
-import { readdir, readFile } from 'node:fs/promises';
+import { readdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
@@ -6,8 +6,36 @@ import { describe, expect, it } from 'vitest';
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const universalDir = path.join(repoRoot, 'templates', 'agent-os', 'universal');
 const decisionsDir = path.join(universalDir, 'docs', 'decisions');
+const layersJsonPath = path.join(universalDir, 'layers.json');
 
 const rel = (p: string) => path.relative(repoRoot, p);
+
+/**
+ * RP-619a (red step, no production change): the runner layer
+ * (`manifest.runner`) can cite a decision record that neither `process` nor
+ * `workflow` lists. `layersDecisionEntries` below currently reads only
+ * `process` and `workflow`, so such a record is wrongly reported as "missing
+ * from the manifest" even though a real layer ships it. This test proves
+ * that bug directly against the real, unmodified `layersDecisionEntries`:
+ * it patches a temporary copy of the real `layers.json` with one entry
+ * listed ONLY under `runner`, and restores the original bytes in `finally`
+ * — pass or fail — so the repository is unchanged once the test has run.
+ */
+describe('RP-619a — layersDecisionEntries and the runner layer (red, no helper change yet)', () => {
+  it('counts a record listed only under the runner layer as listed', async () => {
+    const entry = 'docs/decisions/__rp619a-runner-only-fixture.md';
+    const original = await readFile(layersJsonPath, 'utf8');
+    const manifest = JSON.parse(original) as Record<string, string[]>;
+    const patched = { ...manifest, runner: [...(manifest.runner ?? []), entry] };
+    await writeFile(layersJsonPath, JSON.stringify(patched), 'utf8');
+    try {
+      const listed = await layersDecisionEntries();
+      expect(listed).toContain(entry);
+    } finally {
+      await writeFile(layersJsonPath, original, 'utf8');
+    }
+  });
+});
 
 /**
  * AR-63 (second half, as re-scoped by the owner): the defect history and the
@@ -69,28 +97,30 @@ async function decisionRecords(): Promise<Record_[]> {
 /**
  * The `docs/decisions/*.md` entries `init` can ship, read from the one
  * manifest it reads (`packages/cli/src/commands/init.ts` loads
- * `layers.json` — since RP-180, TWO arrays, `process` always installed and
- * `workflow` an opt-in a rig requests with `--layer workflow` — to decide
- * what a generated rig receives). A record can exist on disk and be cited by
- * the rulebook — both checked above — and still never reach ANY generated
- * project if neither array names it, which is exactly the gap RP-185
- * shipped: the hook cites `session-start-wire-format.md`, the file exists
- * here, and `layers.json` never named it. Reading the union of both arrays
- * is deliberate: a decision record legitimately belongs to whichever layer
- * cites it (`docs/decisions/workflow-layer-split.md`), and this check's own
- * job is "shipped by some layer, not left as a dead file on disk" — never
- * "shipped by Core specifically", which `test/template/layers-split.test.ts`
- * pins for the one topic (the workflow set) that actually is a classification
- * call.
+ * `layers.json` — since RP-180, `process` always installed and `workflow` an
+ * opt-in a rig requests with `--layer workflow`; RP-617 added `runner`, a
+ * third opt-in a rig requests with `--layer runner` — to decide what a
+ * generated rig receives). A record can exist on disk and be cited by the
+ * rulebook — both checked above — and still never reach ANY generated
+ * project if no array names it, which is exactly the gap RP-185 shipped: the
+ * hook cites `session-start-wire-format.md`, the file exists here, and
+ * `layers.json` never named it. Reading the union of EVERY list the manifest
+ * has — rather than naming `process`/`workflow` and leaving a third layer's
+ * own list unread, the RP-619a gap this function closes — is deliberate
+ * (mirroring `layers-split.test.ts`'s own `Object.values(manifest).flat()`):
+ * a decision record legitimately belongs to whichever layer cites it
+ * (`docs/decisions/workflow-layer-split.md`), and this check's own job is
+ * "shipped by some layer, not left as a dead file on disk" — never "shipped
+ * by Core specifically", which `test/template/layers-split.test.ts` pins for
+ * the one topic (the workflow set) that actually is a classification call.
  */
 async function layersDecisionEntries(): Promise<string[]> {
-  const manifest = JSON.parse(await readFile(path.join(universalDir, 'layers.json'), 'utf8')) as {
-    process: string[];
-    workflow: string[];
-  };
-  return [...manifest.process, ...manifest.workflow].filter((entry) =>
-    entry.startsWith('docs/decisions/'),
-  );
+  const manifest = JSON.parse(
+    await readFile(path.join(universalDir, 'layers.json'), 'utf8'),
+  ) as Record<string, string[]>;
+  return Object.values(manifest)
+    .flat()
+    .filter((entry) => entry.startsWith('docs/decisions/'));
 }
 
 type Citation = { from: string; target: string };
@@ -202,6 +232,24 @@ describe('decision records travel with the layer that cites them', () => {
     const listed = [...(await layersDecisionEntries()), 'docs/decisions/nope.md'];
     const missingFromDisk = listed.filter((entry) => !onDisk.includes(entry));
     expect(missingFromDisk).toEqual(['docs/decisions/nope.md']);
+  });
+
+  // RP-537: the runner layer gets its own decision record, installed ONLY
+  // with `runner` (base/process-only installs stay unchanged). Named
+  // directly, rather than left to the generic checks above, so the record's
+  // absence is red on its own — those checks are vacuously true over zero
+  // matching files until something names `runner-layer.md` specifically.
+  it('ships docs/decisions/runner-layer.md, listed under some layer in layers.json', async () => {
+    const onDisk = (await decisionRecords()).map((r) => r.name);
+    const listed = await layersDecisionEntries();
+    const missing: string[] = [];
+    if (!onDisk.includes('runner-layer.md')) {
+      missing.push('docs/decisions/runner-layer.md is not on disk under docs/decisions/');
+    }
+    if (!listed.includes('docs/decisions/runner-layer.md')) {
+      missing.push('docs/decisions/runner-layer.md is not listed under any layer in layers.json');
+    }
+    expect(missing).toEqual([]);
   });
 
   it('does not ship generator-only RP tracker keys or CLI paths in the capability-coverage record', async () => {

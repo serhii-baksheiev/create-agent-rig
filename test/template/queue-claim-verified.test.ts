@@ -1,4 +1,5 @@
 import { execFile, execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readdir, readFile, writeFile } from 'node:fs/promises';
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -30,6 +31,13 @@ aroundEach(async (runTest, context) => {
   context.onTestFailed(() => capture.captureFailure());
   await testCaptureStore.run(capture, runTest);
 });
+
+/** RP-666: a bounded, collision-safe race-marker name — the sha256 hex
+ * digest (64 chars, fixed) of the absolute run-dir path, never a hex
+ * ENCODING of the path itself, which doubles the path's own length into the
+ * filename instead of bounding it. */
+const raceMarkerName = (runDir: string): string =>
+  crypto.createHash('sha256').update(runDir).digest('hex');
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const scriptsDir = path.join(repoRoot, 'templates', 'agent-os', 'universal', '.claude', 'scripts');
@@ -1091,10 +1099,13 @@ const installGhFake = async (state: {
 
   const handler = `
     const fs = require('node:fs');
+    const crypto = require('node:crypto');
     const statePath = ${JSON.stringify(statePath)};
     const logPath = ${JSON.stringify(logPath)};
     const raceDir = statePath + '.same-account-race';
-    const raceToken = Buffer.from(process.env.RIG_RUN_DIR || '').toString('hex');
+    // RP-666: sha256 hex (64 chars, bounded), never a hex ENCODING of the
+    // path — that doubled the path's own length into the filename.
+    const raceToken = crypto.createHash('sha256').update(process.env.RIG_RUN_DIR || '').digest('hex');
     fs.appendFileSync(logPath, args.join(' ') + '\\n');
     let state = JSON.parse(fs.readFileSync(statePath, 'utf8'));
     let writeSequence = 0;
@@ -1509,39 +1520,52 @@ describe('github-issues claim() is verified and stale-selection safe (RP-220)', 
   });
 
   it('refuses a GitHub claim when native duplicate-work advances the selected issue timestamp', async () => {
+    // RP-665: record this test's five phases as failure-only fixture-stage captures.
+    const capture = testCaptureStore.getStore();
+    const stage = <T>(fn: () => Promise<T>): Promise<T> =>
+      capture ? capture.run('fixture-stage', fn) : fn();
+
     const ticket = neutralTicket({ id: '42', updatedAt: T0 });
-    const root = await bootstrapProject(ticket, 'in-progress');
-    const runDir = await nativeSelectionFor(root, ticket, T0);
+    const root = await stage(() => bootstrapProject(ticket, 'in-progress'));
+    const runDir = await stage(() => nativeSelectionFor(root, ticket, T0));
     const nativeMarker = path.join(root, 'native-duplicate-work.log');
-    installed = await installGhFake({
-      state: 'OPEN',
-      labels: [],
-      updatedAt: T0,
-      login: 'me',
-      events: [],
-      ownEventAt: bump(T0, 1000),
-      duplicateWorkPulls: true,
-      nativeCheckMarker: nativeMarker,
-      nativeDuplicateWorkMutation: 'updated-at',
-      nativeUpdatedAt: bump(T0, 1000),
-    });
+    installed = await stage(() =>
+      installGhFake({
+        state: 'OPEN',
+        labels: [],
+        updatedAt: T0,
+        login: 'me',
+        events: [],
+        ownEventAt: bump(T0, 1000),
+        duplicateWorkPulls: true,
+        nativeCheckMarker: nativeMarker,
+        nativeDuplicateWorkMutation: 'updated-at',
+        nativeUpdatedAt: bump(T0, 1000),
+      }),
+    );
 
     await scopedRun(runDir, async () => {
       const { claim } = await load('github-issues.mjs');
-      const result = claim(ticket, { projectRoot: root, currentActor: { id: 'me' } });
+      const result = capture
+        ? capture.runSync('fixture-stage', () =>
+            claim(ticket, { projectRoot: root, currentActor: { id: 'me' } }),
+          )
+        : claim(ticket, { projectRoot: root, currentActor: { id: 'me' } });
 
-      expect(existsSync(nativeMarker)).toBe(true);
-      expect(result).toMatchObject({ ok: false, claimed: false });
-      expect(result).not.toMatchObject({ workflowClaimRecorded: true });
-      const calls = await installed!.calls();
-      expect(calls.some((line) => line.includes('/pulls?state=open'))).toBe(true);
-      expect(
-        calls.some(
-          (line) => line.startsWith('issue edit') && line.includes('--add-label in-progress'),
-        ),
-      ).toBe(false);
-      const persisted = JSON.parse(await readFile(claimPathFor(root, '42'), 'utf8'));
-      expect(persisted.workflowClaim).toBeUndefined();
+      await stage(async () => {
+        expect(existsSync(nativeMarker)).toBe(true);
+        expect(result).toMatchObject({ ok: false, claimed: false });
+        expect(result).not.toMatchObject({ workflowClaimRecorded: true });
+        const calls = await installed!.calls();
+        expect(calls.some((line) => line.includes('/pulls?state=open'))).toBe(true);
+        expect(
+          calls.some(
+            (line) => line.startsWith('issue edit') && line.includes('--add-label in-progress'),
+          ),
+        ).toBe(false);
+        const persisted = JSON.parse(await readFile(claimPathFor(root, '42'), 'utf8'));
+        expect(persisted.workflowClaim).toBeUndefined();
+      });
     });
   });
 
@@ -1863,13 +1887,11 @@ describe('github-issues claim() is verified and stale-selection safe (RP-220)', 
       const resultB = JSON.parse(childB.stdout) as Record<string, unknown>;
       const raceDir = `${installedFake.statePath}.same-account-race`;
       const raceMarkers = await readFile(
-        path.join(raceDir, `${Buffer.from(runA).toString('hex')}.final`),
+        path.join(raceDir, `${raceMarkerName(runA)}.final`),
         'utf8',
       );
       expect(raceMarkers).toBe('');
-      expect(
-        await readFile(path.join(raceDir, `${Buffer.from(runB).toString('hex')}.final`), 'utf8'),
-      ).toBe('');
+      expect(await readFile(path.join(raceDir, `${raceMarkerName(runB)}.final`), 'utf8')).toBe('');
       const finalState = JSON.parse(await readFile(installedFake.statePath, 'utf8')) as {
         events: Array<{ event: string; label: { name: string }; actor: { login: string } }>;
       };

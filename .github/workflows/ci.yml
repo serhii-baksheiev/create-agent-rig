@@ -7,6 +7,8 @@ on:
   push:
     branches: [master]
   pull_request:
+  # RP-619: lets a run be dispatched on the runner's attempt branch; no inputs.
+  workflow_dispatch:
 
 permissions:
   contents: read

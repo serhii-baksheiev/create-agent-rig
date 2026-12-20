@@ -147,11 +147,36 @@ describe('layers.json — the core/workflow split (RP-180)', () => {
     expect(Object.keys(await layers()).sort()).toEqual(['process', 'runner', 'workflow']);
   });
 
-  it('ships `runner` as exactly its own two attempt-store files, overlapping neither other layer', async () => {
+  // RP-619 G1: `config.mjs` (`.claude/runner.json` validation) joined the
+  // attempt-store pair. RP-619 G2+G3: `claude-dispatch.mjs` (dispatch argv,
+  // digest, init-event inspection) joined it too. RP-619 G5: `stop-class.mjs`
+  // (the item-f survivor-class table) joined it too. RP-619 G6:
+  // `observer.mjs` (the attempt-branch observer outcome) joined it too.
+  // RP-619 G7: `attribution.mjs` (default-branch-move attribution) joined it
+  // too. RP-619 G8 adds `checks.mjs` for outside checks at the pushed head.
+  // RP-619 G20 adds the opt-in runner configuration itself: core and workflow
+  // installs must not receive a file that enables runner execution. RP-537:
+  // the runner layer's own decision record joins the set too — installed
+  // only with `runner`, so base (process-only) installs stay unchanged, per
+  // the controller's decision for RP-537. RP-619 P6 adds `scope.mjs` (the
+  // operator scope glob grammar `runner.json`'s `items[].scope` compiles
+  // against). RP-619 P7 adds `verify.mjs` (the scope/credential/bound check
+  // over an attempt's pushed diff).
+  it('ships `runner` as exactly its own twelve files, overlapping neither other layer', async () => {
     const manifest = await layers();
     expect(manifest.runner).toEqual([
       '.claude/scripts/runner/attempts.mjs',
+      '.claude/scripts/runner/attribution.mjs',
+      '.claude/scripts/runner/checks.mjs',
+      '.claude/scripts/runner/claude-dispatch.mjs',
+      '.claude/scripts/runner/config.mjs',
+      '.claude/scripts/runner/observer.mjs',
       '.claude/scripts/runner/runner.mjs',
+      '.claude/scripts/runner/scope.mjs',
+      '.claude/scripts/runner/stop-class.mjs',
+      '.claude/scripts/runner/verify.mjs',
+      '.claude/runner.json',
+      'docs/decisions/runner-layer.md',
     ]);
     const process_ = manifest.process ?? [];
     const workflow = manifest.workflow ?? [];

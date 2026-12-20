@@ -74,10 +74,11 @@ is the **workflow** name (`CI`, `E2E`), the check-runs filter above reads the
 
 Then the rule, **per required check by name**, never per head: a check with
 no run after the wait is **retriggered**, and the PR is **never merged on an
-older head's green**. The retrigger depends on the workflow — `ci.yml` has no
-`workflow_dispatch`, so an empty commit (`git commit --allow-empty`) is the
-simplest trigger it has; `e2e.yml` has one, so
-`gh workflow run e2e.yml --ref <branch>` re-runs it on the same head. Pinned
+older head's green**. Both `ci.yml` and `e2e.yml` have `workflow_dispatch`,
+so `gh workflow run ci.yml --ref <branch>` and
+`gh workflow run e2e.yml --ref <branch>` re-run each on the same head; an
+empty commit (`git commit --allow-empty`) remains a fallback, but it moves
+the head rather than re-running the same one. Pinned
 in the generator's `test/template/pr-flow.test.ts` — absent in a generated
 rig — › "node-ts names the head that gets no run at all, and says it is
 retriggered rather than waited on" and › "the no-run branch is stated per
