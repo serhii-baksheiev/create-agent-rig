@@ -1,10 +1,11 @@
-import { execFile, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { mkdir, mkdtemp, readdir, readFile, realpath, symlink, writeFile } from 'node:fs/promises';
 import { writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
+import { runExecFile, type RunResult } from './cli-completion.js';
 import { GITHUB_PAT, pemHeader } from './secrets-fixtures.js';
 import { onlyOnWindows, skipUnless, symlinksAvailable } from '../helpers/env.js';
 import { removeFixture } from '../helpers/remove-fixture.js';
@@ -73,8 +74,6 @@ const scriptPath = (name: string) => path.join(scriptsDir, name);
 
 const CHECK_RUN = scriptPath('check-run.mjs');
 
-type RunResult = { code: number; stdout: string; stderr: string; out: string };
-
 // RP-323 round 5 — the `body-leak` sweeps below (every filler line forced
 // over the 64 KiB per-line cap, so the LOGGED text stays short regardless of
 // offset count) raw-forward MORE bytes through this process's own stdout
@@ -92,17 +91,7 @@ const run = (
   args: string[],
   cwd: string,
   env: NodeJS.ProcessEnv,
-): Promise<RunResult> =>
-  new Promise((resolve) => {
-    execFile(file, args, { cwd, env, maxBuffer: RUN_MAX_BUFFER }, (error, stdout, stderr) => {
-      resolve({
-        code: error ? ((error as { code?: number }).code ?? 1) : 0,
-        stdout,
-        stderr,
-        out: stdout + stderr,
-      });
-    });
-  });
+): Promise<RunResult> => runExecFile(file, args, { cwd, env, maxBuffer: RUN_MAX_BUFFER });
 
 const hermeticEnv = (extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv => {
   const env: NodeJS.ProcessEnv = { ...process.env, ...extra };
@@ -115,12 +104,24 @@ const hermeticEnv = (extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv => {
 // 8 KiB per argument keeps a whole command line far below that limit.
 const ARGV_ENTRY_MAX_CHARS = 8 * 1024;
 
+// A fixture runner's JSON config is test data, not a CLI argument under
+// test, so nothing is lost by keeping it out of argv once it is long. One
+// host this suite was run on kills a child that is given a single argument
+// of 939 characters or more (`cli-completion.ts` records the measurement),
+// which is far below the Windows limit above. Config longer than this goes
+// through a file; real check-run arguments are left exactly as written.
+const FIXTURE_CONFIG_INLINE_MAX_CHARS = 512;
+const isFixtureConfig = (arg: string): boolean => arg.startsWith('{');
+
 const runCheckRun = (
   args: string[],
   { cwd, env = hermeticEnv() }: { cwd: string; env?: NodeJS.ProcessEnv },
 ): Promise<RunResult> => {
   const passed = args.map((arg, index) => {
-    if (arg.length <= ARGV_ENTRY_MAX_CHARS) return arg;
+    const inlineLimit = isFixtureConfig(arg)
+      ? FIXTURE_CONFIG_INLINE_MAX_CHARS
+      : ARGV_ENTRY_MAX_CHARS;
+    if (arg.length <= inlineLimit) return arg;
     // A fixture runner's JSON config: written beside the runner and passed as
     // `@<path>`, which `READ_RUNNER_CONFIG` below reads back unchanged.
     const file = path.join(cwd, `runner-config-${index}-${process.hrtime.bigint()}.json`);
@@ -1325,14 +1326,13 @@ describe('non-vacuity — this evidence exists only because check-run wrote it',
     const runDir = await freshRunDir();
     const runnerPath = await writeFixture(cwd, 'runner.mjs', RUNNER_SOURCE);
 
-    await new Promise<void>((resolve) => {
-      execFile(
-        process.execPath,
-        [runnerPath, JSON.stringify({ lines: FIXTURE_LINES, exitCode: 1 })],
-        { cwd, env: hermeticEnv({ RIG_RUN_DIR: runDir }) },
-        () => resolve(),
-      );
-    });
+    const direct = await run(
+      process.execPath,
+      [runnerPath, JSON.stringify({ lines: FIXTURE_LINES, exitCode: 1 })],
+      cwd,
+      hermeticEnv({ RIG_RUN_DIR: runDir }),
+    );
+    expect(direct.code, direct.out).toBe(1);
 
     const record = await latestCheckResult(runDir);
     expect(record).toBeUndefined();
