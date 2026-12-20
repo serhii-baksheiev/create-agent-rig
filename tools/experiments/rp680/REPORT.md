@@ -38,6 +38,13 @@ Three things about them are not what a reader would assume:
 - The files in `plugins/` were reformatted by this repository's formatter
   after the runs. The code is the same; the quoting and semicolons are not.
 
+The probe 8 files follow the probe 7 rules with two differences.
+`raw/probe8-M.plugin.log` is the whole log with the fixture's path replaced
+by `<fixture>`. `raw/probe8-M.stream-summary.jsonl` went through a wider
+filter, because the row it backs is about a call's input: it keeps the
+start, finish and tool lines of the stream, and for the tool line the
+`input` and `output` fields as well.
+
 Some of what the rows below say was seen on the terminal and not kept in a
 file: whether the target file existed after runs A, B, C and G (rows 15, 16
 and 20), and that OpenCode wrote nothing into `.opencode/` during run G.
@@ -113,6 +120,18 @@ ran in the worktree. Runs J and L used the probe 6 fixture.
 | 23  | Does that list show a document named by `OPENCODE_CONFIG`, or one in a parent? | Yes, both: the document the variable named, and an `opencode.jsonc` in the checkout root above the worktree.                                                                                                                | `raw/probe7-K.config-sources.json`       |
 | 24  | Does a declared server outlive the session?                                    | Yes. Three seconds after the session ended, the server's process was still running. It was then stopped by hand.                                                                                                            | `raw/probe7-L.process.txt`               |
 
+## Probe 8 — what a `shell` call's input carries
+
+Same OpenCode, host, model and fixture as run G, with the checkout's copy
+of the guard plugin replaced by `plugins/probe8-input-shape.js`, which logged the names of the fields of each
+call and the type of each input field, and refused nothing. The prompt
+asked for one `shell` call that sets the tool's working directory instead
+of using `cd`.
+
+| #   | Question                                                                                        | Observed                                                                                                                                                                                                    | Evidence         |
+| --- | ----------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------- |
+| 25  | Can a `shell` call run somewhere other than the session directory, and does the hook see where? | Yes to both. The call's input had two fields, `command` and `workdir`. The hook received both before the call ran. The command `pwd` with `workdir` set to `/tmp` printed `/private/tmp`, not the worktree. | `raw/probe8-M.*` |
+
 ## What follows for a dispatcher
 
 1. **The guards can be the existing scripts.** A plugin that hands each call
@@ -160,7 +179,16 @@ ran in the worktree. Runs J and L used the probe 6 fixture.
    carries a plugin of the same id, so one load record is expected and its
    source is the checkout's file.
 
+10. **A guard has to be told where a command runs.** Result 25: the working
+    directory of a `shell` call is a field of its input, not part of the
+    command text. A plugin that passes a guard only the command lets the
+    guard judge it as if it ran in the worktree. And an input field the
+    plugin was not measured with is a field no guard has been shown.
+
 ## Not measured
+
+- Any `shell` input field other than `command` and `workdir`. No call in
+  any probe carried another one.
 
 - Linux and Windows.
 - Whether calls made from inside `execute` reach `execute.before`.

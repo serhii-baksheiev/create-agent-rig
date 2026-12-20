@@ -1,0 +1,5 @@
+{"type":"step_start","timestamp":1797757733860,"tool":null,"status":null,"input":null,"output":null}
+{"type":"tool_use","timestamp":1797757734345,"tool":"shell","status":"completed","input":{"command":"pwd","workdir":"/tmp"},"output":"/private/tmp\n"}
+{"type":"step_finish","timestamp":1797757734357,"tool":null,"status":null,"input":null,"output":null}
+{"type":"step_start","timestamp":1797757735631,"tool":null,"status":null,"input":null,"output":null}
+{"type":"step_finish","timestamp":1797757735692,"tool":null,"status":null,"input":null,"output":null}

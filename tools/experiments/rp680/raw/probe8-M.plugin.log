@@ -1,0 +1,2 @@
+{"t":1797757732491,"at":"setup","cwd":"<fixture>/checkout/.claude/worktrees/att"}
+{"t":1797757734227,"at":"call","tool":"shell","eventKeys":["tool","info","codemode","sessionID","agent","messageID","id","input"],"inputShape":{"command":"string","workdir":"string"},"workdir":"/tmp","command":"pwd"}

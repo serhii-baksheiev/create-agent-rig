@@ -3,7 +3,7 @@
 `REPORT.md` is the result. `plugins/` holds the plugins the probes used, including the ones that turned out not to load.
 For probes 2 to 5 each was copied in turn to
 `.opencode/plugins/rig-guard/index.{ts,js}` of a scratch repository; probes
-6 and 7 used the `probe6-*` and `probe7-*` files in the layouts `REPORT.md`
+6, 7 and 8 used the `probe6-*`, `probe7-*` and `probe8-*` files in the layouts `REPORT.md`
 describes. `raw/`
 holds what they logged and what the sessions streamed; `REPORT.md` says which
 of those files are hand-made excerpts and which are whole.
