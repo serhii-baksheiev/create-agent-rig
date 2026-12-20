@@ -40,7 +40,8 @@ the session child (`runner-exec.test.ts` › "only the claude child receives
 the token from claudeTokenFile; an ambient CLAUDE_CODE_OAUTH_TOKEN never
 passes", absent in a generated rig). The preview ends at a pushed branch: it
 creates no PR and runs no review gate — a recorded boundary of the preview
-(`docs/decisions/runner-layer.md`, "what the runner does not own"). Its stated limit, printed
+(`docs/decisions/runner-layer.md`, Decision 6: "The preview therefore does
+not open a PR or run a gate"). Its stated limit, printed
 at every start: the runner is not a sandbox — sessions run with the
 operator's privileges and can reach what the operator's user can reach; use
 it only for runner-owned items the operator chose, never for items from an
@@ -138,15 +139,18 @@ project.
   reworked** so a credential split by a NUL after an ASCII word prefix is
   detected without widening the intact word-boundary rule, and the staged
   scan reads literal stage-0 index paths (RP-601; pinned in
-  `validate-no-secrets.test.ts`).
+  `validate-no-secrets.test.ts` › "rejects a NUL-split credential shape after
+  an ASCII word prefix without widening an intact boundary" and › "reads a
+  literal index path beginning with a stage-like prefix without falling
+  through to its clean alias when Git accepts it").
 - **Generator repository only: the dogfooded Codex Probity control now uses
   `@openai/codex-sdk` 0.177.4 and records a semantic TDD-denial control
   against it.** This does not change the generated-project payload (RP-655).
 - **`duplicate-work`'s open-PR search bound was raised about tenfold**, and
   reaching the bound without a short page reads as `unavailable` rather than
-  a silently truncated answer (RP-607; the fail-closed cap behaviour is
-  pinned in `duplicate-work.test.ts` › 'exit 3, verdict unverifiable — branch
-  source hits the ref cap and fails closed, never a silent slice').
+  a silently truncated answer (RP-607; pinned in `duplicate-work.test.ts` ›
+  'exit 3, verdict unverifiable — the page bound is reached without a short
+  page, so the end of the list is unconfirmed').
 - **A Jira or GitHub claim now requires fresh, scoped admission evidence
   before its first tracker mutation**: a live native SELECT, a fresh
   duplicate-work receipt tied to the selected task and checkout, and the
