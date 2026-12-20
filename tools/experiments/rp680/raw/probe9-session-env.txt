@@ -1,0 +1,32 @@
+# session environment: HOME is an empty directory outside the checkout; XDG_CONFIG_HOME, XDG_DATA_HOME,
+# XDG_STATE_HOME and XDG_CACHE_HOME point at four other empty directories; PATH is the only other variable.
+
+$ opencode models --standalone; echo "exit=$?"
+opencode/big-pickle
+opencode/deepseek-v4.1-flash-free
+opencode/flint-v1.1-free
+opencode/hy4-flash-free
+opencode/iceman-free
+opencode/mimo-v2.6-flash-free
+opencode/muse-ember-1.1-free
+opencode/nemotron-3.5-lightning-free
+opencode/nemotron-3.5-super-vl-free
+opencode/subq-savant-1.4-free
+exit=0
+
+$ opencode auth list --standalone | <strip colour codes>; echo "exit=${pipestatus[1]}"   # zsh: the status of the first command of the pipe
+No authenticated integrations
+exit=0
+
+$ opencode --version --standalone; echo "exit=$?"
+opencode v2.5.1
+exit=0
+
+# the operator's own environment, nothing relocated. The listing names the operator's accounts and is not kept:
+$ opencode auth list --standalone | <strip colour codes> | grep -c "No authenticated integrations"; echo "exit of auth list=${pipestatus[1]}"   # zsh: the status of the first command of the pipe
+0
+exit of auth list=0
+
+$ uname -sm; sw_vers -productVersion
+Darwin arm64
+27.2.1

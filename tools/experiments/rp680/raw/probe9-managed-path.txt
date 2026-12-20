@@ -1,0 +1,35 @@
+# strings of the opencode 2.5.1 binary, searched for the code that names each system-wide path.
+# Each pattern is shown above what it matched; a match is the binary's own text.
+
+$ grep -o -E 'function Ip\(e="darwin",o=mp\)\{[^}]{0,220}\}' | sort | uniq -c
+   1 function Ip(e="darwin",o=mp){if(e==="darwin")return je.make("/Library/Application Support/opencode");if(e==="win32")return je.make(xt.win32.join(xt.win32.parse(o()).root,"ProgramData","opencode"));return je.make("/etc/opencode")}
+
+$ grep -o -E 'je\.make\("/Library/Managed Preferences/ai\.opencode\.managed\.plist"\)' | sort | uniq -c
+   1 je.make("/Library/Managed Preferences/ai.opencode.managed.plist")
+
+$ grep -o -E 'posix\.join\("/Library/Managed Preferences"[^)]{0,60}\)' | sort | uniq -c
+   1 posix.join("/Library/Managed Preferences",e,"ai.opencode.managed.plist")
+
+$ grep -o -E '`/Library/Managed Preferences/\$\{[a-zA-Z]+\}[^`]{0,40}`' | sort | uniq -c
+   1 `/Library/Managed Preferences/${e}/${hb}.plist`
+   1 `/Library/Managed Preferences/${hb}.plist`
+
+$ grep -o -E '[a-zA-Z]{1,4}="com\.anthropic\.claudecode"' | sort | uniq -c
+   1 hb="com.anthropic.claudecode"
+
+$ grep -o -E 'case"macos":return"/Library/Application Support/ClaudeCode"' | sort | uniq -c
+   1 case"macos":return"/Library/Application Support/ClaudeCode"
+
+$ grep -o -E 'OPENCODE_DISABLE_CLAUDE_CODE[A-Z_]*' | sort | uniq -c
+   3 OPENCODE_DISABLE_CLAUDE_CODE
+   2 OPENCODE_DISABLE_CLAUDE_CODE_PROMPT
+   2 OPENCODE_DISABLE_CLAUDE_CODE_SKILLS
+
+$ for each path below, in this order: [ -e <path> ] && echo present || echo absent   # <account> is `id -un`, not printed
+absent  /Library/Application Support/opencode
+absent  /Library/Managed Preferences/ai.opencode.managed.plist
+absent  /Library/Managed Preferences/<account>/ai.opencode.managed.plist
+absent  /Library/Application Support/ClaudeCode
+absent  /Library/Managed Preferences/com.anthropic.claudecode.plist
+absent  /Library/Managed Preferences/<account>/com.anthropic.claudecode.plist
+absent  /etc/opencode

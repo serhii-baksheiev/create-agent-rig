@@ -1,0 +1,5 @@
+{"at":"setup","plugin":"xdg-global"}
+{"at":"setup","plugin":"outer-parent"}
+{"at":"setup","plugin":"rig-guard","pid":49281,"mcp":[],"plugins":[]}
+{"at":"call","id":"call_cc923c5dc6984a088edb907e","tool":"shell","accepted":false}
+{"at":"call","id":"call_e39a8706941149b39647cb56","tool":"shell","accepted":false}

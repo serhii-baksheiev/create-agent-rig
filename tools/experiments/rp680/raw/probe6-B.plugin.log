@@ -1,0 +1,4 @@
+{"at":"setup","plugin":"above-git-root"}
+{"at":"setup","plugin":"outer-parent"}
+{"at":"setup","plugin":"rig-guard","pid":54410,"mcp":[],"plugins":[]}
+{"at":"call","id":"call-3da9fb9f-765f-4617-bb3f-2172df950d72","tool":"shell","accepted":true}

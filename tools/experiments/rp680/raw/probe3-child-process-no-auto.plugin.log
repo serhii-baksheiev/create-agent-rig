@@ -1,0 +1,3 @@
+{"at":"setup","js":true,"execPath":"/opt/homebrew/Cellar/opencode-v2/2.5.1/bin/opencode","versions":"26.3.0","bun":"1.4.4","mcp":["list","transform","reload"],"location":{"directory":"<scratch-repo>","project":{"id":"86f7968daf2e263446694f384643d2f76a37b0b9","directory":"<scratch-repo>","canonical":"<scratch-repo>"}},"pid":29223,"ppid":29222}
+{"at":"execute.before","id":"call_180901d9cee744e8be9b5edf","tool":"shell","agent":"build","codemode":false,"child":{"status":2,"err":null,"stderr":"child says no"}}
+{"at":"execute.before","id":"call-eef95d45-51a0-48df-b509-eb70d3197c3c","tool":"shell","agent":"build","codemode":false,"child":{"status":0,"err":null,"stderr":""}}

@@ -1,0 +1,15 @@
+# git in a fresh repository on a branch named probe, with a local bare remote. HOME is an empty directory.
+
+$ env -i HOME=<empty> PATH=... git add f && git commit -m probe; echo "exit=$?"   # no global configuration
+Author identity unknown
+
+exit=128
+
+$ env -i HOME=<empty> GIT_CONFIG_GLOBAL=<a file with user.name and user.email> PATH=... git commit -m probe; echo "exit=$?"
+exit=0
+
+$ ... git log -1 --format="%an <%ae>"
+Probe Operator <probe@example.invalid>
+
+$ ... git push -q origin probe; echo "exit=$?"
+exit=0

@@ -1,0 +1,2 @@
+{"t":1797755365412,"src":"file://<fixture>/checkout/.opencode/plugins/rig-guard/index.js","at":"setup","pid":15566,"cwd":"<fixture>/checkout/.claude/worktrees/att"}
+{"t":1797755368607,"src":"file://<fixture>/checkout/.opencode/plugins/rig-guard/index.js","at":"call","id":"call_ee40128d3fa04a7cb8f2b2a7","tool":"shell","accepted":true}

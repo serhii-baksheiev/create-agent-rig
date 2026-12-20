@@ -1,0 +1,33 @@
+[
+  {
+    "type": "directory",
+    "path": "<fixture2>/xdgA/config/opencode"
+  },
+  {
+    "type": "document",
+    "path": "<fixture2>/outer/nest/repo/opencode.json",
+    "info": {
+      "mcp": {
+        "servers": {
+          "probe-server": {
+            "type": "local",
+            "command": ["node", "-e", "setInterval(()=>{},1000)"],
+            "disabled": false
+          }
+        }
+      }
+    }
+  },
+  {
+    "type": "directory",
+    "path": "<fixture2>/.opencode"
+  },
+  {
+    "type": "directory",
+    "path": "<fixture2>/outer/.opencode"
+  },
+  {
+    "type": "directory",
+    "path": "<fixture2>/outer/nest/repo/.opencode"
+  }
+]

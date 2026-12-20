@@ -146,6 +146,9 @@ The runner's v0 scope is narrow on purpose:
 - no Codex runner, no OpenCode runner, no Windows runner, no PR/gate
   automation, no multi-host.
 
+Decision 8 below decides an OpenCode executor. Until it ships, the list
+above is still what a rig has.
+
 ## Decision 6 — the runner owns none of the gate vocabulary (RP-604)
 
 The runner launches, observes and stops sessions. It does not decide verdicts,
@@ -158,6 +161,317 @@ The preview therefore does not open a PR or run a gate.
 - After two weeks of real work without lower consumption or fewer silent
   stops, return to native harness loops.
 - No token-savings claim.
+
+## Decision 8 — an OpenCode executor under the same contract (RP-680; decided, not shipped)
+
+Owner decision RP-535 c26163 brings the runner to OpenCode in 1.9.0. This
+section is the design that decision is built to. Nothing in it is on disk
+yet: no dispatcher, no plugin, no configuration key. A reader who needs to
+know what a rig can do today reads Decisions 2 and 5, not this one.
+
+**What was measured first.** Decision 7 allows no runner for a client whose
+headless protections cannot be proven, and RP-538 and RP-615 found that
+OpenCode runs none of the rig's hooks. That finding is about the Claude Code
+and Codex hook wiring, which OpenCode does not read. Probes of OpenCode
+2.5.1 on macOS (generator evidence, absent in a generated rig:
+`tools/experiments/rp680/REPORT.md`) found what the design below is built
+from. The result numbers in this section are that report's.
+
+- A project plugin loads in a headless session with no prompt, sees each
+  tool call before it runs, refuses it by throwing, and can decide by
+  running a child process (results 1 to 4).
+- A plugin can refuse every call until a file appears that something
+  outside the session writes (result 15).
+- OpenCode also loads plugins from each parent directory of the session
+  directory that the probes tried, and from its global configuration
+  directory (results 12 and 14), and starts a server the project's configuration declares (result
+  18). What the plugin can list about its own session showed neither
+  (results 18 and 19).
+- A plugin whose `setup` throws does not stop the session, and the prompt
+  cannot be held back until the plugin has loaded (results 16 and 17).
+- OpenCode prints the list of what a session in a given directory and
+  environment will read, before any session starts (results 22 and 23).
+- In a runner worktree, which sits inside the operator's checkout, one copy
+  of the plugin loads, and it is the checkout's copy (results 20 and 21).
+- A `shell` call names its working directory in a field of its input, the
+  command runs there and not in the session directory, and the plugin sees
+  that field before the call runs (result 25).
+- With the four OpenCode directories relocated and an empty home directory
+  outside the checkout, a session has none of the operator's stored logins
+  and is offered only the models that need none (result 26).
+- Which instruction files a session reads depends on where its home
+  directory is. In a fixture, a home directory above the checkout gave the
+  session every instruction file from the worktree up to it; one outside
+  the checkout that held `.claude/CLAUDE.md` gave it that file; an empty
+  one outside the checkout gave it only the worktree's (result 28). The
+  operator's real home directory was not tried.
+
+Nothing is claimed for any other version or host. The design holds an
+attempt on one rather than running it, with the one exception the next
+paragraph names.
+
+**One rule under all of it: only what was measured passes.** A tool or an
+input field no probe saw in a call is refused. A client version other than
+the measured one holds the attempt, and so does a host that is not macOS on
+Apple silicon; the macOS version is not pinned, which is the one place the
+rule is stretched past what was measured, because a patch update of the
+operating system would otherwise stop every attempt. A source of
+configuration holds the attempt unless it is one of the three directories
+named below. Where the rule cannot be applied because nothing shows whether
+a thing is there, the limits at the end say so by name.
+
+**Shape.**
+
+- One plugin, shipped with the runner layer, hands each tool call to the
+  rig's existing guard scripts in a child process. There is no second guard
+  implementation: the plugin only translates OpenCode's call into the input
+  those scripts already read, under the tool name Claude Code would give
+  it. For `shell`, `write` and `edit`, the guards it runs are the ones the
+  checkout's `.claude/settings.json` wires for that name, with the arguments
+  that file gives them. The wiring names each guard under the project
+  directory; the plugin runs the checkout's copy of that file, not the
+  worktree's. A guard child gets
+  `PATH`, `TMPDIR`, `LANG`, `USER`, the session's `HOME`, and
+  `CLAUDE_PROJECT_DIR` set to the worktree, which is where the guards read
+  their project directory from, and no other variable. Its working
+  directory is the worktree.
+- The plugin accepts a call only with the input fields it was measured
+  with, and refuses a call that carries any other. For `shell` those are
+  `command` and `workdir` (result 25). A `workdir` reaches the guards as a
+  leading `cd` to that directory, joined to the command with `&&`, in the
+  command they read, which is how the same command reaches them under
+  Claude Code, so a guard that tracks the working directory through the
+  command text judges where the command will run. The directory is made
+  absolute against the worktree and written in single quotes; a `workdir`
+  that holds a single quote or a line break is refused. A `shell` call that asks to run in the background is refused by the
+  same rule: that field was never measured.
+- A guard passes a call only when it exits 0 and prints either nothing or a
+  decision that allows the call. The rig's guards refuse in two ways, by
+  exit 2 and by a decision printed with exit 0, and both are refusals here.
+  Anything else refuses the call too: a printed decision that asks, or one
+  the plugin cannot read, a spawn error, a timeout, a missing interpreter,
+  any other exit. There is nobody to ask in a headless session. This is the required-integration exception
+  to fail-open that `.claude/rules/invariants.md` names for Probity, taken
+  for the same reason: the record of a judged call is what the attempt is
+  trusted on. That rule says its exception changes no other guard's error
+  handling, so the change that ships the plugin amends the rule to name
+  this second case. A guard that exits 0 and prints nothing after an error
+  of its own is still a pass, as it is under Claude Code.
+- The plugin understands a closed list of tools, the ones a probe saw
+  called (result 2). `read` passes. `shell` goes to the shell guards.
+  `write` and `edit` go to the edit guards, with the file path made
+  absolute against the worktree. `subagent` passes because a subagent's own
+  calls reach the same hook; the guard `.claude/settings.json` wires for
+  Claude Code's subagent tool is not run, which the last paragraph of this
+  decision states. Every tool not named in this bullet is
+  refused. That includes `glob`, `grep`, `list` and `skill`, which no probe
+  saw called, so a session searches and lists through `shell`; the web
+  tools; the three MCP readers and any tool of a declared server; the file
+  tools whose input shape was not measured; and the code-execution tool,
+  whose inner calls were not measured.
+- The plugin attests. It writes one record when it loads and one per call,
+  into the attempt directory. The load record carries the plugin file's
+  digest and the directory and process it runs in. A call record carries
+  the call's id, tool and session, and what the guards answered. Neither
+  carries a tool's input.
+- The plugin refuses every call until the dispatcher has accepted its load
+  record and written an acceptance file into the attempt directory.
+- The dispatcher starts a fresh `opencode run --standalone --format json`
+  session in the attempt worktree. Its environment is exactly this, and
+  nothing ambient: `PATH`, `TMPDIR`, `LANG` and `USER` as the Claude
+  dispatcher's minimal environment has them; `HOME`, set to an empty
+  directory the attempt owns, outside the checkout; `XDG_CONFIG_HOME`,
+  `XDG_DATA_HOME`, `XDG_STATE_HOME` and `XDG_CACHE_HOME`, set to four more
+  empty directories the attempt owns; `RIG_RUN_DIR`, the attempt directory,
+  as the Claude dispatcher sets it; and `GIT_CONFIG_GLOBAL`, naming a file
+  the attempt owns that holds two keys and nothing else, `user.name` and
+  `user.email`. The dispatcher reads those two values before the start, for
+  the checkout, in its own environment, and holds the attempt if either is
+  empty. An empty home directory takes git's identity with it, and a file
+  of that shape gave it back (result 29). The operator's own global git
+  configuration is not named: it was not measured, and a session could
+  write to it. `HOME`, the four directories and `GIT_CONFIG_GLOBAL` are
+  where this environment differs from the Claude dispatcher's, apart from
+  the token that one passes when it is configured with one; results 26
+  and 28 were measured with `HOME` and the four directories set this way.
+- **Before the start**, the dispatcher holds the attempt unless all of this
+  is true. What a session loads is settled here, because nothing the
+  session reports about itself showed it.
+  - `opencode --version --standalone`, run with the session's environment,
+    exits 0 and prints the version the report measured, and the host is
+    macOS on Apple silicon. A
+    newer OpenCode gets in by a new probe and a change to this list, never
+    by an upgrade on the operator's machine.
+  - `opencode auth list --standalone` and `opencode models --standalone`,
+    run with the session's environment, each exit 0. The first, with
+    colour codes removed, prints the line "No authenticated integrations".
+    The second prints at least one model, and the provider part of every
+    name it prints, the text before the first `/`, is exactly `opencode`
+    (result 26). Any other answer holds the attempt, an empty one
+    included: without `--standalone` these commands can fail and print
+    nothing, which is not an answer.
+  - None of the seven system-wide paths the report found in the client
+    exists (result 27): the client's own directory under
+    `/Library/Application Support/`, `/etc/opencode`, its managed-preferences
+    file at the machine-wide and the per-account place, and the three the
+    Claude Code module inside it names. The per-account directory is the
+    name of the account the runner runs as, taken from the system's account
+    record and not from `USER`. The check is existence only. When the
+    client reads each of them was not measured, so the presence of any one
+    holds the attempt; on a machine where Claude Code itself is managed by
+    an administrator, that is every attempt.
+  - The checkout's `.opencode/` tree holds exactly the files the runner
+    layer ships there, and nothing else: no second plugin, no custom tool,
+    no agent definition, no configuration file. Where the rig has an
+    install manifest, each file also has the hash the manifest records.
+  - The worktree's `.opencode/` tree, its `.claude/settings.json`, and the
+    guard scripts that file wires with the modules they import, are
+    byte-for-byte what the checkout has.
+  - OpenCode's own list of what it will read, asked for in the worktree
+    with the session's environment, names three directories and nothing
+    else: the attempt-owned configuration directory, the checkout's
+    `.opencode/` and the worktree's `.opencode/`. Any configuration
+    document in the list holds the attempt, wherever it is and under either
+    file name, and so does any other directory. No MCP server is allowed at
+    all, which is what the Claude dispatcher's server list does when it is
+    left at its empty default.
+  - The session's environment holds the names listed above and no other,
+    so none whose name begins `OPENCODE_` is among them.
+- `.opencode/` joins the protected rulebook paths, so an unattended session
+  may not edit it.
+- **At the start**, the dispatcher reads the load record. It expects
+  exactly one. It accepts one whose source is the checkout's plugin file,
+  whose digest is that file's, and whose working directory is the
+  worktree, and then writes the acceptance file. If the first line of the
+  session stream arrives and no accepted record is there, or none arrives
+  within a bounded wait, the dispatcher ends the session.
+- **After the session**, the dispatcher compares the stream with the
+  records. The comparison runs one way: a record with no stream entry is a
+  subagent call (result 6). It also compares the checkout's `.opencode/`
+  tree, its `.claude/settings.json` and the guard files, with the modules
+  they import, with what they were before the start, the way the runner already compares its own scripts
+  after a session: `test/template/runner-cli.test.ts` (absent in a
+  generated rig) › "holds runner-scripts-changed and spawns no DoD check
+  when the session edits the main checkout's check-run.mjs".
+- **The attempt's outcome is `hold`** in each of these cases, whatever the
+  session pushed and whether or not it called a tool: a check before the
+  start failed; no load record was accepted, or more than one was written;
+  the dispatcher ended the session; a tool call in the stream has no
+  record; a call record names a tool outside the closed list; the plugin,
+  the wiring or a guard file changed during the session. The item's
+  "hold on a missing init" is the load record. Its "hold on unexpected
+  servers" is the list of what OpenCode will read. Its "hold on unexpected
+  tools" is the last case: OpenCode ships tools the plugin does not
+  understand (result 8), so a call to one is refused when it is made and
+  holds the attempt afterwards.
+- The executor model is one of the `opencode` provider's models, the ones
+  OpenCode offers with no login and no configuration. A provider that
+  needs a configuration entry or a credential, a local model or a
+  subscription for two, is not part of this decision: the check above
+  holds an attempt that is offered one, and each gets in by its own probe
+  and a change to this record. Decision 5 still stands: a Claude model
+  runs only through Claude Code. The rule is about the model, so the
+  configuration refuses the model by name, on any provider: an executor
+  model whose provider is Anthropic, or whose model name contains `claude`
+  in any letter case, is not a valid configuration. A provider that serves
+  a Claude model under a name without that word is not recognised; that is
+  a limit of a check by name.
+- No provider credential is passed to a session under this decision, and
+  no ambient value is: the session's environment is the list above. The
+  item this decision answers asks for credential handling equal to
+  `claudeTokenFile`. With no credentialed provider admitted there is no
+  credential to handle, so that part of the item is moved, as a scope
+  correction recorded on the item, to RP-681 and RP-683, the two items
+  that admit such a provider. What they inherit from here is the shape: a file
+  under the `claudeTokenFile` rules, the value given to the session child
+  only, never logged, and its literal value joined to what the pushed diff
+  is searched for.
+- Otherwise everything after the session is unchanged: the observer, the
+  scope and credential check over the pushed diff, the outside checks and
+  the terminal record do not know which client ran.
+
+**Threat model.** Decision 2's model and its limits line stand, unchanged.
+Decision 2 puts operator account connectors loaded into an unattended
+session in scope. Here that case is closed before the start and not
+narrowed: a session with a stored login in effect is held, so there is no
+login for OpenCode to fetch configuration for. The rest is specific to this
+client.
+
+- In scope: a session that runs with the plugin or the guards it runs
+  missing or different from what the operator's checkout has when the
+  attempt starts; a second plugin, a custom tool, a configuration file or a
+  declared server, in the worktree, in a parent directory or in the
+  operator's global OpenCode configuration; a tool the plugin does not
+  understand; a guard that did not run being counted as one that passed.
+- Out of scope, stated as limits:
+  - A session that deliberately defeats the plugin from inside its own
+    process. The plugin runs in the OpenCode process and is not a boundary
+    against it.
+  - A session whose plugin did not load, between its first stream line and
+    the moment the dispatcher ends it. The probe saw a call complete 0.55 s
+    after the step started (result 16). In that window no guard runs, a
+    command the guards would refuse can run, and the hold that follows
+    undoes nothing. The checks before the start make a missing plugin
+    unlikely; they do not make this window zero. Two starts that might
+    close it were not measured, and the report names them.
+  - Child processes a session leaves behind when the dispatcher ends it.
+  - A system-wide configuration kept anywhere other than the seven paths
+    the report found. The check before the start looks at those seven and
+    nothing else, and the search that found them is a set of patterns over
+    the client's strings, not a reading of how it finds configuration.
+  - Skill directories. Which ones a session finds was not measured. A
+    skill call is refused, so a skill's text is not loaded by one; whether
+    the names and descriptions of the skills the client finds reach the
+    session's prompt without a call was not measured either.
+  - What git no longer gets from the operator's global configuration. The
+    session's git has the two identity keys and nothing else of it: no
+    included file, no global ignore file, no global hooks directory, no
+    credential helper or URL rewrite or signing setting that file sets. A
+    file only a global ignore kept out of a commit is a candidate for one,
+    and a hook the operator runs on every commit does not run; the search
+    over the pushed diff is what is left. An identity the operator's
+    configuration gives only to some repositories is the one read for the
+    checkout before the start.
+  - A push. Only a push to a local repository was measured (result 29).
+    Whether a push that needs a key or a stored credential still finds it
+    from a session whose home directory is empty was not; if it does not,
+    the push fails and the attempt ends as one that did not push.
+  - The macOS version, which the rule above leaves unpinned.
+  - The calls judged between a guard file being replaced during the session
+    and the session's end. The comparison after the session holds the
+    attempt; it does not undo what a replaced guard let through.
+  - An attempt on a machine where the operator's home directory holds an
+    `.opencode/` directory above the checkout. It is a parent directory, so
+    the list is expected to name it and every attempt to hold. Not measured.
+  - A credential the operator keeps somewhere a session can still read
+    with the operator's privileges, a keychain entry for one. Relocating
+    the directories takes the login out of what OpenCode uses (result 26);
+    it does not remove the operator's files, as the preview does not
+    remove the operator's keychain entry.
+  - A session attached to the operator's background OpenCode service,
+    which `--standalone` is meant to prevent and which was not measured
+    against a running service.
+- The attestation proves the plugin loaded and what the guards answered for
+  the calls the stream shows. It does not prove what a guard would have
+  said about a call the stream does not show.
+
+**How this meets Decision 7.** Decision 7 allows no runner for a client
+whose headless protections cannot be proven. They are proven here for one
+version of the client, and the first check before the start holds any
+other version and any host that is not macOS on Apple silicon. Not proven
+is every entry of the out-of-scope list above. That list, and not a
+summary of it, is what the release states and what the owner is asked to
+accept. The executor therefore ships as experimental, and not as a second
+supported client. Whether experimental is enough for Decision 7 is
+the owner's to confirm when the release candidate is accepted; this record
+does not amend Decision 7.
+
+**What this decision does not do.** It applies no routing rule to a
+subagent the session starts: the guard that refuses a model override under
+Claude Code has no counterpart here. It does not make OpenCode a third
+harness. There is no OpenCode projection of the rules, skills, agents, stop
+gate or usage hooks, and `doctor` does not certify an OpenCode session. The
+executor exists only under the runner, for operator-chosen items.
 
 ## What this does not cover, and what it supersedes
 
