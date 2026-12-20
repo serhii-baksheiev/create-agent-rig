@@ -45,6 +45,21 @@
  * `RP-685` describe blocks, for every refused and accepted shape. Every
  * violation here is the same `invalid-items` reason every other `items`
  * shape violation already uses.
+ *
+ * RP-685 round 1 — "one exact file" is enforced, not just claimed.
+ * `isAllowEligiblePath` below refuses, before the family-prefix test ever
+ * runs: a backslash or a control character (U+0000–U+001F, U+007F) anywhere
+ * in the entry; a path component, once split on `/`, that is empty, `.`, or
+ * `..`, or that ends in a dot or a space, or starts with a space; and a final
+ * component whose name ends — case-insensitively — in `.mjs`, `.cjs`, `.js`,
+ * `.ts`, `.sh` or `.py`. The last rule means `allow` names a rulebook
+ * DOCUMENT, never a script, even one that otherwise sits in an
+ * allow-eligible family (a skill's own `.mjs` helper, a hook-shaped `.sh`).
+ * See `test/template/runner-config.test.ts` (absent in a generated rig) ›
+ * "refuses an allow entry with %s" (the non-exact-spelling table) and ›
+ * "refuses %s, a script file name, even though its family is otherwise
+ * allow-eligible", and › "still accepts a plain document in each
+ * allow-eligible family".
  */
 
 import { isAbsolute } from 'node:path';
@@ -92,10 +107,48 @@ const ALLOW_ELIGIBLE_DIR_PREFIXES = Object.freeze([
 const ALLOW_ELIGIBLE_FILES = Object.freeze(['AGENTS.md', 'CLAUDE.md']);
 const GLOB_CHARACTERS = /[*?[\]{}]/;
 
+// RP-685 round 1 — one forward pass over `entry` by character code, no
+// regular expression: a backslash, or a control character (U+0000–U+001F,
+// U+007F).
+function hasControlOrBackslashCharacter(entry) {
+  for (let i = 0; i < entry.length; i += 1) {
+    const code = entry.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f || code === 0x5c) return true;
+  }
+  return false;
+}
+
+// RP-685 round 1 finding (D) — `allow` names a document, never a script.
+const SCRIPT_EXTENSIONS = Object.freeze(['.mjs', '.cjs', '.js', '.ts', '.sh', '.py']);
+
+/**
+ * RP-685 round 1 finding (C) — is any `/`-split component of the entry NOT
+ * "one exact file name": empty (a doubled slash), `.` or `..`, or a
+ * component ending in a dot or a space, or starting with a space. One
+ * bounded pass over an already-bounded array (`entry.split('/')`), never a
+ * second regex over the whole string.
+ */
+const hasIneligibleComponent = (components) =>
+  components.some((component) => {
+    if (component === '' || component === '.' || component === '..') return true;
+    if (component.endsWith('.') || component.endsWith(' ')) return true;
+    return component.startsWith(' ');
+  });
+
+/** Case-insensitive, final-component-only — see finding (D) above. */
+const endsWithScriptExtension = (finalComponent) => {
+  const folded = finalComponent.toLowerCase();
+  return SCRIPT_EXTENSIONS.some((extension) => folded.endsWith(extension));
+};
+
 /** Shape + family check for one `items[].allow` entry — see this file's header. */
 const isAllowEligiblePath = (entry) => {
   if (typeof entry !== 'string' || entry === '') return false;
   if (entry.endsWith('/') || GLOB_CHARACTERS.test(entry)) return false;
+  if (hasControlOrBackslashCharacter(entry)) return false;
+  const components = entry.split('/');
+  if (hasIneligibleComponent(components)) return false;
+  if (endsWithScriptExtension(components[components.length - 1])) return false;
   if (ALLOW_ELIGIBLE_FILES.includes(entry)) return true;
   return ALLOW_ELIGIBLE_DIR_PREFIXES.some(
     (prefix) => entry.startsWith(prefix) && entry.length > prefix.length,

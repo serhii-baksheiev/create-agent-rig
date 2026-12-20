@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { chmod, mkdir, mkdtemp, realpath, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, realpath, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -1472,6 +1472,420 @@ describe('RP-685 — verifyAttemptDiff: the per-item rulebook allow list', () =>
       });
 
       expect(result).toEqual({ ok: true });
+    });
+  });
+});
+
+/**
+ * RP-685 round-1 review finding (A) — the rulebook loop above (lines ~205-215
+ * of `verify.mjs`) decides a rulebook path against `allow` INSTEAD of the
+ * symlink/gitlink/scope checks, via `if (isRulebookPath(entry.path)) continue;`
+ * in the scope loop right after it. That `continue` skips the
+ * `entry.newMode === '120000' || '160000'` refusal for every rulebook path —
+ * including one that IS on the item's own allow list — so a symlink or
+ * gitlink written at an allow-listed rulebook path is, today, swept for
+ * secrets like any other blob and accepted. The fixtures below mirror "refuses
+ * new in-scope symlink and gitlink entries…" above (same `update-index
+ * --cacheinfo` technique), but allow-listed rather than scoped.
+ */
+describe('RP-685 round 1 — verifyAttemptDiff: a symlink or gitlink at an allow-listed rulebook path', () => {
+  it('refuses an existing allow-listed rule file type-changed to a symlink', async (ctx) => {
+    skipUnless(ctx, process.platform !== 'win32', WIN32_REASON);
+    await withRoot(async (root) => {
+      const token = '1a2b3c4d';
+      const { origin, clone } = await setupRepo(root);
+      await mkdir(path.join(clone, '.claude', 'rules'), { recursive: true });
+      await writeFile(
+        path.join(clone, '.claude', 'rules', 'workflow.md'),
+        'ordinary rule text\n',
+        'utf8',
+      );
+      gitOk(['add', '-A'], clone);
+      gitOk(['commit', '-q', '-m', 'add the rule file as an ordinary file'], clone);
+      const baseWithFile = gitOk(['rev-parse', 'HEAD'], clone);
+
+      const targetBlobId = gitOkInput(['hash-object', '-w', '--stdin'], clone, '../outside-target');
+      gitOk(
+        [
+          'update-index',
+          '--add',
+          '--cacheinfo',
+          `120000,${targetBlobId},.claude/rules/workflow.md`,
+        ],
+        clone,
+      );
+      gitOk(['commit', '-q', '-m', 'type-change the rule file to a symlink'], clone);
+      const treeEntry = gitOk(['ls-tree', 'HEAD', '--', '.claude/rules/workflow.md'], clone).split(
+        /\s+|\t/,
+      );
+      expect(treeEntry).toEqual(['120000', 'blob', targetBlobId, '.claude/rules/workflow.md']);
+      const head = pushAttempt(clone, origin, `attempt-${token}`);
+
+      const compiled = await compileScope(['src/**']);
+      if (!compiled.ok) throw new Error(`fixture scope failed to compile: ${compiled.reason}`);
+
+      const { verifyAttemptDiff } = await load();
+      const result = await verifyAttemptDiff({
+        gitDir: origin,
+        base: baseWithFile,
+        head,
+        scope: compiled.scope,
+        tokenValues: [token],
+        allow: ['.claude/rules/workflow.md'],
+      });
+
+      expect(result).toEqual({
+        refused: 'diff-out-of-scope',
+        reason: 'a new symlink or gitlink is never in scope',
+      });
+    });
+  });
+
+  it('refuses a new symlink written at an allow-listed CLAUDE.md', async (ctx) => {
+    skipUnless(ctx, process.platform !== 'win32', WIN32_REASON);
+    await withRoot(async (root) => {
+      const token = '2b3c4d5e';
+      const { origin, clone, base } = await setupRepo(root);
+      const objectId = gitOkInput(['hash-object', '-w', '--stdin'], clone, '../outside-target');
+      gitOk(['update-index', '--add', '--cacheinfo', `120000,${objectId},CLAUDE.md`], clone);
+      gitOk(['commit', '-q', '-m', 'add a new symlink at CLAUDE.md'], clone);
+      const treeEntry = gitOk(['ls-tree', 'HEAD', '--', 'CLAUDE.md'], clone).split(/\s+|\t/);
+      expect(treeEntry).toEqual(['120000', 'blob', objectId, 'CLAUDE.md']);
+      const head = pushAttempt(clone, origin, `attempt-${token}`);
+
+      const compiled = await compileScope(['src/**']);
+      if (!compiled.ok) throw new Error(`fixture scope failed to compile: ${compiled.reason}`);
+
+      const { verifyAttemptDiff } = await load();
+      const result = await verifyAttemptDiff({
+        gitDir: origin,
+        base,
+        head,
+        scope: compiled.scope,
+        tokenValues: [token],
+        allow: ['CLAUDE.md'],
+      });
+
+      expect(result).toEqual({
+        refused: 'diff-out-of-scope',
+        reason: 'a new symlink or gitlink is never in scope',
+      });
+    });
+  });
+
+  it('refuses a gitlink written at an allow-listed AGENTS.md', async (ctx) => {
+    skipUnless(ctx, process.platform !== 'win32', WIN32_REASON);
+    await withRoot(async (root) => {
+      const token = '3c4d5e6f';
+      const { origin, clone, base } = await setupRepo(root);
+      gitOk(['update-index', '--add', '--cacheinfo', `160000,${base},AGENTS.md`], clone);
+      gitOk(['commit', '-q', '-m', 'add a gitlink at AGENTS.md'], clone);
+      const treeEntry = gitOk(['ls-tree', 'HEAD', '--', 'AGENTS.md'], clone).split(/\s+|\t/);
+      expect(treeEntry).toEqual(['160000', 'commit', base, 'AGENTS.md']);
+      const head = pushAttempt(clone, origin, `attempt-${token}`);
+
+      const compiled = await compileScope(['src/**']);
+      if (!compiled.ok) throw new Error(`fixture scope failed to compile: ${compiled.reason}`);
+
+      const { verifyAttemptDiff } = await load();
+      const result = await verifyAttemptDiff({
+        gitDir: origin,
+        base,
+        head,
+        scope: compiled.scope,
+        tokenValues: [token],
+        allow: ['AGENTS.md'],
+      });
+
+      expect(result).toEqual({
+        refused: 'diff-out-of-scope',
+        reason: 'a new symlink or gitlink is never in scope',
+      });
+    });
+  });
+});
+
+/**
+ * RP-685 round-1 review finding (B) — these pin behaviour the suite above
+ * does not demonstrate: the rulebook-allow loop runs and refuses BEFORE
+ * `scope` is even consulted (so a scope of `['**']` is no wider a door than
+ * any other), and the match against `allow` is always a literal comparison
+ * of the diff's own path text — never a canonicalised one — so a deletion, a
+ * mode-only change, a moved-away path (the diff is read with
+ * `--no-renames`), a miscased path, and a trailing-dot path are all judged
+ * exactly like an ordinary edit at the same text. Each test below is
+ * independently proven non-vacuous: every one of them was run once against a
+ * one-line mutation of `verify.mjs`'s rulebook-allow loop and observed to
+ * fail before the mutation was reverted byte-for-byte (see this task's
+ * report for the mutation diff and the failing output).
+ */
+describe('RP-685 round 1 — verifyAttemptDiff: pinning the existing allow-list behaviour against broad scope and diff edge cases', () => {
+  it('holds an off-list rulebook path to rulebook-outside-allow even when scope is the single globstar **', async (ctx) => {
+    skipUnless(ctx, process.platform !== 'win32', WIN32_REASON);
+    await withRoot(async (root) => {
+      const token = '4d5e6f7a';
+      const { origin, clone, base } = await setupRepo(root);
+      await mkdir(path.join(clone, '.claude', 'rules'), { recursive: true });
+      await writeFile(path.join(clone, '.claude', 'rules', 'x.md'), 'rule text\n', 'utf8');
+      gitOk(['add', '-A'], clone);
+      gitOk(['commit', '-q', '-m', 'edit a rulebook rule file'], clone);
+      const head = pushAttempt(clone, origin, `attempt-${token}`);
+
+      const compiled = await compileScope(['**']);
+      if (!compiled.ok) throw new Error(`fixture scope failed to compile: ${compiled.reason}`);
+
+      const { verifyAttemptDiff } = await load();
+      const result = await verifyAttemptDiff({
+        gitDir: origin,
+        base,
+        head,
+        scope: compiled.scope,
+        tokenValues: [token],
+        allow: ['.claude/rules/other.md'],
+      });
+
+      expect(result).toEqual({ refused: 'rulebook-outside-allow', reason: expect.any(String) });
+    });
+  });
+
+  it('completes an on-list rulebook path even when scope is the single globstar **', async (ctx) => {
+    skipUnless(ctx, process.platform !== 'win32', WIN32_REASON);
+    await withRoot(async (root) => {
+      const token = '5e6f7a8b';
+      const { origin, clone, base } = await setupRepo(root);
+      await mkdir(path.join(clone, '.claude', 'rules'), { recursive: true });
+      await writeFile(path.join(clone, '.claude', 'rules', 'x.md'), 'rule text\n', 'utf8');
+      gitOk(['add', '-A'], clone);
+      gitOk(['commit', '-q', '-m', 'edit a rulebook rule file'], clone);
+      const head = pushAttempt(clone, origin, `attempt-${token}`);
+
+      const compiled = await compileScope(['**']);
+      if (!compiled.ok) throw new Error(`fixture scope failed to compile: ${compiled.reason}`);
+
+      const { verifyAttemptDiff } = await load();
+      const result = await verifyAttemptDiff({
+        gitDir: origin,
+        base,
+        head,
+        scope: compiled.scope,
+        tokenValues: [token],
+        allow: ['.claude/rules/x.md'],
+      });
+
+      expect(result).toEqual({ ok: true });
+    });
+  });
+
+  it('holds an off-list .claude/rules/x.md to rulebook-outside-allow under the narrower scope .claude/rules/**', async (ctx) => {
+    skipUnless(ctx, process.platform !== 'win32', WIN32_REASON);
+    await withRoot(async (root) => {
+      const token = '6f7a8b9c';
+      const { origin, clone, base } = await setupRepo(root);
+      await mkdir(path.join(clone, '.claude', 'rules'), { recursive: true });
+      await writeFile(path.join(clone, '.claude', 'rules', 'x.md'), 'rule text\n', 'utf8');
+      gitOk(['add', '-A'], clone);
+      gitOk(['commit', '-q', '-m', 'edit a rulebook rule file'], clone);
+      const head = pushAttempt(clone, origin, `attempt-${token}`);
+
+      const compiled = await compileScope(['.claude/rules/**']);
+      if (!compiled.ok) throw new Error(`fixture scope failed to compile: ${compiled.reason}`);
+
+      const { verifyAttemptDiff } = await load();
+      const result = await verifyAttemptDiff({
+        gitDir: origin,
+        base,
+        head,
+        scope: compiled.scope,
+        tokenValues: [token],
+        allow: ['.claude/rules/other.md'],
+      });
+
+      expect(result).toEqual({ refused: 'rulebook-outside-allow', reason: expect.any(String) });
+    });
+  });
+
+  it('holds the deletion of an off-list rulebook file to rulebook-outside-allow', async (ctx) => {
+    skipUnless(ctx, process.platform !== 'win32', WIN32_REASON);
+    await withRoot(async (root) => {
+      const token = '7a8b9c0d';
+      const { origin, clone } = await setupRepo(root);
+      await mkdir(path.join(clone, '.claude', 'rules'), { recursive: true });
+      await writeFile(path.join(clone, '.claude', 'rules', 'workflow.md'), 'rule text\n', 'utf8');
+      gitOk(['add', '-A'], clone);
+      gitOk(['commit', '-q', '-m', 'add the rule file'], clone);
+      const baseWithFile = gitOk(['rev-parse', 'HEAD'], clone);
+
+      await unlink(path.join(clone, '.claude', 'rules', 'workflow.md'));
+      gitOk(['add', '-A'], clone);
+      gitOk(['commit', '-q', '-m', 'delete the rule file'], clone);
+      const head = pushAttempt(clone, origin, `attempt-${token}`);
+
+      const compiled = await compileScope(['**']);
+      if (!compiled.ok) throw new Error(`fixture scope failed to compile: ${compiled.reason}`);
+
+      const { verifyAttemptDiff } = await load();
+      const result = await verifyAttemptDiff({
+        gitDir: origin,
+        base: baseWithFile,
+        head,
+        scope: compiled.scope,
+        tokenValues: [token],
+      });
+
+      expect(result).toEqual({ refused: 'rulebook-outside-allow', reason: expect.any(String) });
+    });
+  });
+
+  it('holds the deletion side of a rulebook-path move to rulebook-outside-allow, since the diff is read with --no-renames', async (ctx) => {
+    skipUnless(ctx, process.platform !== 'win32', WIN32_REASON);
+    await withRoot(async (root) => {
+      const token = '8b9c0d1e';
+      const { origin, clone } = await setupRepo(root);
+      await mkdir(path.join(clone, '.claude', 'rules'), { recursive: true });
+      await writeFile(path.join(clone, '.claude', 'rules', 'workflow.md'), 'rule text\n', 'utf8');
+      gitOk(['add', '-A'], clone);
+      gitOk(['commit', '-q', '-m', 'add the rule file'], clone);
+      const baseWithFile = gitOk(['rev-parse', 'HEAD'], clone);
+
+      await mkdir(path.join(clone, 'docs'), { recursive: true });
+      await unlink(path.join(clone, '.claude', 'rules', 'workflow.md'));
+      await writeFile(path.join(clone, 'docs', 'workflow.md'), 'rule text\n', 'utf8');
+      gitOk(['add', '-A'], clone);
+      gitOk(['commit', '-q', '-m', 'move the rule file out of the rulebook'], clone);
+
+      // Independent confirmation this really is read as a delete + an add,
+      // never a rename: `--no-renames` is exactly the flag `verify.mjs`
+      // itself diffs with.
+      const rawDiff = gitOk(['diff', '--raw', '--no-renames', baseWithFile, 'HEAD'], clone);
+      const paths = rawDiff
+        .trim()
+        .split('\n')
+        .map((line) => line.split(/\s+|\t/).pop());
+      expect(paths.slice().sort()).toEqual(
+        ['.claude/rules/workflow.md', 'docs/workflow.md'].sort(),
+      );
+
+      const head = pushAttempt(clone, origin, `attempt-${token}`);
+
+      const compiled = await compileScope(['**']);
+      if (!compiled.ok) throw new Error(`fixture scope failed to compile: ${compiled.reason}`);
+
+      const { verifyAttemptDiff } = await load();
+      const result = await verifyAttemptDiff({
+        gitDir: origin,
+        base: baseWithFile,
+        head,
+        scope: compiled.scope,
+        tokenValues: [token],
+      });
+
+      expect(result).toEqual({ refused: 'rulebook-outside-allow', reason: expect.any(String) });
+    });
+  });
+
+  it('holds a mode-only exec-bit change on an off-list rulebook file to rulebook-outside-allow', async (ctx) => {
+    skipUnless(ctx, process.platform !== 'win32', WIN32_REASON);
+    const available = modeBitsExist();
+    skipUnless(ctx, available.ok, available.reason);
+    await withRoot(async (root) => {
+      const token = '9c0d1e2f';
+      const { origin, clone } = await setupRepo(root);
+      await mkdir(path.join(clone, '.claude', 'rules'), { recursive: true });
+      await writeFile(path.join(clone, '.claude', 'rules', 'workflow.md'), 'rule text\n', 'utf8');
+      gitOk(['add', '-A'], clone);
+      gitOk(['commit', '-q', '-m', 'add the rule file'], clone);
+      const baseWithFile = gitOk(['rev-parse', 'HEAD'], clone);
+
+      await chmod(path.join(clone, '.claude', 'rules', 'workflow.md'), 0o755);
+      gitOk(['add', '-A'], clone);
+      gitOk(['commit', '-q', '-m', 'flip the exec bit on the rule file, nothing else'], clone);
+      // Independent oracle this really is a mode-only change, same technique
+      // as the exec-bit tests above.
+      const rawDiff = gitOk(['diff', '--raw', baseWithFile, 'HEAD'], clone);
+      const fields = rawDiff.trim().split(/\s+/);
+      expect(fields.slice(0, 2)).toEqual([':100644', '100755']);
+      expect(fields[2]).toBe(fields[3]);
+      const head = pushAttempt(clone, origin, `attempt-${token}`);
+
+      const compiled = await compileScope(['**']);
+      if (!compiled.ok) throw new Error(`fixture scope failed to compile: ${compiled.reason}`);
+
+      const { verifyAttemptDiff } = await load();
+      const result = await verifyAttemptDiff({
+        gitDir: origin,
+        base: baseWithFile,
+        head,
+        scope: compiled.scope,
+        tokenValues: [token],
+      });
+
+      expect(result).toEqual({ refused: 'rulebook-outside-allow', reason: expect.any(String) });
+    });
+  });
+
+  it('holds a miscased rulebook path in the diff to rulebook-outside-allow even when the allow list names the canonical spelling', async (ctx) => {
+    skipUnless(ctx, process.platform !== 'win32', WIN32_REASON);
+    await withRoot(async (root) => {
+      const token = '0d1e2f3a';
+      const { origin, clone, base } = await setupRepo(root);
+      await mkdir(path.join(clone, '.Claude', 'rules'), { recursive: true });
+      await writeFile(path.join(clone, '.Claude', 'rules', 'x.md'), 'rule text\n', 'utf8');
+      gitOk(['add', '-A'], clone);
+      gitOk(['commit', '-q', '-m', 'add a miscased rule file'], clone);
+
+      const rawDiff = gitOk(['diff', '--raw', '--no-renames', base, 'HEAD'], clone);
+      expect(rawDiff).toContain('.Claude/rules/x.md');
+      const head = pushAttempt(clone, origin, `attempt-${token}`);
+
+      const compiled = await compileScope(['**']);
+      if (!compiled.ok) throw new Error(`fixture scope failed to compile: ${compiled.reason}`);
+
+      const { verifyAttemptDiff } = await load();
+      const result = await verifyAttemptDiff({
+        gitDir: origin,
+        base,
+        head,
+        scope: compiled.scope,
+        tokenValues: [token],
+        allow: ['.claude/rules/x.md'],
+      });
+
+      expect(result).toEqual({ refused: 'rulebook-outside-allow', reason: expect.any(String) });
+    });
+  });
+
+  it('holds a trailing-dot rulebook path in the diff to rulebook-outside-allow even when the allow list names the canonical spelling', async (ctx) => {
+    skipUnless(ctx, process.platform !== 'win32', WIN32_REASON);
+    await withRoot(async (root) => {
+      const token = '1e2f3a4b';
+      const { origin, clone, base } = await setupRepo(root);
+      await mkdir(path.join(clone, '.claude.', 'hooks'), { recursive: true });
+      await writeFile(
+        path.join(clone, '.claude.', 'hooks', 'x.mjs'),
+        'export const x = 1;\n',
+        'utf8',
+      );
+      gitOk(['add', '-A'], clone);
+      gitOk(['commit', '-q', '-m', 'add a trailing-dot-spelled hook file'], clone);
+
+      const rawDiff = gitOk(['diff', '--raw', '--no-renames', base, 'HEAD'], clone);
+      expect(rawDiff).toContain('.claude./hooks/x.mjs');
+      const head = pushAttempt(clone, origin, `attempt-${token}`);
+
+      const compiled = await compileScope(['**']);
+      if (!compiled.ok) throw new Error(`fixture scope failed to compile: ${compiled.reason}`);
+
+      const { verifyAttemptDiff } = await load();
+      const result = await verifyAttemptDiff({
+        gitDir: origin,
+        base,
+        head,
+        scope: compiled.scope,
+        tokenValues: [token],
+        allow: ['.claude/hooks/x.mjs'],
+      });
+
+      expect(result).toEqual({ refused: 'rulebook-outside-allow', reason: expect.any(String) });
     });
   });
 });

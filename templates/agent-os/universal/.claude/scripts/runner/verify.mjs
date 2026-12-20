@@ -18,7 +18,7 @@
  * mirror"), never a mirror or a bundle.
  *
  * `verifyAttemptDiff({ gitDir, base, head, scope, tokenValues, maxBlobBytes,
- * maxChangedEntries })` first validates `maxBlobBytes` — it must be a finite
+ * maxChangedEntries, allow })` first validates `maxBlobBytes` — it must be a finite
  * integer of at least 1, or the call is refused `invalid-max-blob-bytes`
  * before `gitDir` is ever touched. It then reads the raw diff between `base`
  * and `head` (`--no-renames --no-abbrev -z`, see `parseRawDiffZ` below for
@@ -42,20 +42,34 @@
  * no refusal can echo what it refused.
  *
  * A changed entry with a symlink or gitlink as its new mode is refused
- * `diff-out-of-scope` before any blob is read. Deletions have new mode
- * `000000` and still go through the path scope and secret checks.
+ * `diff-out-of-scope` before any blob is read — and, since RP-685 round 1
+ * below, before any other per-entry check runs on it, rulebook or not.
+ * Deletions have new mode `000000` and still go through the path scope and
+ * secret checks.
  *
  * RP-685 — the per-item rulebook allow list. `allow` (default `[]`) is the
  * item's own `items[<key>].allow` list (`runner/config.mjs`, validated
- * there — the shape and the five allow-eligible families). Before the
- * symlink/gitlink and scope checks run on an entry, its path is checked
- * against `isRulebookPath` (`unattended-flag.mjs`, the one source for "is
- * this path part of the rulebook"): a rulebook path must equal, exactly, an
- * entry of `allow`, or the whole attempt is refused `rulebook-outside-allow`
- * — checked instead of `scope`, never in addition to it, so a rulebook path
- * is never incidentally "in scope" and a non-rulebook path is never judged
- * against `allow`. A non-rulebook path is unaffected and goes through the
- * existing scope/secret checks exactly as before.
+ * there — the shape and the five allow-eligible families). Once every
+ * entry has cleared the symlink/gitlink refusal above, each entry's path is
+ * checked against `isRulebookPath` (`unattended-flag.mjs`, the one source
+ * for "is this path part of the rulebook"): a rulebook path must equal,
+ * exactly, an entry of `allow`, or the whole attempt is refused
+ * `rulebook-outside-allow`. A rulebook path's exemption is from `scope`
+ * ONLY — checked instead of `scope`, never in addition to it, so a rulebook
+ * path is never incidentally "in scope" and a non-rulebook path is never
+ * judged against `allow` — it is never an exemption from the symlink/gitlink
+ * refusal or the secret sweep further below, both of which still run on a
+ * rulebook path exactly as on any other. RP-685 round 1 fixed the original
+ * gap, where the rulebook loop's own `continue` inside the scope loop also
+ * skipped that scope loop's symlink/gitlink check for a rulebook path — see
+ * `test/template/runner-verify.test.ts` (absent in a generated rig), the
+ * "RP-685 round 1 — verifyAttemptDiff: a symlink or gitlink at an
+ * allow-listed rulebook path" describe block: ›
+ * "refuses an existing allow-listed rule file type-changed to a symlink", ›
+ * "refuses a new symlink written at an allow-listed CLAUDE.md", and ›
+ * "refuses a gitlink written at an allow-listed AGENTS.md". A non-rulebook
+ * path is unaffected and goes through the existing scope/secret checks
+ * exactly as before.
  *
  * Limits, ported from `verifyAttempt` and still true here:
  *   - the diff is read with `--no-renames`, so a moved file is seen as a
@@ -84,7 +98,15 @@
  *   - every git spawn runs with `GIT_NO_REPLACE_OBJECTS=1` on top of the
  *     sanitised environment (`withoutGitLocation`, `git-env.mjs`), so a
  *     `refs/replace` object planted for a changed blob's sha cannot mask a
- *     credential from the sweep.
+ *     credential from the sweep;
+ *   - `isRulebookPath`'s own classification (`unattended-flag.mjs`) compares
+ *     case-folded ASCII and a stripped trailing run of dots/spaces only — it
+ *     does not fold any character a filesystem's own case-insensitive
+ *     comparison folds beyond simple ASCII case. A filesystem that folds
+ *     further (APFS folds U+017F LATIN SMALL LETTER LONG S to `s`) can make a
+ *     diff path this classification does NOT read as a rulebook path resolve,
+ *     on disk, to a file that actually is one. That needs a deliberately
+ *     crafted path and is not caught here.
  */
 import { execFileSync } from 'node:child_process';
 import { withoutGitLocation } from '../git-env.mjs';
@@ -197,11 +219,22 @@ export async function verifyAttemptDiff({
     };
   }
 
+  // RP-685 round 1 — the symlink/gitlink refusal runs first, for every
+  // entry, rulebook or not: a rulebook path's exemption below is from
+  // `scope` only, never from this check — see `test/template/runner-verify.test.ts`
+  // (absent in a generated rig), the "RP-685 round 1 — verifyAttemptDiff: a
+  // symlink or gitlink at an allow-listed rulebook path" describe block.
+  for (const entry of entries) {
+    if (entry.newMode === '120000' || entry.newMode === '160000') {
+      return { refused: 'diff-out-of-scope', reason: 'a new symlink or gitlink is never in scope' };
+    }
+  }
+
   // RP-685: a rulebook path is checked against `allow` INSTEAD of `scope`,
   // never in addition to it — see `test/template/runner-verify.test.ts`
   // (absent in a generated rig), the "the per-item rulebook allow list"
   // describe block. A non-rulebook path is unaffected and falls through to
-  // the scope/symlink checks below exactly as before.
+  // the scope check below exactly as before.
   const allowList = Array.isArray(allow) ? allow : [];
   for (const entry of entries) {
     if (isRulebookPath(entry.path)) {
@@ -222,9 +255,6 @@ export async function verifyAttemptDiff({
   // weigh which check "wins" on the same path.
   for (const entry of entries) {
     if (isRulebookPath(entry.path)) continue;
-    if (entry.newMode === '120000' || entry.newMode === '160000') {
-      return { refused: 'diff-out-of-scope', reason: 'a new symlink or gitlink is never in scope' };
-    }
     if (!pathInScope(scope, entry.path)) {
       return { refused: 'diff-out-of-scope', reason: 'a changed path is outside the item scope' };
     }

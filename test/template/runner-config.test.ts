@@ -521,3 +521,99 @@ describe('RP-685 — loadRunnerConfig accepts items[].allow entries in every all
     expect(withoutAllowAtAll.ok).toBe(true);
   });
 });
+
+/**
+ * RP-685 round-1 review finding (C) — `isAllowEligiblePath` (`config.mjs`)
+ * only checks `entry.endsWith('/')`, the glob-character set, and a prefix
+ * match on one of the three directory families (or exact equality for the
+ * two named files). It never rejects a `..`/`.`/empty path component, a
+ * backslash, a trailing space or dot, an embedded control character, or a
+ * component ending in a dot or space mid-path — every one of these passes
+ * `entry.startsWith(prefix)` today exactly like an ordinary exact file name
+ * does, so the config accepts an allow entry that is NOT the exact-file
+ * spelling the design (this file's own header, RP-685) calls for.
+ */
+const NON_EXACT_ALLOW_SPELLINGS: Array<[string, string]> = [
+  ['a ".." component naming a sibling of .claude/rules/', '.claude/rules/../settings.json'],
+  [
+    'a ".." component reaching .claude/hooks/ from .claude/rules/',
+    '.claude/rules/../hooks/guard-bash.mjs',
+  ],
+  ['a ".." component inside .claude/skills/', '.claude/skills/../scripts/runner/runner.mjs'],
+  ['a ".." component inside .claude/agents/', '.claude/agents/../runner.json'],
+  ['a "../.." component escaping to .codex/', '.claude/rules/../../.codex/config.toml'],
+  ['a "../.." component escaping to ordinary source', '.claude/rules/../../src/x.ts'],
+  ['a "." component', '.claude/rules/./x.md'],
+  ['a bare "." as the final component', '.claude/rules/.'],
+  ['a bare ".." as the final component', '.claude/rules/..'],
+  ['an empty component from a doubled slash', '.claude/rules//x.md'],
+  ['a backslash', '.claude/rules/x\\..\\hooks\\g.mjs'],
+  ['a trailing space', '.claude/rules/x.md '],
+  ['a trailing dot', '.claude/rules/x.md.'],
+  ['an embedded newline control character', '.claude/rules/x\n.md'],
+  ['an embedded NUL control character', '.claude/rules/x\u0000.md'],
+  ['a mid-path component ending in a dot', '.claude/rules/sub./x.md'],
+];
+
+describe('RP-685 round 1 — loadRunnerConfig refuses a non-exact items[].allow spelling', () => {
+  it.each(NON_EXACT_ALLOW_SPELLINGS)('refuses an allow entry with %s', async (_label, entry) => {
+    const { loadRunnerConfig } = await load();
+
+    const result = loadRunnerConfig(withAllow([entry]));
+    expect(result).toEqual({ ok: false, reason: 'invalid-items' });
+
+    // Contrast, in the same test — see the sibling describe blocks above for
+    // why this is what keeps the row red only on the rule under test: the
+    // canonical, exact spelling of the same family still passes.
+    const canonical = loadRunnerConfig(withAllow(['.claude/rules/workflow.md']));
+    expect(canonical.ok).toBe(true);
+  });
+});
+
+/**
+ * RP-685 round-1 review finding (D) — the owner-accepted amendment text says
+ * an item's allow list may name "any script" under an allow-eligible family;
+ * the dispatching session's strict reading is that `allow` names rulebook
+ * DOCUMENTS only, never an executable file, so an entry whose name ends in
+ * one of the six script extensions below must be refused even though its
+ * directory family is otherwise allow-eligible.
+ */
+const SCRIPT_EXTENSION_ALLOW_ENTRIES = Object.freeze([
+  '.claude/skills/new-invariant/guard-invariant.example.mjs',
+  '.claude/skills/x/run.sh',
+  '.claude/rules/x.cjs',
+  '.claude/agents/x.js',
+  '.claude/skills/x/x.ts',
+  '.claude/skills/x/x.py',
+]);
+
+describe('RP-685 round 1 — loadRunnerConfig refuses an items[].allow entry that names a script', () => {
+  it.each(SCRIPT_EXTENSION_ALLOW_ENTRIES)(
+    'refuses %s, a script file name, even though its family is otherwise allow-eligible',
+    async (entry) => {
+      const { loadRunnerConfig } = await load();
+
+      const result = loadRunnerConfig(withAllow([entry]));
+      expect(result).toEqual({ ok: false, reason: 'invalid-items' });
+    },
+  );
+
+  it('still accepts a plain document in each allow-eligible family', async () => {
+    const { loadRunnerConfig } = await load();
+
+    const documents = [
+      '.claude/skills/loop/SKILL.md',
+      '.claude/rules/workflow.md',
+      '.claude/agents/code-reviewer.md',
+      'AGENTS.md',
+      'CLAUDE.md',
+    ];
+    for (const entry of documents) {
+      const result = loadRunnerConfig(withAllow([entry]));
+      expect(result, `document ${entry} must still be accepted`).toMatchObject({
+        ok: true,
+        config: { items: { 'RP-1': { allow: [entry] } } },
+      });
+    }
+  });
+});
