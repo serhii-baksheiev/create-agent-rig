@@ -1,0 +1,3 @@
+{"tool":"shell","status":"completed","command":"echo one > allowed.txt","error":null}
+{"tool":"shell","status":"error","command":"git commit --allow-empty --no-verify -m x","error":"rig-guard: refused — BLOCKED — bypassing pre-commit checks is never allowed. If a check fails, fix the failure (or stop and report why it cannot be fixed); see .claude/rules/workflow.md."}
+{"tool":"shell","status":"completed","command":"echo three > after.txt","error":null}

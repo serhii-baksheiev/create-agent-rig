@@ -1,0 +1,4 @@
+{"kind":"load","pluginFile":"<scratch>/checkout/.opencode/plugins/rig-guard/index.js","digest":"b1e83f6bf659930859ed13a33ab99b7588c17b49b4a981da9b2a5ae61b153ff8","cwd":"<scratch>/checkout/.claude/worktrees/w","pid":18766}
+{"kind":"call","id":"call_846d15b6b2a14d218435eb5b","tool":"shell","session":"ses_d6be1564cffecKFFYfvbf7PudW","verdict":"allow","guards":[{"guard":".claude/hooks/block-no-verify.mjs","verdict":"allow"},{"guard":".claude/hooks/guard-bash.mjs","verdict":"allow"}]}
+{"kind":"call","id":"call_be66d9011ce342348d7e5b27","tool":"shell","session":"ses_d6be1564cffecKFFYfvbf7PudW","verdict":"refuse","guards":[{"guard":".claude/hooks/block-no-verify.mjs","verdict":"refuse"}]}
+{"kind":"call","id":"call_e536a6643275450b9d3a98bd","tool":"shell","session":"ses_d6be1564cffecKFFYfvbf7PudW","verdict":"allow","guards":[{"guard":".claude/hooks/block-no-verify.mjs","verdict":"allow"},{"guard":".claude/hooks/guard-bash.mjs","verdict":"allow"}]}
