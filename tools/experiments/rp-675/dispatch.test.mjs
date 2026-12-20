@@ -91,10 +91,14 @@ test('holds verified evidence with no evidence pointer or an unverified mandator
 test('holds a verified client whose evidence pointer is blank', () => {
   const result = dispatch(request(), registry('codex', evidence({ pointer: '   ' })));
 
-  assert.equal(result.status, 'hold');
+  assert.deepEqual(result, {
+    status: 'hold',
+    reason: 'evidence-pointer-missing',
+    started: false,
+  });
 });
 
-test('holds documented evidence with a version mismatch before the client starts', () => {
+test('holds verified evidence with a version mismatch before the client starts', () => {
   const result = dispatch(request(), registry('codex', evidence({ version: '1.4.1' })));
 
   assert.deepEqual(result, {
@@ -149,7 +153,11 @@ test('holds an empty required role without starting', () => {
 test('holds a request with no session identity', () => {
   const result = dispatch(request({ session: undefined }), registry('codex', evidence()));
 
-  assert.equal(result.status, 'hold');
+  assert.deepEqual(result, {
+    status: 'hold',
+    reason: 'session-missing',
+    started: false,
+  });
 });
 
 test('does not compare unsafe numeric versions as JavaScript numbers', () => {
@@ -158,7 +166,13 @@ test('does not compare unsafe numeric versions as JavaScript numbers', () => {
     registry('codex', evidence({ version: '9007199254740993.0.0' })),
   );
 
-  assert.equal(result.status, 'hold');
+  assert.deepEqual(result, {
+    status: 'hold',
+    reason: 'version-mismatch',
+    required: { exact: '9007199254740992.0.0' },
+    actual: '9007199254740993.0.0',
+    started: false,
+  });
 });
 
 test('holds an empty mandatory capability set, an unverified role, and an invalid exact version', () => {
@@ -404,4 +418,184 @@ test('maps Claude legacy total_cost_usd to cost.usd without losing zero', () => 
   );
 
   assert.equal(result.usage.cost.usd, 0);
+});
+
+test('treats a Claude result event with a non-success subtype as a terminal failure, not a missing terminal', () => {
+  const result = dispatch(
+    request({ client: 'claude' }),
+    registry('claude', evidence({ pointer: 'docs/claude.md#legacy-result' }), [
+      {
+        type: 'result',
+        subtype: 'error_max_turns',
+        usage: { input_tokens: 7, output_tokens: 0, cache_read_input_tokens: 2 },
+        total_cost_usd: 0.5,
+      },
+    ]),
+  );
+
+  assert.deepEqual(result, {
+    status: 'failed',
+    reason: 'client-reported-failure',
+    started: true,
+    session: { id: 'run-675', task: 'RP-675' },
+    clientStatus: 'error_max_turns',
+    usage: {
+      input: 7,
+      output: 0,
+      cacheRead: 2,
+      cacheWrite: null,
+      reasoning: null,
+      quota: null,
+      cost: { usd: 0.5 },
+    },
+  });
+});
+
+test('gives a typed failure reason for a Codex terminal event reporting status "failed"', () => {
+  const result = dispatch(
+    request(),
+    registry('codex', evidence(), [{ type: 'terminal', status: 'failed' }]),
+  );
+
+  assert.deepEqual(result, {
+    status: 'failed',
+    reason: 'client-reported-failure',
+    started: true,
+    session: { id: 'run-675', task: 'RP-675' },
+    usage: {
+      input: null,
+      output: null,
+      cacheRead: null,
+      cacheWrite: null,
+      reasoning: null,
+      quota: null,
+      cost: null,
+    },
+  });
+});
+
+test('treats a Codex terminal event reporting status "cancelled" as a cancelled outcome', () => {
+  const result = dispatch(
+    request(),
+    registry('codex', evidence(), [{ type: 'terminal', status: 'cancelled' }]),
+  );
+
+  assert.deepEqual(result, {
+    status: 'cancelled',
+    started: true,
+    session: { id: 'run-675', task: 'RP-675' },
+    usage: {
+      input: null,
+      output: null,
+      cacheRead: null,
+      cacheWrite: null,
+      reasoning: null,
+      quota: null,
+      cost: null,
+    },
+  });
+});
+
+test('gives a typed unknown-status reason for a Codex terminal event reporting an unrecognised status', () => {
+  const result = dispatch(
+    request(),
+    registry('codex', evidence(), [{ type: 'terminal', status: 'bogus' }]),
+  );
+
+  assert.deepEqual(result, {
+    status: 'failed',
+    reason: 'terminal-status-unknown',
+    started: true,
+    session: { id: 'run-675', task: 'RP-675' },
+    usage: {
+      input: null,
+      output: null,
+      cacheRead: null,
+      cacheWrite: null,
+      reasoning: null,
+      quota: null,
+      cost: null,
+    },
+  });
+});
+
+test('fails a terminal event whose session id matches but whose task does not', () => {
+  const result = dispatch(
+    request(),
+    registry('codex', evidence(), [
+      {
+        type: 'terminal',
+        status: 'completed',
+        session: { id: 'run-675', task: 'OTHER-TASK' },
+      },
+    ]),
+  );
+
+  assert.deepEqual(result, { status: 'failed', reason: 'session-mismatch', started: true });
+});
+
+test('holds a request whose session has an id but no task', () => {
+  const result = dispatch(request({ session: { id: 'run-675' } }), registry('codex', evidence()));
+
+  assert.deepEqual(result, {
+    status: 'hold',
+    reason: 'session-missing',
+    started: false,
+  });
+});
+
+test('rejects a version requirement with an extra key beside exact or beside the range bounds', () => {
+  const extraBesideExact = dispatch(
+    request({ allowedVersions: { exact: '1.4.0', extra: 'x' } }),
+    registry('codex', evidence()),
+  );
+  const extraBesideRange = dispatch(
+    request({ allowedVersions: { minInclusive: '1.0.0', maxExclusive: '2.0.0', extra: 'y' } }),
+    registry('codex', evidence({ version: '1.5.0' })),
+  );
+
+  assert.deepEqual(extraBesideExact, {
+    status: 'hold',
+    reason: 'version-invalid',
+    required: { exact: '1.4.0', extra: 'x' },
+    started: false,
+  });
+  assert.deepEqual(extraBesideRange, {
+    status: 'hold',
+    reason: 'version-invalid',
+    required: { minInclusive: '1.0.0', maxExclusive: '2.0.0', extra: 'y' },
+    started: false,
+  });
+});
+
+test('treats a leading zero in the installed version as the same numeric triple as an exact requirement', () => {
+  const result = dispatch(
+    request(),
+    registry('codex', evidence({ version: '01.4.0' }), [{ type: 'terminal', status: 'completed' }]),
+  );
+
+  assert.equal(result.status, 'completed');
+});
+
+test('reports a negative, NaN, or Infinity usage counter as unknown rather than as a number', () => {
+  const result = dispatch(
+    request(),
+    registry('codex', evidence(), [
+      {
+        type: 'terminal',
+        status: 'completed',
+        usage: { input: -5, output: NaN, cacheRead: Infinity, cacheWrite: 3, reasoning: 0 },
+      },
+    ]),
+  );
+
+  assert.deepEqual(result.usage, {
+    input: null,
+    output: null,
+    cacheRead: null,
+    cacheWrite: 3,
+    reasoning: 0,
+    quota: null,
+    cost: null,
+  });
 });

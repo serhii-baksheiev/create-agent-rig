@@ -116,14 +116,21 @@ function terminalEvent(client, events) {
   if (!Array.isArray(events)) return null;
 
   if (client === 'claude') {
-    return events.find((event) => event?.type === 'result' && event.subtype === 'success') ?? null;
+    return events.find((event) => event?.type === 'result') ?? null;
   }
   return events.find((event) => event?.type === 'terminal') ?? null;
 }
 
-function terminalStatus(client, event) {
-  if (client === 'claude') return 'completed';
-  return ['completed', 'failed', 'cancelled'].includes(event.status) ? event.status : 'failed';
+function terminalOutcome(client, event) {
+  if (client === 'claude') {
+    if (event.subtype === 'success') return { status: 'completed' };
+    return { status: 'failed', reason: 'client-reported-failure', clientStatus: event.subtype };
+  }
+
+  if (event.status === 'completed') return { status: 'completed' };
+  if (event.status === 'cancelled') return { status: 'cancelled' };
+  if (event.status === 'failed') return { status: 'failed', reason: 'client-reported-failure' };
+  return { status: 'failed', reason: 'terminal-status-unknown' };
 }
 
 function resultForTerminal(request, client, event) {
@@ -134,10 +141,13 @@ function resultForTerminal(request, client, event) {
     return { status: 'failed', reason: 'session-mismatch', started: true };
   }
 
+  const outcome = terminalOutcome(client, event);
   const result = {
-    status: terminalStatus(client, event),
+    status: outcome.status,
+    ...(Object.hasOwn(outcome, 'reason') ? { reason: outcome.reason } : {}),
     started: true,
     session: request.session,
+    ...(Object.hasOwn(outcome, 'clientStatus') ? { clientStatus: outcome.clientStatus } : {}),
     usage: normalizeUsage(event.usage, client, event.total_cost_usd),
   };
   if (Object.hasOwn(request, 'observation')) result.observation = request.observation;
