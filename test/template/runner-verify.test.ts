@@ -1989,8 +1989,8 @@ describe('RP-685 round 2 — verifyAttemptDiff: the secret sweep still runs on a
       });
 
       expect(result).toEqual({
-        refused: expect.stringMatching(/\S/),
-        reason: expect.stringMatching(/\S/),
+        refused: 'secret-in-diff',
+        reason: 'a changed path name carries a recognised credential shape',
       });
       expect(JSON.stringify(result)).not.toContain(shapedValue);
     });
@@ -2048,15 +2048,15 @@ describe('RP-685 round 2 — verifyAttemptDiff: the isRulebookPath classificatio
 
 /**
  * RP-685 round 2 — security review finding (deliberate evasion, pre-existing):
- * `verify.mjs`'s own `git diff --raw` call does not pass
+ * before this fix `verify.mjs`'s own `git diff --raw` call did not pass
  * `--ignore-submodules=none`, so a repository that configures
  * `diff.ignoreSubmodules=all` makes a newly added gitlink vanish from the raw
  * diff entirely — confirmed independently of `verifyAttemptDiff`, with a
  * plain `git diff --raw` against the same two commits, that the gitlink line
  * disappears with this config set and reappears with
- * `--ignore-submodules=none` appended. RED today: with no entries at all to
- * inspect, `verifyAttemptDiff` returns `{ ok: true }` instead of refusing the
- * gitlink the symlink/gitlink rule above exists to catch.
+ * `--ignore-submodules=none` appended. Without the flag there are no entries
+ * at all to inspect and `verifyAttemptDiff` returns `{ ok: true }` instead of
+ * refusing the gitlink the symlink/gitlink rule above exists to catch.
  */
 describe('RP-685 round 2 — verifyAttemptDiff: the raw diff argv must not be fooled by a configured diff.ignoreSubmodules', () => {
   it('still refuses a new gitlink even when the gitDir repository sets diff.ignoreSubmodules=all', async (ctx) => {

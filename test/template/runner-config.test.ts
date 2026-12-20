@@ -622,16 +622,15 @@ describe('RP-685 round 1 — loadRunnerConfig refuses an items[].allow entry tha
 
 /**
  * RP-685 round 2 — code review finding (contract drift) and security review
- * finding (broken authorization): the six-extension denylist
- * (`SCRIPT_EXTENSIONS` above) is not what either the header comment or the
- * amendment actually promises. `allow` must name a rulebook DOCUMENT and
+ * finding (broken authorization): the six-extension denylist round 1 shipped
+ * in `config.mjs` (since removed) was not what either the header comment or
+ * the amendment actually promises. `allow` must name a rulebook DOCUMENT and
  * nothing else — a POSITIVE rule, decided from the final component alone:
  * it must end in the literal, lowercase three characters `.md`. Everything
- * below is refused under THAT rule even though every one of these rows is
- * accepted TODAY by the six-extension denylist alone (reproduced by the
- * security reviewer: `.bash`, `.mts`, `.ps1`, `.zsh`, an extensionless file,
- * and the two directory entries all validate `ok` against the current
- * `isAllowEligiblePath`). Each row is paired with the same canonical,
+ * below is refused under THAT rule. Under the removed denylist most of these
+ * rows validated (reproduced by the security reviewer at the round-2 head:
+ * `.bash`, `.mts`, `.ps1`, `.zsh`, an extensionless file and the two
+ * directory entries all validated `ok`). Each row is paired with the same canonical,
  * accepted `.claude/rules/workflow.md` entry as every other table in this
  * file, so a refusal here can only be about THIS entry.
  */
@@ -695,8 +694,7 @@ describe('RP-685 round 2 — loadRunnerConfig refuses an items[].allow entry who
  * "printable ASCII only" half of the same fix: an entry's final component
  * can end in the literal characters `.md` while still carrying a character
  * nothing above refuses — none of these seven is a control character
- * (already refused by `hasControlOrBackslashCharacter`, U+0000–U+001F and
- * U+007F only) and none of them is caught by the `.md`-only rule above,
+ * (U+0000–U+001F and U+007F, which round 1 already refused) and none of them is caught by the `.md`-only rule above,
  * since every entry below genuinely ends in `.md`. Each one is embedded
  * INSIDE a path component (never at the family-prefix or extension
  * boundary) so this table is isolated from the `NON_MARKDOWN_ALLOW_ENTRIES`
@@ -737,12 +735,12 @@ describe('RP-685 round 2 — loadRunnerConfig refuses an items[].allow entry car
  * ending in `.md` so the NEW positive rule above never refuses it first (the
  * round-1 table's own backslash row, `.claude/rules/x\..\hooks\g.mjs`, is
  * refused by the extension rule alone — the review's own finding). Mutation
- * evidence for each row is recorded in this file's own Red-step report
- * (applied, observed, then reverted byte-for-byte with `git checkout --`):
+ * evidence for each row (each mutation applied to `config.mjs`, observed,
+ * then reverted; repeated by the round-3 code review in an out-of-tree copy):
  *
  *   - `.claude/rules/x\y.md` (a backslash inside the final component): with
  *     the `code === 0x5c` branch removed from
- *     `hasControlOrBackslashCharacter` (config.mjs), this ONE row alone
+ *     `hasBackslashOrNonPrintableAsciiCharacter` (config.mjs), this ONE row alone
  *     turns green — every other check still passes this entry (the family
  *     prefix, the `.md` suffix, no ineligible component) — so this row
  *     isolates the backslash rule by itself.
