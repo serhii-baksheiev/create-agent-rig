@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
+import { completeExecFile, type RunResult } from './cli-completion.js';
 import { GITHUB_PAT, pemHeader } from './secrets-fixtures.js';
 import { onlyOnWindows, skipUnless, symlinksAvailable } from '../helpers/env.js';
 import { removeFixture } from '../helpers/remove-fixture.js';
@@ -73,8 +74,6 @@ const scriptPath = (name: string) => path.join(scriptsDir, name);
 
 const CHECK_RUN = scriptPath('check-run.mjs');
 
-type RunResult = { code: number; stdout: string; stderr: string; out: string };
-
 // RP-323 round 5 — the `body-leak` sweeps below (every filler line forced
 // over the 64 KiB per-line cap, so the LOGGED text stays short regardless of
 // offset count) raw-forward MORE bytes through this process's own stdout
@@ -93,14 +92,13 @@ const run = (
   cwd: string,
   env: NodeJS.ProcessEnv,
 ): Promise<RunResult> =>
-  new Promise((resolve) => {
+  new Promise((resolve, reject) => {
     execFile(file, args, { cwd, env, maxBuffer: RUN_MAX_BUFFER }, (error, stdout, stderr) => {
-      resolve({
-        code: error ? ((error as { code?: number }).code ?? 1) : 0,
-        stdout,
-        stderr,
-        out: stdout + stderr,
-      });
+      try {
+        resolve(completeExecFile(error, stdout, stderr));
+      } catch (completionError) {
+        reject(completionError);
+      }
     });
   });
 
@@ -1325,14 +1323,13 @@ describe('non-vacuity — this evidence exists only because check-run wrote it',
     const runDir = await freshRunDir();
     const runnerPath = await writeFixture(cwd, 'runner.mjs', RUNNER_SOURCE);
 
-    await new Promise<void>((resolve) => {
-      execFile(
-        process.execPath,
-        [runnerPath, JSON.stringify({ lines: FIXTURE_LINES, exitCode: 1 })],
-        { cwd, env: hermeticEnv({ RIG_RUN_DIR: runDir }) },
-        () => resolve(),
-      );
-    });
+    const direct = await run(
+      process.execPath,
+      [runnerPath, JSON.stringify({ lines: FIXTURE_LINES, exitCode: 1 })],
+      cwd,
+      hermeticEnv({ RIG_RUN_DIR: runDir }),
+    );
+    expect(direct.code, direct.out).toBe(1);
 
     const record = await latestCheckResult(runDir);
     expect(record).toBeUndefined();

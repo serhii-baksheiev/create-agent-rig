@@ -1,0 +1,64 @@
+import { describe, expect, it } from 'vitest';
+import { completeExecFile } from './cli-completion.js';
+
+describe('completeExecFile', () => {
+  it('preserves a normally completed successful command', () => {
+    expect(completeExecFile(null, 'ok\n', '')).toEqual({
+      code: 0,
+      stdout: 'ok\n',
+      stderr: '',
+      out: 'ok\n',
+    });
+  });
+
+  it('preserves a normally completed command rejection for the calling assertion', () => {
+    expect(completeExecFile({ code: 1 }, '', 'refusal\n')).toEqual({
+      code: 1,
+      stdout: '',
+      stderr: 'refusal\n',
+      out: 'refusal\n',
+    });
+  });
+
+  it('preserves any numeric exit status from a normally completed command', () => {
+    expect(completeExecFile({ code: 7 }, '', 'failure\n')).toEqual({
+      code: 7,
+      stdout: '',
+      stderr: 'failure\n',
+      out: 'failure\n',
+    });
+  });
+
+  it('refuses to turn a signal-terminated child into an expected CLI rejection', () => {
+    expect(() => completeExecFile({ code: null, signal: 'SIGKILL' }, '', '')).toThrow(/SIGKILL/);
+  });
+
+  it('refuses a signal-terminated child even when the runtime also reports a numeric code', () => {
+    expect(() => completeExecFile({ code: 1, signal: 'SIGKILL' }, '', '')).toThrow(/SIGKILL/);
+  });
+
+  it('refuses a child completion with no exit status or signal', () => {
+    expect(() => completeExecFile({}, '', '')).toThrow(/exit status/i);
+  });
+
+  it('refuses to turn a launch failure into an expected CLI rejection', () => {
+    expect(() => completeExecFile({ code: 'ENOENT' }, '', '')).toThrow(/ENOENT/);
+  });
+
+  it('does not include child output or a raw launch error message in the diagnostic', () => {
+    expect(() =>
+      completeExecFile(
+        { code: 'ENOENT', message: 'sensitive command line' },
+        'sensitive stdout',
+        'sensitive stderr',
+      ),
+    ).toThrow(/ENOENT/);
+    expect(() =>
+      completeExecFile(
+        { code: 'ENOENT', message: 'sensitive command line' },
+        'sensitive stdout',
+        'sensitive stderr',
+      ),
+    ).not.toThrow(/sensitive/);
+  });
+});

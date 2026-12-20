@@ -56,6 +56,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { completeExecFile, type RunResult } from './cli-completion.js';
 import { fifosAvailable, modeBitsDeny, skipUnless, symlinksAvailable } from '../helpers/env.js';
 import { removeFixture } from '../helpers/remove-fixture.js';
 import { stubCommand } from '../helpers/stub-command.js';
@@ -72,22 +73,19 @@ const { withoutGitLocation } = (await import(pathToFileURL(scriptPath('git-env.m
   withoutGitLocation: (env?: NodeJS.ProcessEnv) => NodeJS.ProcessEnv;
 };
 
-type RunResult = { code: number; stdout: string; stderr: string; out: string };
-
 const run = (
   file: string,
   args: string[],
   cwd: string,
   env: NodeJS.ProcessEnv,
 ): Promise<RunResult> =>
-  new Promise((resolve) => {
+  new Promise((resolve, reject) => {
     execFile(file, args, { cwd, env }, (error, stdout, stderr) => {
-      resolve({
-        code: error ? ((error as { code?: number }).code ?? 1) : 0,
-        stdout,
-        stderr,
-        out: stdout + stderr,
-      });
+      try {
+        resolve(completeExecFile(error, stdout, stderr));
+      } catch (completionError) {
+        reject(completionError);
+      }
     });
   });
 

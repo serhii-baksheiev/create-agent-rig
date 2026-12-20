@@ -53,6 +53,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { completeExecFile, type RunResult } from './cli-completion.js';
 import { modeBitsDeny, skipUnless, symlinksAvailable } from '../helpers/env.js';
 import { CLOUD_ACCESS_KEY, GITHUB_PAT } from './secrets-fixtures.js';
 
@@ -67,22 +68,19 @@ const { withoutGitLocation } = (await import(pathToFileURL(scriptPath('git-env.m
   withoutGitLocation: (env?: NodeJS.ProcessEnv) => NodeJS.ProcessEnv;
 };
 
-type RunResult = { code: number; stdout: string; stderr: string; out: string };
-
 const run = (
   file: string,
   args: string[],
   cwd: string,
   env: NodeJS.ProcessEnv,
 ): Promise<RunResult> =>
-  new Promise((resolve) => {
+  new Promise((resolve, reject) => {
     execFile(file, args, { cwd, env }, (error, stdout, stderr) => {
-      resolve({
-        code: error ? ((error as { code?: number }).code ?? 1) : 0,
-        stdout,
-        stderr,
-        out: stdout + stderr,
-      });
+      try {
+        resolve(completeExecFile(error, stdout, stderr));
+      } catch (completionError) {
+        reject(completionError);
+      }
     });
   });
 
@@ -859,9 +857,11 @@ describe('evidence-attach.mjs attach — --ref refusals', () => {
     const { dir } = await newProject();
     const runDir = await newRunDir();
     await journalSelect(runDir, 'RP-1');
-    const ref = `https://ci.example.invalid/${'a'.repeat(2049)}`;
+    const ref = `https://ci.example.invalid/${'a'.repeat(2049 - 'https://ci.example.invalid/'.length)}`;
+    expect(ref).toHaveLength(2049);
     const result = await runCli(attachArgs({ ...VALID_REF, ref }), dir, envFor(runDir));
     expect(result.code, result.out).toBe(1);
+    expect(result.out).toContain('--ref must be 1-2048 characters.');
     expectDidNotCrash(result);
     await expectNothingWritten(dir, 'RP-1');
   });
