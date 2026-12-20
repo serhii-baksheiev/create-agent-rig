@@ -1,4 +1,7 @@
-$ opencode models --standalone   # session environment: the operator's HOME, the four OpenCode directories relocated
+# session environment: HOME is an empty directory outside the checkout; XDG_CONFIG_HOME, XDG_DATA_HOME,
+# XDG_STATE_HOME and XDG_CACHE_HOME point at four other empty directories; PATH is the only other variable.
+
+$ opencode models --standalone; echo "exit=$?"
 opencode/big-pickle
 opencode/deepseek-v4.1-flash-free
 opencode/flint-v1.1-free
@@ -9,15 +12,20 @@ opencode/muse-ember-1.1-free
 opencode/nemotron-3.5-lightning-free
 opencode/nemotron-3.5-super-vl-free
 opencode/subq-savant-1.4-free
+exit=0
 
-$ opencode auth list --standalone | sed "s/\[[0-9;]*m//g"   # same environment
+$ opencode auth list --standalone | <strip colour codes>; echo "exit=$?"
 No authenticated integrations
+exit=0
 
-$ opencode auth list --standalone | grep -c "No authenticated integrations"   # the operator's own environment, nothing relocated; the listing itself is not kept
-0
-
-$ opencode --version --standalone 2>&1 | head -1
+$ opencode --version --standalone; echo "exit=$?"
 opencode v2.5.1
+exit=0
+
+# the operator's own environment, nothing relocated. The listing names the operator's accounts and is not kept:
+$ opencode auth list --standalone | <strip colour codes> | grep -c "No authenticated integrations"; echo "exit of auth list=$?"
+0
+exit of auth list=0
 
 $ uname -sm; sw_vers -productVersion
 Darwin arm64

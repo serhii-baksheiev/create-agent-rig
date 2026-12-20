@@ -196,9 +196,13 @@ from. The result numbers in this section are that report's.
 - A `shell` call names its working directory in a field of its input, the
   command runs there and not in the session directory, and the plugin sees
   that field before the call runs (result 25).
-- With the four OpenCode directories relocated and the operator's home
-  directory left in place, a session has none of the operator's stored
-  logins and is offered only the models that need none (result 26).
+- With the four OpenCode directories relocated and an empty home directory
+  outside the checkout, a session has none of the operator's stored logins
+  and is offered only the models that need none (result 26).
+- Which instruction files a session reads depends on where its home
+  directory is. With the operator's, it reads the operator's own file and
+  every one from the worktree up to that directory; with an empty one
+  outside the checkout, only the worktree's (result 28).
 
 Nothing is claimed for any other version or host. The design holds an
 attempt on one rather than running it, with the one exception the next
@@ -269,29 +273,44 @@ a thing is there, the limits at the end say so by name.
 - The plugin refuses every call until the dispatcher has accepted its load
   record and written an acceptance file into the attempt directory.
 - The dispatcher starts a fresh `opencode run --standalone --format json`
-  session in the attempt worktree, with the same minimal environment the
-  Claude dispatcher uses, and with OpenCode's configuration, data, state
-  and cache directories pointed at empty directories the attempt owns.
+  session in the attempt worktree. Its environment is exactly this, and
+  nothing ambient: `PATH`, `TMPDIR`, `LANG` and `USER` as the Claude
+  dispatcher's minimal environment has them; `HOME`, set to an empty
+  directory the attempt owns, outside the checkout; `XDG_CONFIG_HOME`,
+  `XDG_DATA_HOME`, `XDG_STATE_HOME` and `XDG_CACHE_HOME`, set to four more
+  empty directories the attempt owns; `RIG_RUN_DIR`, the attempt directory,
+  as the Claude dispatcher sets it; and `GIT_CONFIG_GLOBAL`, naming the
+  operator's own global git configuration file, because an empty home
+  directory takes git's identity with it (result 29). This is the one place
+  the session differs from the Claude dispatcher's in what `HOME` is, and
+  results 26 and 28 were measured with `HOME` and the four directories set
+  this way.
 - **Before the start**, the dispatcher holds the attempt unless all of this
   is true. What a session loads is settled here, because nothing the
   session reports about itself showed it.
-  - `opencode --version`, run with the session's environment, prints the
-    version the report measured, and the host is macOS on Apple silicon. A
+  - `opencode --version --standalone`, run with the session's environment,
+    exits 0 and prints the version the report measured, and the host is
+    macOS on Apple silicon. A
     newer OpenCode gets in by a new probe and a change to this list, never
     by an upgrade on the operator's machine.
   - `opencode auth list --standalone` and `opencode models --standalone`,
-    run with the session's environment, each exit 0. The first prints the
-    line "No authenticated integrations". The second prints at least one
-    model, and every model it prints belongs to the `opencode` provider
+    run with the session's environment, each exit 0. The first, with
+    colour codes removed, prints the line "No authenticated integrations".
+    The second prints at least one model, and the provider part of every
+    name it prints, the text before the first `/`, is exactly `opencode`
     (result 26). Any other answer holds the attempt, an empty one
     included: without `--standalone` these commands can fail and print
     nothing, which is not an answer.
-  - None of the five system-wide paths the report found in the client
-    exists (result 27): the two directories under `/Library/Application
-    Support/`, `/etc/opencode`, and the managed-preferences file at its
-    machine-wide and its per-account place, the account being the one the
-    runner runs as. The check is existence only. What OpenCode does with
-    any of them was not measured, so the presence of one holds the attempt.
+  - None of the seven system-wide paths the report found in the client
+    exists (result 27): the client's own directory under
+    `/Library/Application Support/`, `/etc/opencode`, its managed-preferences
+    file at the machine-wide and the per-account place, and the three the
+    Claude Code module inside it names. The per-account directory is the
+    name of the account the runner runs as, taken from the system's account
+    record and not from `USER`. The check is existence only. When the
+    client reads each of them was not measured, so the presence of any one
+    holds the attempt; on a machine where Claude Code itself is managed by
+    an administrator, that is every attempt.
   - The checkout's `.opencode/` tree holds exactly the files the runner
     layer ships there, and nothing else: no second plugin, no custom tool,
     no agent definition, no configuration file. Where the rig has an
@@ -307,8 +326,8 @@ a thing is there, the limits at the end say so by name.
     file name, and so does any other directory. No MCP server is allowed at
     all, which is what the Claude dispatcher's server list does when it is
     left at its empty default.
-  - The session's environment carries no OpenCode variable and nothing
-    beyond the minimal environment's names.
+  - The session's environment holds the names listed above and no other,
+    so no variable OpenCode reads as configuration is among them.
 - `.opencode/` joins the protected rulebook paths, so an unattended session
   may not edit it.
 - **At the start**, the dispatcher reads the load record. It expects
@@ -349,12 +368,12 @@ a thing is there, the limits at the end say so by name.
   a Claude model under a name without that word is not recognised; that is
   a limit of a check by name.
 - No provider credential is passed to a session under this decision, and
-  no ambient value is: the session gets the minimal environment and
-  nothing else. The item this decision answers asks for credential
-  handling equal to `claudeTokenFile`. With no credentialed provider
-  admitted there is no credential to handle, so that part of the item is
-  moved, as a scope correction recorded on the item, to the two items that
-  admit such a provider. What they inherit from here is the shape: a file
+  no ambient value is: the session's environment is the list above. The
+  item this decision answers asks for credential handling equal to
+  `claudeTokenFile`. With no credentialed provider admitted there is no
+  credential to handle, so that part of the item is moved, as a scope
+  correction recorded on the item, to RP-681 and RP-683, the two items
+  that admit such a provider. What they inherit from here is the shape: a file
   under the `claudeTokenFile` rules, the value given to the session child
   only, never logged, and its literal value joined to what the pushed diff
   is searched for.
@@ -387,15 +406,16 @@ client.
     unlikely; they do not make this window zero. Two starts that might
     close it were not measured, and the report names them.
   - Child processes a session leaves behind when the dispatcher ends it.
-  - A system-wide configuration kept anywhere other than the five paths the
-    report found. The check before the start looks at those five and
-    nothing else, and the search that found them is a pattern over the
-    client's strings, not a reading of how it finds configuration.
-  - Instruction and skill files of Claude Code in the operator's home
-    directory and above the worktree. The client has switches that suggest
-    it reads them, the session keeps the operator's home directory, and no
-    probe looked. A skill call is refused; an instruction file, if read,
-    reaches the session's prompt.
+  - A system-wide configuration kept anywhere other than the seven paths
+    the report found. The check before the start looks at those seven and
+    nothing else, and the search that found them is a set of patterns over
+    the client's strings, not a reading of how it finds configuration.
+  - Skill directories. Which ones a session finds was not measured; a
+    skill call is refused, so a skill's text is not loaded by one.
+  - A push that needs something only the operator's home directory holds.
+    Git gets the operator's global configuration by name; a credential
+    helper or key that is found through `HOME` is not found, the push
+    fails, and the attempt ends as one that did not push.
   - The macOS version, which the rule above leaves unpinned.
   - The calls judged between a guard file being replaced during the session
     and the session's end. The comparison after the session holds the

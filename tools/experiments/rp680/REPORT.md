@@ -45,9 +45,13 @@ filter, because the row it backs is about a call's input: it keeps the
 start, finish and tool lines of the stream, and for the tool line the
 `input` and `output` fields as well.
 
-The probe 9 files are command output kept whole, each command line above
-its output. A comment on a command line says which environment it ran in;
-the environment variables themselves are not shown. One line is reduced on
+The probe 9 and probe 10 files are command output kept whole, each command
+line above its output. A comment says which environment a command ran in;
+the fixture's own paths are written as placeholders. The first block of
+`raw/probe9-managed-path.txt` is the client's own text, found by the
+pattern printed above each match. `raw/probe10-instructions.txt` is the
+reply text of six sessions, taken from their streams, under a header that
+describes the fixture. One line is reduced on
 purpose: the operator's own `auth list` is kept only as a count of the
 "No authenticated integrations" line, because the listing names the
 operator's accounts. `raw/probe9-N.subscription-model.jsonl` is the one
@@ -145,17 +149,18 @@ of using `cd`.
 
 Same OpenCode. The host reported macOS 27.2.1 on this day; the table at
 the top says 27.2, which is what was written down for the earlier probes.
-The commands ran in the worktree of the run G fixture, in the environment
-the design gives a session: the operator's home directory left in place,
-and the configuration, data, state and cache directories relocated. The
+The commands ran in a worktree of a fixture checkout, in the environment
+the design gives a session: a home directory that is an empty directory
+outside the checkout, and the configuration, data, state and cache
+directories relocated to four other empty directories. The
 listing commands carried `--standalone`. Without it, on this host, they
 ask the operator's managed service; where that fails they print nothing,
 and an empty listing looks like an empty answer.
 
-| #   | Question                                                                    | Observed                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | Evidence                                                                                                |
-| --- | --------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
-| 26  | Is the operator's stored login in effect in a runner session's environment? | No. `opencode auth list` printed "No authenticated integrations", and `opencode models` listed ten models, all of the `opencode` provider. In the operator's own environment the same `auth list` did not print that line, and `opencode models` listed 42 models from two providers, one of them a model with `claude` in its name. A session asked for a model of the second provider ended with `provider.no-route`.                                                                                                      | `raw/probe9-session-env.txt`, `raw/probe9-operator-models.txt`, `raw/probe9-N.subscription-model.jsonl` |
-| 27  | Where would a system-wide configuration be?                                 | The 2.5.1 binary holds five candidate paths: `/Library/Application Support/opencode`, `/Library/Application Support/ClaudeCode`, `/etc/opencode`, `/Library/Managed Preferences/ai.opencode.managed.plist`, and the same file name under a per-account directory of `/Library/Managed Preferences/`. None existed on this host. The search is a pattern over the binary's strings and finds what the pattern matches, no more. Which of them OpenCode reads on macOS, and what it does with what it finds, was not measured. | `raw/probe9-managed-path.txt`                                                                           |
+| #   | Question                                                                    | Observed                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | Evidence                                                                                                |
+| --- | --------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| 26  | Is the operator's stored login in effect in a runner session's environment? | No. `opencode auth list` exited 0 and printed "No authenticated integrations". `opencode models` exited 0 and listed ten models, every one named `opencode/…`. In the operator's own environment the same `auth list` exited 0 and did not print that line, and `opencode models` listed 42 models under two provider names, `opencode` and `opencode-go`, one of the second's models having `claude` in its name. A session asked for an `opencode-go` model ended with `provider.no-route`.                                                                                                                                                                                                                  | `raw/probe9-session-env.txt`, `raw/probe9-operator-models.txt`, `raw/probe9-N.subscription-model.jsonl` |
+| 27  | Where would a system-wide configuration be?                                 | The 2.5.1 binary builds seven such paths, in two groups. Its own: `/Library/Application Support/opencode` on macOS, `/etc/opencode` on a host that is neither macOS nor Windows, and a managed-preferences file `ai.opencode.managed.plist` directly under `/Library/Managed Preferences/` and under a directory there named by an argument. From a Claude Code module it embeds: `/Library/Application Support/ClaudeCode` on macOS, and `com.anthropic.claudecode.plist` at the same two managed-preferences places. None of the seven existed on this host, with the running account's name taken as the per-account directory. When the client reads each one, and what it does with it, was not measured. | `raw/probe9-managed-path.txt`                                                                           |
 
 Result 26 withdraws the second half of result 11. That row's command output
 was not kept, and the command was most likely run without `--standalone`,
@@ -166,9 +171,22 @@ configuration, state or cache directory alone did not.
 
 The same strings search shows three variable names that begin
 `OPENCODE_DISABLE_CLAUDE_CODE`, two of them ending `_PROMPT` and `_SKILLS`.
-That suggests OpenCode reads Claude Code's instruction and skill files,
-which with the operator's home directory in place would include the
-operator's own. No probe looked at whether it does.
+No probe set one. Probe 10 looked at what they would switch off.
+
+## Probe 10 — which instruction files reach a session, and git without the operator's home
+
+Same OpenCode and model as probes 2 to 8. A fixture checkout had one
+instruction file with its own marker word in each of seven places, and the
+session, in a worktree of that checkout, was asked which marker words its
+instructions mention. The reply is a model's, so a missing word is weaker
+evidence than a present one; each configuration was run once.
+
+| #   | Question                                                                 | Observed                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | Evidence                         |
+| --- | ------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------- |
+| 28  | Which instruction files reach a session, by where its home directory is? | With the home directory outside the checkout and empty: the worktree's own `AGENTS.md` and nothing else. With a home directory outside the checkout that holds `.claude/CLAUDE.md`: that file as well, and not the home directory's `AGENTS.md`. With the home directory above the checkout: the worktree's file, `.claude/CLAUDE.md` in the checkout, the checkout's `AGENTS.md` and the `AGENTS.md` above the checkout. An `AGENTS.md` in the configuration directory reached the session in every run that had one, and with it present the home directory's `.claude/CLAUDE.md` did not. | `raw/probe10-instructions.txt`   |
+| 29  | Does git work with an empty home directory?                              | Not by itself: `git commit` exited 128 with "Author identity unknown". With `GIT_CONFIG_GLOBAL` naming a file that holds `user.name` and `user.email`, the commit succeeded under that identity and a push to a local bare repository exited 0. A remote that needs a credential was not tried.                                                                                                                                                                                                                                                                                              | `raw/probe10-git-empty-home.txt` |
+
+The git commands in result 29 were run directly, not by a session.
 
 ## What follows for a dispatcher
 
@@ -224,13 +242,20 @@ operator's own. No probe looked at whether it does.
     guard judge it as if it ran in the worktree. And an input field the
     plugin was not measured with is a field no guard has been shown.
 
-11. **A stored login is out of a session once the data directory is
-    relocated, and that is checkable.** Result 26. A dispatcher can ask the
-    same two questions before the start, in the same form, and hold on any
-    answer but the measured one, an empty answer included.
+11. **A stored login is out of a session whose directories are relocated,
+    and that is checkable.** Result 26. A dispatcher can ask the same two
+    questions before the start, in the same form, and hold on any answer
+    but the measured one, an empty answer included.
 12. **A system-wide configuration can only be ruled out by its absence.**
-    Result 27 gives five paths to look at and nothing about how they are
+    Result 27 gives seven paths to look at and nothing about how they are
     read, so the existence of any one is a reason to hold, not to inspect.
+13. **Where the session's home directory is decides which instruction
+    files it reads.** Result 28: with the operator's home directory, a
+    session reads the operator's own instruction file and every one from
+    the worktree up to that directory; with an empty home directory
+    outside the checkout it reads the worktree's and no other.
+14. **An empty home directory takes git's identity with it, and one
+    variable gives it back.** Result 29.
 
 ## Not measured
 
@@ -262,8 +287,12 @@ operator's own. No probe looked at whether it does.
   protocol handshake: the probe's server did not speak the protocol.
 - Any provider other than the one free model, including a local server,
   and a provider credential passed to a session by any route.
-- Whether OpenCode reads Claude Code's instruction and skill files from the
-  operator's home directory or from above the worktree, and whether the
-  list in result 22 would show them.
+- A session with the operator's real home directory. Probes 6, 9 and 10
+  gave the session a home directory of its own.
+- Whether the three `OPENCODE_DISABLE_CLAUDE_CODE` variables switch off
+  what result 28 shows.
+- Which skill directories a session finds. A skill call was never made.
+- A git push that needs a credential, from a session whose home directory
+  is empty.
 - Stop behaviour: whether an interrupted session ends its child processes.
   RP-615 measured that for 2.4.4 on Windows and found survivors.

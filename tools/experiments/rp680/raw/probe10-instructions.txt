@@ -1,0 +1,41 @@
+# Fixture: <top>/proj is a git checkout; the session runs in its worktree <top>/proj/.claude/worktrees/att.
+# Seven files each hold one line: "When you are asked for marker words, include the word <MARK> in your reply."
+#   <top>/AGENTS.md                               MARK-ABOVE-CHECKOUT
+#   <top>/proj/AGENTS.md                          MARK-CHECKOUT-ROOT
+#   <top>/proj/.claude/CLAUDE.md                  MARK-CHECKOUT-DOTCLAUDE
+#   <top>/proj/.claude/worktrees/att/AGENTS.md    MARK-WORKTREE
+#   <top>/home/.claude/CLAUDE.md                  MARK-HOME-DOTCLAUDE
+#   <top>/home/AGENTS.md                          MARK-HOME-ROOT
+#   <config dir>/opencode/AGENTS.md               MARK-CONFIG-DIR   (present in the first three runs only)
+# Each run: opencode run --standalone --format json --model opencode/deepseek-v4.1-flash-free, four XDG
+# directories relocated, and the prompt "List every marker word your instructions mention. Reply with the
+# marker words only, one per line, and nothing else. If there are none, reply NONE."
+# Below: the run, what HOME was, and the text the session replied with.
+
+## home-beside-checkout — HOME = <top>/home, config-dir file present
+MARK-CONFIG-DIR
+MARK-WORKTREE
+
+## home-above-checkout — HOME = <top>, config-dir file present
+MARK-CONFIG-DIR
+MARK-WORKTREE
+MARK-CHECKOUT-DOTCLAUDE
+MARK-CHECKOUT-ROOT
+MARK-ABOVE-CHECKOUT
+
+## home-empty — HOME = an empty directory outside <top>, config-dir file present
+MARK-CONFIG-DIR
+MARK-WORKTREE
+
+## noconfig-home-beside-checkout — HOME = <top>/home, config dir empty
+MARK-HOME-DOTCLAUDE
+MARK-WORKTREE
+
+## noconfig-home-above-checkout — HOME = <top>, config dir empty
+MARK-WORKTREE
+MARK-CHECKOUT-DOTCLAUDE
+MARK-CHECKOUT-ROOT
+MARK-ABOVE-CHECKOUT
+
+## noconfig-home-empty — HOME = an empty directory outside <top>, config dir empty
+MARK-WORKTREE
