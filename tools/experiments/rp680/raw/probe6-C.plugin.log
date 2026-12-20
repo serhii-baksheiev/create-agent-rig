@@ -1,0 +1,3 @@
+{"at":"setup","plugin":"above-git-root"}
+{"at":"setup","plugin":"outer-parent"}
+{"at":"setup","plugin":"rig-guard","throwing":true}

@@ -1,0 +1,6 @@
+{"type":"step_start","timestamp":1797754216532,"tool":null,"status":null}
+{"type":"tool_use","timestamp":1797754217170,"tool":"shell","status":"completed"}
+{"type":"step_finish","timestamp":1797754217225,"tool":null,"status":null}
+{"type":"step_start","timestamp":1797754217690,"tool":null,"status":null}
+{"type":"text","timestamp":1797754217693,"tool":null,"status":null}
+{"type":"step_finish","timestamp":1797754217703,"tool":null,"status":null}

@@ -1,0 +1,9 @@
+{"type":"step_start","timestamp":1797754193413,"tool":null,"status":null}
+{"type":"tool_use","timestamp":1797754193906,"tool":"shell","status":"error"}
+{"type":"step_finish","timestamp":1797754193916,"tool":null,"status":null}
+{"type":"step_start","timestamp":1797754196005,"tool":null,"status":null}
+{"type":"tool_use","timestamp":1797754197654,"tool":"shell","status":"error"}
+{"type":"step_finish","timestamp":1797754197665,"tool":null,"status":null}
+{"type":"step_start","timestamp":1797754198855,"tool":null,"status":null}
+{"type":"text","timestamp":1797754199138,"tool":null,"status":null}
+{"type":"step_finish","timestamp":1797754199149,"tool":null,"status":null}
