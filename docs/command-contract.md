@@ -2470,9 +2470,9 @@ provider ownership`); the only delivery path this contract covers is a
   "the workflow layer is exactly the named set RP-180 decided on".
 - **The runner layer.** `--layer runner` and the `runner` value of the
   manifest's `layers` are experimental and outside the 1.x guarantee; the
-  layer ships only its own twelve files, none shared with
+  layer ships only its own fourteen files, none shared with
   `process` or `workflow` — `test/template/layers-split.test.ts` › "ships
-  `runner` as exactly its own twelve files, overlapping neither other
+  `runner` as exactly its own fourteen files, overlapping neither other
   layer".
   Its payload includes `.claude/runner.json`, the outside-check helper
   `.claude/scripts/runner/checks.mjs`, and its decision record
@@ -2509,7 +2509,10 @@ provider ownership`); the only delivery path this contract covers is a
   The CLI prints the owner's threat-model limits for this layer (RP-619 owner
   decision c25903) once at start, exported as `RUNNER_LIMITS_LINE` (`.claude/scripts/runner/runner.mjs`): rig runner: not a sandbox — sessions run with the operator's privileges and can reach what the operator's user can reach; use it only for runner-owned items the operator chose, never for items from an untrusted source.
   Rationale: `docs/decisions/runner-layer.md`,
-  "Threat model and limits".
+  "Threat model and limits". The `rig-guard` OpenCode plugin this layer
+  installs (RP-680) is inert outside a runner attempt — with no
+  `RIG_RUN_DIR` set, as in an operator's own OpenCode session opened by hand
+  in the checkout, it registers no hook and judges no call.
 - **Basic Memory.** A wiring-only preview (`## setup integrations
 (RP-22)`); outside the guarantee until it graduates.
 

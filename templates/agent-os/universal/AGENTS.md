@@ -269,6 +269,8 @@ CLAUDE.md
 .github/workflows/
 # workflow layer only (init --layer workflow)
 .rig/revalidation.json
+# runner layer only (init --layer runner)
+.opencode/
 ```
 
 They are there because they are what *disarms* the rest: a merge that rewrites

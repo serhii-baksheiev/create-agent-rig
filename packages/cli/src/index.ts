@@ -71,12 +71,13 @@ Options
                     journal, revalidation, claim-records, and the PR-lifecycle
                     helpers) — see init below; default is the core layer only.
   --layer runner    also install the experimental runner layer, which implies
-                    the workflow layer — its own twelve files, shared with
+                    the workflow layer — its own fourteen files, shared with
                     neither other layer. A Claude Code macOS preview; win32
                     and every other non-macOS platform are refused.
                     Successful completion requires a pushed branch with green
                     outside checks. Attempts can also end without completion,
-                    including holds or failures.
+                    including holds or failures. The rig-guard OpenCode
+                    plugin it installs is inert outside a runner attempt.
                     "workflow" and "runner" are the accepted names — process/
                     Core installs unconditionally and is never named.
                     Repeatable; repeating the same name is harmless.

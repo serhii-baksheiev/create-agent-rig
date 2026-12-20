@@ -63,6 +63,34 @@ describe("the payload's own elevated-paths seed — what a GENERATED workflow ri
     // essentially every queue merge in a generated rig.
     expect(detector.elevatedPathsIn(['.rig/claims/RP-1.json'], declared)).toEqual([]);
   });
+
+  // RP-680 round-1 review — the OpenCode guard plugin ships only with the
+  // runner layer (`layers.json`'s `runner` array), the same way
+  // `.rig/revalidation.json` ships only with the workflow layer — so the
+  // seed names it with the same "layer only" marking rather than omitting
+  // it, which is exactly the gap the `.rig/revalidation.json` fix above
+  // closed for the workflow layer.
+  it('declares .opencode/ — the runner layer OpenCode guard plugin tree', async () => {
+    const declared = await loadSeedDeclaredPaths();
+    const detector = await loadDetector();
+    expect(
+      detector.elevatedPathsIn(['.opencode/plugins/rig-guard/index.js'], declared),
+    ).not.toEqual([]);
+  });
+
+  it('marks .opencode/ as runner-layer-only in the raw seed text, the way .rig/revalidation.json is marked workflow-layer-only', async () => {
+    const agentsMd = await readFile(path.join(universalDir, 'AGENTS.md'), 'utf8');
+    const block = /```elevated-paths\n([\s\S]*?)```/.exec(agentsMd);
+    expect(block, 'no elevated-paths block found in the seed AGENTS.md').not.toBeNull();
+    const lines = block![1]!.split('\n');
+    const opencodeIndex = lines.findIndex((line) => line.trim() === '.opencode/');
+    expect(
+      opencodeIndex,
+      '.opencode/ not found as its own line in the seed block',
+    ).toBeGreaterThanOrEqual(0);
+    const precedingComment = lines[opencodeIndex - 1] ?? '';
+    expect(precedingComment).toMatch(/^#.*runner layer only/i);
+  });
 });
 
 describe('every exact-file rulebook path the workflow layer installs is elevated under the payload seed', () => {

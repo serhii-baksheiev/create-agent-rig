@@ -20,7 +20,7 @@ generator evidence (absent in a generated rig): `test/e2e/init.test.ts`
 given --layer runner". A rig that never asks for `runner` has no runner
 file, and the `process` array in `layers.json` is unchanged by this
 layer existing — `test/template/layers-split.test.ts` (absent in a
-generated rig) › "ships `runner` as exactly its own twelve files,
+generated rig) › "ships `runner` as exactly its own fourteen files,
 overlapping neither other layer".
 
 ## Decision 1 — a thin loop over this project's own parts, not an adopted orchestrator
@@ -162,12 +162,13 @@ The preview therefore does not open a PR or run a gate.
   stops, return to native harness loops.
 - No token-savings claim.
 
-## Decision 8 — an OpenCode executor under the same contract (RP-680; decided, not shipped)
+## Decision 8 — an OpenCode executor under the same contract (RP-680; the plugin ships, the dispatcher does not)
 
 Owner decision RP-535 c26163 brings the runner to OpenCode in 1.9.0. This
-section is the design that decision is built to. Nothing in it is on disk
-yet: no dispatcher, no plugin, no configuration key. A reader who needs to
-know what a rig can do today reads Decisions 2 and 5, not this one.
+section is the design that decision is built to. The plugin and its decision
+module are on disk; the dispatcher and the configuration key are not, so
+nothing starts an OpenCode session yet. A reader who needs to know what a rig
+can do today reads Decisions 2 and 5, not this one.
 
 **What was measured first.** Decision 7 allows no runner for a client whose
 headless protections cannot be proven, and RP-538 and RP-615 found that
@@ -205,6 +206,13 @@ from. The result numbers in this section are that report's.
   the checkout that held `.claude/CLAUDE.md` gave it that file; an empty
   one outside the checkout gave it only the worktree's (result 28). The
   operator's real home directory was not tried.
+- Inside the plugin host, `process.execPath` is the `opencode` binary
+  itself, not a `node` interpreter: a guard script started with it exits 1
+  printing OpenCode's own usage text, and the same script started with the
+  bare command `node`, resolved on PATH, exits 0 with its own answer
+  (result 31). An asynchronous `execute.before` callback that awaits before
+  rejecting still refuses the call it rejects, without letting it run, and
+  the session's next call still runs normally afterward (result 32).
 
 Nothing is claimed for any other version or host. The design holds an
 attempt on one rather than running it, with the one exception the next
@@ -270,12 +278,24 @@ a thing is there, the limits at the end say so by name.
   tools whose input shape was not measured; and the code-execution tool,
   whose inner calls were not measured.
 - The plugin attests. It writes one record when it loads and one per call,
-  into the attempt directory. The load record carries the plugin file's
-  digest and the directory and process it runs in. A call record carries
-  the call's id, tool and session, and what the guards answered. Neither
-  carries a tool's input.
+  into the attempt directory, with two exceptions, neither of which writes a
+  call record: a call refused before acceptance, because there is nowhere to
+  attest to yet — the attempt directory the record would name is not yet a
+  trusted one; and a call refused because the load record itself could not
+  be written. The load record carries the plugin file's digest and the
+  directory and process it runs in. A call record carries the call's id,
+  tool and session, and what the guards answered. Neither carries a tool's
+  input.
 - The plugin refuses every call until the dispatcher has accepted its load
-  record and written an acceptance file into the attempt directory.
+  record and written an acceptance file into the attempt directory. This and
+  the point above both describe a runner attempt that is under way, with
+  `RIG_RUN_DIR` set: with no `RIG_RUN_DIR` at all — an operator's own
+  OpenCode session, opened by hand in the checkout, is not a runner attempt
+  — the plugin is inert outside a runner attempt. It registers no hook,
+  judges no call, and writes nothing; that session is not refused by this
+  plugin and not protected by it either. A session whose plugin did not
+  load, inside a real runner attempt, is the dispatcher's own acceptance
+  gate's job to stop, not this plugin's; this slice ships no dispatcher.
 - The dispatcher starts a fresh `opencode run --standalone --format json`
   session in the attempt worktree. Its environment is exactly this, and
   nothing ambient: `PATH`, `TMPDIR`, `LANG` and `USER` as the Claude
@@ -451,6 +471,10 @@ client.
   - A session attached to the operator's background OpenCode service,
     which `--standalone` is meant to prevent and which was not measured
     against a running service.
+  - Guard child-process behaviour under the host's runtime beyond what
+    results 31 and 32 measured: which bare `node` a session's PATH resolves
+    to, and whether the host's own runtime awaits an asynchronous refusal
+    the same way every time, in a case other than the one probed.
 - The attestation proves the plugin loaded and what the guards answered for
   the calls the stream shows. It does not prove what a guard would have
   said about a call the stream does not show.

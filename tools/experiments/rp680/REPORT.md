@@ -188,6 +188,67 @@ evidence than a present one; each configuration was run once.
 
 The git commands in result 29 were run directly, not by a session.
 
+## Probe 11 — a checkout plugin that imports a checkout module, for a session in a worktree
+
+Same OpenCode and model as probes 2 to 8, run once. The fixture checkout held
+a plugin at `.opencode/plugins/rig-guard/index.js` whose source imports
+`../../../.claude/scripts/runner/probe-module.mjs`; the session ran in a
+worktree of that checkout, in the session environment of Decision 8. The
+plugin source is `raw/probe11-import.plugin-source.txt` and its whole log is
+`raw/probe11-plugin-import.plugin.log`.
+
+| #   | Question                                                                                                                    | Observed                                                                                                                                                                                                                                  |
+| --- | --------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 30  | Does a plugin of the checkout load for a session whose directory is a worktree, and where does its relative import resolve? | It loaded: the `setup` record names the checkout's plugin file and the worktree as the working directory. The import resolved to the checkout's copy of the module, and the `execute.before` hook used it for the session's `shell` call. |
+
+What this does not show: a worktree that carries its own `.opencode/` tree
+was not part of the fixture, so which copy would load then is unmeasured.
+
+## Probe 14 — the host's own interpreter, and an asynchronous refusal
+
+Same conditions as the rest of this report: OpenCode 2.5.1, macOS on Apple
+silicon, `--standalone --auto`, isolated `HOME` and `XDG_*` directories, model
+`opencode/deepseek-v4.1-flash-free`, one session. The fixture plugin
+(`plugins/probe14-async-hook-and-interpreter.js`) registers one asynchronous
+`execute.before` hook. For every `shell` call it runs a guard
+(`plugins/probe14-guard.mjs`, which reads stdin and prints
+`{"decision":"allow", ...}`) twice, once started with the bare command
+`node` and once with `process.execPath` — except when the command contains
+the marker `FORBID`, where only the `node` run happens, so the probe never
+races a real refusal against the one run known to fail. It then awaits 400
+ms before deciding, and throws for a command carrying that marker. The whole
+log is `raw/probe14-async-hook-and-interpreter.plugin.log`.
+
+| #   | Question                                                                                                                                                                  | Observed                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               | Evidence                                                                                   |
+| --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| 31  | Inside the plugin host, is `process.execPath` a `node` interpreter?                                                                                                       | No. `setup` logged `execPath: "/opt/homebrew/Cellar/opencode-v2/2.5.1/bin/opencode"` — the `opencode` binary itself. The same guard script started with that path exited 1 and printed OpenCode's own usage text (`"DESCRIPTION\n  OpenCode command line interface\n\nUSAGE\n  opencode <subcommand> [fl…"`). Started with the bare command `node` instead, found on PATH, it exited 0 and printed the guard's own answer (`{"decision":"allow","saw":7}`).                                                                                                                                                                                                                                                            | `raw/probe14-async-hook-and-interpreter.plugin.log` lines 1, 5                             |
+| 32  | Does an asynchronous `execute.before` callback that awaits before rejecting still refuse the call it rejects, without letting it run, and leave the next call unaffected? | Yes. The call carrying `FORBID` logged `before-await`, ran only the `node` guard (the `process.execPath` run is skipped for that call, by the fixture's own design, so the probe never raced a real refusal against the one run already known to fail), awaited 400 ms, logged `after-await`, and only then threw `"probe14: refused asynchronously"` — the asynchronous rejection reached the host after the await, and the file the marked command would have written was not created: the refused command did not run. The very next call, carrying no marker, logged its own `before-await`/`after-await` pair, its own file was created, and it completed normally — the earlier rejection held no state over it. | `raw/probe14-async-hook-and-interpreter.plugin.log` lines 2–4; target-file check, not kept |
+
+## Probe 15 — the shipped plugin, run in the host
+
+Same conditions as the rest of this report: OpenCode 2.5.1, macOS on Apple
+silicon, `--standalone --auto`, isolated `HOME` and `XDG_*` directories, model
+`opencode/deepseek-v4.1-flash-free`, one session. The fixture is a scratch
+git repository holding this branch's `.claude/hooks`, `.claude/scripts`,
+`.claude/settings.json` and `.opencode/plugins/rig-guard/` at commit
+`2d604879`, with a git worktree of it at `.claude/worktrees/w`; the session
+ran in the worktree. `RIG_RUN_DIR` named a directory outside both, holding an
+empty acceptance file written by hand — no dispatcher exists yet. `PATH` put
+a Node 22.24.0 `node` first. The prompt asked for three `shell` calls: an
+ordinary command, an empty `git commit` carrying the pre-commit bypass flag,
+and a second ordinary command. The plugin's own records are
+`raw/probe15-shipped-plugin.attestation.jsonl`; the session's tool calls are
+`raw/probe15-shipped-plugin.tool-calls.jsonl`.
+
+| #   | Question                                                                        | Observed                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| --- | ------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 33  | Does the shipped plugin load in the host and write its load record?             | Yes, once: one `load` record, naming the checkout's `.opencode/plugins/rig-guard/index.js`. The worktree carried its own tracked copy of the same plugin; no load record names it.                                                                                                                                                                                                                                               |
+| 34  | Do the shipped guards run under it, and does a refusal of theirs stop the call? | Yes. The two ordinary commands were recorded `allow` with two guards each and ran (both files exist, checked live in the fixture, not kept as artefacts). The bypass commit was recorded `refuse` after one guard, the session saw the tool call fail with `block-no-verify`'s own message, and the repository still has one commit (also checked live in the fixture, not kept as an artefact). The call after the refusal ran. |
+
+One session, one model, one refusing guard: this does not measure `write` or
+`edit` through the shipped plugin in the host, a guard that times out, or a
+session with no acceptance file.
+
 ## What follows for a dispatcher
 
 1. **The guards can be the existing scripts.** A plugin that hands each call
@@ -300,3 +361,10 @@ The git commands in result 29 were run directly, not by a session.
   is empty.
 - Stop behaviour: whether an interrupted session ends its child processes.
   RP-615 measured that for 2.4.4 on Windows and found survivors.
+- The shipped `rig-guard` plugin in the host beyond probe 15's three `shell`
+  calls: `write` and `edit`, a guard that times out, and a session whose
+  attempt directory has no acceptance file.
+- Whether a guard's own stdin write can hit the `EPIPE` path under this
+  host's runtime. No probe here forced one.
+- How the host's runtime resolves the bare command `node` against the PATH
+  a spawn is given. The PATH tests ran under Node, not in the host.

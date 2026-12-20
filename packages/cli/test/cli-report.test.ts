@@ -880,12 +880,13 @@ describe('`--help` no longer claims the runner layer carries no files (RP-618 D8
 
 // RP-537: `--layer runner` now also installs its own decision record
 // (`docs/decisions/runner-layer.md`) alongside the layer's scripts and
-// configuration — twelve files of its own, not two. Scoped to the `--layer
-// runner` paragraph, up to the next option, because `--help` is hard-wrapped
-// across several lines and the count this test pins belongs to that one
-// option, not to the page as a whole.
+// configuration — fourteen files of its own, not two (RP-680 added the
+// OpenCode guard module and its plugin shell, growing the count from
+// twelve). Scoped to the `--layer runner` paragraph, up to the next option,
+// because `--help` is hard-wrapped across several lines and the count this
+// test pins belongs to that one option, not to the page as a whole.
 describe("`--help` counts the runner layer's own files correctly (RP-537)", () => {
-  it("top-level --help names the runner layer's own files as twelve, not two", async () => {
+  it("top-level --help names the runner layer's own files as fourteen, not two", async () => {
     const run = await runCli(repo, ['--help']);
 
     expect(run.code, run.stderr).toBe(0);
@@ -896,7 +897,28 @@ describe("`--help` counts the runner layer's own files correctly (RP-537)", () =
     const runnerParagraph = run.stdout.slice(start, end).replace(/\s+/g, ' ');
 
     expect(runnerParagraph).not.toMatch(/its own two files/i);
-    expect(runnerParagraph).toMatch(/twelve files/i);
+    expect(runnerParagraph).toMatch(/fourteen files/i);
+  });
+});
+
+// RP-680 round-2 code review (blocker: "--layer runner installs the plugin,
+// which refuses every OpenCode tool call in the checkout when RIG_RUN_DIR is
+// unset; not stated here, in --help..., or in Decision 8"). One exact
+// phrase, required here and in the two documentation locations
+// `runner-opencode-prose-citations.test.ts` pins, so a drifted copy of any
+// one of the three is visible by grep: "inert outside a runner attempt".
+describe('`--help` says the rig-guard plugin is inert outside a runner attempt (RP-680 round-2)', () => {
+  it('the --layer runner paragraph says the plugin is inert outside a runner attempt', async () => {
+    const run = await runCli(repo, ['--help']);
+
+    expect(run.code, run.stderr).toBe(0);
+    const start = run.stdout.indexOf('  --layer runner');
+    const end = run.stdout.indexOf('  --preset <name>', start);
+    expect(start).toBeGreaterThanOrEqual(0);
+    expect(end).toBeGreaterThan(start);
+    const runnerOption = run.stdout.slice(start, end).replace(/\s+/g, ' ');
+
+    expect(runnerOption).toMatch(/inert outside a runner attempt/i);
   });
 });
 

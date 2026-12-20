@@ -1,0 +1,11 @@
+import { Plugin } from '@opencode/plugin';
+import { appendFileSync } from 'node:fs';
+import { where, answer } from '../../../.claude/scripts/runner/probe-module.mjs';
+const log = (o) => appendFileSync('<fixture>/out/p11.log', JSON.stringify(o) + '\n');
+export default Plugin.define({
+  id: 'probe.rig-guard',
+  async setup(ctx) {
+    log({ at: 'setup', src: import.meta.url, module: where, cwd: process.cwd() });
+    await ctx.tool.hook('execute.before', (event) => { log({ at: 'call', tool: event.tool, answer: answer(event.tool) }); });
+  },
+});

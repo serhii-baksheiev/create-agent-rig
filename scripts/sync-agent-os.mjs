@@ -65,6 +65,10 @@ const ELEVATED_PATHS = [
   'templates/agent-os/universal/.claude/skills/',
   'templates/agent-os/universal/.agents/',
   'templates/agent-os/universal/.codex/',
+  // RP-680: the template SOURCE of the runner layer's OpenCode guard
+  // plugin tree — the one file standing between every OpenCode tool call
+  // and the real guards, declared the same way `.codex/` above is.
+  'templates/agent-os/universal/.opencode/',
   'templates/agent-os/universal/AGENTS.md',
   // The rules themselves: the autonomy tiers and the Never list are authored
   // here, and the sweep's own reason for exempting the rulebook from "inert" is
@@ -78,6 +82,10 @@ const ELEVATED_PATHS = [
   'templates/agent-os/universal/CLAUDE.md',
   '.agents/',
   '.codex/',
+  // RP-680: the SYNCED root copy of the runner layer's OpenCode guard
+  // plugin tree — what `guard-rulebook`/`unattended-flag.mjs` protect in
+  // THIS checkout.
+  '.opencode/',
   'AGENTS.md',
   // RP-186: CLAUDE.md is now a separately-authored shim, not a byte-identical
   // copy of AGENTS.md — declared in its own right, same as AGENTS.md above.
