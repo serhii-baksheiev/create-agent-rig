@@ -157,6 +157,26 @@ external / owner-directed lanes), and `run-state.mjs` (the deploy
 HEALTHY/REGRESSION verdict autonomy.md's "Post-deploy verification"
 describes) — plus the run journal, revalidation and claim-records.
 
+## The opt-in runner layer
+
+`create-agent-rig init --layer runner` installs the runner layer and the
+workflow layer it implies. Its `.claude/runner.json` configuration is absent
+from Core-only and workflow-only installs, but remains a protected rulebook
+path whenever an unattended session is armed. Pinned in the generator's
+`runner-install.test.ts` › "protects runner.json through the existing
+exported rulebook-path mechanism" (absent in a generated rig).
+
+The owner's threat model for this layer is: in
+scope, drift and accident; out of scope, a session that deliberately reads
+the operator's credentials or reaches the network — the runner runs with
+the operator's privileges and is not a sandbox, and items for it are
+chosen by the operator (`runner-owned`), never from an untrusted source.
+The runner's CLI states the same limits to a reader who never opens this
+file, printed once at start and exported as `RUNNER_LIMITS_LINE`
+by the runner script: rig runner: not a sandbox — sessions run with the operator's privileges and can reach what the operator's user can reach; use it only for runner-owned items the operator chose, never for items from an untrusted source.
+Rationale and the two further limits that follow from it:
+`docs/decisions/runner-layer.md`, "Threat model and limits".
+
 **A queue claim is advisory, not a lock.** Selecting an item through the
 adapter records that a session took it up; nothing about the mechanism is
 transactional, and nothing prevents two sessions from claiming the same item

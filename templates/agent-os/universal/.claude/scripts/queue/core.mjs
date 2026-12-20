@@ -77,6 +77,7 @@ export const ADAPTER_CONTRACT = [
   'find',
   'resolveBlockers',
   'claim',
+  'removeLabel',
   'close',
   'comment',
   'escalate',

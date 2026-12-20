@@ -2470,13 +2470,118 @@ provider ownership`); the only delivery path this contract covers is a
   "the workflow layer is exactly the named set RP-180 decided on".
 - **The runner layer.** `--layer runner` and the `runner` value of the
   manifest's `layers` are experimental and outside the 1.x guarantee; the
-  layer ships its two runner scripts plus its decision record, none of
-  them shared with `process` or `workflow` —
-  `test/template/layers-split.test.ts` › "ships `runner` as exactly its two
-  runner scripts plus its decision record, overlapping neither other
+  layer ships only its own twelve files, none shared with
+  `process` or `workflow` — `test/template/layers-split.test.ts` › "ships
+  `runner` as exactly its own twelve files, overlapping neither other
   layer".
+  Its payload includes `.claude/runner.json`, the outside-check helper
+  `.claude/scripts/runner/checks.mjs`, and its decision record
+  `docs/decisions/runner-layer.md`. Installation assigns the configuration
+  only to this layer — `test/template/runner-install.test.ts` › "assigns
+  runner.json only to the opt-in runner layer, leaving process and workflow
+  installations unchanged". Runtime reads the main-checkout configuration —
+  `test/template/runner-cli.test.ts` › "refuses an invalid main-checkout
+  runner.json before any dispatch". Outside checks use the base commit's
+  DoD commands and require a clean worktree at the pushed head —
+  `test/template/runner-checks.test.ts` › "dod-checks.json is read at the base
+  sha, so the session's edit of it is ignored", › "a dirty attempt worktree
+  is not checked and never reads as green", and › "a worktree HEAD different
+  from the pushed head is not checked". RP-619 P5 (owner decision c25903): the
+  operator may set `runner.json`'s `claudeTokenFile` to an absolute path
+  holding a `claude setup-token` token, read at spawn time and passed to the
+  `claude` child alone — `test/template/runner-exec.test.ts` › "only the
+  claude child receives the token from claudeTokenFile; an ambient
+  CLAUDE_CODE_OAUTH_TOKEN never passes". Whatever account that token
+  authenticates for, the runner's own init-event check holds with reason
+  `unexpected-mcp-servers` on any MCP server outside `allowedMcpServers`, in
+  every case — `test/template/runner-loop.test.ts` › "an init event with an
+  unexpected MCP server holds with reason unexpected-mcp-servers, names the
+  server, and stops" and `test/template/runner-dispatch.test.ts` › "an init
+  event with an unexpected MCP server is untrusted and names it". When no
+  init event was ever read at all — not a server found and rejected, nothing
+  found — the hold reason is the distinct `session-init-missing` instead —
+  `test/template/runner-loop.test.ts` › "an absent init event holds with
+  reason session-init-missing, not unexpected-mcp-servers, and stops". That
+  base-sha read also ignores a
+  session-planted `refs/replace` for the base blob's own object id —
+  `test/template/runner-cli.test.ts` › "a refs/replace planted for the base
+  dod-checks.json blob does not change the commands the outside checks run".
+  The CLI prints the owner's threat-model limits for this layer (RP-619 owner
+  decision c25903) once at start, exported as `RUNNER_LIMITS_LINE` (`.claude/scripts/runner/runner.mjs`): rig runner: not a sandbox — sessions run with the operator's privileges and can reach what the operator's user can reach; use it only for runner-owned items the operator chose, never for items from an untrusted source.
+  Rationale: `docs/decisions/runner-layer.md`,
+  "Threat model and limits".
 - **Basic Memory.** A wiring-only preview (`## setup integrations
 (RP-22)`); outside the guarantee until it graduates.
+
+### Experimental runner hand-back
+
+The runner layer's native command is
+`node .claude/scripts/runner/runner.mjs hand-back <item>`, invoked from the main
+checkout. It reads the configured queue
+adapter, preserves task status, and does not start a provider session. Invalid
+arguments refuse before ordinary runner selection or any run journal —
+`test/template/runner-handback-native.test.ts` (generator evidence, absent in
+a generated rig) › "refuses a hand-back without its item before selecting an
+ordinary runner item or creating a run journal". An absent or released
+attempt record refuses the same way — same file › "refuses an item whose
+attempt record was already released without entering the ordinary runner
+loop". Ownership or cleanup uncertainty also refuses hand-back — same file ›
+"refuses unsafe native ownership evidence and preserves the owned label,
+attempt record, and any foreign flag — a worktree on a different branch from
+the recorded branch" and › "refuses unsafe native ownership evidence and
+preserves the owned label, attempt record, and any foreign flag — a missing
+owned cleanup receipt" (one test per scenario).
+
+Successful hand-back proves the existing attempt's worktree/branch and owned
+check-run cleanup, comments its branch/head, durably writes the exact local
+receipt `{branch, headSha}` under the git common directory, removes only the
+`runner-owned` label or PLAN marker, and releases the attempt record —
+`test/template/runner-handback-native.test.ts` (generator evidence, absent in
+a generated rig) › "hands back an owned PLAN attempt only after writing its
+exact branch/head receipt, then removes the runner label and releases its
+record". It keeps the worktree and its progress. This is a return to
+ordinary queue admission, not a new Runner attempt or a provider-session
+resume. The adapter contract's `removeLabel` operation supports this exact
+ownership marker and refuses other labels; it does not close or claim the
+task — `test/template/runner-adapter-remove-label.test.ts` (generator
+evidence, absent in a generated rig) › "GitHub deletes the exact encoded
+runner-owned issue label", › "PLAN removes only the selected trailing
+runner-owned marker", › "PLAN refuses labels other than the exact
+runner-owned marker without changing bytes", and › "Jira removes only
+runner-owned, preserving every other label and never transitions the
+issue".
+
+A completed attempt keeps its record and stays out of both selectors until
+hand-back: the native dispatch loop does not reselect it —
+`test/template/runner-round2-recovery.test.ts` (generator evidence, absent in
+a generated rig) › "keeps a journaled completed item awaiting owner hand-back
+while dispatching the next eligible item once" — and the ordinary 1.x
+`SELECT` refuses any item still labelled `runner-owned` —
+`test/template/queue-lifecycle.test.ts` (generator evidence, absent in a
+generated rig) › "selectionOf rejects an item labelled runner-owned, like
+parked or later". Hand-back itself requires the exact origin branch
+head — `test/template/runner-handback-native.test.ts`
+(generator evidence, absent in a generated rig) › "refuses a native
+hand-back when its owned local head was not pushed to origin" and › "refuses
+a native hand-back when origin has a different head for the owned branch".
+
+The receipt permits only that branch at that remote SHA through duplicate-work
+— `test/template/runner-resume-admission.test.ts` (generator evidence,
+absent in a generated rig) › "excludes only the receipt branch at its
+recorded remote head from duplicate-work" and › "keeps a receipted branch as
+duplicate-work after its remote head moves". It does not relax SELECT,
+checkout or run binding — same file › "admits a tracked native SELECT in the
+same checkout after an exact hand-back receipt" and › "refuses a native
+SELECT when the declared run belongs to another checkout". The receipt is read only
+against its exact schema, failing closed for anything malformed, foreign,
+unsafe or ambiguous, and is durably fsynced before the label removal it
+gates — `test/template/runner-receipt-security.test.ts` (generator evidence,
+absent in a generated rig) › "reads only the exact receipt schema and fails
+closed for malformed, foreign, unsafe, or ambiguous bytes" and
+`test/template/runner-receipt-durability.test.ts` (generator evidence,
+absent in a generated rig) › "fsyncs the receipt before rename and fsyncs
+its POSIX directory only after the receipt is visible". These experimental
+script and receipt surfaces remain outside the 1.x stability guarantee.
 
 ## Deprecation policy and ledger
 
