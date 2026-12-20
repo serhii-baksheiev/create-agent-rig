@@ -1,0 +1,5 @@
+before: 0 matching process(es)
+after cleanup: 0
+session exit: 0
+3 s after the session ended: 1 matching process(es): node -e setInterval(()=>{},1000)
+after kill: 0

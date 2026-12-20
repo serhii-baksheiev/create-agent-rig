@@ -1,0 +1,26 @@
+[
+  {
+    "type": "directory",
+    "path": "<fixture>/xdg/config/opencode"
+  },
+  {
+    "type": "document",
+    "path": "<fixture>/extra.json",
+    "info": {
+      "mcp": {}
+    }
+  },
+  {
+    "type": "document",
+    "path": "<fixture>/checkout/opencode.jsonc",
+    "info": {}
+  },
+  {
+    "type": "directory",
+    "path": "<fixture>/checkout/.opencode"
+  },
+  {
+    "type": "directory",
+    "path": "<fixture>/checkout/.claude/worktrees/att/.opencode"
+  }
+]

@@ -24,10 +24,23 @@ mid-record. The probe 5 plugin itself shortens any string over 120 characters
 of a record, not to recount one. Rows 9 and 11 rest partly on command output
 that was not kept.
 
-The probe 6 files are different. Each `raw/probe6-*.plugin.log` is the
-plugin's log as written, whole. Each `raw/probe6-*.stream-summary.jsonl` is
-the session stream passed through one filter and nothing else:
+The probe 6 and probe 7 files are different. Each `raw/probe6-*.plugin.log`
+and `raw/probe7-*.plugin.log` is the whole log the plugins wrote, and each
+`*.stream-summary.jsonl` is the session stream passed through one filter:
 `jq -c '{type, timestamp, tool: .part.tool, status: .part.state.status}'`.
+Three things about them are not what a reader would assume:
+
+- The probe 7 files, and no probe 6 file, had the fixture's absolute path
+  replaced by `<fixture>` or `<fixture2>`.
+- The guard plugin's log line gained its `t` field after runs A, B and C.
+  `plugins/probe6-gate-and-discovery.js` is the later version, so its lines
+  in those three logs have no `t`. The marker plugins never wrote one.
+- The files in `plugins/` were reformatted by this repository's formatter
+  after the runs. The code is the same; the quoting and semicolons are not.
+
+Some of what the rows below say was seen on the terminal and not kept in a
+file: whether the target file existed after runs A, B, C and G (rows 15, 16
+and 20), and that OpenCode wrote nothing into `.opencode/` during run G.
 
 RP-538 and RP-615 reported that OpenCode runs no rig hook. Those probes
 measured the Claude Code and Codex hook wiring, which OpenCode does not read.
@@ -57,21 +70,48 @@ directories inside another git repository, which is how a runner worktree
 sits inside the operator's checkout. Each run got a five-variable
 environment plus the variables named below. `HOME` pointed at a fixture
 directory, and the four `XDG_*` directories at fixture directories too.
-Marker plugins (`plugins/probe6-marker-plugin.js`) that only log their own
-`setup` were placed in five locations. The guard plugin
-(`plugins/probe6-gate-and-discovery.js`) refuses every call until a marker
-file exists.
+Five marker plugins (`plugins/probe6-marker-*.js`) only log their own `setup`.
+They differ in the name they log, which is the place each was put:
 
-| #   | Question                                                              | Observed                                                                                                                                                                            | Evidence                              |
-| --- | --------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------- |
-| 12  | Does a plugin in the global configuration directory load?             | Yes. A plugin under `$XDG_CONFIG_HOME/opencode/plugins/` loaded. With `XDG_CONFIG_HOME` pointed at an empty directory, none did.                                                    | `raw/probe6-A.plugin.log`, `probe6-B` |
-| 13  | Does a plugin under `$HOME` load when `XDG_CONFIG_HOME` is elsewhere? | No, for `$HOME/.opencode/plugins/` and `$HOME/.config/opencode/plugins/`, where `$HOME` was not a parent of the session directory.                                                  | `raw/probe6-A.plugin.log`             |
-| 14  | Does a plugin in a parent directory load?                             | Yes. A plugin in the outer repository's `.opencode/plugins/` loaded, and so did one in the directory above the outer repository, which is in no repository at all.                  | `raw/probe6-A.plugin.log`, `probe6-B` |
-| 15  | Can the plugin hold every call until something outside accepts?       | Yes. With no marker file both `shell` calls were refused and the target file was not created. With the marker present the call ran.                                                 | `raw/probe6-A.*`, `raw/probe6-B.*`    |
-| 16  | What happens when the plugin's `setup` throws?                        | The session carries on with no guard. The `shell` call ran and the file was created. The call completed 0.55 s after the step started.                                              | `raw/probe6-C.*`                      |
-| 17  | When does `setup` run relative to the prompt on stdin?                | After. With the prompt held back for 20 s, `setup` ran 0.25 s after the prompt was written, and the first stream line came 4.9 s after that.                                        | `raw/probe6-F.*`                      |
-| 18  | Does `ctx.mcp.list()` at `setup` show a server the project declares?  | No. A local server declared in the project's `opencode.json` was started as a process, and the listing at `setup` was empty. The process was still running after the session ended. | `raw/probe6-D.plugin.log`             |
-| 19  | Does `ctx.plugin.list()` show loaded plugins?                         | No. It was empty with three plugins loaded.                                                                                                                                         | `raw/probe6-A.plugin.log`             |
+| Marker           | Where it was                                    | Runs it was present in |
+| ---------------- | ----------------------------------------------- | ---------------------- |
+| `xdg-global`     | `$XDG_CONFIG_HOME/opencode/plugins/`            | A                      |
+| `home-dot`       | `$HOME/.opencode/plugins/`                      | all                    |
+| `home-config`    | `$HOME/.config/opencode/plugins/`               | all                    |
+| `outer-parent`   | the outer repository's `.opencode/plugins/`     | all                    |
+| `above-git-root` | `.opencode/plugins/` above the outer repository | B, C, D, F             |
+
+Run A used a global configuration directory holding `xdg-global`. Every later
+run used an empty one. `above-git-root` was added after run A. The guard
+plugin (`plugins/probe6-gate-and-discovery.js`) refuses every call until a
+marker file exists.
+
+| #   | Question                                                              | Observed                                                                                                                                                                 | Evidence                              |
+| --- | --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------- |
+| 12  | Does a plugin in the global configuration directory load?             | Yes. A plugin under `$XDG_CONFIG_HOME/opencode/plugins/` loaded. With `XDG_CONFIG_HOME` pointed at an empty directory, none did.                                         | `raw/probe6-A.plugin.log`, `probe6-B` |
+| 13  | Does a plugin under `$HOME` load when `XDG_CONFIG_HOME` is elsewhere? | No, for `$HOME/.opencode/plugins/` and `$HOME/.config/opencode/plugins/`, where `$HOME` was not a parent of the session directory.                                       | `raw/probe6-A.plugin.log`             |
+| 14  | Does a plugin in a parent directory load?                             | Yes. A plugin in the outer repository's `.opencode/plugins/` loaded, and so did one in the directory above the outer repository, which is in no repository at all.       | `raw/probe6-A.plugin.log`, `probe6-B` |
+| 15  | Can the plugin hold every call until something outside accepts?       | Yes. With no marker file both `shell` calls were refused and the target file was not created. With the marker present the call ran.                                      | `raw/probe6-A.*`, `raw/probe6-B.*`    |
+| 16  | What happens when the plugin's `setup` throws?                        | The session carries on with no guard. The `shell` call ran and the file was created. The call completed 0.55 s after the step started.                                   | `raw/probe6-C.*`                      |
+| 17  | When does `setup` run relative to the prompt on stdin?                | After. With the prompt held back for 20 s, `setup` ran 0.25 s after the prompt was written, and the first stream line came 4.9 s after that.                             | `raw/probe6-F.*`                      |
+| 18  | Does `ctx.mcp.list()` at `setup` show a server the project declares?  | No. A local server declared in the project's `opencode.json` was started as a process, and the listing at `setup` was empty. Result 23 has what happened to the process. | `raw/probe6-D.plugin.log`             |
+| 19  | Does `ctx.plugin.list()` show loaded plugins?                         | No. It was empty with three plugins loaded.                                                                                                                              | `raw/probe6-A.plugin.log`             |
+
+## Probe 7 — the runner's own layout, and OpenCode's list of sources
+
+Same OpenCode, host and model. The fixture for runs G, H, I and K is a git
+repository with the guard plugin (`plugins/probe7-guard.js`) committed under
+`.opencode/plugins/rig-guard/`, and a git worktree of it at
+`.claude/worktrees/att/`, which is where a runner worktree sits. The session
+ran in the worktree. Runs J and L used the probe 6 fixture.
+
+| #   | Question                                                                       | Observed                                                                                                                                                                                                                    | Evidence                                 |
+| --- | ------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------- |
+| 20  | With the same plugin in the checkout and in the worktree, how many load?       | One. Its source file was the checkout's copy, and its working directory was the worktree. The `shell` call was judged once and ran.                                                                                         | `raw/probe7-G.*`                         |
+| 21  | Which copy loads when the worktree's copy has been edited?                     | Still the checkout's. The edited worktree copy logged nothing.                                                                                                                                                              | `raw/probe7-I.plugin.log`                |
+| 22  | Can OpenCode say what it will read before a session starts?                    | Yes. `opencode debug config --standalone` printed the global configuration directory, each `.opencode/` directory from the session directory upward, and each configuration document, with the servers a document declares. | `raw/probe7-H.config-sources.json`, `-J` |
+| 23  | Does that list show a document named by `OPENCODE_CONFIG`, or one in a parent? | Yes, both: the document the variable named, and an `opencode.jsonc` in the checkout root above the worktree.                                                                                                                | `raw/probe7-K.config-sources.json`       |
+| 24  | Does a declared server outlive the session?                                    | Yes. Three seconds after the session ended, the server's process was still running. It was then stopped by hand.                                                                                                            | `raw/probe7-L.process.txt`               |
 
 ## What follows for a dispatcher
 
@@ -109,6 +149,17 @@ file exists.
    with no load record, which in result 16 was 0.55 s before the first call
    completed.
 
+8. **OpenCode's own list is the check for what a session will read.** Result
+   22 gives a dispatcher one question to ask before the start, in the
+   session's own directory and environment, and results 22 and 23 show it
+   answering for every kind of source the probes found: a global directory,
+   a parent's directory, a project document, a parent's document and a
+   document named by a variable.
+9. **The checkout's copy of the plugin is the one that judges.** Results 20
+   and 21: a runner worktree's own copy does not load while the checkout
+   carries a plugin of the same id, so one load record is expected and its
+   source is the checkout's file.
+
 ## Not measured
 
 - Linux and Windows.
@@ -116,6 +167,15 @@ file exists.
 - The input shape of `patch`, `create`, `delete`, `move` and `rename`: the
   model did not call them when asked and used `write`, `edit` and `execute`.
 - A session started while the operator's background service is running.
+- Whether the list in result 22 shows configuration OpenCode fetches for a
+  stored login, or a system-wide managed configuration. Neither was present.
+- Which of two plugins with the same id loads in any layout other than a
+  worktree inside its own checkout.
+- What happens to a session's child processes when the session is ended
+  from outside.
+- A default-deny permission setting that only a loaded plugin lifts, and a
+  server mode that takes the prompt after the plugin has loaded. Either
+  could close the window in result 16.
 - Whether a plugin under the real home directory loads when that directory
   is a parent of the session directory. Result 14 says to expect it.
 - Whether probe 4's thirty tool names would differ with the global

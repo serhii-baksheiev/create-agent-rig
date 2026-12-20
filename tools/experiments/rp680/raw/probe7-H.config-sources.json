@@ -1,0 +1,14 @@
+[
+  {
+    "type": "directory",
+    "path": "<fixture>/xdg/config/opencode"
+  },
+  {
+    "type": "directory",
+    "path": "<fixture>/checkout/.opencode"
+  },
+  {
+    "type": "directory",
+    "path": "<fixture>/checkout/.claude/worktrees/att/.opencode"
+  }
+]

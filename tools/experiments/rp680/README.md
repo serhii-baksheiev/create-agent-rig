@@ -1,9 +1,10 @@
 # RP-680 probe material
 
-`REPORT.md` is the result. `plugins/` holds the plugins the probes loaded.
+`REPORT.md` is the result. `plugins/` holds the plugins the probes used, including the ones that turned out not to load.
 For probes 2 to 5 each was copied in turn to
-`.opencode/plugins/rig-guard/index.{ts,js}` of a scratch repository; probe 6
-used the two `probe6-*` files in the layout `REPORT.md` describes. `raw/`
+`.opencode/plugins/rig-guard/index.{ts,js}` of a scratch repository; probes
+6 and 7 used the `probe6-*` and `probe7-*` files in the layouts `REPORT.md`
+describes. `raw/`
 holds what they logged and what the sessions streamed; `REPORT.md` says which
 of those files are hand-made excerpts and which are whole.
 
