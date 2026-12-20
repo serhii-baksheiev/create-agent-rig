@@ -1,0 +1,21 @@
+$ opencode models --standalone   # session environment: own HOME, four XDG directories relocated
+opencode/big-pickle
+opencode/deepseek-v4.1-flash-free
+opencode/flint-v1.1-free
+opencode/hy4-flash-free
+opencode/iceman-free
+opencode/mimo-v2.6-flash-free
+opencode/muse-ember-1.1-free
+opencode/nemotron-3.5-lightning-free
+opencode/nemotron-3.5-super-vl-free
+opencode/subq-savant-1.4-free
+
+$ opencode auth list --standalone   # same environment
+No authenticated integrations
+
+$ opencode --version
+opencode v2.5.1
+
+$ uname -sm; sw_vers -productVersion
+Darwin arm64
+27.2.1

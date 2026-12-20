@@ -5,7 +5,8 @@ For probes 2 to 5 each was copied in turn to
 `.opencode/plugins/rig-guard/index.{ts,js}` of a scratch repository; probes
 6, 7 and 8 used the `probe6-*`, `probe7-*` and `probe8-*` files in the layouts `REPORT.md`
 describes. `raw/`
-holds what they logged and what the sessions streamed; `REPORT.md` says which
+holds what they logged, what the sessions streamed and, for probe 9, the
+output of the commands it ran; `REPORT.md` says which
 of those files are hand-made excerpts and which are whole.
 
 To repeat a probe: create a scratch git repository, copy one plugin in under

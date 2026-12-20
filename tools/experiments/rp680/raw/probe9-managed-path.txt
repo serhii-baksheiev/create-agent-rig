@@ -1,0 +1,8 @@
+$ strings <opencode 2.5.1 binary> | grep -o -E "\"/Library/Application Support/[A-Za-z]+\"|/etc/opencode[a-z/.]*" | sort | uniq -c
+   1 "/Library/Application Support/ClaudeCode"
+   1 "/Library/Application Support/opencode"
+   2 /etc/opencode
+
+$ ls -d "/Library/Application Support/opencode" /etc/opencode
+ls: /Library/Application Support/opencode: No such file or directory
+ls: /etc/opencode: No such file or directory

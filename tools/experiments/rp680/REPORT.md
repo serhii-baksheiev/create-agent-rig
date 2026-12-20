@@ -45,6 +45,13 @@ filter, because the row it backs is about a call's input: it keeps the
 start, finish and tool lines of the stream, and for the tool line the
 `input` and `output` fields as well.
 
+The probe 9 files are command output kept whole. Each file shows the
+command line above its output. In `raw/probe9-session-env.txt` the commands
+ran with the home directory and the four directories pointed at a scratch
+fixture, which the file's first comment says and its command lines do not
+show. `raw/probe9-N.subscription-model.jsonl` is the one error line of that
+session's stream, reduced to its `type` and `error` fields.
+
 Some of what the rows below say was seen on the terminal and not kept in a
 file: whether the target file existed after runs A, B, C and G (rows 15, 16
 and 20), and that OpenCode wrote nothing into `.opencode/` during run G.
@@ -56,19 +63,19 @@ can carry the same guards in a headless session.
 
 ## Results
 
-| #   | Question                                                   | Observed                                                                                                                                                                                                                                                                                  | Evidence                                                    |
-| --- | ---------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------- |
-| 1   | Does a project plugin load headless, at default trust?     | Yes. A directory under `.opencode/plugins/` with `index.ts` or `index.js` loaded with no prompt and no flag. `setup` ran before the first tool call.                                                                                                                                      | `raw/probe2-*.plugin.log` line 1, `raw/probe3-*` line 1     |
-| 2   | Does it see a tool call before the tool runs?              | Yes, for `shell`, `read`, `edit`, `write`, `subagent` and `execute`: `execute.before` fired with `tool`, `input`, `id`, `agent`, `sessionID`.                                                                                                                                             | `raw/probe2-*.plugin.log`, `raw/probe5-*.plugin.log`        |
-| 3   | Does throwing stop the call, and does the model learn why? | Yes. The call appears in the stream with `state.status: "error"` and the thrown message; the target file was not created; the model repeated the refusal text.                                                                                                                            | `raw/probe2-*.stream.jsonl` line 5                          |
-| 4   | Can the hook decide by running a child process?            | Yes. A `node` child given the call on stdin exited 2 with a message on stderr; the hook threw that message and the call was refused.                                                                                                                                                      | `raw/probe3-*.plugin.log`, `raw/probe3-*.stream.jsonl`      |
-| 5   | Is the tool-call id the same on both sides?                | Yes. `tool_use.part.id` in the stream equals `event.id` in the hook, for every call in probes 3 and 5.                                                                                                                                                                                    | `raw/probe3-*`, `raw/probe5-*`                              |
-| 6   | Do a subagent's tool calls reach the hook?                 | Yes, with the subagent's own `agent` and `sessionID`. They do **not** appear in the parent's stream: the stream carried four calls, the hook saw five.                                                                                                                                    | `raw/probe5-*`                                              |
-| 7   | Is there an init event naming MCP servers?                 | No. The stream has `step_start`, `text`, `tool_use` and `step_finish` only. `ctx.mcp.list()` inside `setup` returned an empty list with no server configured (result 18 has the case with one), and `opencode mcp list` printed "No MCP servers configured".                              | `raw/probe4-*.plugin.log`                                   |
-| 8   | What tools does the session have?                          | Thirty names, from `ctx.tool.list()`, including `shell`, `edit`, `write`, `patch`, `create`, `delete`, `move`, `rename`, `subagent`, `webfetch`, `websearch` and three MCP readers. The model also called a tool named `execute` that is not in that list: it takes JavaScript in `code`. | `raw/probe4-*.plugin.log`, `raw/probe5-*.plugin.log` line 3 |
-| 9   | What does `--auto` change?                                 | Nothing for these calls. The default `build` agent allows every action except reading `.env` files, so `shell` ran unprompted without `--auto`.                                                                                                                                           | `raw/probe3-*` (no `--auto`), `opencode debug agents`       |
-| 10  | Where is usage?                                            | On every `step_finish`: `tokens.input`, `tokens.output`, `tokens.reasoning`, `tokens.cache.read`, `tokens.cache.write`, and `cost`.                                                                                                                                                       | `raw/probe2-*.stream.jsonl`                                 |
-| 11  | Can global state be relocated?                             | `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME` and `XDG_CACHE_HOME` moved the config, data, state and cache paths `opencode debug paths` prints. `opencode auth list` still showed the stored credential with the data path moved.                                                  | command output, not retained                                |
+| #   | Question                                                   | Observed                                                                                                                                                                                                                                                                                        | Evidence                                                    |
+| --- | ---------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------- |
+| 1   | Does a project plugin load headless, at default trust?     | Yes. A directory under `.opencode/plugins/` with `index.ts` or `index.js` loaded with no prompt and no flag. `setup` ran before the first tool call.                                                                                                                                            | `raw/probe2-*.plugin.log` line 1, `raw/probe3-*` line 1     |
+| 2   | Does it see a tool call before the tool runs?              | Yes, for `shell`, `read`, `edit`, `write`, `subagent` and `execute`: `execute.before` fired with `tool`, `input`, `id`, `agent`, `sessionID`.                                                                                                                                                   | `raw/probe2-*.plugin.log`, `raw/probe5-*.plugin.log`        |
+| 3   | Does throwing stop the call, and does the model learn why? | Yes. The call appears in the stream with `state.status: "error"` and the thrown message; the target file was not created; the model repeated the refusal text.                                                                                                                                  | `raw/probe2-*.stream.jsonl` line 5                          |
+| 4   | Can the hook decide by running a child process?            | Yes. A `node` child given the call on stdin exited 2 with a message on stderr; the hook threw that message and the call was refused.                                                                                                                                                            | `raw/probe3-*.plugin.log`, `raw/probe3-*.stream.jsonl`      |
+| 5   | Is the tool-call id the same on both sides?                | Yes. `tool_use.part.id` in the stream equals `event.id` in the hook, for every call in probes 3 and 5.                                                                                                                                                                                          | `raw/probe3-*`, `raw/probe5-*`                              |
+| 6   | Do a subagent's tool calls reach the hook?                 | Yes, with the subagent's own `agent` and `sessionID`. They do **not** appear in the parent's stream: the stream carried four calls, the hook saw five.                                                                                                                                          | `raw/probe5-*`                                              |
+| 7   | Is there an init event naming MCP servers?                 | No. The stream has `step_start`, `text`, `tool_use` and `step_finish` only. `ctx.mcp.list()` inside `setup` returned an empty list with no server configured (result 18 has the case with one), and `opencode mcp list` printed "No MCP servers configured".                                    | `raw/probe4-*.plugin.log`                                   |
+| 8   | What tools does the session have?                          | Thirty names, from `ctx.tool.list()`, including `shell`, `edit`, `write`, `patch`, `create`, `delete`, `move`, `rename`, `subagent`, `webfetch`, `websearch` and three MCP readers. The model also called a tool named `execute` that is not in that list: it takes JavaScript in `code`.       | `raw/probe4-*.plugin.log`, `raw/probe5-*.plugin.log` line 3 |
+| 9   | What does `--auto` change?                                 | Nothing for these calls. The default `build` agent allows every action except reading `.env` files, so `shell` ran unprompted without `--auto`.                                                                                                                                                 | `raw/probe3-*` (no `--auto`), `opencode debug agents`       |
+| 10  | Where is usage?                                            | On every `step_finish`: `tokens.input`, `tokens.output`, `tokens.reasoning`, `tokens.cache.read`, `tokens.cache.write`, and `cost`.                                                                                                                                                             | `raw/probe2-*.stream.jsonl`                                 |
+| 11  | Can global state be relocated?                             | `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME` and `XDG_CACHE_HOME` moved the config, data, state and cache paths `opencode debug paths` prints. `opencode auth list` was read as still showing the stored credential with the data path moved; that reading is withdrawn, see result 26. | command output, not retained                                |
 
 ## Probe 6 — what the first design left unmeasured
 
@@ -132,6 +139,29 @@ of using `cd`.
 | --- | ----------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------- |
 | 25  | Can a `shell` call run somewhere other than the session directory, and does the hook see where? | Yes to both. The call's input had two fields, `command` and `workdir`. The hook received both before the call ran. The command `pwd` with `workdir` set to `/tmp` printed `/private/tmp`, not the worktree. | `raw/probe8-M.*` |
 
+## Probe 9 — the operator's login and a system-wide configuration
+
+Same OpenCode. The host reported macOS 27.2.1 on this day; the table at
+the top says 27.2, which is what was written down for the earlier probes.
+The commands ran in the worktree of the run G fixture, in the environment a
+runner session gets: a home directory of its own and the configuration,
+data, state and cache directories relocated. Every command carried
+`--standalone`. Without it, these commands fail on this host when the home
+or data directory is relocated, because the operator's managed service
+holds its port, and a failed listing prints nothing.
+
+| #   | Question                                                                    | Observed                                                                                                                                                                                                                                                                                                                                                        | Evidence                                                                                                |
+| --- | --------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| 26  | Is the operator's stored login in effect in a runner session's environment? | No. `opencode auth list` printed "No authenticated integrations", and `opencode models` listed ten models, all of the `opencode` provider, where the operator's own environment lists 42 from two providers, one of them named after a Claude model, and has one stored login. A session asked for a subscription model ended at once with `provider.no-route`. | `raw/probe9-session-env.txt`, `raw/probe9-operator-models.txt`, `raw/probe9-N.subscription-model.jsonl` |
+| 27  | Where would a system-wide configuration be?                                 | The 2.5.1 binary names `/Library/Application Support/opencode` and `/etc/opencode`. Neither existed on this host. Whether OpenCode reads them, and what it does with what it finds, was not measured.                                                                                                                                                           | `raw/probe9-managed-path.txt`                                                                           |
+
+Result 26 withdraws the second half of result 11. That row's command output
+was not kept, and the command was most likely run without `--standalone`,
+which on this host asks the operator's service and not the relocated
+directories. Which single directory holds the login was looked at and not
+kept: relocating the data directory alone, or the home directory alone, hid
+it; relocating the configuration, state or cache directory alone did not.
+
 ## What follows for a dispatcher
 
 1. **The guards can be the existing scripts.** A plugin that hands each call
@@ -157,7 +187,8 @@ of using `cd`.
 6. **Nothing the plugin lists at `setup` can be the check.** Results 18 and
    19: both listings were empty while a server process and three plugins were
    there. What a session may load has to be settled from the file system
-   before the start: the worktree, every parent directory (result 14) and
+   before the start: the worktree, each parent directory (result 14 tried
+   two, and both loaded) and
    the global configuration directory (result 12).
 7. **The plugin can make itself wait; nothing makes a missing plugin wait.**
    Result 15 gives a session whose plugin loaded a hard stop until the
@@ -185,6 +216,14 @@ of using `cd`.
     guard judge it as if it ran in the worktree. And an input field the
     plugin was not measured with is a field no guard has been shown.
 
+11. **A stored login is out of a session by construction, and that is
+    checkable.** Result 26: with the directories relocated there is no
+    login, so nothing can be fetched for one. A dispatcher can ask the same
+    two questions before the start and hold on any other answer.
+12. **A system-wide configuration can only be ruled out by its absence.**
+    Result 27 gives two paths to look at and nothing about how they are
+    read, so their existence is a reason to hold, not to inspect.
+
 ## Not measured
 
 - Any `shell` input field other than `command` and `workdir`. No call in
@@ -196,7 +235,10 @@ of using `cd`.
   model did not call them when asked and used `write`, `edit` and `execute`.
 - A session started while the operator's background service is running.
 - Whether the list in result 22 shows configuration OpenCode fetches for a
-  stored login, or a system-wide managed configuration. Neither was present.
+  stored login, or a system-wide managed configuration. Neither was present,
+  and result 26 says a runner session has no login to fetch for.
+- A call to `glob`, `grep`, `list` or `skill`, or to a tool of a declared
+  server. The names come from probe 4's listing; no probe saw one called.
 - Which of two plugins with the same id loads in any layout other than a
   worktree inside its own checkout.
 - What happens to a session's child processes when the session is ended
