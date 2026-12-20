@@ -1,17 +1,5 @@
-// RP-680 (`docs/decisions/runner-layer.md`, "Decision 8" — "Shape.", third
-// bullet) — the verdict rule: "A guard passes a call only when it exits 0
-// and prints either nothing or a decision that allows the call. ... Anything
-// else refuses the call too: a printed decision that asks, or one the
-// plugin cannot read, a spawn error, a timeout, a missing interpreter, any
-// other exit. ... A guard that exits 0 and prints nothing after an error of
-// its own is still a pass". This file pins that rule alone, through
-// `defaultRunGuard` and small hand-written fixture guard scripts — never a
-// real `.claude/hooks/*.mjs` script, because the rule is generic over any
-// guard's exit code and stdout, not specific to what the shipped guards
-// happen to print today.
-//
-// `opencode-guard.mjs` does not exist yet. Every test below is RED for that
-// reason.
+// RP-680 Decision 8 — the guard verdict rule, through `defaultRunGuard` and
+// hand-written fixture guard scripts.
 import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -172,7 +160,7 @@ describe('RP-680 Decision 8 — the guard verdict rule', () => {
     expect(result.decision).toBe('refuse');
   });
 
-  it('refuses a guard script that does not exist, as a spawn/stat failure', async () => {
+  it('refuses a guard script that does not exist, because node exits 1 unable to find it', async () => {
     const checkoutDir = await scratchDir('rig-opencode-checkout-');
     const worktreeDir = await scratchDir('rig-opencode-worktree-');
     const { defaultRunGuard } = await load();
@@ -181,16 +169,13 @@ describe('RP-680 Decision 8 — the guard verdict rule', () => {
     const result = await runGuard('does-not-exist', {});
 
     expect(result.decision).toBe('refuse');
+    expect(result.reason).toBe('guard exited with code 1');
   });
 
   it('refuses a guard that never exits, once its own bounded timeout elapses, and leaves no child behind', async () => {
-    // Decision 8 names a timeout as one of the anomalies that refuse a call;
-    // it states no duration, and the module's own bound (`GUARD_TIMEOUT_MS`)
-    // is 5000ms — spending that here on every run would be wasteful, so this
-    // test exercises the SAME code path through `defaultRunGuard`'s own
-    // `options.timeoutMs` override instead of the default, with a fixture
-    // that hangs far longer than the override so only the module's bound
-    // (never the fixture exiting on its own) can be what resolves this.
+    // Exercises `defaultRunGuard`'s own `options.timeoutMs` override, not
+    // the module's own (much longer) default, with a fixture that outlives
+    // the override so only the module's own bound can resolve this.
     const timeoutMs = 300;
     const outDir = await scratchDir('rig-opencode-out-');
     const pidFile = path.join(outDir, 'pid');
@@ -210,7 +195,7 @@ setTimeout(() => process.exit(0), 20000);
     expect(result.decision).toBe('refuse');
     expect(result.reason).toContain(String(timeoutMs));
     // Resolved by the override, not by the fixture's own 20s exit nor by the
-    // module's unoverridden 5000ms default.
+    // module's own (much longer) unoverridden default.
     expect(elapsedMs).toBeLessThan(5_000);
 
     const pid = Number(await readFile(pidFile, 'utf8'));
@@ -273,17 +258,8 @@ loop();
   });
 });
 
-// RP-680 round-2 code review advisory — "GUARD_TIMEOUT_MS 5s vs probity-gate
-// 50s". `probity-gate.mjs` (the third guard the real Write/Edit chain runs)
-// has its own internal bound of 50 seconds
-// (`RIG_PROBITY_GATE_TIMEOUT_MS`, default `DEFAULT_TIMEOUT_MS`) before IT
-// gives up on the Probity launcher — a harness this plugin's own
-// `GUARD_TIMEOUT_MS` (5 seconds, unchanged since RP-680's first slice) kills
-// five times sooner, so an edit OpenCode refuses today for timing out is one
-// Claude Code would still be waiting to allow. The fix is not a specific
-// number this test invents — it is the relationship: this module's own
-// timeout must outlast the slowest guard it is known to dispatch to.
-describe("RP-680 round-2 review — the guard timeout outlasts probity-gate's own bound", () => {
+// RP-680 — GUARD_TIMEOUT_MS must outlast probity-gate's own default timeout.
+describe("RP-680 — the guard timeout outlasts probity-gate's own bound", () => {
   /**
    * `probity-gate.mjs`'s own default timeout, read from its SOURCE TEXT with
    * a regex this file owns — never by importing the hook (which would run

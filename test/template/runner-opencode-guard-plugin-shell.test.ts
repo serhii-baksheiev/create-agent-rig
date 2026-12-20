@@ -1,18 +1,7 @@
-// RP-680 (`docs/decisions/runner-layer.md`, "Decision 8" — "Shape.") — the
-// thin OpenCode plugin shell at
-// `templates/agent-os/universal/.opencode/plugins/rig-guard/index.js`.
-// `@opencode/plugin` is not importable under vitest (it is not a project
-// dependency and only resolves inside an OpenCode session), so this file
-// never imports the plugin — it reads its SOURCE TEXT and asserts the few
-// things that are mechanically checkable from that: it imports the plugin
-// SDK, it imports the decision-bearing module from the exact relative path
-// the measured layout needs, and it registers `execute.before` once. It
-// does not assert "holds no decision logic of its own" — the task brief for
-// this file says plainly that is not mechanically testable, and a text
-// assertion standing in for it would be brittle rather than meaningful.
-//
-// Neither the plugin file nor the module it delegates to exists yet. Every
-// test below is RED for that reason (`readFile` rejects with `ENOENT`).
+// RP-680 Decision 8 — the thin OpenCode plugin shell at
+// `.opencode/plugins/rig-guard/index.js`: source-text checks (the plugin
+// SDK is not importable under vitest), plus a scratch-checkout fixture that
+// loads it live to pin its runtime behaviour.
 import { createHash } from 'node:crypto';
 import { cp, mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -80,22 +69,10 @@ describe('RP-680 Decision 8 — opencode-guard.mjs carries no OpenCode dependenc
   });
 });
 
-describe('RP-680 Decision 8 — the plugin refuses every call when RIG_RUN_DIR is unset', () => {
-  // The real `@opencode/plugin` package is not installed, so an ordinary
-  // import of the production plugin throws `ERR_MODULE_NOT_FOUND` before
-  // this behaviour could ever be exercised — that is this file's header
-  // comment, and it still holds for the real package. What follows is NOT
-  // that import: it copies the plugin's and the module's own source text,
-  // byte for byte, into a scratch checkout, laid out at the exact same
-  // relative paths the real one uses, and resolves the bare `@opencode/plugin`
-  // specifier against a small hand-written stub package planted in that
-  // scratch checkout's own `node_modules/` — a structural stub against the
-  // one shape the plugin calls (`Plugin.define`), never a mock of the
-  // module under test and never a patch of Node's module internals
-  // (`.claude/rules/node-ts.md`: "hand-written structural stubs ... no
-  // mocking framework, no patching of module internals"). The real
-  // `@opencode/plugin` is never resolved, installed, or imported anywhere
-  // in this process.
+describe('RP-680 Decision 8 — the plugin is inert when RIG_RUN_DIR is unset', () => {
+  // `@opencode/plugin` is not installed, so loading the plugin live needs a
+  // scratch checkout with a hand-written stub of `Plugin.define` — never a
+  // mock or a patch of Node's module internals.
   const pending: string[] = [];
   afterEach(async () => {
     while (pending.length > 0) {
@@ -204,24 +181,8 @@ describe('RP-680 Decision 8 — the plugin refuses every call when RIG_RUN_DIR i
     }
   }
 
-  // RP-680 round-2 code review (blocker B2) — this test used to pin the
-  // OPPOSITE of what it asserts below: that `setup` registered
-  // `execute.before` and that hook then THREW, naming `RIG_RUN_DIR`, for
-  // every tool call of an OpenCode session that has no `RIG_RUN_DIR` set at
-  // all. The review found what that actually means once the runner layer is
-  // installed: `RIG_RUN_DIR` is set only by the Claude dispatcher's own
-  // runner attempt (`docs/decisions/runner-layer.md`, Decision 8 — "The
-  // dispatcher starts a fresh `opencode run` session... `RIG_RUN_DIR`, the
-  // attempt directory, as the Claude dispatcher sets it"); an operator's OWN
-  // ordinary OpenCode session, opened by hand in that same checkout, has no
-  // such variable and is not a runner attempt at all — yet the old behaviour
-  // refused every one of ITS tool calls too, with no attempt, no attestation
-  // and nothing to accept. This is NOT the plugin's attempt to protect: a
-  // session whose load record is never accepted is stopped by the
-  // DISPATCHER's own acceptance gate, not by this plugin refusing calls it
-  // was never asked to judge. The case is kept, not deleted — it now pins
-  // that the plugin is INERT outside a runner attempt, never a silent
-  // refusal engine for every other use of OpenCode in the checkout.
+  // An operator's own OpenCode session, opened by hand, has no RIG_RUN_DIR
+  // and is not a runner attempt — the plugin stays inert for it.
   it('registers no execute.before hook, writes no load record, and does not throw, when RIG_RUN_DIR is unset', async () => {
     const hadRunDir = Object.prototype.hasOwnProperty.call(process.env, 'RIG_RUN_DIR');
     const previousRunDir = process.env.RIG_RUN_DIR;
@@ -270,20 +231,10 @@ describe('RP-680 Decision 8 — the plugin refuses every call when RIG_RUN_DIR i
     }
   });
 
-  // RP-680 round-1 review — a run directory that is present as a string but
-  // missing or unwritable on disk. `setup` currently writes the load record
-  // BEFORE it registers `execute.before`; `appendRecord`'s `appendFileSync`
-  // throws on a directory that does not exist, and that throw propagates out
-  // of `setup` before `ctx.tool.hook(...)` is ever called — so the hook is
-  // never registered at all. Decision 8 (results 16/17): a plugin whose
-  // `setup` throws does not stop the session, and OpenCode does not hold the
-  // prompt back until the plugin has loaded — so a thrown `setup` here does
-  // not fail the session closed, it leaves every subsequent tool call
-  // UNGUARDED. This pins the opposite: the hook is registered regardless,
-  // and every call it is then asked to judge is refused (because no
-  // acceptance file was ever written into a run directory that cannot hold
-  // one).
-  describe('RP-680 round-1 review — a run directory that cannot be written to still gets a registered, refusing hook', () => {
+  // A run directory that does not exist or cannot hold a load record still
+  // gets a registered, refusing hook — never a thrown `setup` that leaves
+  // every subsequent call unguarded.
+  describe('RP-680 — a run directory that cannot be written to still gets a registered, refusing hook', () => {
     it('registers execute.before even when RIG_RUN_DIR names a directory that does not exist, and every call is then refused', async () => {
       const outerDir = await mkdtemp(path.join(tmpdir(), 'rig-opencode-missing-rundir-'));
       pending.push(outerDir);
@@ -439,20 +390,9 @@ describe('RP-680 Decision 8 — the plugin refuses every call when RIG_RUN_DIR i
     });
   });
 
-  // RP-680 round-2 code review advisory — "index.js:61 `if (loadError)`
-  // branch has no distinguishing test": every existing test that exercises
-  // an unwritable/missing run directory never has an acceptance file
-  // either, so `judgeToolCall`'s OWN acceptance-gate refusal (checked
-  // first, inside the module) already refuses the call before `loadError`
-  // could matter — mutating `if (loadError)` to `if (false)` stays green
-  // against every test above. This test closes that gap: the run directory
-  // DOES hold an acceptance file (the dispatcher accepted the load), but
-  // the load record itself could not be written (an EISDIR trick,
-  // portable across this process's own uid, the same one
-  // `runner-opencode-guard-attestation.test.ts` uses) — so the only thing
-  // standing between this call and an allow is the `loadError` branch
-  // itself.
-  describe('RP-680 round-2 review — the loadError branch is the only thing refusing when acceptance is already present', () => {
+  // With an acceptance file already present, the unwritable load record
+  // itself is the only thing refusing the call.
+  describe('RP-680 — the loadError branch is the only thing refusing when acceptance is already present', () => {
     it('refuses the call and names the load record, even with an acceptance file already in the run directory', async () => {
       const { ATTESTATION_FILE, ACCEPTANCE_FILE } = (await import(
         pathToFileURL(modulePath).href
@@ -480,28 +420,16 @@ describe('RP-680 Decision 8 — the plugin refuses every call when RIG_RUN_DIR i
     });
   });
 
-  // RP-680 round-2 code review advisory — "event.tool mapping not
-  // distinguished by a test (fail-closed)": every test above either calls a
-  // tool with no guard chain at all (`read`, `subagent`, `glob`) or asks
-  // what the HOOK does with a verdict it is handed — none of them proves
-  // that `event.tool` reaches `judgeToolCall` as the SAME word the tool was
-  // actually called with, as opposed to, say, always being coerced to one
-  // fixed string. This copies the real `.claude/hooks/` tree and the real
-  // `.claude/settings.json` into the same kind of scratch checkout
-  // `setupFixtureCheckout` builds, so the two tools below dispatch through
-  // DIFFERENT real guard chains (`shell` → block-no-verify/guard-bash;
-  // `write` → guard-secret-file/guard-rulebook/probity-gate) — proof that
-  // `event.tool` was not collapsed into one value is which chain's own
-  // refusal fires, not merely that the call was refused.
-  describe('RP-680 round-2 review — event.tool reaches the decision module unchanged, proven by which guard chain ran', () => {
+  // `event.tool` must reach `judgeToolCall` as the SAME word the tool was
+  // actually called with — proven by which real guard chain ran, over a
+  // copy of the real `.claude/hooks/` tree and `.claude/settings.json`.
+  describe('RP-680 — event.tool reaches the decision module unchanged, proven by which guard chain ran', () => {
     async function setupFixtureCheckoutWithRealGuards(): Promise<{ pluginFilePath: string }> {
       const { checkoutDir, pluginFilePath } = await setupFixtureCheckout();
       // The real hook scripts import from `../scripts/lib/` and
-      // `../scripts/unattended-flag.mjs` — both trees are copied whole, the
-      // same way `runner-opencode-guard-e2e.test.ts`'s own
-      // `scratchRealCheckout` does, so this fixture is not just the two
-      // guard scripts named in the assertions below but everything they
-      // import.
+      // `../scripts/unattended-flag.mjs` — both trees are copied whole, so
+      // this fixture is not just the two guard scripts named in the
+      // assertions below but everything they import.
       await cp(
         path.join(universal, '.claude', 'hooks'),
         path.join(checkoutDir, '.claude', 'hooks'),
@@ -521,6 +449,40 @@ describe('RP-680 Decision 8 — the plugin refuses every call when RIG_RUN_DIR i
       return { pluginFilePath };
     }
 
+    /**
+     * A fresh scratch directory the plugin treats as its worktree — never
+     * this process's own cwd, which (at module-eval time, `index.js`'s own
+     * `process.cwd()`) would otherwise be this repository's own checkout,
+     * making the write-guard chain below read ITS `.rig/integrations.json`
+     * rather than a neutral fixture.
+     */
+    async function freshWorktreeDir(): Promise<string> {
+      const dir = await mkdtemp(path.join(tmpdir(), 'rig-opencode-realguard-worktree-'));
+      pending.push(dir);
+      return dir;
+    }
+
+    /**
+     * Imports the plugin module with `process.cwd()` set to `worktreeDir`
+     * for the evaluation only — `index.js` reads its own worktree from
+     * `process.cwd()` once, at module top level, so the chdir must bracket
+     * the `import()` call itself, not anything after it.
+     */
+    async function importPluginWithWorktree(
+      pluginFilePath: string,
+      worktreeDir: string,
+    ): Promise<{ default: { id: string; setup: (ctx: FakeCtx) => Promise<void> } }> {
+      const originalCwd = process.cwd();
+      process.chdir(worktreeDir);
+      try {
+        return (await import(pathToFileURL(pluginFilePath).href)) as {
+          default: { id: string; setup: (ctx: FakeCtx) => Promise<void> };
+        };
+      } finally {
+        process.chdir(originalCwd);
+      }
+    }
+
     it('judges a `write` call of an ordinary file as `write` — allowed by the real write guard chain', async () => {
       const { ACCEPTANCE_FILE } = (await import(pathToFileURL(modulePath).href)) as {
         ACCEPTANCE_FILE: string;
@@ -529,11 +491,10 @@ describe('RP-680 Decision 8 — the plugin refuses every call when RIG_RUN_DIR i
       pending.push(runDir);
       await writeFile(path.join(runDir, ACCEPTANCE_FILE), '{}');
       const { pluginFilePath } = await setupFixtureCheckoutWithRealGuards();
+      const worktreeDir = await freshWorktreeDir();
 
       await withRigRunDir(runDir, async () => {
-        const mod = (await import(pathToFileURL(pluginFilePath).href)) as {
-          default: { id: string; setup: (ctx: FakeCtx) => Promise<void> };
-        };
+        const mod = await importPluginWithWorktree(pluginFilePath, worktreeDir);
         const { ctx, hook } = recordingFakeCtx();
         await mod.default.setup(ctx);
 
@@ -549,8 +510,8 @@ describe('RP-680 Decision 8 — the plugin refuses every call when RIG_RUN_DIR i
     });
 
     it(
-      'judges a `write` call of a credential-named file as `write` — refused by the write chain, ' +
-        'never silently routed through the shell chain or accepted as some other tool',
+      'judges a `write` call of a credential-named file as `write` — refused specifically by ' +
+        'guard-secret-file, never silently routed through the shell chain or accepted as some other tool',
       async () => {
         const { ACCEPTANCE_FILE } = (await import(pathToFileURL(modulePath).href)) as {
           ACCEPTANCE_FILE: string;
@@ -559,11 +520,10 @@ describe('RP-680 Decision 8 — the plugin refuses every call when RIG_RUN_DIR i
         pending.push(runDir);
         await writeFile(path.join(runDir, ACCEPTANCE_FILE), '{}');
         const { pluginFilePath } = await setupFixtureCheckoutWithRealGuards();
+        const worktreeDir = await freshWorktreeDir();
 
         await withRigRunDir(runDir, async () => {
-          const mod = (await import(pathToFileURL(pluginFilePath).href)) as {
-            default: { id: string; setup: (ctx: FakeCtx) => Promise<void> };
-          };
+          const mod = await importPluginWithWorktree(pluginFilePath, worktreeDir);
           const { ctx, hook } = recordingFakeCtx();
           await mod.default.setup(ctx);
 
@@ -574,7 +534,10 @@ describe('RP-680 Decision 8 — the plugin refuses every call when RIG_RUN_DIR i
             sessionID: 's1',
           });
 
-          await expect(rejection).rejects.toThrow(/rig-guard: refused/);
+          // "credential file" is guard-secret-file's own distinctive text —
+          // never printed by guard-rulebook or probity-gate — so this names
+          // WHICH guard refused, not merely that something did.
+          await expect(rejection).rejects.toThrow(/credential file/i);
         });
       },
     );

@@ -278,12 +278,14 @@ a thing is there, the limits at the end say so by name.
   tools whose input shape was not measured; and the code-execution tool,
   whose inner calls were not measured.
 - The plugin attests. It writes one record when it loads and one per call,
-  into the attempt directory, with one exception: a call refused before acceptance
-  writes no record at all, because there is nowhere to attest to yet — the
-  attempt directory the record would name is not yet a trusted one. The load
-  record carries the plugin file's digest and the directory and process it
-  runs in. A call record carries the call's id, tool and session, and what
-  the guards answered. Neither carries a tool's input.
+  into the attempt directory, with two exceptions, neither of which writes a
+  call record: a call refused before acceptance, because there is nowhere to
+  attest to yet — the attempt directory the record would name is not yet a
+  trusted one; and a call refused because the load record itself could not
+  be written. The load record carries the plugin file's digest and the
+  directory and process it runs in. A call record carries the call's id,
+  tool and session, and what the guards answered. Neither carries a tool's
+  input.
 - The plugin refuses every call until the dispatcher has accepted its load
   record and written an acceptance file into the attempt directory. This and
   the point above both describe a runner attempt that is under way, with

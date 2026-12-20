@@ -15,23 +15,17 @@ const modulePath = path.join(universal, '.claude', 'scripts', 'runner', 'opencod
 const runnerLayerAdrPath = path.join(universal, 'docs', 'decisions', 'runner-layer.md');
 const commandContractPath = path.join(repoRoot, 'docs', 'command-contract.md');
 
-const SPAWN_STAT_TEST_NAME = 'refuses a guard script that does not exist, as a spawn/stat failure';
+const SPAWN_STAT_TEST_NAME = 'refuses the call as a spawn failure when PATH holds no node binary';
 
-// RP-680 round-2 prose review — the SAME unbacked "cannot be started" /
-// "a spawn error" refusal clause also appears in `opencode-guard.mjs`'s own
-// module-header "Verdict rule" paragraph (the report's second location,
-// line 16), not only in `invariants.md` (pinned separately in
-// `runner-opencode-invariants.test.ts`). Both copies of the clause need the
-// same evidence.
-describe('RP-680 round-2 prose review — the module header\'s "Verdict rule" paragraph cites the spawn/stat-failure test', () => {
-  it("cites runner-opencode-guard-verdict.test.ts's spawn/stat-failure test by its whole quoted name", async () => {
+describe('RP-680 — the module header cites the test for a guard that cannot be started', () => {
+  it('cites the interpreter test for a guard that cannot be started, by its whole quoted name', async () => {
     const source = await readFile(modulePath, 'utf8');
 
     const start = source.indexOf('Verdict rule (Decision 8)');
     expect(start, 'the "Verdict rule" header paragraph was not found').toBeGreaterThanOrEqual(0);
 
-    const window = source.slice(start, start + 2000);
-    expect(window).toMatch(/runner-opencode-guard-verdict\.test\.ts/);
+    const window = source.slice(start, start + 2000).replace(/\n\/\/ ?/g, ' ');
+    expect(window).toMatch(/runner-opencode-guard-interpreter\.test\.ts/);
     expect(window).toContain(SPAWN_STAT_TEST_NAME);
   });
 });

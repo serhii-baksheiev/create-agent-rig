@@ -20,11 +20,12 @@
 // JSON refuses. Anything else — a printed decision that asks or cannot be
 // read, a spawn error, a timeout, a guard that never reads its own payload,
 // any other exit — refuses the call. See
-// `test/template/runner-opencode-guard-verdict.test.ts` (absent in a generated rig) ›
-// "refuses a guard script that does not exist, as a spawn/stat failure" for
-// the cannot-be-started case. This is the second fail-closed availability
-// exception `.claude/rules/invariants.md` names beside Probity's: the record
-// of a judged call is what the attempt is trusted on.
+// `test/template/runner-opencode-guard-interpreter.test.ts` (absent in a
+// generated rig) › "refuses the call as a spawn failure when PATH holds no
+// node binary" for the cannot-be-started case. This is the second
+// fail-closed availability exception `.claude/rules/invariants.md` names
+// beside Probity's: the record of a judged call is what the attempt is
+// trusted on.
 //
 // Wiring this plugin trusts: `loadChain` runs every `PreToolUse` entry whose
 // matcher names the call's own Claude Code tool word, in array order,
@@ -203,6 +204,29 @@ const guardPathOf = (hookName) => `${HOOKS_DIR}/${hookName}.mjs`;
 
 const resolveAgainstWorktree = (worktreeDir, candidate) =>
   path.isAbsolute(candidate) ? candidate : path.join(worktreeDir, candidate);
+
+/** Bounded work: at most this many PATH entries are inspected; any past this are dropped outright, never scanned. */
+const MAX_PATH_ENTRIES = 256;
+
+/**
+ * Keeps only PATH entries that are absolute and neither equal to nor inside
+ * `worktreeDir` — a relative, empty, `.` or in-worktree entry could let a
+ * planted `node` run ahead of the real interpreter.
+ */
+function filterGuardPath(rawPath, worktreeDir) {
+  const resolvedWorktree = path.resolve(worktreeDir);
+  return rawPath
+    .split(path.delimiter)
+    .slice(0, MAX_PATH_ENTRIES)
+    .filter((entry) => {
+      if (!entry || !path.isAbsolute(entry)) return false;
+      const resolvedEntry = path.resolve(entry);
+      return (
+        resolvedEntry !== resolvedWorktree && !resolvedEntry.startsWith(resolvedWorktree + path.sep)
+      );
+    })
+    .join(path.delimiter);
+}
 
 /** Does `obj` carry no own key outside `allowed`, and is it a plain-ish object at all? */
 function hasOnlyKeys(obj, allowed) {
@@ -460,10 +484,11 @@ export async function judgeToolCall(call, ctx) {
  *   guard spawned with it exits 1 printing OpenCode's own usage text and
  *   never runs at all — every call would then read as refused, by this same
  *   module's own verdict rule. The bare command `node`, found on PATH,
- *   exits 0 with the guard's own answer. Limit: it is therefore the
- *   session's own PATH that decides which `node` runs the guards, not this
- *   function — and setting that PATH is the dispatcher's job, a later slice
- *   this one does not ship.
+ *   exits 0 with the guard's own answer. Limit: a relative, empty, `.` or
+ *   in-worktree PATH entry is dropped before the child ever sees it. See
+ *   `test/template/runner-opencode-guard-interpreter.test.ts` (absent in a generated rig) ›
+ *   "refuses, never running the stub node, with PATH holding %s ahead of a real node" and
+ *   › "refuses as a start failure when every PATH entry is relative, empty or inside the worktree".
  * - The guard child's environment is exactly `PATH`, `TMPDIR`, `LANG`,
  *   `USER`, this process's own `HOME`, and `CLAUDE_PROJECT_DIR` set to the
  *   worktree — nothing ambient. Its working directory is the worktree.
@@ -481,8 +506,17 @@ export function defaultRunGuard({ checkoutDir, worktreeDir }, options = {}) {
     const scriptPath = path.join(checkoutDir, '.claude', 'hooks', `${hookName}.mjs`);
 
     const env = { HOME: process.env.HOME, CLAUDE_PROJECT_DIR: worktreeDir };
-    for (const key of ['PATH', 'TMPDIR', 'LANG', 'USER']) {
+    for (const key of ['TMPDIR', 'LANG', 'USER']) {
       if (process.env[key] !== undefined) env[key] = process.env[key];
+    }
+    if (process.env.PATH !== undefined) env.PATH = filterGuardPath(process.env.PATH, worktreeDir);
+
+    if (env.PATH === '') {
+      return Promise.resolve({
+        decision: 'refuse',
+        reason: 'guard failed to start: PATH holds no entry after dropping relative, empty and in-worktree ones',
+        guard: guardPath,
+      });
     }
 
     return new Promise((resolve) => {

@@ -1,32 +1,15 @@
-// RP-680 round-2 security review (blocker:
-// "spawn(process.execPath) is the opencode binary in the plugin host") —
-// `defaultRunGuard` must start a guard child with the command `node`
-// resolved on the session's own PATH, never `process.execPath`. Measured
-// directly in real OpenCode 2.5.1, after the round-2 reviews
-// (`/private/tmp/claude-501/.../scratchpad/probe14/plugin.log`, named in
-// this task's own brief): inside the OpenCode plugin host,
-// `process.execPath` IS the `opencode` binary itself — a guard script
-// started with it exits 1 printing OpenCode's own usage text, so every
-// guard a plugin spawned that way would fail to run, and (per the module's
-// own verdict rule) every call would read as refused. The same probe showed
-// the bare command `node`, found on PATH and started asynchronously with
-// `spawn`, exits 0 with the guard's own answer.
-//
-// This file never starts a real OpenCode host (that stays out of vitest,
-// per every other file in this `runner-opencode-guard-*` family) — it
-// reproduces the one fact the probe measured by swapping THIS process's own
-// `process.execPath` for a real, unrelated binary that exits non-zero: if
-// `defaultRunGuard` ever read `process.execPath` to build its `spawn()`
-// call, swapping it makes every guard fail to run, exactly the way probe14
-// showed inside the real plugin host. The swap is restored in every test's
-// own `finally`, so a failed assertion never leaves `process.execPath`
-// mutated for a later test in this same worker.
-import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
+// RP-680 — `defaultRunGuard` spawns the guard child as `node` resolved on
+// PATH, never `process.execPath` (measured against real OpenCode:
+// `tools/experiments/rp680/raw/probe14-async-hook-and-interpreter.plugin.log`),
+// and that PATH drops relative, empty and in-worktree entries before the
+// child ever sees them.
+import { access, chmod, mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { accessSync, constants, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { posixShellAvailable, skipUnless } from '../helpers/env.js';
 import { removeFixture } from '../helpers/remove-fixture.js';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -112,10 +95,7 @@ describe.skipIf(!canRunThisFile)(
         decision: string;
       };
 
-      // Today, `defaultRunGuard` spawns `process.execPath` — swapped above to
-      // a binary that exits non-zero with no arguments — so this reads as a
-      // refusal (`guard exited with code 1`) instead of the allow a `node`
-      // interpreter resolved from PATH would give the same exit(0) fixture.
+      // Resolved via PATH, so the swap above has no effect here.
       expect(result.decision).toBe('allow');
     });
 
@@ -138,10 +118,7 @@ describe.skipIf(!canRunThisFile)(
           judgeToolCall({ tool: 'shell', input: { command: 'echo hi' } }, ctx),
         )) as { decision: string };
 
-        // Both real shell guards (`block-no-verify`, `guard-bash`) are
-        // spawned through the same `defaultRunGuard`; with the interpreter
-        // bug, swapping process.execPath refuses this harmless command the
-        // same way the real OpenCode host refused every call in probe14.
+        // Resolved via PATH, so the swap above has no effect here either.
         expect(verdict.decision).toBe('allow');
       },
     );
@@ -182,4 +159,130 @@ describe('RP-680 round-2 security review — source check: no spawn() call forwa
       expect(source).not.toMatch(/spawn\(\s*process\.execPath/);
     },
   );
+});
+
+// RP-680 round-3 review — a stub `node` placed by a relative, empty or
+// in-worktree PATH entry must never run instead of the real interpreter.
+describe('RP-680 — the guard child PATH drops relative, empty and in-worktree entries', () => {
+  beforeEach((ctx) => skipUnless(ctx, posixShellAvailable().ok, posixShellAvailable().reason));
+  /** First PATH directory, of THIS test run's own PATH, holding an executable named `node` — found independently of anything opencode-guard.mjs does. */
+  function findRealNodeDir(): string {
+    for (const dir of (process.env.PATH ?? '').split(path.delimiter)) {
+      if (!dir) continue;
+      try {
+        accessSync(path.join(dir, 'node'), constants.X_OK);
+        return dir;
+      } catch {
+        // keep looking
+      }
+    }
+    throw new Error("no directory on this test run's PATH has an executable named node");
+  }
+
+  async function withPath<T>(value: string, run: () => Promise<T>): Promise<T> {
+    const original = process.env.PATH;
+    process.env.PATH = value;
+    try {
+      return await run();
+    } finally {
+      if (original === undefined) delete process.env.PATH;
+      else process.env.PATH = original;
+    }
+  }
+
+  async function writeExecutable(filePath: string, source: string): Promise<void> {
+    await mkdir(path.dirname(filePath), { recursive: true });
+    await writeFile(filePath, source, 'utf8');
+    await chmod(filePath, 0o755);
+  }
+
+  /**
+   * Shell shim standing in for `node`: when given a marker path ($2, since
+   * $1 is the resolved guard script), creates it with the shell's own `:`
+   * builtin and redirection — no external command, so it needs no PATH
+   * lookup of its own. Always exits 0 printing nothing, with or without a
+   * marker path, so a run with none never fails for an unrelated reason
+   * (an empty redirect target) that would read as a refusal by accident.
+   */
+  const STUB_NODE_SOURCE = '#!/bin/sh\nif [ -n "$2" ]; then : > "$2"; fi\nexit 0\n';
+  const REFUSING_GUARD_SOURCE = "process.stderr.write('refused: fixture\\n');\nprocess.exit(2);\n";
+
+  it.each<[string, (worktreeDir: string, realNodeDir: string) => string[]]>([
+    ['an empty leading entry', (_worktreeDir, realNodeDir) => ['', realNodeDir]],
+    ['a "." entry', (_worktreeDir, realNodeDir) => ['.', realNodeDir]],
+    [
+      'a relative node_modules/.bin entry',
+      (_worktreeDir, realNodeDir) => ['node_modules/.bin', realNodeDir],
+    ],
+    [
+      'an absolute in-worktree node_modules/.bin entry',
+      (worktreeDir, realNodeDir) => [path.join(worktreeDir, 'node_modules', '.bin'), realNodeDir],
+    ],
+    [
+      'the worktree directory itself, first',
+      (worktreeDir, realNodeDir) => [worktreeDir, realNodeDir],
+    ],
+  ])(
+    'refuses, never running the stub node, with PATH holding %s ahead of a real node',
+    async (_label, buildPath) => {
+      const realNodeDir = findRealNodeDir();
+      const checkoutDir = await scratchDir('rig-opencode-checkout-');
+      const worktreeDir = await scratchDir('rig-opencode-worktree-');
+      const outDir = await scratchDir('rig-opencode-out-');
+      const markerPath = path.join(outDir, 'stub-ran');
+      await writeHook(checkoutDir, 'fixture-guard', REFUSING_GUARD_SOURCE);
+      await writeExecutable(path.join(worktreeDir, 'node'), STUB_NODE_SOURCE);
+      await writeExecutable(
+        path.join(worktreeDir, 'node_modules', '.bin', 'node'),
+        STUB_NODE_SOURCE,
+      );
+      const { defaultRunGuard } = await load();
+      const runGuard = defaultRunGuard({ checkoutDir, worktreeDir });
+
+      const result = (await withPath(buildPath(worktreeDir, realNodeDir).join(path.delimiter), () =>
+        runGuard('fixture-guard', {}, [markerPath]),
+      )) as { decision: string; reason?: string };
+
+      expect(result.decision).toBe('refuse');
+      expect(result.reason).toContain('refused: fixture');
+      await expect(access(markerPath)).rejects.toThrow();
+    },
+  );
+
+  it('refuses as a start failure when every PATH entry is relative, empty or inside the worktree', async () => {
+    const checkoutDir = await scratchDir('rig-opencode-checkout-');
+    const worktreeDir = await scratchDir('rig-opencode-worktree-');
+    await writeHook(checkoutDir, 'fixture-guard', REFUSING_GUARD_SOURCE);
+    await writeExecutable(path.join(worktreeDir, 'node'), STUB_NODE_SOURCE);
+    const { defaultRunGuard } = await load();
+    const runGuard = defaultRunGuard({ checkoutDir, worktreeDir });
+    const droppedOnly = [
+      '',
+      '.',
+      'node_modules/.bin',
+      path.join(worktreeDir, 'node_modules', '.bin'),
+      worktreeDir,
+    ].join(path.delimiter);
+
+    const result = (await withPath(droppedOnly, () => runGuard('fixture-guard', {}))) as {
+      decision: string;
+    };
+
+    expect(result.decision).toBe('refuse');
+  });
+
+  it('still allows a guard that exits 0, with an ordinary absolute PATH entry and nothing from the worktree', async () => {
+    const realNodeDir = findRealNodeDir();
+    const checkoutDir = await scratchDir('rig-opencode-checkout-');
+    const worktreeDir = await scratchDir('rig-opencode-worktree-');
+    await writeHook(checkoutDir, 'fixture-guard', 'process.exit(0);\n');
+    const { defaultRunGuard } = await load();
+    const runGuard = defaultRunGuard({ checkoutDir, worktreeDir });
+
+    const result = (await withPath(realNodeDir, () => runGuard('fixture-guard', {}))) as {
+      decision: string;
+    };
+
+    expect(result.decision).toBe('allow');
+  });
 });
