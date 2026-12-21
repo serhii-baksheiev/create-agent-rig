@@ -60,6 +60,18 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { stubCommand, type StubHandle } from '../helpers/stub-command.js';
 
+// The first run of a just-written executable can cost more than the 500 ms
+// bound these tests give each git call; run the stub once before it is timed.
+async function warmStub(...input: Parameters<typeof stubCommand>): Promise<StubHandle> {
+  const handle = await stubCommand(...input);
+  try {
+    execFileSync(input[0], ['version'], { stdio: 'ignore', timeout: 5000 });
+  } catch {
+    // the warm-up answer does not matter
+  }
+  return handle;
+}
+
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const scriptsDir = path.join(repoRoot, 'templates', 'agent-os', 'universal', '.claude', 'scripts');
 const scriptPath = (...parts: string[]) => path.join(scriptsDir, ...parts);
@@ -191,7 +203,7 @@ describe('RP-684 round 1: currentBranch, originStatus, remoteBranches (duplicate
 
     const markerPath = path.join(repo, 'git-reached.marker');
     const originalPath = process.env.PATH ?? '';
-    const stub = await stubCommand(
+    const stub = await warmStub(
       'git',
       narrowGitHang("args[0] === 'rev-parse' && args.includes('--abbrev-ref')", originalPath),
     );
@@ -241,7 +253,7 @@ describe('RP-684 round 1: currentBranch, originStatus, remoteBranches (duplicate
     it('originStatus: a hung "git remote get-url origin" fails the branch source closed as `unavailable` (exit 3, verdict unverifiable) within the bound — same expectation duplicate-work.test.ts already pins for "a non-repo cwd fails with git\'s fatal exit 128"', async () => {
       const markerPath = path.join(root, 'git-reached-origin.marker');
       const originalPath = process.env.PATH ?? '';
-      const gitStub = await stubCommand(
+      const gitStub = await warmStub(
         'git',
         narrowGitHang(
           "args[0] === 'remote' && args.includes('get-url') && args.includes('origin')",
@@ -249,7 +261,7 @@ describe('RP-684 round 1: currentBranch, originStatus, remoteBranches (duplicate
         ),
       );
       stubs.push(gitStub);
-      const ghStub = await stubCommand('gh', EMPTY_GH_BODY);
+      const ghStub = await warmStub('gh', EMPTY_GH_BODY);
       stubs.push(ghStub);
 
       const result = await runBounded(
@@ -276,12 +288,9 @@ describe('RP-684 round 1: currentBranch, originStatus, remoteBranches (duplicate
     it('remoteBranches: a hung "git ls-remote --heads origin" fails the branch source closed as `unavailable` (exit 3, verdict unverifiable) within the bound — same expectation duplicate-work.test.ts already pins for the ref-cap fail-closed case', async () => {
       const markerPath = path.join(root, 'git-reached-ls-remote.marker');
       const originalPath = process.env.PATH ?? '';
-      const gitStub = await stubCommand(
-        'git',
-        narrowGitHang("args[0] === 'ls-remote'", originalPath),
-      );
+      const gitStub = await warmStub('git', narrowGitHang("args[0] === 'ls-remote'", originalPath));
       stubs.push(gitStub);
-      const ghStub = await stubCommand('gh', EMPTY_GH_BODY);
+      const ghStub = await warmStub('gh', EMPTY_GH_BODY);
       stubs.push(ghStub);
 
       const result = await runBounded(
@@ -309,12 +318,12 @@ describe('RP-684 round 1: currentBranch, originStatus, remoteBranches (duplicate
     it('queue/checkout.mjs commonDirOf: a hung "git rev-parse --path-format=absolute --git-common-dir" still forces verdict unverifiable (exit 3) within the bound — same expectation duplicate-work.test.ts\'s own "RP-619 regression" test already pins for an immediate (non-hanging) failure of the same call', async () => {
       const markerPath = path.join(root, 'git-reached-common-dir.marker');
       const originalPath = process.env.PATH ?? '';
-      const gitStub = await stubCommand(
+      const gitStub = await warmStub(
         'git',
         narrowGitHang("args.includes('--git-common-dir')", originalPath),
       );
       stubs.push(gitStub);
-      const ghStub = await stubCommand('gh', EMPTY_GH_BODY);
+      const ghStub = await warmStub('gh', EMPTY_GH_BODY);
       stubs.push(ghStub);
 
       const result = await runBounded(
@@ -660,7 +669,7 @@ describe('queue/checkout.mjs mainCheckoutRoot: a hung "git rev-parse --path-form
 
     const markerPath = path.join(repo, 'git-reached.marker');
     const originalPath = process.env.PATH ?? '';
-    const stub = await stubCommand(
+    const stub = await warmStub(
       'git',
       narrowGitHang("args.includes('--git-common-dir')", originalPath),
     );
@@ -752,12 +761,12 @@ describe('duplicate-work.mjs: a timed-out "git check-ref-format" receipt check m
 
     const markerPath = path.join(root, 'git-reached-check-ref-format.marker');
     const originalPath = process.env.PATH ?? '';
-    const gitStub = await stubCommand(
+    const gitStub = await warmStub(
       'git',
       narrowGitHang("args[0] === 'check-ref-format'", originalPath),
     );
     stubs.push(gitStub);
-    const ghStub = await stubCommand('gh', EMPTY_GH_BODY);
+    const ghStub = await warmStub('gh', EMPTY_GH_BODY);
     stubs.push(ghStub);
 
     const result = await runBounded(
@@ -806,7 +815,7 @@ describe('duplicate-work.mjs: a timed-out git child is named on stderr with its 
 
     const markerPath = path.join(repo, 'git-reached.marker');
     const originalPath = process.env.PATH ?? '';
-    const stub = await stubCommand(
+    const stub = await warmStub(
       'git',
       narrowGitHang("args[0] === 'rev-parse' && args.includes('--abbrev-ref')", originalPath),
     );
@@ -840,7 +849,7 @@ describe('duplicate-work.mjs: a timed-out git child is named on stderr with its 
 
     const markerPath = path.join(repo, 'git-reached.marker');
     const originalPath = process.env.PATH ?? '';
-    const gitStub = await stubCommand(
+    const gitStub = await warmStub(
       'git',
       narrowGitHang(
         "args[0] === 'remote' && args.includes('get-url') && args.includes('origin')",
@@ -848,7 +857,7 @@ describe('duplicate-work.mjs: a timed-out git child is named on stderr with its 
       ),
     );
     stubs.push(gitStub);
-    const ghStub = await stubCommand('gh', EMPTY_GH_BODY);
+    const ghStub = await warmStub('gh', EMPTY_GH_BODY);
     stubs.push(ghStub);
 
     const result = await runBounded(
@@ -881,12 +890,9 @@ describe('duplicate-work.mjs: a timed-out git child is named on stderr with its 
 
     const markerPath = path.join(repo, 'git-reached.marker');
     const originalPath = process.env.PATH ?? '';
-    const gitStub = await stubCommand(
-      'git',
-      narrowGitHang("args[0] === 'ls-remote'", originalPath),
-    );
+    const gitStub = await warmStub('git', narrowGitHang("args[0] === 'ls-remote'", originalPath));
     stubs.push(gitStub);
-    const ghStub = await stubCommand('gh', EMPTY_GH_BODY);
+    const ghStub = await warmStub('gh', EMPTY_GH_BODY);
     stubs.push(ghStub);
 
     const result = await runBounded(
@@ -913,7 +919,7 @@ describe('duplicate-work.mjs: a timed-out git child is named on stderr with its 
 
     const markerPath = path.join(repo, 'git-reached.marker');
     const originalPath = process.env.PATH ?? '';
-    const gitStub = await stubCommand(
+    const gitStub = await warmStub(
       'git',
       narrowGitHang("args.includes('--git-common-dir')", originalPath),
     );
@@ -949,7 +955,7 @@ describe('duplicate-work.mjs: a timed-out git child is named on stderr with its 
 
     const markerPath = path.join(repo, 'git-reached.marker');
     const originalPath = process.env.PATH ?? '';
-    const gitStub = await stubCommand(
+    const gitStub = await warmStub(
       'git',
       narrowGitHang("args[0] === 'check-ref-format'", originalPath),
     );
@@ -1048,7 +1054,7 @@ describe('queue/checkout.mjs readHandedBackReceipt: only git\'s own invalid-bran
       const commonDir = await mkdtemp(path.join(tmpdir(), 'rp684-receipt-classify-'));
       await writeValidSchemaReceipt(commonDir, item, branch);
       const readHandedBackReceipt = await freshReadHandedBackReceipt();
-      const stub = await stubCommand('git', testCase.body);
+      const stub = await warmStub('git', testCase.body);
       stubs.push(stub);
       expect(() => readHandedBackReceipt({ commonDir, item })).toThrow();
     });
@@ -1058,7 +1064,7 @@ describe('queue/checkout.mjs readHandedBackReceipt: only git\'s own invalid-bran
     const commonDir = await mkdtemp(path.join(tmpdir(), 'rp684-receipt-classify-exact-'));
     await writeValidSchemaReceipt(commonDir, item, branch);
     const readHandedBackReceipt = await freshReadHandedBackReceipt();
-    const stub = await stubCommand(
+    const stub = await warmStub(
       'git',
       `process.stderr.write(${JSON.stringify(`fatal: '${branch}' is not a valid branch name\n`)}); return { exitCode: 128 };`,
     );
@@ -1084,7 +1090,7 @@ describe('queue/checkout.mjs readHandedBackReceipt: only git\'s own invalid-bran
       );
       await writeValidSchemaReceipt(commonDir, item, branch);
       const readHandedBackReceipt = await freshReadHandedBackReceipt();
-      const stub = await stubCommand(
+      const stub = await warmStub(
         'git',
         `process.stderr.write(${JSON.stringify(`fatal: '${branch}' is not a valid branch name\n`)}); return { exitCode: ${testCase.status} };`,
       );
@@ -1106,7 +1112,7 @@ describe('queue/checkout.mjs readHandedBackReceipt: only git\'s own invalid-bran
     const commonDir = await mkdtemp(path.join(tmpdir(), 'rp684-receipt-classify-overflow-'));
     await writeValidSchemaReceipt(commonDir, item, branch);
     const readHandedBackReceipt = await freshReadHandedBackReceipt();
-    const stub = await stubCommand(
+    const stub = await warmStub(
       'git',
       `process.stderr.write(${JSON.stringify(`fatal: '${branch}' is not a valid branch name\n`)}); process.stderr.write(' '.repeat(100 * 1024)); return { exitCode: 128 };`,
     );
@@ -1126,7 +1132,7 @@ describe('queue/checkout.mjs readHandedBackReceipt: only git\'s own invalid-bran
     const commonDir = await mkdtemp(path.join(tmpdir(), 'rp684-receipt-classify-bigbuffer-'));
     await writeValidSchemaReceipt(commonDir, item, branch);
     const readHandedBackReceipt = await freshReadHandedBackReceipt();
-    const stub = await stubCommand(
+    const stub = await warmStub(
       'git',
       "const chunk = ' '.repeat(1024 * 1024); for (let i = 0; i < 5; i++) process.stderr.write(chunk); " +
         'Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15000); return {};',
@@ -1160,7 +1166,7 @@ describe('queue/checkout.mjs readHandedBackReceipt: only git\'s own invalid-bran
       const commonDir = await mkdtemp(path.join(tmpdir(), 'rp684-receipt-classify-signal-'));
       await writeValidSchemaReceipt(commonDir, item, branch);
       const readHandedBackReceipt = await freshReadHandedBackReceipt();
-      const stub = await stubCommand('git', "process.kill(process.pid, 'SIGKILL'); return {};");
+      const stub = await warmStub('git', "process.kill(process.pid, 'SIGKILL'); return {};");
       stubs.push(stub);
       expect(() => readHandedBackReceipt({ commonDir, item })).toThrow();
     },
@@ -1185,7 +1191,7 @@ describe('queue/checkout.mjs readHandedBackReceipt: only git\'s own invalid-bran
     const commonDir = await mkdtemp(path.join(tmpdir(), 'rp684-receipt-classify-timeout-'));
     await writeValidSchemaReceipt(commonDir, item, branch);
     const readHandedBackReceipt = await freshReadHandedBackReceipt();
-    const stub = await stubCommand(
+    const stub = await warmStub(
       'git',
       'Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15000); return {};',
     );
@@ -1210,7 +1216,7 @@ describe('queue/checkout.mjs readHandedBackReceipt: only git\'s own invalid-bran
     };
     process.env['LC_ALL'] = 'fr_FR.UTF-8';
     process.env['LANGUAGE'] = 'fr';
-    const stub = await stubCommand(
+    const stub = await warmStub(
       'git',
       `require('node:fs').writeFileSync(${JSON.stringify(dump)}, (process.env.LC_ALL || '') + '\\n'); return { exitCode: 128 };`,
     );
@@ -1252,7 +1258,7 @@ describe('queue/checkout.mjs readHandedBackReceipt: only git\'s own invalid-bran
         `fatal: '${branch}' is not a valid branch name\n`,
       )} : 'fatale : ceci ne ressemble pas a un nom de branche valide\\n');` +
       'return { exitCode: 128 };';
-    const stub = await stubCommand('git', localisedCheckRefFormat);
+    const stub = await warmStub('git', localisedCheckRefFormat);
     stubs.push(stub);
     try {
       const readHandedBackReceipt = await freshReadHandedBackReceipt();
@@ -1289,7 +1295,7 @@ describe('isGitChildTimeout: what node actually reports, measured directly (revi
 
   it('recognises a real execFileSync timeout (error.code === "ETIMEDOUT")', async () => {
     const isGitChildTimeout = await freshIsGitChildTimeout();
-    const stub = await stubCommand(
+    const stub = await warmStub(
       'git',
       'Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15000); return {};',
     );
@@ -1320,7 +1326,7 @@ describe('isGitChildTimeout: what node actually reports, measured directly (revi
 
   it('does not recognise an ordinary non-zero exit as a timeout', async () => {
     const isGitChildTimeout = await freshIsGitChildTimeout();
-    const stub = await stubCommand('git', 'return { exitCode: 1 };');
+    const stub = await warmStub('git', 'return { exitCode: 1 };');
     stubs.push(stub);
     let caught: (Error & { status?: number }) | undefined;
     try {
@@ -1336,7 +1342,7 @@ describe('isGitChildTimeout: what node actually reports, measured directly (revi
     'does not recognise a child killed by its own external signal as a timeout — and the dead `killed && signal` branch cannot be what makes this pass, since execFileSync never sets .killed',
     async () => {
       const isGitChildTimeout = await freshIsGitChildTimeout();
-      const stub = await stubCommand('git', "process.kill(process.pid, 'SIGKILL'); return {};");
+      const stub = await warmStub('git', "process.kill(process.pid, 'SIGKILL'); return {};");
       stubs.push(stub);
       let caught: (Error & { signal?: string; killed?: unknown; code?: string }) | undefined;
       try {
