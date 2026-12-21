@@ -2525,6 +2525,9 @@ provider ownership`); the only delivery path this contract covers is a
   absolute path of a file holding one OpenCode key under the
   `claudeTokenFile` file rules — `invalid-opencode-key-file` otherwise. The
   dispatcher passes its value to the session as `OPENCODE_API_KEY`.
+  `maxBudgetUsd` together with `harness: "opencode"` is refused
+  `opencode-budget-unsupported`: the measured session there reported a cost of 0 (`runner-opencode-config.test.ts` › "a maxBudgetUsd alongside the
+  opencode harness is refused, though the value itself is valid").
   A dispatcher hold ends the attempt with terminal reason `opencode-hold`
   and a `dispatcherReason` field: the dispatcher's last output line when
   that line is one `opencode-`-prefixed reason word, else `null`.

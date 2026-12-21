@@ -538,6 +538,52 @@ describe('RP-680 — opencode-dispatch.mjs "exec" CLI entry (Decision 8)', () =>
     expect(result.code).toBe(0);
   });
 
+  it('RP-680 — session-digest.json names the before-start checks that ran, matching the exec call log', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwinArm64().ok, onlyOnDarwinArm64().reason);
+    const fx = await buildFixture('clean');
+
+    const result = await invokeExec(fx);
+    expect(result.code).toBe(0);
+
+    // Independent oracle: the fake binary's own invocation log, never the
+    // production module's check list. The four exec-based before-start
+    // checks run in this exact order, immediately followed by exactly one
+    // `run` invocation for the session itself — proving no extra or
+    // reordered exec-based check happened between them.
+    const callLogLines = (await readFile(fx.callLogFile, 'utf8')).trim().split('\n');
+    expect(callLogLines.slice(0, 4)).toEqual([
+      '--version --standalone',
+      'auth list --standalone',
+      'models --standalone',
+      'debug config --standalone',
+    ]);
+    expect(callLogLines.length).toBe(5);
+    expect(callLogLines[4]).toMatch(/^run /);
+
+    const digestText = await readIfWritten(path.join(fx.attemptDir, 'session-digest.json'));
+    if (digestText === NOT_WRITTEN) {
+      throw new Error(
+        expectMissingMessage(path.join(fx.attemptDir, 'session-digest.json'), 'the session digest'),
+      );
+    }
+    const digest = JSON.parse(digestText) as { beforeStartChecks?: string[] };
+
+    // Independent, hardcoded expectation — never imported from production —
+    // of every before-start check this attempt ran, in execution order. The
+    // last four names are the ones tied, above, to the real call log.
+    expect(digest.beforeStartChecks).toEqual([
+      'host',
+      'system-wide-paths',
+      'checkout-opencode-tree',
+      'worktree-matches-checkout',
+      'session-env-names',
+      'opencode-version',
+      'opencode-auth',
+      'opencode-models',
+      'config-sources',
+    ]);
+  });
+
   it('a client version other than 2.5.1 holds with the version reason, and the fake opencode run is never invoked', async (ctx) => {
     skipUnless(ctx, onlyOnDarwinArm64().ok, onlyOnDarwinArm64().reason);
     const fx = await buildFixture('bad-version');

@@ -299,6 +299,42 @@ describe('RP-680 — a file unreadable when hashed is never treated as unchanged
   });
 });
 
+describe('RP-680 — listFilesUnder treats an unreadable top-level directory as a failure, never an empty tree', () => {
+  it('a top-level .opencode directory with no read permission holds (null)', async (ctx) => {
+    skipUnless(ctx, modeBitsDeny().ok, modeBitsDeny().reason);
+    const { listFilesUnder } = await load();
+    const root = await tempDir('rig-opencode-top-unreadable-');
+    const sub = path.join(root, '.opencode');
+    await mkdir(sub);
+    await chmod(sub, 0o000);
+
+    let result;
+    try {
+      result = listFilesUnder(root, '.opencode');
+    } finally {
+      // Restored before the fixture directory is removed in afterEach.
+      await chmod(sub, 0o700);
+    }
+
+    expect(result).toBeNull();
+  });
+
+  it('control: a readable, empty top-level directory is simply no files', async () => {
+    const { listFilesUnder } = await load();
+    const root = await tempDir('rig-opencode-top-empty-');
+    await mkdir(path.join(root, '.opencode'));
+
+    expect(listFilesUnder(root, '.opencode')).toEqual([]);
+  });
+
+  it('control: a missing top-level directory is simply no files, never null', async () => {
+    const { listFilesUnder } = await load();
+    const root = await tempDir('rig-opencode-top-missing-');
+
+    expect(listFilesUnder(root, '.opencode')).toEqual([]);
+  });
+});
+
 describe('listFilesUnder stops at its file cap', () => {
   it('returns every file at the cap, and null one file past it', async () => {
     const { listFilesUnder, MAX_OPENCODE_TREE_FILES } = await load();

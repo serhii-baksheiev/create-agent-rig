@@ -341,6 +341,10 @@ export function loadRunnerConfig(text) {
     if (Object.hasOwn(parsed, 'claudeTokenFile')) {
       return { ok: false, reason: 'invalid-claude-token-file' };
     }
+    // The measured session reported costUsd 0, so the ceiling would be inert.
+    if (Object.hasOwn(parsed, 'maxBudgetUsd')) {
+      return { ok: false, reason: 'opencode-budget-unsupported' };
+    }
   } else {
     if (Object.hasOwn(parsed, 'opencodeModel')) {
       // Never silently ignored under harness: "claude" (or absent).

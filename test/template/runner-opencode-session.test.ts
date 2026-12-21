@@ -9,12 +9,12 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
-import { modeBitsExist, skipUnless } from '../helpers/env.js';
+import { gitStubAvailable, modeBitsExist, skipUnless } from '../helpers/env.js';
 import { removeFixture } from '../helpers/remove-fixture.js';
 
 /** The opposite of `onlyOnWindows()` — see check-run-graceful.test.ts's own
@@ -882,14 +882,13 @@ describe('RP-680 — a tool_use stream event with no string part.id holds, rathe
 });
 
 describe('RP-680 — a failed git-identity file write holds before any spawn', () => {
-  it('GIT_CONFIG_GLOBAL already existing as a directory (so git config --file cannot write it) holds, and the child is never spawned', async () => {
+  it('GIT_CONFIG_GLOBAL already existing as a directory holds opencode-git-config-exists, and the child is never spawned', async () => {
     const { runOpencodeExec } = await load();
     const fixture = await buildFixture();
     // GIT_CONFIG_GLOBAL is `join(attemptDir, 'opencode-git-config')` — a
     // plain file directly in attemptDir (buildOpencodeSessionEnv's own
-    // path). Pre-creating it as a directory makes `git config --file
-    // <path> …` fail without touching attemptDir's own permissions, so the
-    // HOME/XDG mkdirSync calls earlier in the same function still succeed.
+    // path). Pre-creating it as a directory makes writeAttemptGitConfig's
+    // own exclusive create fail EEXIST before git ever runs.
     await mkdir(path.join(fixture.attemptDir, 'opencode-git-config'));
     const spawnCalls: unknown[] = [];
     const ports = basePorts(fixture, (...args) => {
@@ -899,8 +898,38 @@ describe('RP-680 — a failed git-identity file write holds before any spawn', (
 
     const result = await runOpencodeExec(baseOptions(fixture, ports));
 
-    expect(result.ok).toBe(false);
+    expect(result).toEqual({ ok: false, reason: 'opencode-git-config-exists' });
     expect(spawnCalls).toEqual([]);
+  });
+
+  it('an exclusive create that succeeds, with the real git binary then failing to write it, holds opencode-git-config-write-failed before any spawn', async (ctx) => {
+    skipUnless(ctx, gitStubAvailable().ok, gitStubAvailable().reason);
+    const { runOpencodeExec } = await load();
+    const fixture = await buildFixture();
+    const stubDir = await tempDir('rig-opencode-sess-git-stub-');
+    const stubGit = path.join(stubDir, 'git');
+    await writeFile(stubGit, '#!/bin/sh\nexit 1\n');
+    await chmod(stubGit, 0o755);
+    const originalPath = process.env.PATH;
+    // Prepended ahead of the real git, for the duration of this test only —
+    // `writeAttemptGitConfig`'s own `execFile` port runs the real binary by
+    // name, with no injected path.
+    process.env.PATH = `${stubDir}${path.delimiter}${originalPath ?? ''}`;
+    const spawnCalls: unknown[] = [];
+    try {
+      const ports = basePorts(fixture, (...args) => {
+        spawnCalls.push(args);
+        return startFixtureChild([stepFinish()], { exitCode: 0 }, args[1] as SpawnOptions);
+      });
+
+      const result = await runOpencodeExec(baseOptions(fixture, ports));
+
+      expect(result).toEqual({ ok: false, reason: 'opencode-git-config-write-failed' });
+      expect(spawnCalls).toEqual([]);
+    } finally {
+      if (originalPath === undefined) delete process.env.PATH;
+      else process.env.PATH = originalPath;
+    }
   });
 });
 
@@ -1153,7 +1182,8 @@ describe('RP-680 — session HOME/XDG directories lie outside the checkout and a
 // derived from attemptDir alone, mode 0700, and removed afterward — on a
 // clean exit, on a before-start hold, and when the attempt throws.
 describe('RP-680 — session HOME/XDG directories are mkdtemp-created for every attempt, not only one nested inside the checkout', () => {
-  it('two clean attempts sharing the same attemptDir get independently-random HOME roots under the real tmp dir, mode 0700, each removed after its own success', async () => {
+  it('two clean attempts sharing the same attemptDir get independently-random HOME roots under the real tmp dir, mode 0700, each removed after its own success', async (ctx) => {
+    skipUnless(ctx, modeBitsExist().ok, modeBitsExist().reason);
     const { runOpencodeExec } = await load();
     const fixture = await buildFixture();
     const realTmp = realpathSync(tmpdir());
@@ -1178,6 +1208,7 @@ describe('RP-680 — session HOME/XDG directories are mkdtemp-created for every 
         'opencode-guard.jsonl',
         'opencode-guard.accepted',
         'session-digest.json',
+        'opencode-git-config',
       ]) {
         rmSync(path.join(fixture.attemptDir, name), { force: true });
       }

@@ -293,6 +293,38 @@ describe('RP-683 — opencodeModel provider opencode-go requires a configured op
   });
 });
 
+describe('RP-680 — loadRunnerConfig refuses an explicit maxBudgetUsd together with harness: "opencode"', () => {
+  // A real OpenCode session records costUsd: 0 even with real token usage
+  // (tools/experiments/rp680/raw/probe16-dispatcher.digest.json) — so a
+  // configured maxBudgetUsd can never trip under this harness.
+  it('a maxBudgetUsd alongside the opencode harness is refused, though the value itself is valid', async () => {
+    const { loadRunnerConfig } = await load();
+
+    const result = loadRunnerConfig(JSON.stringify({ ...MINIMAL_OPENCODE, maxBudgetUsd: 5 }));
+
+    expect(result).toEqual({ ok: false, reason: 'opencode-budget-unsupported' });
+  });
+
+  it('control: the same maxBudgetUsd value alongside harness: "claude" (or absent) still passes', async () => {
+    const { loadRunnerConfig } = await load();
+
+    const result = loadRunnerConfig(JSON.stringify({ ...MINIMAL_CLAUDE, maxBudgetUsd: 5 }));
+
+    expect(result.ok).toBe(true);
+  });
+
+  it('control: harness: "opencode" with no maxBudgetUsd key at all still loads, with the ceiling left at its default null (unenforced)', async () => {
+    const { loadRunnerConfig } = await load();
+
+    const result = loadRunnerConfig(JSON.stringify(MINIMAL_OPENCODE));
+
+    expect(result).toEqual({
+      ok: true,
+      config: expect.objectContaining({ maxBudgetUsd: null }),
+    });
+  });
+});
+
 describe('RP-680 — opencodeModel is limited to [A-Za-z0-9._/-]', () => {
   it('a model string containing a space, a newline, or any other character outside that set is refused', async () => {
     const { loadRunnerConfig } = await load();

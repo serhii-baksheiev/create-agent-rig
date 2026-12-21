@@ -293,6 +293,17 @@ Artefacts: `raw/probe18-*`.
 | 43  | Does the runner take an item to a terminal record on `opencode-go/kimi-k3`? | With a prompt that named the tools without saying which do not exist: held `opencode-call-record-tool-disallowed`, the model called `glob` (1 of 1).        |
 | 44  | And with a prompt that also names the tools that do not exist?              | `completed`, `pushed-ahead-checks-green` (2 of 2).                                                                                                          |
 
+## Probe 19 — which comes first at the start, the load record or the first stream line
+
+`probe19-start-order.mjs`: 30 starts of `opencode run` with the dispatcher's own
+session environment and command line, one prompt that asks for one word. For
+each start it times the first stream line and, polling every millisecond, the
+first load record. Artefact: `raw/probe19-start-order.jsonl`.
+
+| #   | Question                                                       | Result                                                                                                                                                                      |
+| --- | -------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 45  | Does the first stream line ever arrive before the load record? | No, in 30 of 30 starts. The load record came 284 to 390 ms after the spawn, the first line 974 to 3586 ms after it; the gap was 684 ms at the least, 1459 ms at the median. |
+
 ## What follows for a dispatcher
 
 1. **The guards can be the existing scripts.** A plugin that hands each call

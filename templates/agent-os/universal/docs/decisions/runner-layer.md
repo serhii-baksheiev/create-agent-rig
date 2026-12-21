@@ -410,7 +410,19 @@ a thing is there, the limits at the end say so by name.
   whose digest is that file's, and whose working directory is the
   worktree, and then writes the acceptance file. If the first line of the
   session stream arrives and no accepted record is there, or none arrives
-  within a bounded wait, the dispatcher ends the session.
+  within a bounded wait, the dispatcher ends the session. In 30 starts the
+  record was there before the first line each time, by 0.68 s at the least
+  (result 45).
+- `session-digest.json` lists as `beforeStartChecks` the checks that ran and
+  passed before the start of that attempt. Its `init` field is a fixed
+  value; those checks are what backs it —
+  `test/template/runner-opencode-exec.test.ts` (absent in a generated rig) ›
+  "RP-680 — session-digest.json names the before-start checks that ran, matching the exec call log".
+- `maxBudgetUsd` is refused together with `harness: "opencode"`. The
+  measured session reported a cost of 0 (probe 16's digest), so a cost
+  ceiling would never stop one; `maxTurns` is the ceiling that applies —
+  `test/template/runner-opencode-config.test.ts` (absent in a generated rig) ›
+  "a maxBudgetUsd alongside the opencode harness is refused, though the value itself is valid".
 - **After the session**, the dispatcher compares the stream with the
   records. The comparison runs one way: a record with no stream entry is a
   subagent call (result 6). It also compares the checkout's `.opencode/`
