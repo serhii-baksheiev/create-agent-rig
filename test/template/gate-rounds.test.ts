@@ -1825,27 +1825,20 @@ describe('the counter is shared with every worktree, and on Windows a reader can
     }
   });
 
-  // Measured on the Windows host (RP-120): eight racing callers lost one caller to
-  // `EPERM: operation not permitted, rename` in four rounds of thirty, each time
-  // leaving its temp file behind. A rename over a file another process holds open
-  // is refused there — deterministically, for as long as the handle is open — so
-  // the loser of the race did not lose an increment, it crashed, and the CLI
-  // reported "could not run" for a condition nothing named. On Linux the rename
-  // succeeds regardless, so the first case proves the retry only on Windows and
-  // passes for free elsewhere; the second exists only where the refusal does.
-  // Settles either way: a child that exits before it reports `held` rejects
-  // with its exit code instead of leaving the case to the vitest timeout.
-  const holdOpen = (file: string, ms: number): Promise<ChildProcess> =>
+  // RP-120 (Windows): a rename over an open file is refused until the handle
+  // closes, so these tests hold the file genuinely. `ms` self-releases from the
+  // child's own start; no `ms` holds until the parent ends stdin (resumed below).
+  const holdOpen = (file: string, ms?: number): Promise<ChildProcess> =>
     new Promise((resolve, reject) => {
       const child = spawn(
         process.execPath,
         [
           '-e',
-          "const fs = require('node:fs'); const fd = fs.openSync(process.argv[1], 'r'); process.stdout.write('held'); setTimeout(() => fs.closeSync(fd), Number(process.argv[2]));",
+          "const fs = require('node:fs'); const fd = fs.openSync(process.argv[1], 'r'); process.stdout.write('held'); const release = () => { try { fs.closeSync(fd); } catch { /* already closed */ } process.exit(0); }; if (process.argv[2]) setTimeout(release, Number(process.argv[2])); else { process.stdin.resume(); process.stdin.once('end', release); process.stdin.once('close', release); }",
           file,
-          String(ms),
+          ms === undefined ? '' : String(ms),
         ],
-        { stdio: ['ignore', 'pipe', 'inherit'] },
+        { stdio: [ms === undefined ? 'pipe' : 'ignore', 'pipe', 'inherit'] },
       );
       let held = false;
       child.stdout!.once('data', () => {
@@ -1857,6 +1850,22 @@ describe('the counter is shared with every worktree, and on Windows a reader can
       });
       child.once('error', reject);
     });
+
+  // Runs on every platform: proves holdOpen's own no-`ms` contract directly, since the Windows-only test above is skipped elsewhere.
+  it('with no ms, stays alive past a wait and exits only once the parent ends its stdin', async () => {
+    const roundsPath = await roundsFile({ 'fix/a': 1 });
+    const holder = await holdOpen(roundsPath);
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      expect(holder.exitCode).toBeNull();
+      const exited = new Promise((resolve) => holder.once('exit', resolve));
+      holder.stdin!.end();
+      await exited;
+      expect(holder.exitCode).toBe(0);
+    } finally {
+      if (holder.exitCode === null) holder.kill();
+    }
+  });
 
   it('retries the rename while another process holds the counter open, and still counts the round', async () => {
     const { recordGateRound, gateRoundsFor, RENAME_BUDGET_MS } = await load('gate-rounds.mjs');
@@ -1878,9 +1887,13 @@ describe('the counter is shared with every worktree, and on Windows a reader can
 
   it('gives up past its budget, removes its temp file, keeps the old count, and names the code and the file', async (ctx) => {
     skipUnless(ctx, onlyOnWindows().ok, onlyOnWindows().reason);
-    const { recordGateRound, gateRoundsFor, RENAME_BUDGET_MS } = await load('gate-rounds.mjs');
+    const { recordGateRound, gateRoundsFor } = await load('gate-rounds.mjs');
     const roundsPath = await roundsFile({ 'fix/a': 1 });
-    const holder = await holdOpen(roundsPath, RENAME_BUDGET_MS * 3);
+    // No `ms`: the holder releases only once this `finally` ends its stdin —
+    // never on its own timer — so it is still holding the file for every
+    // attempt `recordGateRound` makes, however long this slow host takes to
+    // reach that call.
+    const holder = await holdOpen(roundsPath);
     try {
       let thrown: unknown;
       try {
@@ -1894,6 +1907,7 @@ describe('the counter is shared with every worktree, and on Windows a reader can
       expect(await readdir(path.dirname(roundsPath))).toEqual(['gate-rounds.json']);
       expect(gateRoundsFor({ roundsPath, branch: 'fix/a' })).toBe(1);
     } finally {
+      holder.stdin?.end();
       holder.kill();
     }
   });
