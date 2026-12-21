@@ -149,6 +149,8 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm test
+        env:
+          RIG_FULL_E2E_RUN: '1'
 
   windows-e2e-node-26:
     if: github.event_name != 'pull_request'
@@ -186,6 +188,8 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm test
+        env:
+          RIG_FULL_E2E_RUN: '1'
 
   macos-e2e-node-24:
     if: github.event_name != 'pull_request'
@@ -350,6 +354,8 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm test --maxWorkers=2
+        env:
+          RIG_FULL_E2E_RUN: '1'
       - name: Provision pinned uv for release acceptance
         if: github.event_name == 'workflow_dispatch' && inputs.release_acceptance
         uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
