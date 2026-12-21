@@ -453,8 +453,7 @@ a thing is there, the limits at the end say so by name.
 - Otherwise everything after the session is unchanged: the observer, the
   scope and credential check over the pushed diff and the outside checks
   do not know which client ran. The terminal record of a dispatcher hold
-  does: its reason is `opencode-hold`, with the dispatcher's reason beside
-  it.
+  does: its reason is `opencode-hold`.
 
 **Threat model.** Decision 2's model and its limits line stand, unchanged.
 Decision 2 puts operator account connectors loaded into an unattended

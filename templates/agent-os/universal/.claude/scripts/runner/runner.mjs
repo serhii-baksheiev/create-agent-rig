@@ -76,7 +76,7 @@ export const RUNNER_OWNED_LABEL = 'runner-owned';
 export const RUNNER_LIMITS_LINE =
   "rig runner: not a sandbox — sessions run with the operator's privileges and can reach what the operator's user can reach; use it only for runner-owned items the operator chose, never for items from an untrusted source.";
 
-const DISPATCHER_REASON_PATTERN = /^opencode-[a-z0-9-]{1,72}$/;
+const DISPATCHER_REASON_PATTERN = /^opencode-[a-z0-9-]+$/;
 
 /**
  * The OpenCode dispatcher's own hold reason, from check-run's own capture of

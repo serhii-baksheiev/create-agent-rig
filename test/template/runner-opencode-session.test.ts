@@ -584,6 +584,27 @@ describe('RP-680 — runOpencodeExec handles the child process defensively', () 
     await waitExit(child!);
     expect(isAlive(child!.pid)).toBe(false);
   });
+
+  it('deadlineMs sets the session timer to the remaining budget, overriding a much larger sessionTimeoutMs', async () => {
+    const { runOpencodeExec } = await load();
+    const fixture = await buildFixture();
+    let child: ChildProcess | undefined;
+    const ports = basePorts(fixture, (_argv, options) => {
+      fixture.writeAttestationSync([loadRecordFor(fixture)]);
+      child = startFixtureChild([], { hang: true }, options);
+      return child;
+    });
+
+    const result = await runOpencodeExec({
+      ...baseOptions(fixture, ports),
+      sessionTimeoutMs: 60_000,
+      deadlineMs: Date.now() + 300,
+    });
+
+    expect(result).toEqual({ ok: false, reason: 'opencode-session-timeout' });
+    await waitExit(child!);
+    expect(isAlive(child!.pid)).toBe(false);
+  }, 5000);
 });
 
 describe('RP-680 — a session that keeps working well past acceptance before exiting cleanly still succeeds', () => {

@@ -364,4 +364,38 @@ describe('RP-680 — a dispatcher reason outside the opencode- prefix pattern is
     expect(terminal.reason).toBe('opencode-hold');
     expect(terminal.dispatcherReason).toBeNull();
   });
+
+  it('a fake dispatcher writing three stderr lines, the last followed by a blank line, surfaces the LAST non-empty line as dispatcherReason', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    const rig = await fixture({
+      permissionMode: 'auto',
+      maxTurns: 1,
+      harness: 'opencode',
+      opencodeModel: 'opencode/test-model',
+    });
+    const gh = await stubCommand('gh', NOT_GITHUB_HOST);
+    await writeFile(
+      path.join(rig.root, '.claude', 'scripts', 'runner', 'opencode-dispatch.mjs'),
+      "import { pathToFileURL } from 'node:url';\n" +
+        'export const buildOpencodeArgv = () => [];\n' +
+        'export const exceedsOpencodeCeiling = () => ({ exceeded: false, reason: null });\n' +
+        'if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {\n' +
+        `  process.stderr.write(${JSON.stringify(
+          'opencode-first-line\nsome other text line\nopencode-last-line\n\n',
+        )});\n` +
+        '  process.exit(3);\n' +
+        '}\n',
+      'utf8',
+    );
+
+    let terminal: Record<string, unknown>;
+    try {
+      terminal = await waitForAttemptTerminal(rig.root, { ...rig.env, ...gh.env });
+    } finally {
+      gh.restore();
+    }
+
+    expect(terminal.reason).toBe('opencode-hold');
+    expect(terminal.dispatcherReason).toBe('opencode-last-line');
+  });
 });
