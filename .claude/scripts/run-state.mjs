@@ -113,8 +113,6 @@ export const readState = (runDir) => {
 export const readStateForSelection = (runDir) => {
   if (!runDir) return {};
   const statePath = statePathIn(runDir);
-  // `{ bigint: true }`: `dev`/`ino` are compared as BigInt below so two
-  // distinct 64-bit ids never collapse to the same JS Number (RP-690).
   let pathStat;
   try {
     pathStat = lstatSync(statePath, { bigint: true });

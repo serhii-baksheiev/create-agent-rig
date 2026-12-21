@@ -98,8 +98,6 @@ const readRepositoryFile = (projectRoot, path, { label, maxBytes }) => {
     );
   }
   try {
-    // `{ bigint: true }`: `dev`/`ino` are compared as BigInt below so two
-    // distinct 64-bit ids never collapse to the same JS Number (RP-690).
     const opened = fstatSync(fd, { bigint: true });
     if (!opened.isFile()) throw new Error(`${label} is not a regular file`);
     if (opened.size > maxBytes) throw new Error(`${label} exceeds ${maxBytes} bytes`);
@@ -135,9 +133,6 @@ const readRepositoryFile = (projectRoot, path, { label, maxBytes }) => {
   }
 };
 
-// `{ bigint: true }`: `dev`/`ino` feed the child-process identity check in
-// `writeClaimExclusive`/`replaceClaim` below as BigInt decimal strings, so
-// two distinct 64-bit ids never collapse to the same JS Number (RP-690).
 export const assertRepositoryDirectory = (projectRoot, path, label) => {
   const stat = lstatSync(path, { bigint: true });
   if (stat.isSymbolicLink()) throw new Error(`${label} is a symlink`);

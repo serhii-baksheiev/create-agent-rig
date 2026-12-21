@@ -301,8 +301,6 @@ const parseFlags = (argv, valueFlags) => {
  */
 const hashLocalArtifact = (file, cwd, projectRoot) => {
   const absolute = isAbsolute(file) ? file : resolve(cwd, file);
-  // `{ bigint: true }`: `dev`/`ino` are compared as BigInt below so two
-  // distinct 64-bit ids never collapse to the same JS Number (RP-690).
   let pathStat;
   try {
     pathStat = lstatSync(absolute, { bigint: true });

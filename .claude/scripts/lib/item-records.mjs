@@ -136,8 +136,6 @@ export const appendItemRecordLine = (recordPath, line) => {
   // gets its device check (item-records.test.ts, absent in a generated rig,
   // › "refuses on Windows when
   // the opened record is on another device than a re-open of its path").
-  // `{ bigint: true }`: `dev`/`ino` are compared as BigInt below so two
-  // distinct 64-bit ids never collapse to the same JS Number (RP-690).
   let pathStat = null;
   try {
     pathStat = lstatSync(recordPath, { bigint: true });

@@ -2260,10 +2260,11 @@ describe('--grace on Windows', () => {
 // CJS `fs` module and re-synced into this file's already-imported ESM
 // `node:fs` binding (`syncBuiltinESMExports`) so the capture path/fd report
 // two ids that are equal as Number and distinct as BigInt, for ONLY that one
-// path/fd — `findOutputHolders`'s own `fstatSync(fd, { bigint: true })` call
-// is left real, so the lsof match stays genuine. Independent-oracle check:
-// `Number(a) === Number(b)` is asserted directly in the test, never inferred
-// from the module under test.
+// path/fd — every other path/fd, including `findOutputHolders`'s own
+// `fstatSync(fd, { bigint: true })` call against any other capture, goes to
+// the real implementation, so the lsof match stays genuine there.
+// Independent-oracle check: `Number(a) === Number(b)` is asserted directly
+// in the test, never inferred from the module under test.
 describe('findOutputHolders: a 64-bit id collapse at the Number-compared gate (RP-690)', () => {
   it('two distinct bigint ids that collapse to one Number are refused as a swap', async (ctx) => {
     skipUnless(ctx, onlyOnPosix().ok, onlyOnPosix().reason);
