@@ -19,36 +19,28 @@ import { removeFixture } from '../helpers/remove-fixture.js';
 import { stubCommand } from '../helpers/stub-command.js';
 
 /**
- * RP-683 review gap 4 — `runner.mjs` reads `config.opencodeKeyFile` once,
- * before spawning the dispatcher subprocess (`runner-opencode-key-diff.test.ts`
- * header); `opencode-dispatch.mjs exec` reads the SAME file again, itself, in
- * its own process, before spawning `opencode run`. Both reads happen before
- * the `run` session, so under ordinary operation they agree. But the
- * `tokenValues` the pushed-diff sweep is built from (`runner.mjs`'s own
- * `opencodeKey`, read once, at the top) is a snapshot — it is never refreshed
- * if the credential file's content changes again while the session is
- * running (the fixture here has the fake `opencode run` itself overwrite the
- * real on-disk key file to simulate that). A value that only ever existed in
- * the file AFTER both reads is never a member of `tokenValues` at all, so a
- * pushed file carrying exactly that value is missed by the sweep.
+ * RP-683 — `runner.mjs` reads `config.opencodeKeyFile` once, before spawning
+ * the dispatcher subprocess (`runner-opencode-key-diff.test.ts` header);
+ * `opencode-dispatch.mjs exec` reads the SAME file again, itself, in its own
+ * process, before spawning `opencode run`. `verifyAttemptDiffPort` re-reads
+ * `opencodeKeyFile` a third time, immediately before the pushed-diff sweep
+ * (`runner.mjs`'s own `rotatedOpencodeKey`), so a value the credential file
+ * only ever held AFTER both earlier reads — the fixture here has the fake
+ * `opencode run` itself overwrite the real on-disk key file mid-session, to
+ * produce exactly such a value — is still a member of the sweep's
+ * `tokenValues` by the time the pushed diff is checked.
  *
  * Two cases, deliberately kept as two separate pushes (never the same
  * commit) so the diff-raw entry that is checked first can never mask the
  * other: pushing the value the session actually ran with (read by both
- * processes, unaffected by the later rewrite) is the control — the existing
- * mechanism already covers it, nothing here should regress it. Pushing ONLY
+ * processes, unaffected by the later rewrite) is the control; pushing ONLY
  * the rewritten value — a value this run's own `opencodeKey` never equalled
- * at any point — is the gap: `verifyAttemptDiff`'s `tokenValues` has no way
- * to have ever heard of it, so today it is missed.
+ * at any point — is what the re-read exists for.
  *
- * No production seam currently lets the sweep learn a value the credential
- * file held only after both reads completed — the runner would need either
- * to re-read `opencodeKeyFile` fresh immediately before `verifyAttemptDiff`
- * runs (catching a rotation that happened during the session, though not one
- * reverted before then), or the dispatcher would need to report back every
- * value it ever observed for the runner's sweep to fold in. This file does
- * not invent either; it demonstrates the gap through the real CLI as it
- * stands today.
+ * Kept limit: a value that was in the credential file only BETWEEN the
+ * runner's first read and the re-read above, and gone again before the
+ * re-read runs, is never searched for — nothing re-reads the file more than
+ * once per attempt.
  */
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -313,7 +305,7 @@ const invokeAndGetTerminal = async (rig: Awaited<ReturnType<typeof fixture>>) =>
   return { result, terminals };
 };
 
-describe('RP-683 review gap 4 — the pushed-diff sweep misses a key value the credential file only ever held after both readers had already read it', () => {
+describe('RP-683 — the pushed-diff sweep still catches a key value the credential file only ever held after both earlier readers had already read it', () => {
   it('control: pushing the value the session actually ran with (read before the mid-session rotation) still holds secret-in-diff', async (ctx) => {
     if (!onlyOnDarwinArm64().ok) {
       ctx.skip(onlyOnDarwinArm64().reason);

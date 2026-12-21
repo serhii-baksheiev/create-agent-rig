@@ -560,8 +560,10 @@ executor exists only under the runner, for operator-chosen items.
 ## Decision 8 amendment (RP-683) — a key file for the OpenCode Go provider
 
 The owner accepted the mechanism on the item, 2026-12-20: a key in a file,
-its value given to the session child only. It admits one credentialed
-provider, `opencode-go`; a local model is still not part of Decision 8.
+its value given to the session child and the three identity-bearing
+before-start checks — never the `--version` probe — detailed with its own
+pointer below. It admits one credentialed provider, `opencode-go`; a local
+model is still not part of Decision 8.
 
 - `opencodeKeyFile` in `.claude/runner.json` is an absolute path, valid only
   with `harness: "opencode"`, and provider `opencode-go` is valid only with
@@ -580,10 +582,11 @@ provider, `opencode-go`; a local model is still not part of Decision 8.
   the spawned run carry OPENCODE_API_KEY when opencodeKey is configured;
   --version never does".
 - With a key, `opencode auth list --standalone` must print two rows, `OpenCode
-  Go` and `OpenCode`, each `OPENCODE_API_KEY` and `environment` (result 40),
-  and every model's provider must be `opencode` or `opencode-go` (result 41) —
+  Go` and `OpenCode`, each `OPENCODE_API_KEY` and `environment` (result 40) —
   `test/template/runner-opencode-before-start.test.ts` (absent in a generated rig) ›
-  "the exact measured two-line answer (colour codes stripped) passes with { hasKey: true }".
+  "the exact measured two-line answer (colour codes stripped) passes with { hasKey: true }" —
+  and every model's provider must be `opencode` or `opencode-go` (result 41) —
+  same file › "every model under opencode or opencode-go passes with { hasKey: true }".
 - The value in the session's output holds the attempt, literal and per
   line — `test/template/runner-opencode-key-exec.test.ts` (absent in a
   generated rig) › "a fake opencode run that echoes OPENCODE_API_KEY into
@@ -592,16 +595,47 @@ provider, `opencode-go`; a local model is still not part of Decision 8.
   reversed forms —
   `test/template/runner-opencode-key-diff.test.ts` (absent in a generated rig) ›
   "a pushed file carrying the configured OpenCode key holds secret-in-diff, through the real runner CLI".
-  A value written to a file inside the attempt directory, never committed
-  or pushed, is swept the same four ways after the session —
+  A value written to a file inside the attempt directory, never committed or
+  pushed, is searched for once the session child has ended, for every
+  outcome — not only a clean finish, and before any hold reason the
+  session's own exit already carries — in the same four forms. A hit holds
+  `credential-in-attempt-records` —
   `test/template/runner-opencode-key-attempt-records.test.ts` (absent in a
   generated rig) › "a fake opencode run that writes the configured key into
-  a file under $RIG_RUN_DIR holds, never completes". `opencodeKeyFile` is
-  re-read immediately before both sweeps, so a rotation mid-session is swept
-  too —
+  a file under $RIG_RUN_DIR holds, never completes" and ›
+  "a fake opencode run that leaks the key and then exits 1 holds
+  credential-in-attempt-records, never opencode-hold, and the file is gone";
+  the base64/hex/reversed forms hold it too — same file ›
+  "a file holding only the base64 form of the key holds credential-in-attempt-records"
+  (and its hex/reversed siblings); the same reason covers a leaked Claude
+  token under harness `claude` —
+  `test/template/runner-claude-key-attempt-records.test.ts` (absent in a
+  generated rig) › "a fake claude binary that leaks the token into
+  $RIG_RUN_DIR and exits 1 holds credential-in-attempt-records, never
+  session-init-missing, and the file is gone". An entry that cannot be
+  listed, stat'ed or read holds `attempt-records-unreadable`, nothing
+  removed —
+  `test/template/runner-opencode-key-attempt-records.test.ts` (absent in a
+  generated rig) › "a key-file entry made unreadable (mode 000) holds
+  attempt-records-unreadable, never completed". Crossing the per-file-byte
+  bound or the entry-count bound (every file and directory counts) holds
+  `attempt-records-bound`, nothing removed — same file ›
+  "a single file over the size bound, holding no key, holds
+  attempt-records-bound and is never deleted" and ›
+  "crossing the entry-count bound with many empty directories holds
+  attempt-records-bound". A symlinked entry is excluded, never followed —
+  same file › "a symlink in the attempt directory pointing outside it, at a
+  file holding the key, is not followed, never deleted, and does not hold
+  the attempt". `opencodeKeyFile` is re-read immediately before the
+  pushed-diff sweep below (not this one), so a rotation mid-session is still
+  caught there —
   `test/template/runner-opencode-key-rotation.test.ts` (absent in a
   generated rig) › "a pushed file carrying ONLY the value the credential
-  file was rotated to mid-session is also found as secret-in-diff".
+  file was rotated to mid-session is also found as secret-in-diff". Kept
+  limit: a value the credential file held only between the runner's first
+  read and that later re-read, and gone again before the re-read runs, is
+  never a member of either sweep — nothing re-reads the file more than
+  twice per attempt.
 - The session holds the key. Decision 2's limit covers it like the operator's
   other credentials: a session that sends it elsewhere on purpose is out of
   scope.

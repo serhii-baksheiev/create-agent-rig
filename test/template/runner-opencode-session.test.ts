@@ -740,17 +740,21 @@ describe('RP-683 — an opencodeKey reaches every before-start exec call and the
     const result = await runOpencodeExec({ ...baseOptions(fixture, ports), opencodeKey: keyValue });
 
     expect(result.ok).toBe(true);
-    expect(execCalls.length).toBeGreaterThanOrEqual(4);
-    const versionCalls = execCalls.filter((call) => call.argv.includes('--version'));
-    const otherCalls = execCalls.filter((call) => !call.argv.includes('--version'));
-    expect(versionCalls.length).toBeGreaterThanOrEqual(1);
-    expect(otherCalls.length).toBeGreaterThanOrEqual(3);
-    for (const call of versionCalls) {
-      expect(call.env?.OPENCODE_API_KEY, JSON.stringify(call.argv)).toBeUndefined();
-    }
-    for (const call of otherCalls) {
-      expect(call.env?.OPENCODE_API_KEY, JSON.stringify(call.argv)).toBe(keyValue);
-    }
+    // The exact set of before-start argv, in order — a literal expected
+    // list, never production's own `argv.includes('--version')` predicate
+    // (`invariants.md`'s independent-oracle invariant: a test that asks
+    // production's own logic which calls are which cannot catch production
+    // routing an extra or a missing call through the very same predicate).
+    expect(execCalls.map((call) => call.argv)).toEqual([
+      ['opencode', '--version', '--standalone'],
+      ['opencode', 'auth', 'list', '--standalone'],
+      ['opencode', 'models', '--standalone'],
+      ['opencode', 'debug', 'config', '--standalone'],
+    ]);
+    expect(execCalls[0]?.env?.OPENCODE_API_KEY, '--version').toBeUndefined();
+    expect(execCalls[1]?.env?.OPENCODE_API_KEY, 'auth list').toBe(keyValue);
+    expect(execCalls[2]?.env?.OPENCODE_API_KEY, 'models').toBe(keyValue);
+    expect(execCalls[3]?.env?.OPENCODE_API_KEY, 'debug config').toBe(keyValue);
     expect(spawnEnv?.OPENCODE_API_KEY).toBe(keyValue);
   });
 

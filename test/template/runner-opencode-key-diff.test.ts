@@ -348,7 +348,7 @@ describe('RP-683 — the pushed-diff credential sweep also carries the configure
   });
 });
 
-// RP-683 review gap 1 — `runner.mjs` reads `config.opencodeKeyFile` itself
+// RP-683 — `runner.mjs` reads `config.opencodeKeyFile` itself
 // (the read that joins the pushed-diff sweep above) through the SAME
 // `readCredentialFile` the Claude-token reader uses, but with none of its
 // message overrides supplied — so today a bad `opencodeKeyFile` is refused
@@ -517,6 +517,34 @@ describe('RP-683 — a bad opencodeKeyFile is refused by name, through the real 
     expect(result.code).not.toBe(0);
     expect(result.stderr).toContain('opencodeKeyFile');
     expect(result.stderr).not.toContain('claudeTokenFile');
+    await expect(readFile(rig.markerFile, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  // RP-683 round 2 — `readCredentialFile` accepts any single non-empty line,
+  // however short; a one-character `opencodeKeyFile` is refused by no rule
+  // at all today. Wanted: a value shorter than 16 characters is refused at
+  // attempt start, naming `opencodeKeyFile`, before `opencode` is ever
+  // invoked — the same shape as the mode-0644 case above.
+  it('an opencodeKeyFile shorter than 16 characters is refused naming opencodeKeyFile, never claudeTokenFile, and never invokes opencode', async (ctx) => {
+    if (!onlyOnDarwinArm64().ok) {
+      ctx.skip(onlyOnDarwinArm64().reason);
+      return;
+    }
+    const keyRoot = await mkdtemp(path.join(tmpdir(), 'runner-opencode-key-diff-bad-key-'));
+    roots.push(keyRoot);
+    const keyValue = 'short-key';
+    expect(keyValue.length).toBeLessThan(16);
+    const keyFile = path.join(keyRoot, 'opencode-key-short');
+    await writeFile(keyFile, keyValue, { encoding: 'utf8', mode: 0o600 });
+
+    const rig = await badKeyFixture(keyFile);
+    const result = await invokeBadKey(rig);
+
+    expect(result.code).not.toBe(0);
+    expect(result.stderr).toContain('opencodeKeyFile');
+    expect(result.stderr).not.toContain('claudeTokenFile');
+    expect(result.stdout.includes(keyValue)).toBe(false);
+    expect(result.stderr.includes(keyValue)).toBe(false);
     await expect(readFile(rig.markerFile, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
   });
 });

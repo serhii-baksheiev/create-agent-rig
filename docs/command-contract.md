@@ -2527,12 +2527,15 @@ provider ownership`); the only delivery path this contract covers is a
   (`test/template/runner-opencode-config.test.ts` › "refuses a relative,
   empty, or non-string opencodeKeyFile"). The file itself is read at attempt
   start under the `claudeTokenFile` content rules (regular file, owner-only
-  mode, size bound, exactly one non-empty line); a file that breaks one of
-  those is refused by a message naming `opencodeKeyFile`, never
-  `claudeTokenFile` and never the single `invalid-opencode-key-file` word —
+  mode, size bound, exactly one non-empty line, at least 16 characters); a
+  file that breaks one of those — including the length floor — is refused
+  by a message naming `opencodeKeyFile`, never `claudeTokenFile` and never
+  the single `invalid-opencode-key-file` word —
   `test/template/runner-opencode-key-diff.test.ts` › "a mode-0644
   opencodeKeyFile is refused naming opencodeKeyFile, never claudeTokenFile,
-  and never invokes opencode". The dispatcher passes the value to the
+  and never invokes opencode" and › "an opencodeKeyFile shorter than 16
+  characters is refused naming opencodeKeyFile, never claudeTokenFile, and
+  never invokes opencode". The dispatcher passes the value to the
   session as `OPENCODE_API_KEY`.
   `maxBudgetUsd` together with `harness: "opencode"` is refused
   `opencode-budget-unsupported`: the measured session there reported a cost of 0 (`runner-opencode-config.test.ts` › "a maxBudgetUsd alongside the
@@ -2540,6 +2543,28 @@ provider ownership`); the only delivery path this contract covers is a
   A dispatcher hold ends the attempt with terminal reason `opencode-hold`
   and a `dispatcherReason` field: the dispatcher's last output line when
   that line is one `opencode-`-prefixed reason word, else `null`.
+  A value left in a file inside the attempt directory, never committed or
+  pushed, is searched for once the session child has ended, for every
+  outcome, overriding whatever reason the session's own exit otherwise
+  carries (including `opencode-hold`). A hit holds `credential-in-attempt-records`
+  — `test/template/runner-opencode-key-attempt-records.test.ts` › "a fake
+  opencode run that writes the configured key into a file under
+  $RIG_RUN_DIR holds, never completes" and › "a fake opencode run that
+  leaks the key and then exits 1 holds credential-in-attempt-records,
+  never opencode-hold, and the file is gone"; the same reason covers a
+  leaked Claude token under `harness: "claude"` —
+  `test/template/runner-claude-key-attempt-records.test.ts` › "a fake
+  claude binary that leaks the token into $RIG_RUN_DIR and exits 1 holds
+  credential-in-attempt-records, never session-init-missing, and the file
+  is gone". An entry that cannot be listed, stat'ed or read holds
+  `attempt-records-unreadable` — same file › "a key-file entry made
+  unreadable (mode 000) holds attempt-records-unreadable, never
+  completed". Crossing the per-file-byte bound or the entry-count bound
+  (every file and directory counts) holds `attempt-records-bound` — same
+  file › "a single file over the size bound, holding no key, holds
+  attempt-records-bound and is never deleted" and › "crossing the
+  entry-count bound with many empty directories holds
+  attempt-records-bound".
 
   **`items[<key>].allow` (RP-685) — a per-item rulebook allow-list.** An
   item may name the exact rulebook documents its session may edit: each

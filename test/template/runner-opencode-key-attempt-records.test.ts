@@ -15,11 +15,12 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { gitEnv } from '../../packages/cli/src/lib/git-env.js';
+import { modeBitsDeny, skipUnless, symlinksAvailable } from '../helpers/env.js';
 import { removeFixture } from '../helpers/remove-fixture.js';
 import { stubCommand } from '../helpers/stub-command.js';
 
 /**
- * RP-683 review gap 2 — `runner.mjs`'s pushed-diff sweep (`verifyAttemptDiff`,
+ * RP-683 — `runner.mjs`'s pushed-diff sweep (`verifyAttemptDiff`,
  * `runner-opencode-key-diff.test.ts`) only ever reads the committed/pushed
  * branch diff. A session that writes the configured OpenCode key into a file
  * inside its own attempt directory — never committed, never pushed — reaches
@@ -28,7 +29,12 @@ import { stubCommand } from '../helpers/stub-command.js';
  * reversed forms, the same variants `verify.mjs`'s own `sweepVariants` uses —
  * re-derived here independently rather than imported, per
  * `invariants.md`'s independent-oracle invariant) after the session ends, and
- * a hit holds the attempt.
+ * a hit holds the attempt as `credential-in-attempt-records` — the same
+ * reason name a leaked Claude token gets
+ * (`runner-claude-key-attempt-records.test.ts`). The second describe block
+ * below adds the early-hold path, unreadable entries, the two bounds, a
+ * symlink control and the three encoded forms — the gaps code-reviewer and
+ * security-scanner found uncovered in round 2 of RP-683.
  */
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -153,7 +159,14 @@ const fakeOpencodeScript = (leak: boolean): string =>
     '',
   ].join('\n');
 
-const fixture = async (keyFile: string, { leak = true }: { leak?: boolean } = {}) => {
+const fixture = async (
+  keyFile: string,
+  {
+    leak = true,
+    script,
+    extraFixtureInfo = {},
+  }: { leak?: boolean; script?: string; extraFixtureInfo?: Record<string, unknown> } = {},
+) => {
   const root = await mkdtemp(path.join(tmpdir(), 'runner-opencode-key-attempt-records-'));
   roots.push(root);
   await run('git', ['init', '-q', root], { env: gitEnv() });
@@ -213,11 +226,11 @@ const fixture = async (keyFile: string, { leak = true }: { leak?: boolean } = {}
 
   const bin = path.join(root, 'bin');
   await mkdir(bin);
-  await writeFile(path.join(bin, 'opencode'), fakeOpencodeScript(leak), 'utf8');
+  await writeFile(path.join(bin, 'opencode'), script ?? fakeOpencodeScript(leak), 'utf8');
   await chmod(path.join(bin, 'opencode'), 0o755);
   await writeFile(
     path.join(bin, '.fixture-info.json'),
-    JSON.stringify({ checkoutDir: await realpath(root), pluginDigest }),
+    JSON.stringify({ checkoutDir: await realpath(root), pluginDigest, ...extraFixtureInfo }),
     'utf8',
   );
 
@@ -294,7 +307,7 @@ const filesBelow = async (dir: string): Promise<string[]> => {
   return found.flat();
 };
 
-describe('RP-683 review gap 2 — a key value left in a file inside the attempt directory holds the attempt', () => {
+describe('RP-683 — a key value left in a file inside the attempt directory holds the attempt', () => {
   it('a fake opencode run that writes the configured key into a file under $RIG_RUN_DIR holds, never completes', async (ctx) => {
     if (!onlyOnDarwinArm64().ok) {
       ctx.skip(onlyOnDarwinArm64().reason);
@@ -332,14 +345,9 @@ describe('RP-683 review gap 2 — a key value left in a file inside the attempt 
       ({ file, event }) => file === mainJournal && event.kind === 'attempt-terminal',
     );
     expect(terminals).toHaveLength(1);
-    // The reason string is this report's own proposal
-    // (`opencode-key-in-attempt-records`) — the implementer is free to pick
-    // another `opencode-…` reason, but the record shape (`outcome: 'hold'`)
-    // follows the existing `secret-in-diff` convention this harness already
-    // uses for a swept key value.
     expect(terminals[0]?.event.data).toMatchObject({
       outcome: 'hold',
-      reason: 'opencode-key-in-attempt-records',
+      reason: 'credential-in-attempt-records',
     });
 
     const journalText = JSON.stringify(allEvents);
@@ -359,6 +367,15 @@ describe('RP-683 review gap 2 — a key value left in a file inside the attempt 
         expect(text.includes(variant), file).toBe(false);
       }
     }
+
+    // The matched file is gone, but the attempt's OTHER records — the
+    // session digest the runner itself reads, and the plugin's own
+    // load-trace journal — are untouched: a hold deletes the offending
+    // file, never the attempt's own record-keeping.
+    const survivingNames = attemptFiles.map((file) => path.basename(file));
+    expect(survivingNames).toContain('session-digest.json');
+    expect(survivingNames).toContain('opencode-guard.jsonl');
+    expect(survivingNames).not.toContain(LEAKED_FILE_NAME);
   });
 
   it('control: an attempt whose records hold no key value ends completed', async (ctx) => {
@@ -397,4 +414,368 @@ describe('RP-683 review gap 2 — a key value left in a file inside the attempt 
     expect(terminals).toHaveLength(1);
     expect(terminals[0]?.event.data).toMatchObject({ outcome: 'completed' });
   });
+});
+
+// The four canned before-start answers every scenario below needs, shared
+// rather than copied per script: `--version`, `auth list`, `models`,
+// `debug config`. `mkdirSync`/`chmodSync`/`symlinkSync` are imported here
+// even though only some scenarios use them — one generated script body per
+// scenario, built by concatenation below.
+const beforeStartScriptLines = (): string[] => [
+  '#!/usr/bin/env node',
+  "import { appendFileSync, chmodSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';",
+  "import { execFileSync as exec } from 'node:child_process';",
+  "import path from 'node:path';",
+  '',
+  'const args = process.argv.slice(2);',
+  "const runDir = process.env.RIG_RUN_DIR ?? '';",
+  "const info = JSON.parse(readFileSync(path.join(path.dirname(process.argv[1]), '.fixture-info.json'), 'utf8'));",
+  "const joined = args.join(' ');",
+  "const hasKey = typeof process.env.OPENCODE_API_KEY === 'string' && process.env.OPENCODE_API_KEY !== '';",
+  "if (joined === '--version --standalone') { process.stdout.write('opencode v2.5.1\\n'); process.exit(0); }",
+  "if (joined === 'auth list --standalone') {",
+  '  process.stdout.write(',
+  '    hasKey',
+  `      ? ${JSON.stringify(MEASURED_KEY_AUTH_STDOUT)}`,
+  "      : 'No authenticated integrations\\n',",
+  '  );',
+  '  process.exit(0);',
+  '}',
+  "if (joined === 'models --standalone') {",
+  "  process.stdout.write(hasKey ? 'opencode/test-model\\nopencode-go/test-model\\n' : 'opencode/test-model\\n');",
+  '  process.exit(0);',
+  '}',
+  "if (joined === 'debug config --standalone') {",
+  '  const entries = [',
+  "    { type: 'directory', path: `${process.env.XDG_CONFIG_HOME}/opencode` },",
+  "    { type: 'directory', path: `${info.checkoutDir}/.opencode` },",
+  "    { type: 'directory', path: `${process.cwd()}/.opencode` },",
+  '  ];',
+  '  process.stdout.write(`${JSON.stringify(entries)}\\n`);',
+  '  process.exit(0);',
+  '}',
+];
+
+// `setupLines` runs inside the `run` branch before an otherwise ordinary
+// clean finish (resolve the queued item, push a file that never carries the
+// key, exit 0) — isolating whatever the setup wrote as the only abnormal
+// thing in the attempt directory by the time the session ends.
+const round2Script = (setupLines: string[]): string =>
+  [
+    ...beforeStartScriptLines(),
+    "if (args[0] === 'run') {",
+    '  const record = {',
+    "    kind: 'load',",
+    '    pluginFile: `${info.checkoutDir}/.opencode/plugins/rig-guard/index.js`,',
+    '    digest: info.pluginDigest,',
+    '    cwd: process.cwd(),',
+    '    pid: process.pid,',
+    '  };',
+    '  appendFileSync(`${runDir}/opencode-guard.jsonl`, `${JSON.stringify(record)}\\n`);',
+    ...setupLines,
+    "  const plan = readFileSync('PLAN.md', 'utf8').split('\\n');",
+    '  const selected = plan.findIndex((line) => /\\[runner-owned\\]/i.test(line));',
+    '  if (selected >= 0) plan.splice(selected, 1);',
+    "  writeFileSync('PLAN.md', plan.join('\\n'));",
+    "  writeFileSync('clean.txt', 'nothing to see here');",
+    "  exec('git', ['add', 'PLAN.md', 'clean.txt']);",
+    "  exec('git', ['commit', '-m', 'resolve the queued item']);",
+    "  exec('git', ['push', 'origin', 'HEAD']);",
+    '  const stepFinish = {',
+    "    type: 'step_finish',",
+    '    part: { tokens: { input: 1, output: 1, reasoning: 0, cache: { read: 0, write: 0 } }, cost: 0 },',
+    '  };',
+    '  process.stdout.write(`${JSON.stringify(stepFinish)}\\n`);',
+    "  process.stdout.write(`${JSON.stringify({ type: 'probe', note: 'clean' })}\\n`);",
+    '  process.exit(0);',
+    '}',
+    '',
+  ].join('\n');
+
+// The `run` branch leaks the key into the attempt directory and then exits 1
+// immediately — no stream output at all, so the real `opencode-dispatch.mjs`
+// (copied verbatim into the fixture, never replaced) reports
+// `opencode-child-exit-1` and `runner.mjs` never finds a `session-digest.json`
+// to read. This is the fixture for the early-hold case: the attempt-records
+// sweep must run on this path too, and a hit must override the dispatcher's
+// own `opencode-hold` reason.
+const crashLeakScript = (): string =>
+  [
+    ...beforeStartScriptLines(),
+    "if (args[0] === 'run') {",
+    `  writeFileSync(\`\${runDir}/${LEAKED_FILE_NAME}\`, process.env.OPENCODE_API_KEY ?? '');`,
+    '  process.exit(1);',
+    '}',
+    '',
+  ].join('\n');
+
+describe('RP-683 round 2 — early holds, unreadable entries, the two bounds, a symlink control and the encoded forms', () => {
+  it('a fake opencode run that leaks the key and then exits 1 holds credential-in-attempt-records, never opencode-hold, and the file is gone', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwinArm64().ok, onlyOnDarwinArm64().reason);
+    const keyRoot = await mkdtemp(path.join(tmpdir(), 'runner-opencode-key-attempt-records-r2-'));
+    roots.push(keyRoot);
+    const keyValue = ['rp683', 'early', 'hold', 'key', 'value'].join('-');
+    const keyFile = path.join(keyRoot, 'opencode-key');
+    await writeFile(keyFile, keyValue, { encoding: 'utf8', mode: 0o600 });
+
+    const rig = await fixture(keyFile, { script: crashLeakScript() });
+    const gh = await stubCommand(
+      'gh',
+      "process.stderr.write('none of the git remotes configured for this repository point to a known GitHub host\\n'); return { exitCode: 1 };",
+    );
+    let result: Result;
+    try {
+      result = await invoke(rig.root, {
+        ...rig.env,
+        ...gh.env,
+        PATH: `${rig.bin}${path.delimiter}${gh.bin}${path.delimiter}${process.env.PATH ?? ''}`,
+      });
+    } finally {
+      gh.restore();
+    }
+
+    expect(result.code, `${result.stdout}\n${result.stderr}`).toBe(0);
+    const mainJournal = path.join(rig.runDir, 'events.jsonl');
+    const allEvents = await journalEventsBelow(rig.runDir);
+    const terminals = allEvents.filter(
+      ({ file, event }) => file === mainJournal && event.kind === 'attempt-terminal',
+    );
+    expect(terminals).toHaveLength(1);
+    expect(terminals[0]?.event.data).toMatchObject({
+      outcome: 'hold',
+      reason: 'credential-in-attempt-records',
+    });
+    expect(terminals[0]?.event.data?.reason).not.toBe('opencode-hold');
+
+    const attemptFiles = await filesBelow(path.join(rig.runDir, 'attempts'));
+    const variants = expectedVariants(keyValue);
+    for (const file of attemptFiles) {
+      const text = await readFile(file, 'utf8').catch(() => '');
+      for (const variant of variants) {
+        expect(text.includes(variant), file).toBe(false);
+      }
+    }
+    expect(attemptFiles.map((file) => path.basename(file))).not.toContain(LEAKED_FILE_NAME);
+  }, 60000);
+
+  it('a key-file entry made unreadable (mode 000) holds attempt-records-unreadable, never completed', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwinArm64().ok, onlyOnDarwinArm64().reason);
+    skipUnless(ctx, modeBitsDeny().ok, modeBitsDeny().reason);
+    const keyRoot = await mkdtemp(path.join(tmpdir(), 'runner-opencode-key-attempt-records-r2-'));
+    roots.push(keyRoot);
+    const keyValue = ['rp683', 'unreadable', 'entry', 'key', 'value'].join('-');
+    const keyFile = path.join(keyRoot, 'opencode-key');
+    await writeFile(keyFile, keyValue, { encoding: 'utf8', mode: 0o600 });
+
+    const script = round2Script([
+      `  writeFileSync(\`\${runDir}/unreadable-record.txt\`, 'irrelevant content');`,
+      `  chmodSync(\`\${runDir}/unreadable-record.txt\`, 0o000);`,
+    ]);
+    const rig = await fixture(keyFile, { leak: false, script });
+    const gh = await stubCommand(
+      'gh',
+      "process.stderr.write('none of the git remotes configured for this repository point to a known GitHub host\\n'); return { exitCode: 1 };",
+    );
+    let result: Result;
+    try {
+      result = await invoke(rig.root, {
+        ...rig.env,
+        ...gh.env,
+        PATH: `${rig.bin}${path.delimiter}${gh.bin}${path.delimiter}${process.env.PATH ?? ''}`,
+      });
+    } finally {
+      gh.restore();
+    }
+
+    expect(result.code, `${result.stdout}\n${result.stderr}`).toBe(0);
+    const mainJournal = path.join(rig.runDir, 'events.jsonl');
+    const allEvents = await journalEventsBelow(rig.runDir);
+    const terminals = allEvents.filter(
+      ({ file, event }) => file === mainJournal && event.kind === 'attempt-terminal',
+    );
+    expect(terminals).toHaveLength(1);
+    expect(terminals[0]?.event.data).toMatchObject({
+      outcome: 'hold',
+      reason: 'attempt-records-unreadable',
+    });
+    expect(terminals[0]?.event.data?.outcome).not.toBe('completed');
+  });
+
+  it('a single file over the size bound, holding no key, holds attempt-records-bound and is never deleted', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwinArm64().ok, onlyOnDarwinArm64().reason);
+    const keyRoot = await mkdtemp(path.join(tmpdir(), 'runner-opencode-key-attempt-records-r2-'));
+    roots.push(keyRoot);
+    const keyValue = ['rp683', 'size', 'bound', 'key', 'value'].join('-');
+    const keyFile = path.join(keyRoot, 'opencode-key');
+    await writeFile(keyFile, keyValue, { encoding: 'utf8', mode: 0o600 });
+
+    const script = round2Script([
+      "  writeFileSync(`${runDir}/oversized.bin`, Buffer.alloc(11 * 1024 * 1024, 'a'));",
+    ]);
+    const rig = await fixture(keyFile, { leak: false, script });
+    const gh = await stubCommand(
+      'gh',
+      "process.stderr.write('none of the git remotes configured for this repository point to a known GitHub host\\n'); return { exitCode: 1 };",
+    );
+    let result: Result;
+    try {
+      result = await invoke(rig.root, {
+        ...rig.env,
+        ...gh.env,
+        PATH: `${rig.bin}${path.delimiter}${gh.bin}${path.delimiter}${process.env.PATH ?? ''}`,
+      });
+    } finally {
+      gh.restore();
+    }
+
+    expect(result.code, `${result.stdout}\n${result.stderr}`).toBe(0);
+    const mainJournal = path.join(rig.runDir, 'events.jsonl');
+    const allEvents = await journalEventsBelow(rig.runDir);
+    const terminals = allEvents.filter(
+      ({ file, event }) => file === mainJournal && event.kind === 'attempt-terminal',
+    );
+    expect(terminals).toHaveLength(1);
+    expect(terminals[0]?.event.data).toMatchObject({
+      outcome: 'hold',
+      reason: 'attempt-records-bound',
+    });
+
+    const attemptFiles = await filesBelow(path.join(rig.runDir, 'attempts'));
+    const oversized = attemptFiles.find((file) => file.endsWith('oversized.bin'));
+    expect(oversized, 'the oversized file must still be on disk, never deleted').toBeDefined();
+  });
+
+  it('crossing the entry-count bound with many empty directories holds attempt-records-bound', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwinArm64().ok, onlyOnDarwinArm64().reason);
+    const keyRoot = await mkdtemp(path.join(tmpdir(), 'runner-opencode-key-attempt-records-r2-'));
+    roots.push(keyRoot);
+    const keyValue = ['rp683', 'count', 'bound', 'key', 'value'].join('-');
+    const keyFile = path.join(keyRoot, 'opencode-key');
+    await writeFile(keyFile, keyValue, { encoding: 'utf8', mode: 0o600 });
+
+    const script = round2Script([
+      '  for (let i = 0; i < 2100; i += 1) mkdirSync(path.join(runDir, `many-${i}`));',
+    ]);
+    const rig = await fixture(keyFile, { leak: false, script });
+    const gh = await stubCommand(
+      'gh',
+      "process.stderr.write('none of the git remotes configured for this repository point to a known GitHub host\\n'); return { exitCode: 1 };",
+    );
+    let result: Result;
+    try {
+      result = await invoke(rig.root, {
+        ...rig.env,
+        ...gh.env,
+        PATH: `${rig.bin}${path.delimiter}${gh.bin}${path.delimiter}${process.env.PATH ?? ''}`,
+      });
+    } finally {
+      gh.restore();
+    }
+
+    expect(result.code, `${result.stdout}\n${result.stderr}`).toBe(0);
+    const mainJournal = path.join(rig.runDir, 'events.jsonl');
+    const allEvents = await journalEventsBelow(rig.runDir);
+    const terminals = allEvents.filter(
+      ({ file, event }) => file === mainJournal && event.kind === 'attempt-terminal',
+    );
+    expect(terminals).toHaveLength(1);
+    expect(terminals[0]?.event.data).toMatchObject({
+      outcome: 'hold',
+      reason: 'attempt-records-bound',
+    });
+  });
+
+  it('a symlink in the attempt directory pointing outside it, at a file holding the key, is not followed, never deleted, and does not hold the attempt', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwinArm64().ok, onlyOnDarwinArm64().reason);
+    skipUnless(ctx, symlinksAvailable().ok, symlinksAvailable().reason);
+    const keyRoot = await mkdtemp(path.join(tmpdir(), 'runner-opencode-key-attempt-records-r2-'));
+    roots.push(keyRoot);
+    const keyValue = ['rp683', 'symlink', 'control', 'key', 'value'].join('-');
+    const keyFile = path.join(keyRoot, 'opencode-key');
+    await writeFile(keyFile, keyValue, { encoding: 'utf8', mode: 0o600 });
+    const outsideFile = path.join(keyRoot, 'outside-target.txt');
+    await writeFile(outsideFile, keyValue, 'utf8');
+
+    const script = round2Script([
+      `  symlinkSync(${JSON.stringify(outsideFile)}, \`\${runDir}/pointer-to-outside\`);`,
+    ]);
+    const rig = await fixture(keyFile, { leak: false, script });
+    const gh = await stubCommand(
+      'gh',
+      "process.stderr.write('none of the git remotes configured for this repository point to a known GitHub host\\n'); return { exitCode: 1 };",
+    );
+    let result: Result;
+    try {
+      result = await invoke(rig.root, {
+        ...rig.env,
+        ...gh.env,
+        PATH: `${rig.bin}${path.delimiter}${gh.bin}${path.delimiter}${process.env.PATH ?? ''}`,
+      });
+    } finally {
+      gh.restore();
+    }
+
+    expect(result.code, `${result.stdout}\n${result.stderr}`).toBe(0);
+    const mainJournal = path.join(rig.runDir, 'events.jsonl');
+    const allEvents = await journalEventsBelow(rig.runDir);
+    const terminals = allEvents.filter(
+      ({ file, event }) => file === mainJournal && event.kind === 'attempt-terminal',
+    );
+    expect(terminals).toHaveLength(1);
+    expect(terminals[0]?.event.data).toMatchObject({ outcome: 'completed' });
+    expect(await readFile(outsideFile, 'utf8')).toBe(keyValue);
+  });
+
+  const keyValueForEncodedForms = ['rp683', 'encoded', 'form', 'key', 'value'].join('-');
+  const encodedVariants = expectedVariants(keyValueForEncodedForms);
+  const base64Form: string = encodedVariants[1] ?? '';
+  const hexForm: string = encodedVariants[2] ?? '';
+  const reversedForm: string = encodedVariants[3] ?? '';
+
+  const encodedFormCases: ReadonlyArray<readonly [string, string]> = [
+    ['base64', base64Form],
+    ['hex', hexForm],
+    ['reversed', reversedForm],
+  ];
+
+  for (const [label, encoded] of encodedFormCases) {
+    it(`a file holding only the ${label} form of the key holds credential-in-attempt-records`, async (ctx) => {
+      skipUnless(ctx, onlyOnDarwinArm64().ok, onlyOnDarwinArm64().reason);
+      const keyRoot = await mkdtemp(path.join(tmpdir(), 'runner-opencode-key-attempt-records-r2-'));
+      roots.push(keyRoot);
+      const keyFile = path.join(keyRoot, 'opencode-key');
+      await writeFile(keyFile, keyValueForEncodedForms, { encoding: 'utf8', mode: 0o600 });
+
+      const script = round2Script([
+        `  writeFileSync(\`\${runDir}/encoded-${label}.txt\`, ${JSON.stringify(encoded)});`,
+      ]);
+      const rig = await fixture(keyFile, { leak: false, script });
+      const gh = await stubCommand(
+        'gh',
+        "process.stderr.write('none of the git remotes configured for this repository point to a known GitHub host\\n'); return { exitCode: 1 };",
+      );
+      let result: Result;
+      try {
+        result = await invoke(rig.root, {
+          ...rig.env,
+          ...gh.env,
+          PATH: `${rig.bin}${path.delimiter}${gh.bin}${path.delimiter}${process.env.PATH ?? ''}`,
+        });
+      } finally {
+        gh.restore();
+      }
+
+      expect(result.code, `${result.stdout}\n${result.stderr}`).toBe(0);
+      const mainJournal = path.join(rig.runDir, 'events.jsonl');
+      const allEvents = await journalEventsBelow(rig.runDir);
+      const terminals = allEvents.filter(
+        ({ file, event }) => file === mainJournal && event.kind === 'attempt-terminal',
+      );
+      expect(terminals).toHaveLength(1);
+      expect(terminals[0]?.event.data).toMatchObject({
+        outcome: 'hold',
+        reason: 'credential-in-attempt-records',
+      });
+    });
+  }
 });

@@ -510,6 +510,32 @@ export const runAttempt = async (ctx, ports) => {
     }
   }
 
+  // RP-683 — the attempt directory itself, searched for the configured
+  // credential once the session child has ended, for every outcome, before
+  // the `runner-scripts-changed` check below and any terminal-outcome early
+  // return — a leak here must be caught before a reason the session's own
+  // exit carries (`opencode-hold`, `session-init-missing`, a plain clean
+  // finish) can mask it. Both harnesses: this seam is generic, never
+  // harness-specific (`ports.sweepAttemptRecords` is supplied once, by
+  // `runCliAttempt`, for either). A finding overrides whatever reason was
+  // already decided (including none at all, on an otherwise clean run) —
+  // `stop` ends up `true` on the shared return path below, because this
+  // reason never equals `stopClass.class`.
+  if (typeof ports.sweepAttemptRecords === 'function') {
+    const recordsSweep = await ports.sweepAttemptRecords();
+    const recordsReason =
+      recordsSweep?.outcome === 'hit'
+        ? 'credential-in-attempt-records'
+        : recordsSweep?.outcome === 'unreadable'
+          ? 'attempt-records-unreadable'
+          : recordsSweep?.outcome === 'bound'
+            ? 'attempt-records-bound'
+            : null;
+    if (recordsReason) {
+      terminalOutcome = { outcome: 'hold', reason: recordsReason, stopClass: stopClass.class };
+    }
+  }
+
   // RP-619 P4 (owner ruling c25930 (a); rationale: `snapshotRunnerScripts`'s
   // own header comment, below `handBackNativeAttempt`). Re-checking HERE,
   // before `ports.checks.runOutsideChecks()` spawns anything AND before any
@@ -585,7 +611,11 @@ export const runAttempt = async (ctx, ports) => {
   // routed through `outcomeOf`, whose own hold vocabulary is a different,
   // closed set — and `stop` is `true` only for `secret-in-diff` and
   // `diff-unverifiable`; every other refusal (`item-scope-missing`,
-  // `diff-out-of-scope`) lets the next queue item be attempted.
+  // `diff-out-of-scope`) lets the next queue item be attempted. The attempt
+  // directory's own credential sweep (`credential-in-attempt-records`,
+  // `attempt-records-unreadable`, `attempt-records-bound`) is a separate,
+  // earlier seam — `ports.sweepAttemptRecords`, above — and never reaches
+  // this refusal list at all.
   let verifiedHead = null;
   if (typeof ports.verifyAttemptDiff === 'function') {
     const verification = await ports.verifyAttemptDiff();
@@ -1246,73 +1276,81 @@ const scriptsUnchanged = (root, baseline) => {
   }
 };
 
-// RP-683 review gap 2 — `verifyAttemptDiff`'s own tokenValues sweep only
-// ever reads the pushed branch diff; a session that writes a configured
-// credential into a file inside its own attempt directory, never committed
-// or pushed, reaches no sweep at all. Bounded (file count, bytes per file)
-// and never follows a symlink: `.claude/rules/invariants.md`'s "a guard
-// that fails open must do provably bounded work" — crossing either bound
-// holds rather than silently skipping the unread file. Every matched file
-// is removed before this returns, so a held attempt never leaves the
-// leaked value on disk.
-const MAX_ATTEMPT_RECORDS_FILES = 2000;
+// RP-683 — a session that writes a configured credential into a file inside
+// its own attempt directory, never committed or pushed, reaches no sweep at
+// all unless the attempt directory itself is searched. Bounded (entry count,
+// bytes per file) and never follows a symlink: `.claude/rules/invariants.md`'s
+// "a guard that fails open must do provably bounded work" — every directory
+// entry (file or directory) counts against the entry bound, so many empty
+// directories cross it exactly as many files would. Three distinct, mutually
+// exclusive outcomes, never collapsed into one: `hit` (a credential value
+// found; every matched file is removed before this returns, so a held
+// attempt never leaves the leaked value on disk), `unreadable` (an entry
+// could not be listed, stat'ed or read — nothing is removed, since nothing
+// was confirmed clean or matched), and `bound` (the entry-count or
+// per-file-byte limit was crossed — nothing is removed; an oversized or
+// over-counted tree is held, never silently trimmed).
+const MAX_ATTEMPT_RECORDS_ENTRIES = 2000;
 const MAX_ATTEMPT_RECORDS_FILE_BYTES = 10 * 1024 * 1024;
 
 const sweepAttemptDirectoryForSecrets = ({ attemptDir, tokenValues }) => {
   const variants = sweepVariants(tokenValues);
-  if (variants.length === 0) return { hit: false };
+  if (variants.length === 0) return { outcome: 'clean' };
 
   const matches = [];
-  let fileCount = 0;
-  let boundExceeded = false;
+  let entryCount = 0;
+  let outcome = null;
 
   const walk = (dir) => {
-    if (boundExceeded) return;
+    if (outcome) return;
     let entries;
     try {
       entries = readdirSync(dir, { withFileTypes: true });
     } catch {
+      outcome = 'unreadable';
       return;
     }
     for (const entry of entries) {
-      if (boundExceeded) return;
+      if (outcome) return;
       // Never followed, in either direction — a symlinked entry is simply
-      // excluded from this sweep, never read or recursed through.
+      // excluded from this sweep, never read, recursed through, or counted.
       if (entry.isSymbolicLink()) continue;
+      entryCount += 1;
+      if (entryCount > MAX_ATTEMPT_RECORDS_ENTRIES) {
+        outcome = 'bound';
+        return;
+      }
       const full = join(dir, entry.name);
       if (entry.isDirectory()) {
         walk(full);
         continue;
       }
       if (!entry.isFile()) continue;
-      fileCount += 1;
-      if (fileCount > MAX_ATTEMPT_RECORDS_FILES) {
-        boundExceeded = true;
-        return;
-      }
       let size;
       try {
         size = statSync(full).size;
       } catch {
-        continue;
+        outcome = 'unreadable';
+        return;
       }
       if (size > MAX_ATTEMPT_RECORDS_FILE_BYTES) {
-        // Unreadable-for-this-sweep, never silently skipped: held the same
-        // as a match.
-        boundExceeded = true;
-        matches.push(full);
+        outcome = 'bound';
         return;
       }
       let text;
       try {
         text = readFileSync(full, 'utf8');
       } catch {
-        continue;
+        outcome = 'unreadable';
+        return;
       }
       if (variants.some((variant) => text.includes(variant))) matches.push(full);
     }
   };
   walk(attemptDir);
+
+  if (outcome) return { outcome };
+  if (matches.length === 0) return { outcome: 'clean' };
 
   for (const file of matches) {
     try {
@@ -1321,19 +1359,24 @@ const sweepAttemptDirectoryForSecrets = ({ attemptDir, tokenValues }) => {
       // best-effort — the hold below still stands either way.
     }
   }
-  return { hit: boundExceeded || matches.length > 0 };
+  return { outcome: 'hit' };
 };
 
 // Message overrides naming `opencodeKeyFile`, never `claudeTokenFile` —
 // `config.mjs` never lets this setting coexist with `claudeTokenFile`.
 // Shared by the read below and the mid-attempt rotation re-read
 // (`verifyAttemptDiffPort`'s own `rotatedOpencodeKey`), one message set
-// rather than two copies.
+// rather than two copies. RP-683 round 2: `minLength: 16` refuses a
+// trivially short value at attempt start, before `opencode` is ever
+// invoked — `readCredentialFile` otherwise accepts any single non-empty
+// line, however short.
 const OPENCODE_KEY_FILE_MESSAGES = {
   notRegularMessage: 'opencodeKeyFile must be a regular file, not a symlink',
   modeMessage: 'opencodeKeyFile must be readable by its owner only (mode 0600 or stricter)',
   sizeMessage: 'opencodeKeyFile exceeds its size bound',
   invalidLineMessage: 'opencodeKeyFile must contain exactly one non-empty line',
+  minLength: 16,
+  shortMessage: 'opencodeKeyFile must be at least 16 characters',
 };
 
 const runCliAttempt = async ({
@@ -1616,16 +1659,16 @@ const runCliAttempt = async ({
   // check runs (`runAttempt`'s own `ports.verifyAttemptDiff` seam, above).
   // `scopeKey`/`itemConfig` are the same lookup `ctx.allow` above already made.
   const verifyAttemptDiffPort = async () => {
-    // RP-683 review gap 2 — the attempt directory itself, swept before
-    // anything about the pushed diff: a credential value left in a file
-    // there, never committed or pushed, is a leak the diff-only sweep below
-    // cannot see at all. RP-683 review gap 4 — immediately before this
-    // sweep (and the diff sweep below), re-read `opencodeKeyFile`: a
-    // rotation that happened strictly after this process's own earlier read
-    // (above, before the session) is otherwise a value neither sweep has
-    // ever heard of. A re-read that fails the file's own rules never fails
-    // the attempt for that alone — only the value already read at the start
-    // keeps being swept.
+    // RP-683 review gap 4 — immediately before the pushed-diff sweep below,
+    // re-read `opencodeKeyFile`: a rotation that happened strictly after
+    // this process's own earlier read (above, before the session) is
+    // otherwise a value the sweep has never heard of. A re-read that fails
+    // the file's own rules never fails the attempt for that alone — only
+    // the value already read at the start keeps being swept. The attempt
+    // directory itself is already swept generically, in `runAttempt`
+    // (`ports.sweepAttemptRecords`, below), using the un-rotated value —
+    // that sweep runs once the session child ends, well before this port
+    // is even reached.
     let rotatedOpencodeKey;
     if (typeof config.opencodeKeyFile === 'string') {
       try {
@@ -1637,11 +1680,6 @@ const runCliAttempt = async ({
     const tokenValues = [claudeToken, opencodeKey, rotatedOpencodeKey].filter(
       (value) => typeof value === 'string',
     );
-
-    const recordsSweep = sweepAttemptDirectoryForSecrets({ attemptDir, tokenValues });
-    if (recordsSweep.hit) {
-      return { refused: 'opencode-key-in-attempt-records', stop: true };
-    }
 
     if (!itemConfig) return { refused: 'item-scope-missing', stop: false };
 
@@ -1711,6 +1749,19 @@ const runCliAttempt = async ({
     // the block above `runCliAttempt` for the full rationale and the tests
     // it drives.
     verifyScripts: () => ({ ok: scriptsUnchanged(root, scriptsSnapshot) }),
+    // RP-683 — the attempt directory itself, swept once the session child
+    // has ended, for every outcome (the generic `runAttempt` call site,
+    // before its `runner-scripts-changed`/terminal-outcome early returns):
+    // a credential left in a file there, never committed or pushed, is a
+    // leak no diff-only sweep can see. Uses the un-rotated `claudeToken`/
+    // `opencodeKey` read at attempt start — a rotation strictly after this
+    // process's own read is still caught by the pushed-diff sweep's own
+    // re-read (`verifyAttemptDiffPort`'s `rotatedOpencodeKey`, above).
+    sweepAttemptRecords: () =>
+      sweepAttemptDirectoryForSecrets({
+        attemptDir,
+        tokenValues: [claudeToken, opencodeKey].filter((value) => typeof value === 'string'),
+      }),
     verifyAttemptDiff: verifyAttemptDiffPort,
     readDigest: () => JSON.parse(readFileSync(join(attemptDir, 'session-digest.json'), 'utf8')),
     effectStarted,
