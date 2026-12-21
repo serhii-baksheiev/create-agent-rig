@@ -1416,29 +1416,45 @@ describe('record-dispatch.mjs — the mismatch notice is capped at 512 character
 // cap itself is now pinned directly, against the exported pure function
 // below, in the next describe block.
 describe('record-dispatch.mjs — the mismatch probe still finds nothing in a home directory with thousands of unrelated entries (RP-294)', () => {
-  it('exits 0, with no notice, when the scanned home directory has thousands of unrelated entries and no armed flag of any checkout', async () => {
-    const claudeHomeDir = path.join(home, '.claude');
-    await mkdir(claudeHomeDir, { recursive: true });
-    const count = 3000;
-    await Promise.all(
-      Array.from({ length: count }, (_unused, index) =>
-        writeFile(path.join(claudeHomeDir, `unrelated-file-${index}.json`), '{}'),
-      ),
-    );
-    const project = await mkdtemp(path.join(tmpdir(), 'record-dispatch-bounded-probe-'));
-    try {
-      const result = await runHook(
-        JSON.stringify(dispatch({})),
-        isolatedEnv({ CLAUDE_PROJECT_DIR: project }),
-        ['--harness=claude'],
-      );
-      expect(result.code).toBe(0);
-      expect(result.stdout).toBe('');
-      expect(result.stderr).toBe('');
-    } finally {
-      await removeFixture(project);
-    }
-  });
+  // Writing and removing 3000 files on a slow CI runner outruns the template
+  // project's own 15_000 ms testTimeout (vitest.config.ts); `RP294_TEST_TIMEOUT_MS`
+  // is sized generously rather than tightly, since this test's own cost (not
+  // a shared budget) is what it has to cover.
+  const RP294_TEST_TIMEOUT_MS = 120_000;
+
+  it(
+    'exits 0, with no notice, when the scanned home directory has thousands of unrelated entries and no armed flag of any checkout',
+    async () => {
+      const claudeHomeDir = path.join(home, '.claude');
+      await mkdir(claudeHomeDir, { recursive: true });
+      const count = 3000;
+      const project = await mkdtemp(path.join(tmpdir(), 'record-dispatch-bounded-probe-'));
+      try {
+        await Promise.all(
+          Array.from({ length: count }, (_unused, index) =>
+            writeFile(path.join(claudeHomeDir, `unrelated-file-${index}.json`), '{}'),
+          ),
+        );
+        const result = await runHook(
+          JSON.stringify(dispatch({})),
+          isolatedEnv({ CLAUDE_PROJECT_DIR: project }),
+          ['--harness=claude'],
+        );
+        expect(result.code).toBe(0);
+        expect(result.stdout).toBe('');
+        expect(result.stderr).toBe('');
+      } finally {
+        // Removed here, inside this test's own try/finally, rather than left
+        // for the shared `afterEach` (which removes `home` for every test in
+        // this file under vitest's default hook timeout) — writing and then
+        // removing 3000 entries is this one test's own cost, not every other
+        // test's shared cleanup budget.
+        await removeFixture(claudeHomeDir);
+        await removeFixture(project);
+      }
+    },
+    RP294_TEST_TIMEOUT_MS,
+  );
 });
 
 // RP-294 round 2 (B3): the 1024-entry cap itself is untestable black-box —

@@ -1835,17 +1835,30 @@ describe('the counter is shared with every worktree, and on Windows a reader can
   // passes for free elsewhere; the second exists only where the refusal does.
   // Settles either way: a child that exits before it reports `held` rejects
   // with its exit code instead of leaving the case to the vitest timeout.
-  const holdOpen = (file: string, ms: number): Promise<ChildProcess> =>
+  //
+  // `ms`, when given, is a self-release timer the CHILD counts from its own
+  // start — fine for the first test below, which wants the file to come free
+  // partway through a retry loop. It is wrong for a test that wants the file
+  // held for the WHOLE retry loop (the second test): a timer counted from the
+  // child's own start races the parent's own, independently delayed, start of
+  // that loop — a slow CI host can let the child's timer run out first, the
+  // file comes free early, the rename succeeds, and the failure the test
+  // wants never happens. Called with no `ms`, the holder instead holds the
+  // file until the PARENT ends its stdin or kills it — which the second test
+  // below only ever does in its own `finally`, after that test's own
+  // assertions, so the hold necessarily outlasts the loop no matter how late
+  // the loop starts.
+  const holdOpen = (file: string, ms?: number): Promise<ChildProcess> =>
     new Promise((resolve, reject) => {
       const child = spawn(
         process.execPath,
         [
           '-e',
-          "const fs = require('node:fs'); const fd = fs.openSync(process.argv[1], 'r'); process.stdout.write('held'); setTimeout(() => fs.closeSync(fd), Number(process.argv[2]));",
+          "const fs = require('node:fs'); const fd = fs.openSync(process.argv[1], 'r'); process.stdout.write('held'); const release = () => { try { fs.closeSync(fd); } catch { /* already closed */ } process.exit(0); }; if (process.argv[2]) setTimeout(release, Number(process.argv[2])); else process.stdin.once('end', release);",
           file,
-          String(ms),
+          ms === undefined ? '' : String(ms),
         ],
-        { stdio: ['ignore', 'pipe', 'inherit'] },
+        { stdio: [ms === undefined ? 'pipe' : 'ignore', 'pipe', 'inherit'] },
       );
       let held = false;
       child.stdout!.once('data', () => {
@@ -1878,9 +1891,13 @@ describe('the counter is shared with every worktree, and on Windows a reader can
 
   it('gives up past its budget, removes its temp file, keeps the old count, and names the code and the file', async (ctx) => {
     skipUnless(ctx, onlyOnWindows().ok, onlyOnWindows().reason);
-    const { recordGateRound, gateRoundsFor, RENAME_BUDGET_MS } = await load('gate-rounds.mjs');
+    const { recordGateRound, gateRoundsFor } = await load('gate-rounds.mjs');
     const roundsPath = await roundsFile({ 'fix/a': 1 });
-    const holder = await holdOpen(roundsPath, RENAME_BUDGET_MS * 3);
+    // No `ms`: the holder releases only once this `finally` ends its stdin —
+    // never on its own timer — so it is still holding the file for every
+    // attempt `recordGateRound` makes, however long this slow host takes to
+    // reach that call.
+    const holder = await holdOpen(roundsPath);
     try {
       let thrown: unknown;
       try {
@@ -1894,6 +1911,7 @@ describe('the counter is shared with every worktree, and on Windows a reader can
       expect(await readdir(path.dirname(roundsPath))).toEqual(['gate-rounds.json']);
       expect(gateRoundsFor({ roundsPath, branch: 'fix/a' })).toBe(1);
     } finally {
+      holder.stdin?.end();
       holder.kill();
     }
   });
