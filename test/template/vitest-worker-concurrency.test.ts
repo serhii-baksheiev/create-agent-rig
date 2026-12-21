@@ -324,8 +324,11 @@ it('bounds default native Vitest workers across configured projects without chan
 
   expect(projects.map((project) => project.name).sort()).toEqual(['e2e', 'template', 'unit']);
   const defaults = projectsByName(projects);
-  expect(defaults.get('unit')).toMatchObject({ testTimeout: 15_000 });
-  expect(defaults.get('template')).toMatchObject({ testTimeout: 15_000 });
+  // The probe resolves the real config on this real host, so unit/template's
+  // own platform-dependent testTimeout (RP-688) is checked per platform too.
+  const baseTimeout = process.platform === 'win32' ? 45_000 : 15_000;
+  expect(defaults.get('unit')).toMatchObject({ testTimeout: baseTimeout });
+  expect(defaults.get('template')).toMatchObject({ testTimeout: baseTimeout });
   expect(defaults.get('e2e')).toMatchObject({
     testTimeout: 300_000,
     hookTimeout: 300_000,

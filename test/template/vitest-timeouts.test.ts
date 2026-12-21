@@ -18,19 +18,104 @@ const templateProject = projects.find(
     (p as { test?: { name?: string } }).test?.name === 'template',
 );
 
+// Owner decision: the unit and template projects' testTimeout is per-platform
+// (45 000 on win32, 15 000 elsewhere) — see the describe below. ci.yml always
+// passes --testTimeout=15000 on the command line, which overrides the config
+// even on windows-smoke, so the figure it is checked against here is always
+// the non-Windows one, never whatever platform happens to run this file.
+async function importConfigForPlatform(
+  platform: NodeJS.Platform,
+): Promise<{ test?: { projects?: unknown[] } }> {
+  const original = process.platform;
+  Object.defineProperty(process, 'platform', { value: platform, configurable: true });
+  try {
+    const configUrl = pathToFileURL(path.join(repoRoot, 'vitest.config.ts')).href;
+    const mod = (await import(`${configUrl}?rp688platform=${platform}-${Math.random()}`)) as {
+      default: { test?: { projects?: unknown[] } };
+    };
+    return mod.default;
+  } finally {
+    Object.defineProperty(process, 'platform', { value: original, configurable: true });
+  }
+}
+
+function findProjectInConfig(
+  cfg: { test?: { projects?: unknown[] } },
+  name: string,
+): { test: { name: string; testTimeout?: number } } | undefined {
+  const projs = cfg.test?.projects ?? [];
+  return projs.find(
+    (p): p is { test: { name: string; testTimeout?: number } } =>
+      typeof p === 'object' &&
+      p !== null &&
+      (p as { test?: { name?: string } }).test?.name === name,
+  );
+}
+
+// The per-case budgets below are checked against the non-Windows base
+// timeout, never the ambient `templateProject` import above: that import
+// reflects whatever host runs this very suite, so on win32 it would read
+// 45 000 and silently pass a budget that is not above the base figure at all.
+let nonWindowsTemplateTestTimeoutCache: number | undefined;
+async function nonWindowsTemplateTestTimeout(): Promise<number> {
+  if (nonWindowsTemplateTestTimeoutCache === undefined) {
+    const cfg = await importConfigForPlatform('linux');
+    nonWindowsTemplateTestTimeoutCache = findProjectInConfig(cfg, 'template')?.test.testTimeout;
+  }
+  return nonWindowsTemplateTestTimeoutCache ?? Number.POSITIVE_INFINITY;
+}
+
 describe('vitest template project timeout', () => {
-  it('gives the template project the timeout CI already runs with, so a load-sensitive spawn is not read as a failure', () => {
-    expect(templateProject).toBeDefined();
-    expect(templateProject?.test.testTimeout).toBe(15_000);
+  it('gives the template project the non-Windows timeout CI already runs with, so a load-sensitive spawn is not read as a failure', async () => {
+    const nonWindowsTemplateProject = findProjectInConfig(
+      await importConfigForPlatform('linux'),
+      'template',
+    );
+    expect(nonWindowsTemplateProject).toBeDefined();
+    expect(nonWindowsTemplateProject?.test.testTimeout).toBe(15_000);
   });
 
-  it('keeps that figure equal to the --testTimeout ci.yml passes, so the two cannot drift', async () => {
+  it('keeps that non-Windows figure equal to the --testTimeout ci.yml passes, so the two cannot drift', async () => {
+    const nonWindowsTemplateProject = findProjectInConfig(
+      await importConfigForPlatform('linux'),
+      'template',
+    );
     const ci = await readFile(path.join(repoRoot, '.github', 'workflows', 'ci.yml'), 'utf8');
     const figures = [...ci.matchAll(/--testTimeout=(\d+)/g)].map((m) => Number(m[1]));
     expect(figures.length).toBeGreaterThan(0);
     for (const figure of figures) {
-      expect(templateProject?.test.testTimeout).toBe(figure);
+      expect(nonWindowsTemplateProject?.test.testTimeout).toBe(figure);
     }
+  });
+});
+
+describe('the unit and template projects give Windows its own testTimeout (RP-688)', () => {
+  it('is 45000 for unit and template on win32', async () => {
+    const cfg = await importConfigForPlatform('win32');
+    expect(findProjectInConfig(cfg, 'unit')?.test.testTimeout).toBe(45_000);
+    expect(findProjectInConfig(cfg, 'template')?.test.testTimeout).toBe(45_000);
+  });
+
+  it('stays 15000 for unit and template on linux and darwin', async () => {
+    for (const platform of ['linux', 'darwin'] as const) {
+      const cfg = await importConfigForPlatform(platform);
+      expect(findProjectInConfig(cfg, 'unit')?.test.testTimeout).toBe(15_000);
+      expect(findProjectInConfig(cfg, 'template')?.test.testTimeout).toBe(15_000);
+    }
+  });
+
+  it("leaves the e2e project's own figure unchanged by platform", async () => {
+    for (const platform of ['win32', 'linux', 'darwin'] as const) {
+      const cfg = await importConfigForPlatform(platform);
+      expect(findProjectInConfig(cfg, 'e2e')?.test.testTimeout).toBe(300_000);
+    }
+  });
+});
+
+describe('e2e.yml never passes --testTimeout', () => {
+  it('has no --testTimeout on any of its pnpm test lines, so the config figure applies there directly', async () => {
+    const e2e = await readFile(path.join(repoRoot, '.github', 'workflows', 'e2e.yml'), 'utf8');
+    expect(e2e.match(/--testTimeout/g)).toBeNull();
   });
 });
 
@@ -41,22 +126,19 @@ describe('vitest template project timeout', () => {
 // cases that install a rig timed out on the hosted Windows runner (run
 // 35528246325) — hidden on master behind the RP-190 failure. The unit project
 // declares the figure itself, the way the template project does.
-const unitProject = projects.find(
-  (p): p is { test: { name: string; testTimeout?: number } } =>
-    typeof p === 'object' &&
-    p !== null &&
-    (p as { test?: { name?: string } }).test?.name === 'unit',
-);
-
 describe('vitest unit project timeout', () => {
-  it('gives the unit project under the full suite the timeout ci.yml already runs it with', async () => {
-    expect(unitProject).toBeDefined();
-    expect(unitProject?.test.testTimeout).toBe(15_000);
+  it('gives the unit project under the full suite the non-Windows timeout ci.yml already runs it with', async () => {
+    const nonWindowsUnitProject = findProjectInConfig(
+      await importConfigForPlatform('linux'),
+      'unit',
+    );
+    expect(nonWindowsUnitProject).toBeDefined();
+    expect(nonWindowsUnitProject?.test.testTimeout).toBe(15_000);
 
     const ci = await readFile(path.join(repoRoot, '.github', 'workflows', 'ci.yml'), 'utf8');
     const unitLane = ci.match(/pnpm test:unit --testTimeout=(\d+)/);
     expect(unitLane).not.toBeNull();
-    expect(unitProject?.test.testTimeout).toBe(Number(unitLane?.[1]));
+    expect(nonWindowsUnitProject?.test.testTimeout).toBe(Number(unitLane?.[1]));
   });
 });
 
@@ -97,8 +179,9 @@ describe('the one case that starts Windows PowerShell', () => {
 
     const budget = Number((declared?.[1] ?? '').replaceAll('_', ''));
     expect(Number.isInteger(budget)).toBe(true);
-    expect(templateProject?.test.testTimeout).toBeDefined();
-    expect(budget).toBeGreaterThan(templateProject?.test.testTimeout ?? Number.POSITIVE_INFINITY);
+    const baseTimeout = await nonWindowsTemplateTestTimeout();
+    expect(baseTimeout).toBeDefined();
+    expect(budget).toBeGreaterThan(baseTimeout);
     expect(budget).toBeLessThanOrEqual(60_000);
   });
 
@@ -178,8 +261,9 @@ describe('the Windows-PowerShell-starting cases in codex-wrapper-bounds.test.ts 
 
       const budget = Number((declared?.[1] ?? '').replaceAll('_', ''));
       expect(Number.isInteger(budget)).toBe(true);
-      expect(templateProject?.test.testTimeout).toBeDefined();
-      expect(budget).toBeGreaterThan(templateProject?.test.testTimeout ?? Number.POSITIVE_INFINITY);
+      const baseTimeout = await nonWindowsTemplateTestTimeout();
+      expect(baseTimeout).toBeDefined();
+      expect(budget).toBeGreaterThan(baseTimeout);
       expect(budget).toBeLessThanOrEqual(60_000);
     },
   );
@@ -333,8 +417,9 @@ describe('the package-manager CLI start cases', () => {
 
     const budget = Number((declared?.[1] ?? '').replaceAll('_', ''));
     expect(Number.isInteger(budget)).toBe(true);
-    expect(templateProject?.test.testTimeout).toBeDefined();
-    expect(budget).toBeGreaterThan(templateProject?.test.testTimeout ?? Number.POSITIVE_INFINITY);
+    const baseTimeout = await nonWindowsTemplateTestTimeout();
+    expect(baseTimeout).toBeDefined();
+    expect(budget).toBeGreaterThan(baseTimeout);
     expect(budget).toBeLessThanOrEqual(60_000);
   });
 
@@ -859,8 +944,9 @@ describe(
 
       const budget = Number((declared?.[1] ?? '').replaceAll('_', ''));
       expect(Number.isInteger(budget)).toBe(true);
-      expect(templateProject?.test.testTimeout).toBeDefined();
-      expect(budget).toBeGreaterThan(templateProject?.test.testTimeout ?? Number.POSITIVE_INFINITY);
+      const baseTimeout = await nonWindowsTemplateTestTimeout();
+      expect(baseTimeout).toBeDefined();
+      expect(budget).toBeGreaterThan(baseTimeout);
       expect(budget).toBeLessThanOrEqual(60_000);
     });
 
@@ -973,8 +1059,9 @@ describe('the entry-budget and no-detection-contract it.each cases carry a named
 
       const budget = Number((declared?.[1] ?? '').replaceAll('_', ''));
       expect(Number.isInteger(budget)).toBe(true);
-      expect(templateProject?.test.testTimeout).toBeDefined();
-      expect(budget).toBeGreaterThan(templateProject?.test.testTimeout ?? Number.POSITIVE_INFINITY);
+      const baseTimeout = await nonWindowsTemplateTestTimeout();
+      expect(baseTimeout).toBeDefined();
+      expect(budget).toBeGreaterThan(baseTimeout);
       expect(budget).toBeLessThanOrEqual(60_000);
     },
   );
