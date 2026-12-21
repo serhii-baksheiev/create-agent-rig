@@ -1448,9 +1448,13 @@ describe('record-dispatch.mjs — the mismatch probe still finds nothing in a ho
         // for the shared `afterEach` (which removes `home` for every test in
         // this file under vitest's default hook timeout) — writing and then
         // removing 3000 entries is this one test's own cost, not every other
-        // test's shared cleanup budget.
-        await removeFixture(claudeHomeDir);
-        await removeFixture(project);
+        // test's shared cleanup budget. Nested so a throw from the first
+        // removal cannot skip the second.
+        try {
+          await removeFixture(claudeHomeDir);
+        } finally {
+          await removeFixture(project);
+        }
       }
     },
     RP294_TEST_TIMEOUT_MS,

@@ -58,6 +58,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { removeFixture } from '../helpers/remove-fixture.js';
 import { stubCommand, type StubHandle } from '../helpers/stub-command.js';
 
 // The first run of a just-written executable can cost more than a
@@ -157,7 +158,11 @@ async function measureStubbedGitPassThroughLatenciesMs(sampleCount: number): Pro
     }
     return latencies;
   } finally {
-    stub.restore();
+    try {
+      stub.restore();
+    } finally {
+      await removeFixture(probeDir);
+    }
   }
 }
 
@@ -952,7 +957,7 @@ describe('duplicate-work.mjs: a timed-out git child is named on stderr with its 
       expect(existsSync(markerPath), `git was never invoked with --abbrev-ref: ${result.out}`).toBe(
         true,
       );
-      const line = timeoutLine(result.stderr, /rev-parse|abbrev-ref/);
+      const line = timeoutLine(result.stderr, /rev-parse --abbrev-ref/);
       expect(line, result.out).toBeDefined();
       expect(line, result.out).toMatch(/rev-parse|abbrev-ref/);
       expect(line, result.out).toContain(`${OVERRIDE_MS} ms`);
@@ -1001,7 +1006,7 @@ describe('duplicate-work.mjs: a timed-out git child is named on stderr with its 
         existsSync(markerPath),
         `git was never invoked with remote get-url origin: ${result.out}`,
       ).toBe(true);
-      const line = timeoutLine(result.stderr, /remote|get-url/);
+      const line = timeoutLine(result.stderr, /remote get-url/);
       expect(line, result.out).toBeDefined();
       expect(line, result.out).toMatch(/remote|get-url/);
       expect(line, result.out).toContain(`${OVERRIDE_MS} ms`);
@@ -1079,7 +1084,7 @@ describe('duplicate-work.mjs: a timed-out git child is named on stderr with its 
         existsSync(markerPath),
         `git was never invoked with --git-common-dir: ${result.out}`,
       ).toBe(true);
-      const line = timeoutLine(result.stderr, /git-common-dir|rev-parse/);
+      const line = timeoutLine(result.stderr, /rev-parse --git-common-dir/);
       expect(line, result.out).toBeDefined();
       expect(line, result.out).toMatch(/git-common-dir|rev-parse/);
       expect(line, result.out).toContain(`${OVERRIDE_MS} ms`);
