@@ -54,14 +54,14 @@ is accepted or frozen. Entries are added here as their changes merge.
   the sibling path explicitly, or a trailing slash, if the wider match was
   intended.
 - **RP-685 — the runner now watches the whole main-checkout rulebook, not
-  only its own scripts.** The attempt-start/end digest `runner.mjs` compares
-  before continuing an attempt now covers every `RULEBOOK_PREFIXES` path —
+  only its own scripts.** The digest `runner.mjs` takes once at start and compares
+  after each session now covers every `RULEBOOK_PREFIXES` path —
   rules, hooks, skills, agents, `AGENTS.md`, `CLAUDE.md` and
   `.claude/settings.json` — not only `.claude/scripts/**` and
   `.claude/runner.json` as before. A change to any of them in the main
   checkout during the run — the comparison is a content digest and does not
   distinguish who wrote it — holds the attempt `runner-scripts-changed` and
-  stops it
+  stops the run
   (`runner-cli.test.ts` › "holds runner-scripts-changed when the session
   edits the main checkout's .claude/rules/workflow.md", absent in a
   generated rig; `runner-rulebook-snapshot.test.ts` › "every imported

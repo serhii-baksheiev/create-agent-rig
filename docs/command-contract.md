@@ -2538,7 +2538,7 @@ provider ownership`); the only delivery path this contract covers is a
   allow list at all", refused `rulebook-outside-allow`. A change to a
   watched rulebook path in the main checkout during the run — the
   comparison is a content digest and does not distinguish who wrote it —
-  holds the attempt `runner-scripts-changed` and stops it, the baseline
+  holds the attempt `runner-scripts-changed` and stops the run, the baseline
   taken once at CLI start over every `RULEBOOK_PREFIXES` path —
   `test/template/runner-cli.test.ts` › "holds runner-scripts-changed when
   the session edits the main checkout's .claude/rules/workflow.md". The
