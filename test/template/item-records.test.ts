@@ -265,11 +265,13 @@ describe('item-records.mjs — appendItemRecordLine', () => {
         fstatSync: (...args: Parameters<typeof actual.fstatSync>) => {
           const stat = actual.fstatSync(...args);
           const device = stat?.dev;
-          if (!changed && args[0] === firstFd && stat && typeof device === 'number') {
+          const isId = typeof device === 'number' || typeof device === 'bigint';
+          if (!changed && args[0] === firstFd && stat && isId) {
             changed = true;
+            const bumped = typeof device === 'bigint' ? device + 1n : device + 1;
             return new Proxy(stat, {
               get(value, property, receiver) {
-                return property === 'dev' ? device + 1 : Reflect.get(value, property, receiver);
+                return property === 'dev' ? bumped : Reflect.get(value, property, receiver);
               },
             });
           }
@@ -778,5 +780,112 @@ describe('item-records.mjs — readItemRecordFile', () => {
     const parsed = JSON.parse(result.out) as { refused?: string; text?: string };
     expect(parsed.text, result.out).toBeUndefined();
     expect(parsed.refused).toMatch(/exceeds 16 bytes/);
+  });
+});
+
+// RP-690: `appendItemRecordLine`'s before/after identity check (`stat.ino !==
+// pathStat.ino`, line ~179) compares plain Numbers. An NTFS file id is 64
+// bits; above 2**53 two distinct ids round to the same Number. The preload
+// below patches `fs.lstatSync`/`fs.fstatSync` (CJS, re-synced into this
+// already-imported ESM `node:fs` binding via `syncBuiltinESMExports`) so the
+// record path reports two such ids: the FIRST `lstatSync` call (`pathStat`,
+// the before-open check) returns one id, and every `fstatSync` of the opened
+// fd and every later `lstatSync` call return the other — equal as Number,
+// distinct as BigInt when asked `{ bigint: true }`. The two post-open reads
+// agree with each other (both report the second id), so only the single
+// pathStat-vs-stat comparison this test targets is exercised; the
+// independent internal re-check lower in the function (`currentOpened.ino
+// !== stat.ino`) sees a consistent identity and is not what makes this test
+// fail. Independent oracle: `Number(a) === Number(b)` is asserted directly,
+// never inferred from the module under test.
+describe('appendItemRecordLine — a 64-bit id collapse at the Number-compared identity check (RP-690)', () => {
+  it('refuses when the before/after file identity collapses to equal Numbers but differs as BigInt', async () => {
+    const dir = await newProjectDir();
+    const { ensureItemRecordDir } = await loadModule();
+    const recordsDir = ensureItemRecordDir(dir, 'decisions');
+    const filePath = path.join(recordsDir, 'RP-1.jsonl');
+    const original = '{"original":true}\n';
+    await writeFile(filePath, original);
+
+    const inoBefore = 2n ** 60n + 1n;
+    const inoAfter = 2n ** 60n + 2n;
+    // The oracle this test relies on: the two ids really do collapse.
+    expect(Number(inoBefore)).toBe(Number(inoAfter));
+    const fakeDev = 9n;
+
+    const preload = path.join(dir, 'rp690-bigint-collapse-preload.mjs');
+    await writeFile(
+      preload,
+      [
+        "import { createRequire, syncBuiltinESMExports } from 'node:module';",
+        "const fs = createRequire(import.meta.url)('node:fs');",
+        `const target = ${JSON.stringify(filePath)};`,
+        `const inoA = ${inoBefore}n;`,
+        `const inoB = ${inoAfter}n;`,
+        `const dev = ${fakeDev}n;`,
+        'const originalOpenSync = fs.openSync;',
+        'const originalLstatSync = fs.lstatSync;',
+        'const originalFstatSync = fs.fstatSync;',
+        'const fdToIndex = new Map();',
+        'let openIndex = 0;',
+        'fs.openSync = (...args) => {',
+        '  const fd = originalOpenSync(...args);',
+        '  if (args[0] === target) { fdToIndex.set(fd, openIndex); openIndex += 1; }',
+        '  return fd;',
+        '};',
+        'const fakeStat = (ino, bigint) => ({',
+        '  isFile: () => true,',
+        '  isSymbolicLink: () => false,',
+        '  isDirectory: () => false,',
+        '  nlink: 1,',
+        '  size: 2,',
+        '  dev: bigint ? dev : Number(dev),',
+        '  ino: bigint ? ino : Number(ino),',
+        '});',
+        'let lstatCalls = 0;',
+        'fs.lstatSync = (p, options) => {',
+        '  if (p === target) {',
+        '    lstatCalls += 1;',
+        '    return fakeStat(lstatCalls === 1 ? inoA : inoB, options?.bigint);',
+        '  }',
+        '  return originalLstatSync(p, options);',
+        '};',
+        'fs.fstatSync = (fd, options) => {',
+        '  if (fdToIndex.has(fd)) {',
+        '    return fakeStat(inoB, options?.bigint);',
+        '  }',
+        '  return originalFstatSync(fd, options);',
+        '};',
+        'syncBuiltinESMExports();',
+      ].join('\n'),
+    );
+    const runner = path.join(dir, 'append-record.mjs');
+    await writeFile(
+      runner,
+      [
+        `import { appendItemRecordLine } from ${JSON.stringify(pathToFileURL(modulePath).href)};`,
+        'try {',
+        `  appendItemRecordLine(${JSON.stringify(filePath)}, '{"new":true}\\n');`,
+        "  process.stdout.write('appended\\n');",
+        '} catch (error) {',
+        '  process.stderr.write(String(error));',
+        '  process.exitCode = 1;',
+        '}',
+      ].join('\n'),
+    );
+
+    const result = await runFifoChild(
+      ['--import', pathToFileURL(preload).href, runner],
+      dir,
+      process.env,
+    );
+
+    // Desired/fixed behaviour: refused as a swap, exactly like the
+    // small-inode "swapped-before-append-open" case above — not accepted
+    // because the two ids collapsed to the same Number.
+    expect(result.killed, result.out).toBe(false);
+    expect(result.code, result.out).toBe(1);
+    expect(result.out).toMatch(/changed under the check/i);
+    expect(await readFile(filePath, 'utf8')).toBe(original);
   });
 });

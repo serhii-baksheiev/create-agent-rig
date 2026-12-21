@@ -113,9 +113,11 @@ export const readState = (runDir) => {
 export const readStateForSelection = (runDir) => {
   if (!runDir) return {};
   const statePath = statePathIn(runDir);
+  // `{ bigint: true }`: `dev`/`ino` are compared as BigInt below so two
+  // distinct 64-bit ids never collapse to the same JS Number (RP-690).
   let pathStat;
   try {
-    pathStat = lstatSync(statePath);
+    pathStat = lstatSync(statePath, { bigint: true });
   } catch (error) {
     if (error?.code === 'ENOENT') return {};
     throw new Error('run state is unreadable', { cause: error });
@@ -133,7 +135,7 @@ export const readStateForSelection = (runDir) => {
   }
   let raw;
   try {
-    const stat = fstatSync(fd);
+    const stat = fstatSync(fd, { bigint: true });
     if (!stat.isFile()) throw new Error('run state is invalid: expected a regular file');
     if (
       stat.ino !== pathStat.ino ||
@@ -144,7 +146,7 @@ export const readStateForSelection = (runDir) => {
     if (stat.size > MAX_STATE_BYTES) {
       throw new Error(`run state exceeds ${MAX_STATE_BYTES} bytes`);
     }
-    const current = lstatSync(statePath);
+    const current = lstatSync(statePath, { bigint: true });
     if (current.isSymbolicLink()) throw new Error('run state is a symlink');
     if (!current.isFile()) throw new Error('run state is invalid: expected a regular file');
     const currentFd = openSync(
@@ -152,7 +154,7 @@ export const readStateForSelection = (runDir) => {
       constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
     );
     try {
-      const currentOpened = fstatSync(currentFd);
+      const currentOpened = fstatSync(currentFd, { bigint: true });
       if (
         !currentOpened.isFile() ||
         currentOpened.dev !== stat.dev ||

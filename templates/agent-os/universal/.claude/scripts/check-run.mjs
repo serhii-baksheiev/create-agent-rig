@@ -1424,9 +1424,11 @@ const DEVICE_FIELD_PATTERN = /^0x[0-9a-fA-F]+$/;
  */
 const inodeMatches = (filePath, fd) => {
   try {
-    const linkStat = lstatSync(filePath);
+    // `{ bigint: true }`: two distinct 64-bit ids never collapse to the
+    // same JS Number (RP-690).
+    const linkStat = lstatSync(filePath, { bigint: true });
     if (!linkStat.isFile() || linkStat.isSymbolicLink()) return false;
-    const fdStat = fstatSync(fd);
+    const fdStat = fstatSync(fd, { bigint: true });
     return linkStat.dev === fdStat.dev && linkStat.ino === fdStat.ino;
   } catch {
     return false;

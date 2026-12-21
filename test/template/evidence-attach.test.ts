@@ -2587,3 +2587,89 @@ describe("evidence-attach.mjs's own header documents the SELECT precondition", (
     expect(header).toMatch(/select/i);
   });
 });
+
+// RP-690: `hashLocalArtifact`'s before/after identity check (`stat.dev !==
+// pathStat.dev || stat.ino !== pathStat.ino`, line ~329) compares plain
+// Numbers. An NTFS file id is 64 bits; above 2**53 two distinct ids round to
+// the same Number. The preload below patches `fs.lstatSync`/`fs.fstatSync`
+// (CJS, re-synced into evidence-attach.mjs's own ESM `node:fs` binding via
+// `syncBuiltinESMExports`, loaded with `--import` before the script) so the
+// `--file` path reports two such ids: the pre-open `lstatSync` call
+// (`pathStat`) returns one, the post-open `fstatSync` of the opened fd
+// returns the other — equal as Number, distinct as BigInt when asked
+// `{ bigint: true }`. Independent oracle: `Number(a) === Number(b)` is
+// asserted directly, never inferred from the module under test.
+describe('evidence-attach.mjs attach --file — a 64-bit id collapse at the Number-compared identity check (RP-690)', () => {
+  it('refuses when the before/after file identity collapses to equal Numbers but differs as BigInt', async () => {
+    const { dir } = await newProject();
+    const runDir = await newRunDir();
+    await journalSelect(runDir, 'RP-1');
+    const filePath = path.join(dir, 'artifact.txt');
+    const original = 'original bytes\n';
+    await writeFile(filePath, original);
+
+    const inoBefore = 2n ** 60n + 1n;
+    const inoAfter = 2n ** 60n + 2n;
+    // The oracle this test relies on: the two ids really do collapse.
+    expect(Number(inoBefore)).toBe(Number(inoAfter));
+    const fakeDev = 9n;
+
+    const preload = path.join(dir, 'rp690-bigint-collapse-preload.mjs');
+    await writeFile(
+      preload,
+      [
+        "import { createRequire, syncBuiltinESMExports } from 'node:module';",
+        "const fs = createRequire(import.meta.url)('node:fs');",
+        `const target = ${JSON.stringify(filePath)};`,
+        `const inoA = ${inoBefore}n;`,
+        `const inoB = ${inoAfter}n;`,
+        `const dev = ${fakeDev}n;`,
+        'const originalOpenSync = fs.openSync;',
+        'const originalLstatSync = fs.lstatSync;',
+        'const originalFstatSync = fs.fstatSync;',
+        'let targetFd = null;',
+        'fs.openSync = (...args) => {',
+        '  const fd = originalOpenSync(...args);',
+        '  if (args[0] === target) targetFd = fd;',
+        '  return fd;',
+        '};',
+        'const fakeStat = (ino, bigint) => ({',
+        '  isFile: () => true,',
+        '  isSymbolicLink: () => false,',
+        '  isDirectory: () => false,',
+        '  nlink: 1,',
+        `  size: ${Buffer.byteLength(original)},`,
+        '  dev: bigint ? dev : Number(dev),',
+        '  ino: bigint ? ino : Number(ino),',
+        '});',
+        'fs.lstatSync = (p, options) => {',
+        '  if (p === target) return fakeStat(inoA, options?.bigint);',
+        '  return originalLstatSync(p, options);',
+        '};',
+        'fs.fstatSync = (fd, options) => {',
+        '  if (fd === targetFd) return fakeStat(inoB, options?.bigint);',
+        '  return originalFstatSync(fd, options);',
+        '};',
+        'syncBuiltinESMExports();',
+      ].join('\n'),
+    );
+
+    const result = await run(
+      process.execPath,
+      [
+        '--import',
+        pathToFileURL(preload).href,
+        evidenceAttachScript,
+        ...attachArgs({ ...VALID_REF, ref: undefined, file: 'artifact.txt' }),
+      ],
+      dir,
+      envFor(runDir),
+    );
+
+    // Desired/fixed behaviour: refused as a swap — not accepted because the
+    // two ids collapsed to the same Number.
+    expect(result.code, result.out).toBe(1);
+    expect(result.out).toMatch(/changed under the check/i);
+    await expectNothingWritten(dir, 'RP-1');
+  });
+});

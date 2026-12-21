@@ -98,7 +98,9 @@ const readRepositoryFile = (projectRoot, path, { label, maxBytes }) => {
     );
   }
   try {
-    const opened = fstatSync(fd);
+    // `{ bigint: true }`: `dev`/`ino` are compared as BigInt below so two
+    // distinct 64-bit ids never collapse to the same JS Number (RP-690).
+    const opened = fstatSync(fd, { bigint: true });
     if (!opened.isFile()) throw new Error(`${label} is not a regular file`);
     if (opened.size > maxBytes) throw new Error(`${label} exceeds ${maxBytes} bytes`);
     const openedPath = lstatSync(path);
@@ -113,7 +115,7 @@ const readRepositoryFile = (projectRoot, path, { label, maxBytes }) => {
       constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
     );
     try {
-      const currentOpened = fstatSync(currentFd);
+      const currentOpened = fstatSync(currentFd, { bigint: true });
       if (
         !currentOpened.isFile() ||
         currentOpened.dev !== opened.dev ||
@@ -133,8 +135,11 @@ const readRepositoryFile = (projectRoot, path, { label, maxBytes }) => {
   }
 };
 
-const assertRepositoryDirectory = (projectRoot, path, label) => {
-  const stat = lstatSync(path);
+// `{ bigint: true }`: `dev`/`ino` feed the child-process identity check in
+// `writeClaimExclusive`/`replaceClaim` below as BigInt decimal strings, so
+// two distinct 64-bit ids never collapse to the same JS Number (RP-690).
+export const assertRepositoryDirectory = (projectRoot, path, label) => {
+  const stat = lstatSync(path, { bigint: true });
   if (stat.isSymbolicLink()) throw new Error(`${label} is a symlink`);
   if (!stat.isDirectory()) throw new Error(`${label} is not a directory`);
   const { resolved } = assertInsideRepository(projectRoot, path, label);
@@ -168,7 +173,7 @@ const writeClaimExclusive = (projectRoot, path, content, expectedDirectory) => {
     if (fromRoot === '..' || fromRoot.startsWith('..' + sep) || isAbsolute(fromRoot)) {
       throw new Error('claim directory .rig/claims escapes the repository');
     }
-    const cwdStat = statSync('.');
+    const cwdStat = statSync('.', { bigint: true });
     if (cwd !== expectedPath || String(cwdStat.dev) !== expectedDev || String(cwdStat.ino) !== expectedIno) {
       throw new Error('claim directory .rig/claims changed during validation');
     }
@@ -207,7 +212,7 @@ const replaceClaim = (projectRoot, path, content, expectedDirectory) => {
     if (fromRoot === '..' || fromRoot.startsWith('..' + sep) || isAbsolute(fromRoot)) {
       throw new Error('claim directory .rig/claims escapes the repository');
     }
-    const cwdStat = statSync('.');
+    const cwdStat = statSync('.', { bigint: true });
     if (cwd !== expectedPath || String(cwdStat.dev) !== expectedDev || String(cwdStat.ino) !== expectedIno) {
       throw new Error('claim directory .rig/claims changed during validation');
     }

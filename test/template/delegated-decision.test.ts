@@ -749,7 +749,7 @@ describe('delegated-decision.mjs record — POSIX identity rejects an initial de
         '  if (!changed && args[0] === target) {',
         '    changed = true;',
         "    appendFileSync(trace, 'initial-lstat\\n');",
-        "    return new Proxy(stat, { get(value, property, receiver) { return property === 'dev' ? value.dev + 1 : Reflect.get(value, property, receiver); } });",
+        "    return new Proxy(stat, { get(value, property, receiver) { return property === 'dev' ? (typeof value.dev === 'bigint' ? value.dev + 1n : value.dev + 1) : Reflect.get(value, property, receiver); } });",
         '  }',
         '  return stat;',
         '};',

@@ -301,9 +301,11 @@ const parseFlags = (argv, valueFlags) => {
  */
 const hashLocalArtifact = (file, cwd, projectRoot) => {
   const absolute = isAbsolute(file) ? file : resolve(cwd, file);
+  // `{ bigint: true }`: `dev`/`ino` are compared as BigInt below so two
+  // distinct 64-bit ids never collapse to the same JS Number (RP-690).
   let pathStat;
   try {
-    pathStat = lstatSync(absolute);
+    pathStat = lstatSync(absolute, { bigint: true });
   } catch (error) {
     throw new Error(`--file ${JSON.stringify(file)} cannot be read — ${error.code ?? error.message}.`, {
       cause: error,
@@ -325,7 +327,7 @@ const hashLocalArtifact = (file, cwd, projectRoot) => {
 
   const fd = openSync(real, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
   try {
-    const stat = fstatSync(fd);
+    const stat = fstatSync(fd, { bigint: true });
     if (!stat.isFile() || stat.dev !== pathStat.dev || stat.ino !== pathStat.ino) {
       throw new Error(`--file ${JSON.stringify(file)} changed under the check.`);
     }

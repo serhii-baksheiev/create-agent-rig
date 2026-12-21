@@ -9,6 +9,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { chmod, mkdtemp, readdir, writeFile } from 'node:fs/promises';
+import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -2250,4 +2251,78 @@ describe('--grace on Windows', () => {
       expect(survivorLines, result.stderr).toHaveLength(1);
     },
   );
+});
+
+// RP-690: `inodeMatches` (the gate before `findOutputHolders` trusts a
+// path/fd pair enough to ask lsof about it) compares `dev`/`ino` as plain
+// Numbers. An NTFS file id is 64 bits; above 2**53 two distinct ids can
+// round to the same Number. `fs.lstatSync`/`fs.fstatSync` are patched on the
+// CJS `fs` module and re-synced into this file's already-imported ESM
+// `node:fs` binding (`syncBuiltinESMExports`) so the capture path/fd report
+// two ids that are equal as Number and distinct as BigInt, for ONLY that one
+// path/fd — `findOutputHolders`'s own `fstatSync(fd, { bigint: true })` call
+// is left real, so the lsof match stays genuine. Independent-oracle check:
+// `Number(a) === Number(b)` is asserted directly in the test, never inferred
+// from the module under test.
+describe('findOutputHolders: a 64-bit id collapse at the Number-compared gate (RP-690)', () => {
+  it('two distinct bigint ids that collapse to one Number are refused as a swap', async (ctx) => {
+    skipUnless(ctx, onlyOnPosix().ok, onlyOnPosix().reason);
+
+    const dir = await freshCwd();
+    const pair = openDummyCapturePair(dir);
+    const fsCjs = createRequire(import.meta.url)('node:fs');
+    const originalLstatSync = fsCjs.lstatSync;
+    const originalFstatSync = fsCjs.fstatSync;
+    try {
+      const INO_BEFORE = 2n ** 60n + 1n;
+      const INO_AFTER = 2n ** 60n + 2n;
+      // The oracle this test relies on: the two ids really do collapse.
+      expect(Number(INO_BEFORE)).toBe(Number(INO_AFTER));
+      const FAKE_DEV = 9n;
+      // Type-aware, like file-identity-bigint.test.ts's fakeStat: the SAME
+      // id projects as BigInt or as the collapsed Number depending on how
+      // it was asked, so a bigint call is faked too, not routed to the real
+      // stat.
+      const fakeStat = (ino: bigint, bigint?: boolean) => ({
+        isFile: () => true,
+        isSymbolicLink: () => false,
+        dev: bigint ? FAKE_DEV : Number(FAKE_DEV),
+        ino: bigint ? ino : Number(ino),
+      });
+
+      fsCjs.lstatSync = (target: string, options?: { bigint?: boolean }) => {
+        if (target !== pair.paths[0]) return originalLstatSync(target, options);
+        return fakeStat(INO_BEFORE, options?.bigint);
+      };
+      fsCjs.fstatSync = (fd: number, options?: { bigint?: boolean }) => {
+        if (fd !== pair.fds[0]) return originalFstatSync(fd, options);
+        return fakeStat(INO_AFTER, options?.bigint);
+      };
+      syncBuiltinESMExports();
+
+      const { deviceHex, inodeDec } = fdIdentity(pair.fds[0]);
+      const fakeLsof = await writeExecutable(
+        dir,
+        'fake-lsof-bigint-collapse.sh',
+        `#!/bin/sh\ncat <<'EOF'\np999987\nf1\nD${deviceHex}\ni${inodeDec}\nEOF\nexit 0\n`,
+      );
+      const mod = await loadCheckRunModule();
+      expect(mod.findOutputHolders, 'findOutputHolders is not exported yet').toBeTypeOf('function');
+      const result = mod.findOutputHolders!({
+        paths: pair.paths,
+        fds: pair.fds,
+        candidates: [fakeLsof],
+      });
+
+      // Desired/fixed behaviour: two ids that differ as BigInt are refused
+      // as a swap, exactly like the small-inode swap case above — not
+      // treated as a match because they collapsed to the same Number.
+      expect(result).toEqual({ scan: 'failed', pids: [] });
+    } finally {
+      fsCjs.lstatSync = originalLstatSync;
+      fsCjs.fstatSync = originalFstatSync;
+      syncBuiltinESMExports();
+      pair.close();
+    }
+  });
 });
