@@ -14,6 +14,11 @@ import { configDefaults, defineConfig } from 'vitest/config';
 // covered directly, through the real wiring, in the template project, by
 // test/template/guard-acceptance.test.ts.
 
+// 45 s only in e2e.yml's Windows jobs, which set RIG_FULL_E2E_RUN: both test
+// workers on those runners slow down together for 11-15 s at a time.
+const WINDOWS_OR_BASE_TEST_TIMEOUT_MS =
+  process.platform === 'win32' && process.env.RIG_FULL_E2E_RUN === '1' ? 45_000 : 15_000;
+
 export default defineConfig({
   test: {
     passWithNoTests: true,
@@ -34,7 +39,7 @@ export default defineConfig({
           // e2e project's figure below), so without this the unit project alone
           // ran on vitest's 5 s default there (RP-191) — pinned by
           // test/template/vitest-timeouts.test.ts.
-          testTimeout: 15_000,
+          testTimeout: WINDOWS_OR_BASE_TEST_TIMEOUT_MS,
         },
       },
       {
@@ -52,7 +57,7 @@ export default defineConfig({
           // full parallel `pnpm test` with e2e beside them (before e2e had a group of
           // its own) some crossed vitest's 5 s default while passing alone — the
           // measurements are on AR-143.
-          testTimeout: 15_000,
+          testTimeout: WINDOWS_OR_BASE_TEST_TIMEOUT_MS,
         },
       },
       {

@@ -18,19 +18,186 @@ const templateProject = projects.find(
     (p as { test?: { name?: string } }).test?.name === 'template',
 );
 
+// Owner decision: 45 000 only when win32 AND RIG_FULL_E2E_RUN is exactly '1'
+// (the full e2e run); 15 000 otherwise — see the describe below. ci.yml
+// always passes --testTimeout=15000 on the command line, which overrides the
+// config even on windows-smoke, so the figure checked here is always the
+// non-Windows one, never whatever platform happens to run this file.
+async function importConfigForPlatform(
+  platform: NodeJS.Platform,
+  fullE2ERun?: string,
+): Promise<{ test?: { projects?: unknown[] } }> {
+  const original = process.platform;
+  const originalFullE2ERun = process.env.RIG_FULL_E2E_RUN;
+  Object.defineProperty(process, 'platform', { value: platform, configurable: true });
+  if (fullE2ERun === undefined) delete process.env.RIG_FULL_E2E_RUN;
+  else process.env.RIG_FULL_E2E_RUN = fullE2ERun;
+  try {
+    const configUrl = pathToFileURL(path.join(repoRoot, 'vitest.config.ts')).href;
+    const mod = (await import(`${configUrl}?rp688platform=${platform}-${Math.random()}`)) as {
+      default: { test?: { projects?: unknown[] } };
+    };
+    return mod.default;
+  } finally {
+    Object.defineProperty(process, 'platform', { value: original, configurable: true });
+    if (originalFullE2ERun === undefined) delete process.env.RIG_FULL_E2E_RUN;
+    else process.env.RIG_FULL_E2E_RUN = originalFullE2ERun;
+  }
+}
+
+function findProjectInConfig(
+  cfg: { test?: { projects?: unknown[] } },
+  name: string,
+): { test: { name: string; testTimeout?: number } } | undefined {
+  const projs = cfg.test?.projects ?? [];
+  return projs.find(
+    (p): p is { test: { name: string; testTimeout?: number } } =>
+      typeof p === 'object' &&
+      p !== null &&
+      (p as { test?: { name?: string } }).test?.name === name,
+  );
+}
+
+// Checked against the non-Windows base, not the ambient `templateProject`
+// import above — on win32 that import would read 45 000 and wrongly fail a
+// budget that is genuinely above the real (non-Windows) base figure.
+let nonWindowsTemplateTestTimeoutCache: number | undefined;
+async function nonWindowsTemplateTestTimeout(): Promise<number> {
+  if (nonWindowsTemplateTestTimeoutCache === undefined) {
+    const cfg = await importConfigForPlatform('linux');
+    const value = findProjectInConfig(cfg, 'template')?.test.testTimeout;
+    if (value === undefined) throw new Error('template project testTimeout was not resolved');
+    nonWindowsTemplateTestTimeoutCache = value;
+  }
+  return nonWindowsTemplateTestTimeoutCache;
+}
+
 describe('vitest template project timeout', () => {
-  it('gives the template project the timeout CI already runs with, so a load-sensitive spawn is not read as a failure', () => {
-    expect(templateProject).toBeDefined();
-    expect(templateProject?.test.testTimeout).toBe(15_000);
+  it('gives the template project the non-Windows timeout CI already runs with, so a load-sensitive spawn is not read as a failure', async () => {
+    const nonWindowsTemplateProject = findProjectInConfig(
+      await importConfigForPlatform('linux'),
+      'template',
+    );
+    expect(nonWindowsTemplateProject).toBeDefined();
+    expect(nonWindowsTemplateProject?.test.testTimeout).toBe(15_000);
   });
 
-  it('keeps that figure equal to the --testTimeout ci.yml passes, so the two cannot drift', async () => {
+  it('keeps that non-Windows figure equal to the --testTimeout ci.yml passes, so the two cannot drift', async () => {
+    const nonWindowsTemplateProject = findProjectInConfig(
+      await importConfigForPlatform('linux'),
+      'template',
+    );
     const ci = await readFile(path.join(repoRoot, '.github', 'workflows', 'ci.yml'), 'utf8');
     const figures = [...ci.matchAll(/--testTimeout=(\d+)/g)].map((m) => Number(m[1]));
     expect(figures.length).toBeGreaterThan(0);
     for (const figure of figures) {
-      expect(templateProject?.test.testTimeout).toBe(figure);
+      expect(nonWindowsTemplateProject?.test.testTimeout).toBe(figure);
     }
+  });
+});
+
+describe('the unit and template projects give Windows its own testTimeout only in the full e2e run (RP-688)', () => {
+  it('is 45000 for unit and template on win32 when RIG_FULL_E2E_RUN is exactly "1"', async () => {
+    const cfg = await importConfigForPlatform('win32', '1');
+    expect(findProjectInConfig(cfg, 'unit')?.test.testTimeout).toBe(45_000);
+    expect(findProjectInConfig(cfg, 'template')?.test.testTimeout).toBe(45_000);
+  });
+
+  it('stays 15000 for unit and template on win32 when RIG_FULL_E2E_RUN is unset', async () => {
+    const cfg = await importConfigForPlatform('win32');
+    expect(findProjectInConfig(cfg, 'unit')?.test.testTimeout).toBe(15_000);
+    expect(findProjectInConfig(cfg, 'template')?.test.testTimeout).toBe(15_000);
+  });
+
+  it.each(['0', '', 'true'])(
+    'stays 15000 for unit and template on win32 when RIG_FULL_E2E_RUN is %j, not exactly "1"',
+    async (value) => {
+      const cfg = await importConfigForPlatform('win32', value);
+      expect(findProjectInConfig(cfg, 'unit')?.test.testTimeout).toBe(15_000);
+      expect(findProjectInConfig(cfg, 'template')?.test.testTimeout).toBe(15_000);
+    },
+  );
+
+  it('stays 15000 for unit and template on linux and darwin, with or without RIG_FULL_E2E_RUN set to "1"', async () => {
+    for (const platform of ['linux', 'darwin'] as const) {
+      for (const fullE2ERun of [undefined, '1']) {
+        const cfg = await importConfigForPlatform(platform, fullE2ERun);
+        expect(findProjectInConfig(cfg, 'unit')?.test.testTimeout).toBe(15_000);
+        expect(findProjectInConfig(cfg, 'template')?.test.testTimeout).toBe(15_000);
+      }
+    }
+  });
+
+  it("leaves the e2e project's own figure unchanged by platform and RIG_FULL_E2E_RUN", async () => {
+    for (const platform of ['win32', 'linux', 'darwin'] as const) {
+      for (const fullE2ERun of [undefined, '1']) {
+        const cfg = await importConfigForPlatform(platform, fullE2ERun);
+        expect(findProjectInConfig(cfg, 'e2e')?.test.testTimeout).toBe(300_000);
+      }
+    }
+  });
+});
+
+describe('e2e.yml never passes --testTimeout', () => {
+  it('has no --testTimeout on any of its pnpm test lines, so the config figure applies there directly', async () => {
+    const e2e = await readFile(path.join(repoRoot, '.github', 'workflows', 'e2e.yml'), 'utf8');
+    expect(e2e.match(/--testTimeout/g)).toBeNull();
+  });
+});
+
+// Splits a workflow's jobs: section into { name, body } blocks, each body
+// running to the next top-level ("  <job>:") job header.
+function workflowJobBlocks(body: string): Array<{ name: string; body: string }> {
+  const jobs = body.match(/^jobs:\n([\s\S]*)$/m)?.[1] ?? '';
+  return [...jobs.matchAll(/^ {2}([\w-]+):\n([\s\S]*?)(?=^ {2}[\w-]+:\n|(?![\s\S]))/gm)].map(
+    (match) => ({ name: match[1]!, body: match[0]! }),
+  );
+}
+
+// Splits a job body's steps: section into one chunk per list item.
+function jobStepBlocks(jobBody: string): string[] {
+  const stepsSection = jobBody.match(/^ {4}steps:\n([\s\S]*)$/m)?.[1] ?? '';
+  return stepsSection.split(/^ {6}- /m).filter((step) => step.trim().length > 0);
+}
+
+// The one step running `pnpm test` (with or without flags), never `pnpm test:unit`.
+function pnpmTestStep(jobBody: string): string | undefined {
+  return jobStepBlocks(jobBody).find((step) => /^run:\s*pnpm\s+test(\s|$)/m.test(step));
+}
+
+const WINDOWS_E2E_FULL_RUN_JOBS = ['windows-e2e-node-24', 'windows-e2e-node-26', 'windows-e2e'];
+
+describe('e2e.yml sets RIG_FULL_E2E_RUN only on the three Windows jobs, only on their pnpm test step', () => {
+  it.each(WINDOWS_E2E_FULL_RUN_JOBS)(
+    "%s's pnpm test step sets RIG_FULL_E2E_RUN: '1' in its env",
+    async (jobName) => {
+      const e2e = await readFile(path.join(repoRoot, '.github', 'workflows', 'e2e.yml'), 'utf8');
+      const job = workflowJobBlocks(e2e).find((j) => j.name === jobName);
+      expect(job, `e2e.yml has no ${jobName} job`).toBeDefined();
+      const step = pnpmTestStep(job?.body ?? '');
+      expect(step, `${jobName} has no pnpm test step`).toBeDefined();
+      expect(step).toMatch(/RIG_FULL_E2E_RUN:\s*'1'/);
+    },
+  );
+
+  it('sets RIG_FULL_E2E_RUN nowhere in any non-Windows job', async () => {
+    const e2e = await readFile(path.join(repoRoot, '.github', 'workflows', 'e2e.yml'), 'utf8');
+    const jobs = workflowJobBlocks(e2e);
+    expect(jobs.length).toBeGreaterThan(WINDOWS_E2E_FULL_RUN_JOBS.length);
+    const offenders = jobs
+      .filter((job) => !WINDOWS_E2E_FULL_RUN_JOBS.includes(job.name))
+      .filter((job) => job.body.includes('RIG_FULL_E2E_RUN'))
+      .map((job) => job.name);
+    expect(offenders).toEqual([]);
+  });
+
+  it('is never mentioned by ci.yml, .husky/pre-commit or package.json', async () => {
+    const ci = await readFile(path.join(repoRoot, '.github', 'workflows', 'ci.yml'), 'utf8');
+    const preCommit = await readFile(path.join(repoRoot, '.husky', 'pre-commit'), 'utf8');
+    const packageJson = await readFile(path.join(repoRoot, 'package.json'), 'utf8');
+    expect(ci).not.toContain('RIG_FULL_E2E_RUN');
+    expect(preCommit).not.toContain('RIG_FULL_E2E_RUN');
+    expect(packageJson).not.toContain('RIG_FULL_E2E_RUN');
   });
 });
 
@@ -41,22 +208,19 @@ describe('vitest template project timeout', () => {
 // cases that install a rig timed out on the hosted Windows runner (run
 // 35528246325) — hidden on master behind the RP-190 failure. The unit project
 // declares the figure itself, the way the template project does.
-const unitProject = projects.find(
-  (p): p is { test: { name: string; testTimeout?: number } } =>
-    typeof p === 'object' &&
-    p !== null &&
-    (p as { test?: { name?: string } }).test?.name === 'unit',
-);
-
 describe('vitest unit project timeout', () => {
-  it('gives the unit project under the full suite the timeout ci.yml already runs it with', async () => {
-    expect(unitProject).toBeDefined();
-    expect(unitProject?.test.testTimeout).toBe(15_000);
+  it('gives the unit project under the full suite the non-Windows timeout ci.yml already runs it with', async () => {
+    const nonWindowsUnitProject = findProjectInConfig(
+      await importConfigForPlatform('linux'),
+      'unit',
+    );
+    expect(nonWindowsUnitProject).toBeDefined();
+    expect(nonWindowsUnitProject?.test.testTimeout).toBe(15_000);
 
     const ci = await readFile(path.join(repoRoot, '.github', 'workflows', 'ci.yml'), 'utf8');
     const unitLane = ci.match(/pnpm test:unit --testTimeout=(\d+)/);
     expect(unitLane).not.toBeNull();
-    expect(unitProject?.test.testTimeout).toBe(Number(unitLane?.[1]));
+    expect(nonWindowsUnitProject?.test.testTimeout).toBe(Number(unitLane?.[1]));
   });
 });
 
@@ -97,8 +261,9 @@ describe('the one case that starts Windows PowerShell', () => {
 
     const budget = Number((declared?.[1] ?? '').replaceAll('_', ''));
     expect(Number.isInteger(budget)).toBe(true);
-    expect(templateProject?.test.testTimeout).toBeDefined();
-    expect(budget).toBeGreaterThan(templateProject?.test.testTimeout ?? Number.POSITIVE_INFINITY);
+    const baseTimeout = await nonWindowsTemplateTestTimeout();
+    expect(baseTimeout).toBe(15_000);
+    expect(budget).toBeGreaterThan(baseTimeout);
     expect(budget).toBeLessThanOrEqual(60_000);
   });
 
@@ -178,8 +343,9 @@ describe('the Windows-PowerShell-starting cases in codex-wrapper-bounds.test.ts 
 
       const budget = Number((declared?.[1] ?? '').replaceAll('_', ''));
       expect(Number.isInteger(budget)).toBe(true);
-      expect(templateProject?.test.testTimeout).toBeDefined();
-      expect(budget).toBeGreaterThan(templateProject?.test.testTimeout ?? Number.POSITIVE_INFINITY);
+      const baseTimeout = await nonWindowsTemplateTestTimeout();
+      expect(baseTimeout).toBe(15_000);
+      expect(budget).toBeGreaterThan(baseTimeout);
       expect(budget).toBeLessThanOrEqual(60_000);
     },
   );
@@ -333,8 +499,9 @@ describe('the package-manager CLI start cases', () => {
 
     const budget = Number((declared?.[1] ?? '').replaceAll('_', ''));
     expect(Number.isInteger(budget)).toBe(true);
-    expect(templateProject?.test.testTimeout).toBeDefined();
-    expect(budget).toBeGreaterThan(templateProject?.test.testTimeout ?? Number.POSITIVE_INFINITY);
+    const baseTimeout = await nonWindowsTemplateTestTimeout();
+    expect(baseTimeout).toBe(15_000);
+    expect(budget).toBeGreaterThan(baseTimeout);
     expect(budget).toBeLessThanOrEqual(60_000);
   });
 
@@ -859,8 +1026,9 @@ describe(
 
       const budget = Number((declared?.[1] ?? '').replaceAll('_', ''));
       expect(Number.isInteger(budget)).toBe(true);
-      expect(templateProject?.test.testTimeout).toBeDefined();
-      expect(budget).toBeGreaterThan(templateProject?.test.testTimeout ?? Number.POSITIVE_INFINITY);
+      const baseTimeout = await nonWindowsTemplateTestTimeout();
+      expect(baseTimeout).toBe(15_000);
+      expect(budget).toBeGreaterThan(baseTimeout);
       expect(budget).toBeLessThanOrEqual(60_000);
     });
 
@@ -973,8 +1141,9 @@ describe('the entry-budget and no-detection-contract it.each cases carry a named
 
       const budget = Number((declared?.[1] ?? '').replaceAll('_', ''));
       expect(Number.isInteger(budget)).toBe(true);
-      expect(templateProject?.test.testTimeout).toBeDefined();
-      expect(budget).toBeGreaterThan(templateProject?.test.testTimeout ?? Number.POSITIVE_INFINITY);
+      const baseTimeout = await nonWindowsTemplateTestTimeout();
+      expect(baseTimeout).toBe(15_000);
+      expect(budget).toBeGreaterThan(baseTimeout);
       expect(budget).toBeLessThanOrEqual(60_000);
     },
   );
