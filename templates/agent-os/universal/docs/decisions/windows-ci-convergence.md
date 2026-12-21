@@ -21,7 +21,7 @@ a null exit code, a supervisor kill, or a timeout without an incorrect-result
 assertion do not exclude a product defect. A runner-image or antivirus theory
 without discriminating evidence remains a hypothesis.
 
-## The single rerun is an evidence exception
+## The runner-fault rerun is an evidence exception
 
 Before launching it, record all of the following in the existing task and run
 evidence:
@@ -41,35 +41,36 @@ evidence:
 4. The existing diagnostic and review budgets. This exception neither grants
    another review round nor resets an exhausted counter or an unresolved HOLD.
 
-Only confirmed runner instability with no previous evidence rerun permits the
-one launch. A success is an exact-head check result, not proof of a fixed
+Under this section, only confirmed runner instability with no previous rerun
+of that head and job permits the launch. A success is an exact-head check result, not proof of a fixed
 product or stable runners. Retain the original failure, classification,
 rerun identity and result together. A failure, cancellation, missing result or
-another timeout leaves HOLD; there is no second unchanged rerun. Every other
+another timeout leaves HOLD; there is no second rerun of that head and job
+under either section. Every other
 required job must also complete successfully for the exact accepted head.
 
 Do not relabel an assertion failure as infrastructure merely because a later
 sample passes. Review findings, credential protection and required security
-checks retain their normal authority. When the cause cannot be confirmed,
-the ordinary flaky-test stop rule applies.
+checks retain their normal authority. When the cause cannot be confirmed
+and "Failures outside the change" does not apply, the ordinary flaky-test stop
+rule applies.
 
 ## Failures outside the change
 
-The owner added a second single rerun. It needs no confirmed runner fault.
+A second ground for the one rerun, which needs no confirmed runner fault.
 Before launching it, record all of the following in the existing item:
 
 1. Every failing test is in a file the candidate's diff against the default
-   branch does not change, and that diff changes none of the production
-   modules those tests exercise.
-2. The same versions of those files passed the same logical job on the
-   default branch at the commit the candidate contains; cite the run.
-3. A diagnosis of each failure with its classification from the table above.
-   A failure classified as a product defect has its own item first; the rerun
-   never closes it.
+   branch does not change.
+2. The same logical job passed on the default branch at a commit the
+   candidate contains, with those test files unchanged since; cite the run.
+3. A diagnosis of each failure. The rerun closes none of them.
 
-Points 2 and 4 of the previous section apply unchanged: one rerun per exact
-head and logical job, whichever exception is used, and no new review round. A
-failure, cancellation, missing result or timeout of that rerun leaves HOLD.
+Points 1 to 4 of the previous section apply, reading "the evidence
+confirming an external runner fault" as the three records above. The
+allowance is shared: one rerun per exact head and logical job in total,
+whichever ground is used. A failure, cancellation, missing result or timeout
+of that rerun leaves HOLD, and a success is an exact-head check result only.
 
 ## Converge recurring observations
 
@@ -94,6 +95,7 @@ on disk, and vice versa" and rulebook citations in "keeps no record that the
 rulebook never points at". `test/template/dogfood.test.ts` (also absent in a
 generated rig), "CLAUDE.md and .claude/ are in sync with templates/agent-os",
 checks the generated copy. These checks do not establish a runner
-cause, count hosted reruns or enforce this decision table. The controller must
+cause, count hosted reruns, check the conditions of either rerun or enforce
+this decision table. The controller must
 read the actual job evidence and existing attempt history. No new database,
 daemon, CI retry automation or alternate workflow authority is introduced.
