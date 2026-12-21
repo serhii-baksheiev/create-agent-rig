@@ -10,9 +10,9 @@ exact head; this procedure never waives a required check.
 
 | Classification | Evidence needed | Next action |
 | --- | --- | --- |
-| Product defect | An incorrect result, or a reproducible failure whose cause is established in the product or test code. | HOLD. Write the reproducing test, fix the cause, then run the normal checks and independent reviews on the corrected head. No unchanged retry to obtain green. |
+| Product defect | An incorrect result, or a reproducible failure whose cause is established in the product or test code. | HOLD. Write the reproducing test, fix the cause, then run the normal checks and independent reviews on the corrected head. No unchanged retry to obtain green, except as "Failures outside the change" allows. |
 | Confirmed runner instability | Evidence tying this failure to an external runner or hosting fault, such as a matching provider incident or an explicit infrastructure failure in the job log. A timeout alone is insufficient. | Preserve the failure and classification. At most one evidence-backed rerun of the same exact head and logical job is permitted under the conditions below. |
-| Inconclusive, probable instability, or mixed evidence | Missing lifecycle evidence, an unexplained timeout, conflicting observations, or an unproven runner-cause hypothesis. | HOLD. Record what is known and unknown in the existing issue for this recurring failure. A new investigation needs a discriminating hypothesis and bounded evidence collection; do not rerun the same inconclusive experiment. |
+| Inconclusive, probable instability, or mixed evidence | Missing lifecycle evidence, an unexplained timeout, conflicting observations, or an unproven runner-cause hypothesis. | HOLD. Record what is known and unknown in the existing issue for this recurring failure. A new investigation needs a discriminating hypothesis and bounded evidence collection; do not rerun the same inconclusive experiment. "Failures outside the change" is the one exception. |
 
 A passing Linux or macOS job does not explain a Windows failure. A passing
 full-suite job and a failing smoke job at the same SHA are different jobs;
@@ -52,6 +52,24 @@ Do not relabel an assertion failure as infrastructure merely because a later
 sample passes. Review findings, credential protection and required security
 checks retain their normal authority. When the cause cannot be confirmed,
 the ordinary flaky-test stop rule applies.
+
+## Failures outside the change
+
+The owner added a second single rerun. It needs no confirmed runner fault.
+Before launching it, record all of the following in the existing item:
+
+1. Every failing test is in a file the candidate's diff against the default
+   branch does not change, and that diff changes none of the production
+   modules those tests exercise.
+2. The same versions of those files passed the same logical job on the
+   default branch at the commit the candidate contains; cite the run.
+3. A diagnosis of each failure with its classification from the table above.
+   A failure classified as a product defect has its own item first; the rerun
+   never closes it.
+
+Points 2 and 4 of the previous section apply unchanged: one rerun per exact
+head and logical job, whichever exception is used, and no new review round. A
+failure, cancellation, missing result or timeout of that rerun leaves HOLD.
 
 ## Converge recurring observations
 
