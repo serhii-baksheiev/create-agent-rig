@@ -1097,7 +1097,8 @@ describe('RP-680 — session HOME/XDG directories lie outside the checkout and a
 // derived from attemptDir alone, mode 0700, and removed afterward — on a
 // clean exit, on a before-start hold, and when the attempt throws.
 describe('RP-680 — session HOME/XDG directories are mkdtemp-created for every attempt, not only one nested inside the checkout', () => {
-  it('two clean attempts sharing the same attemptDir get independently-random HOME roots under the real tmp dir, mode 0700, each removed after its own success', async () => {
+  it('two clean attempts sharing the same attemptDir get independently-random HOME roots under the real tmp dir, mode 0700, each removed after its own success', async (ctx) => {
+    skipUnless(ctx, modeBitsExist().ok, modeBitsExist().reason);
     const { runOpencodeExec } = await load();
     const fixture = await buildFixture();
     const realTmp = realpathSync(tmpdir());

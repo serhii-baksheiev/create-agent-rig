@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { removeFixture } from '../helpers/remove-fixture.js';
+import { modeBitsDeny, skipUnless } from '../helpers/env.js';
 
 /**
  * RP-680 round 2 (code review, "resolveGuardedPaths fail-closed untested")
@@ -122,7 +123,8 @@ describe('RP-680 — resolveGuardedPaths refuses, returning null, when a wired s
   // contrast, fails `statSync` first and never even reaches this one, so
   // disabling only this catch would leave a missing-file test green by
   // coincidence (the `statSync` catch right above it still answers null).
-  it('a wired guard script that exists but cannot be read (permission denied) returns null', async () => {
+  it('a wired guard script that exists but cannot be read (permission denied) returns null', async (ctx) => {
+    skipUnless(ctx, modeBitsDeny().ok, modeBitsDeny().reason);
     const { resolveGuardedPaths } = await load();
     const checkoutDir = await buildCheckout();
     const hookPath = path.join(checkoutDir, '.claude', 'hooks', 'fixture-unreadable-guard.mjs');
