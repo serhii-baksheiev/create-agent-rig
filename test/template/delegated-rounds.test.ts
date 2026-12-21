@@ -122,9 +122,11 @@ type RepositoryComposedRoundsScenario = {
   recordAndConsumeH5: () => Promise<RepositoryComposedCheckpoint>;
   recordAndConsumeH6: () => Promise<RepositoryComposedCheckpoint>;
   recordAndConsumeH7: () => Promise<RepositoryComposedCheckpoint>;
-  refuseH8AndR11: () => Promise<{
-    eighthRecord: RunResult;
-    round11: RunResult;
+  recordAndConsumeH8: () => Promise<RepositoryComposedCheckpoint>;
+  recordAndConsumeH9: () => Promise<RepositoryComposedCheckpoint>;
+  refuseH10AndR13: () => Promise<{
+    tenthRecord: RunResult;
+    round13: RunResult;
     decisionCount: number;
     roundCount: number;
   }>;
@@ -243,14 +245,16 @@ const createRepositoryComposedRoundsScenario: (
     recordAndConsumeH5: () => recordAndConsume('H4/R7', 'H5/R8', 'fix-fifth', 'fifth', '-5'),
     recordAndConsumeH6: () => recordAndConsume('H5/R8', 'H6/R9', 'fix-sixth', 'sixth', '-6'),
     recordAndConsumeH7: () => recordAndConsume('H6/R9', 'H7/R10', 'fix-seventh', 'seventh', '-7'),
-    refuseH8AndR11: async () => {
-      guard('H7/R10', 'H8/R11');
-      await writeFile(path.join(dir, 'fix-eighth.txt'), 'x');
+    recordAndConsumeH8: () => recordAndConsume('H7/R10', 'H8/R11', 'fix-eighth', 'eighth', '-8'),
+    recordAndConsumeH9: () => recordAndConsume('H8/R11', 'H9/R12', 'fix-ninth', 'ninth', '-9'),
+    refuseH10AndR13: async () => {
+      guard('H9/R12', 'H10/R13');
+      await writeFile(path.join(dir, 'fix-tenth.txt'), 'x');
       await git(['add', '-A'], dir);
-      await git(['commit', '-q', '-m', 'fix-eighth'], dir);
+      await git(['commit', '-q', '-m', 'fix-tenth'], dir);
       await git(['push', '-q'], dir);
-      const h8 = await head(dir);
-      const eighthRecord = await runDelegated(
+      const h10 = await head(dir);
+      const tenthRecord = await runDelegated(
         [
           'record',
           '--ticket',
@@ -258,22 +262,22 @@ const createRepositoryComposedRoundsScenario: (
           '--decision',
           'extra-gate-round',
           '--summary',
-          'eighth repository-composed grant',
+          'tenth repository-composed grant',
           '--head',
-          h8,
+          h10,
         ],
         dir,
         envFor(delegated),
       );
       const decisionCount = (await readDecisionLines(dir, 'RP-1')).length;
-      const round11 = await runGateRound(
+      const round13 = await runGateRound(
         ['--branch', 'fix/a', '--ticket', 'RP-1', '--authorized', '--config', cfg],
         dir,
         envFor(delegated),
       );
       const roundCount = await roundsFor(cfg, 'fix/a');
-      if (eighthRecord.code !== 0 && round11.code === 2) checkpoint = 'H8/R11';
-      return { eighthRecord, round11, decisionCount, roundCount };
+      if (tenthRecord.code !== 0 && round13.code === 2) checkpoint = 'H10/R13';
+      return { tenthRecord, round13, decisionCount, roundCount };
     },
   };
 };
@@ -3797,7 +3801,7 @@ describe('queue/index.mjs gate-round --branch <b> --ticket <id> --authorized (RP
 // RP-661: the bounded checkpoint fixture remains private test support. Its
 // setup happens in this bounded case; no suite hook may hide its cost.
 describe(
-  'the repository-composed budget keeps each native H1–H8/R4–R11 checkpoint bounded',
+  'the repository-composed budget keeps each native H1–H10/R4–R13 checkpoint bounded',
   { concurrent: false, shuffle: false },
   () => {
     const roots: string[] = [];
@@ -3878,15 +3882,33 @@ describe(
       expect(scenario!.completedCheckpoint()).toBe('H7/R10');
     });
 
-    it('refuses fresh-head H8 and R11 without advancing either durable count', async () => {
-      const result = await completed('H7/R10', 'H8/R11').refuseH8AndR11();
-      expect(result.eighthRecord.code).not.toBe(0);
-      expect(result.eighthRecord.out).toMatch(/delegated gate-round budget is spent.*7 of 7/i);
-      expect(result.decisionCount).toBe(7);
-      expect(result.round11.code, result.round11.out).toBe(2);
-      expect(result.round11.out).toMatch(/spent 10 gate rounds, the cap of 10/i);
-      expect(result.roundCount).toBe(10);
+    it('records and consumes H8/R11 from a new ordinary source head', async () => {
+      const result = await completed('H7/R10', 'H8/R11').recordAndConsumeH8();
+      expect(result.record?.code, result.record?.out).toBe(0);
+      expect(result.decisionCount).toBe(8);
+      expect(result.round?.code, result.round?.out).toBe(0);
+      expect(result.roundCount).toBe(11);
       expect(scenario!.completedCheckpoint()).toBe('H8/R11');
+    });
+
+    it('admits H9/R12 as the ninth real grant and twelfth real consume', async () => {
+      const result = await completed('H8/R11', 'H9/R12').recordAndConsumeH9();
+      expect(result.record?.code, result.record?.out).toBe(0);
+      expect(result.decisionCount).toBe(9);
+      expect(result.round?.code, result.round?.out).toBe(0);
+      expect(result.roundCount).toBe(12);
+      expect(scenario!.completedCheckpoint()).toBe('H9/R12');
+    });
+
+    it('refuses fresh-head H10 and R13 without advancing either durable count', async () => {
+      const result = await completed('H9/R12', 'H10/R13').refuseH10AndR13();
+      expect(result.tenthRecord.code).not.toBe(0);
+      expect(result.tenthRecord.out).toMatch(/delegated gate-round budget is spent.*9 of 9/i);
+      expect(result.decisionCount).toBe(9);
+      expect(result.round13.code, result.round13.out).toBe(2);
+      expect(result.round13.out).toMatch(/spent 12 gate rounds, the cap of 12/i);
+      expect(result.roundCount).toBe(12);
+      expect(scenario!.completedCheckpoint()).toBe('H10/R13');
     });
 
     afterAll(async () => {
