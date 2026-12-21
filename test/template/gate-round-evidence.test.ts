@@ -245,7 +245,18 @@ fs.writeFileSync = function(file, ...args) {
       const progress = process.env.RP521_PROGRESS;
       let deadline = Date.now() + ${inactivityDeadlineMs};
       while (!fs.existsSync(process.env.RP521_RESUME) && Date.now() < deadline) {
-        const journalWaits = progress && fs.existsSync(progress) ? Number(fs.readFileSync(progress, 'utf8')) : 0;
+        // One positional read: readFileSync reads to EOF and can join the old
+        // value with the rewritten one ("9" then "0" parsed as 90).
+        let journalWaits = 0;
+        if (progress && fs.existsSync(progress)) {
+          const fd = fs.openSync(progress, 'r');
+          try {
+            const buffer = Buffer.alloc(32);
+            journalWaits = Number(buffer.toString('utf8', 0, fs.readSync(fd, buffer, 0, 32, 0)));
+          } finally {
+            fs.closeSync(fd);
+          }
+        }
         if (Number.isSafeInteger(journalWaits) && journalWaits > observedJournalWaits) {
           observedJournalWaits = journalWaits;
           if (maxJournalWaits === 0 || journalWaits > maxJournalWaits) {
