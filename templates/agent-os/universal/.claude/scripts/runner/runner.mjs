@@ -455,8 +455,29 @@ export const runAttempt = async (ctx, ports) => {
     process.removeListener('SIGINT', interrupt);
   }
   const stopClass = stopClassOf(checkResult, { interrupted });
+
+  // The attempt directory is searched for the configured credential once
+  // the session child has ended, before any terminal reason is decided.
+  let recordsSweep;
+  let recordsReason = null;
+  if (typeof ports.sweepAttemptRecords === 'function') {
+    recordsSweep = await ports.sweepAttemptRecords();
+    recordsReason =
+      recordsSweep?.outcome === 'hit'
+        ? 'credential-in-attempt-records'
+        : recordsSweep?.outcome === 'unreadable'
+          ? 'attempt-records-unreadable'
+          : recordsSweep?.outcome === 'bound'
+            ? 'attempt-records-bound'
+            : null;
+  }
+  const recordsOutcomeFields =
+    recordsReason === 'credential-in-attempt-records' ? { recordsRemoved: recordsSweep.recordsRemoved } : {};
+
   if (!interrupted && checkResult === null && (await ports.child.detachedLiveness?.(spawned)) === 'unknown') {
-    const outcome = { outcome: 'hold', reason: 'detached-liveness-unknown', stopClass: stopClass.class };
+    const outcome = recordsReason
+      ? { outcome: 'hold', reason: recordsReason, stopClass: stopClass.class, ...recordsOutcomeFields }
+      : { outcome: 'hold', reason: 'detached-liveness-unknown', stopClass: stopClass.class };
     await retainTerminal(outcome);
     return { ...outcome, stop: true };
   }
@@ -510,30 +531,8 @@ export const runAttempt = async (ctx, ports) => {
     }
   }
 
-  // RP-683 — the attempt directory itself, searched for the configured
-  // credential once the session child has ended, for every outcome, before
-  // the `runner-scripts-changed` check below and any terminal-outcome early
-  // return — a leak here must be caught before a reason the session's own
-  // exit carries (`opencode-hold`, `session-init-missing`, a plain clean
-  // finish) can mask it. Both harnesses: this seam is generic, never
-  // harness-specific (`ports.sweepAttemptRecords` is supplied once, by
-  // `runCliAttempt`, for either). A finding overrides whatever reason was
-  // already decided (including none at all, on an otherwise clean run) —
-  // `stop` ends up `true` on the shared return path below, because this
-  // reason never equals `stopClass.class`.
-  if (typeof ports.sweepAttemptRecords === 'function') {
-    const recordsSweep = await ports.sweepAttemptRecords();
-    const recordsReason =
-      recordsSweep?.outcome === 'hit'
-        ? 'credential-in-attempt-records'
-        : recordsSweep?.outcome === 'unreadable'
-          ? 'attempt-records-unreadable'
-          : recordsSweep?.outcome === 'bound'
-            ? 'attempt-records-bound'
-            : null;
-    if (recordsReason) {
-      terminalOutcome = { outcome: 'hold', reason: recordsReason, stopClass: stopClass.class };
-    }
+  if (recordsReason) {
+    terminalOutcome = { outcome: 'hold', reason: recordsReason, stopClass: stopClass.class, ...recordsOutcomeFields };
   }
 
   // RP-619 P4 (owner ruling c25930 (a); rationale: `snapshotRunnerScripts`'s
@@ -541,7 +540,9 @@ export const runAttempt = async (ctx, ports) => {
   // before `ports.checks.runOutsideChecks()` spawns anything AND before any
   // early hold below is returned, means a mismatch holds the attempt as
   // `runner-scripts-changed` — superseding whatever reason an early hold
-  // would otherwise carry — and runs not even ONE configured DoD check
+  // would otherwise carry, except a credential already found in the
+  // attempt's own records above, which stays `credential-in-attempt-records`
+  // — and runs not even ONE configured DoD check
   // (`test/template/runner-cli.test.ts`, absent in a generated rig, ›
   // "holds runner-scripts-changed and spawns no DoD check when the session
   // edits the main checkout's check-run.mjs", › "holds runner-scripts-changed
@@ -552,7 +553,11 @@ export const runAttempt = async (ctx, ports) => {
   // control, › "does not hold runner-scripts-changed for a session that
   // changes only files inside its own attempt worktree", pins that an
   // ordinary worktree-only change never trips this.
-  if (typeof ports.verifyScripts === 'function' && (await ports.verifyScripts())?.ok !== true) {
+  if (
+    recordsReason !== 'credential-in-attempt-records' &&
+    typeof ports.verifyScripts === 'function' &&
+    (await ports.verifyScripts())?.ok !== true
+  ) {
     const outcome = { outcome: 'hold', reason: 'runner-scripts-changed' };
     await retainTerminal(outcome);
     return { ...outcome, stop: true };
@@ -1284,8 +1289,9 @@ const scriptsUnchanged = (root, baseline) => {
 // entry (file or directory) counts against the entry bound, so many empty
 // directories cross it exactly as many files would. Three distinct, mutually
 // exclusive outcomes, never collapsed into one: `hit` (a credential value
-// found; every matched file is removed before this returns, so a held
-// attempt never leaves the leaked value on disk), `unreadable` (an entry
+// found; removal of every matched file is attempted before this returns,
+// and the outcome carries `recordsRemoved: true` only when every one of
+// them succeeded), `unreadable` (an entry
 // could not be listed, stat'ed or read — nothing is removed, since nothing
 // was confirmed clean or matched), and `bound` (the entry-count or
 // per-file-byte limit was crossed — nothing is removed; an oversized or
@@ -1352,14 +1358,17 @@ const sweepAttemptDirectoryForSecrets = ({ attemptDir, tokenValues }) => {
   if (outcome) return { outcome };
   if (matches.length === 0) return { outcome: 'clean' };
 
+  let recordsRemoved = true;
   for (const file of matches) {
     try {
       rmSync(file, { force: true });
     } catch {
-      // best-effort — the hold below still stands either way.
+      // the hold below still stands either way — `recordsRemoved: false`
+      // carries the failed removal to the terminal record instead.
+      recordsRemoved = false;
     }
   }
-  return { outcome: 'hit' };
+  return { outcome: 'hit', recordsRemoved };
 };
 
 // Message overrides naming `opencodeKeyFile`, never `claudeTokenFile` —

@@ -2556,10 +2556,15 @@ provider ownership`); the only delivery path this contract covers is a
   `test/template/runner-claude-key-attempt-records.test.ts` › "a fake
   claude binary that leaks the token into $RIG_RUN_DIR and exits 1 holds
   credential-in-attempt-records, never session-init-missing, and the file
-  is gone". An entry that cannot be listed, stat'ed or read holds
-  `attempt-records-unreadable` — same file › "a key-file entry made
-  unreadable (mode 000) holds attempt-records-unreadable, never
-  completed". Crossing the per-file-byte bound or the entry-count bound
+  is gone". The terminal record also carries a `recordsRemoved` boolean:
+  `true` when every matched file was removed, `false` when a removal
+  failed — same file › "a matched file whose parent directory is made
+  read-only after it was written is not removed, still holds
+  credential-in-attempt-records, and the terminal carries recordsRemoved:
+  false". An entry that cannot be listed, stat'ed or read holds
+  `attempt-records-unreadable` — same file › "an unrelated record file
+  made unreadable (mode 000) holds attempt-records-unreadable, never
+  completed, and nothing is removed". Crossing the per-file-byte bound or the entry-count bound
   (every file and directory counts) holds `attempt-records-bound` — same
   file › "a single file over the size bound, holding no key, holds
   attempt-records-bound and is never deleted" and › "crossing the

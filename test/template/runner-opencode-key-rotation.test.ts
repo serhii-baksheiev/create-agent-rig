@@ -39,8 +39,13 @@ import { stubCommand } from '../helpers/stub-command.js';
  *
  * Kept limit: a value that was in the credential file only BETWEEN the
  * runner's first read and the re-read above, and gone again before the
- * re-read runs, is never searched for — nothing re-reads the file more than
- * once per attempt.
+ * re-read runs, is never searched for. The runner process itself reads
+ * `opencodeKeyFile` exactly twice per attempt — once at the top of
+ * `runCliAttempt` (the read the control case below exercises) and once
+ * again in `verifyAttemptDiffPort`, immediately before the pushed-diff
+ * sweep (the read the rotation case below exercises) — never a third time
+ * by this process; `opencode-dispatch.mjs exec`'s own read, in its own
+ * separate process, is not counted here.
  */
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');

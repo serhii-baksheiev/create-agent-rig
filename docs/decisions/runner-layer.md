@@ -616,8 +616,9 @@ model is still not part of Decision 8.
   listed, stat'ed or read holds `attempt-records-unreadable`, nothing
   removed —
   `test/template/runner-opencode-key-attempt-records.test.ts` (absent in a
-  generated rig) › "a key-file entry made unreadable (mode 000) holds
-  attempt-records-unreadable, never completed". Crossing the per-file-byte
+  generated rig) › "an unrelated record file made unreadable (mode 000)
+  holds attempt-records-unreadable, never completed, and nothing is
+  removed". Crossing the per-file-byte
   bound or the entry-count bound (every file and directory counts) holds
   `attempt-records-bound`, nothing removed — same file ›
   "a single file over the size bound, holding no key, holds
