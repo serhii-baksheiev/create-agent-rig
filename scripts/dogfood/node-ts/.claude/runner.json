@@ -1,0 +1,7 @@
+{
+  "permissionMode": "auto",
+  "maxTurns": 20,
+  "harness": "opencode",
+  "opencodeModel": "opencode-go/kimi-k3",
+  "opencodeKeyFile": "/Users/Shared/rig/opencode-key"
+}
