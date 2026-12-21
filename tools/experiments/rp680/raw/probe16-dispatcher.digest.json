@@ -1,0 +1,13 @@
+{
+  "init": { "trusted": true, "servers": [], "count": 0 },
+  "usage": {
+    "source": "steps",
+    "input": 17862,
+    "output": 96,
+    "reasoning": 0,
+    "cacheRead": 2304,
+    "cacheCreation": 0,
+    "costUsd": 0,
+    "numTurns": 2
+  }
+}

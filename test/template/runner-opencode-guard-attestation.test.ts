@@ -356,7 +356,7 @@ describe("RP-680 Decision 8 — a refusal's own reason never carries the tool's 
     expect(raw).not.toContain(marker);
   });
 
-  // RP-680 round-1 review — the counterpart to the test above, with a REAL
+  // RP-680 — the counterpart to the test above, with a REAL
   // guard shape rather than a stub: a fixture guard that refuses by exit 2
   // and a stderr message that names the input path, the way
   // `guard-secret-file.mjs` actually does. The VERDICT returned to the

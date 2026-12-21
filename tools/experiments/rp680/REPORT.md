@@ -249,6 +249,47 @@ One session, one model, one refusing guard: this does not measure `write` or
 `edit` through the shipped plugin in the host, a guard that times out, or a
 session with no acceptance file.
 
+## Probe 16 — the shipped dispatcher, one real session
+
+A rig generated from this branch (`init --layer runner`), a worktree under
+its `.claude/worktrees/`, and `opencode-dispatch.mjs exec` with
+`harness: "opencode"` and a model OpenCode offers with no login. The prompt
+asked for one file through `shell`. Artefacts: `raw/probe16-dispatcher.*`.
+
+| #   | Question                                                         | Result                                                                                                                                                         |
+| --- | ---------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 35  | What does `opencode --version --standalone` print?               | `opencode v2.5.1` and a newline.                                                                                                                               |
+| 36  | Does a before-start command load the plugin?                     | Yes, when its environment carries `RIG_RUN_DIR`: two before-start commands each appended a `load` record. Without the variable none did.                       |
+| 37  | Does a real session run to the end under the shipped dispatcher? | Yes: exit 0, a trusted digest, one `load` record and one `call` record for `shell`, the file written in the worktree, and the session home removed afterwards. |
+
+This was the dispatcher's own entry, not `runner.mjs` end to end: no queue
+item, no push, no verification step.
+
+## Probe 17 — one runner attempt, from the queue to a terminal record
+
+A rig generated from this branch with a local bare repository as `origin`,
+one `[runner-owned]` item in `PLAN.md` asking for a one-word file, and
+`node .claude/scripts/runner/runner.mjs` with `harness: "opencode"` and the
+same free model. Artefacts: `raw/probe17-runner.*`.
+
+| #   | Question                                                    | Result                                                                                                                                                                                                                               |
+| --- | ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 38  | Does one stream line stay under 64 KiB?                     | No. A `read` of a rulebook file produced a longer line, and the attempt was held `opencode-stream-line-too-long` under that limit.                                                                                                   |
+| 39  | Does the runner take an item to a terminal record this way? | Yes: terminal outcome `completed`, reason `pushed-ahead-checks-green`. The session made eight tool calls, each recorded `allow`, committed with the attempt's git identity, and pushed its branch; the outside check ran and passed. |
+
+The push went to a local repository and needed no credential.
+
+## Probe 19 — which comes first at the start, the load record or the first stream line
+
+`probe19-start-order.mjs`: 30 starts of `opencode run` with the dispatcher's own
+session environment and command line, one prompt that asks for one word. For
+each start it times the first stream line and, polling every millisecond, the
+first load record. Artefact: `raw/probe19-start-order.jsonl`.
+
+| #   | Question                                                       | Result                                                                                                                                                                      |
+| --- | -------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 45  | Does the first stream line ever arrive before the load record? | No, in 30 of 30 starts. The load record came 284 to 390 ms after the spawn, the first line 974 to 3586 ms after it; the gap was 684 ms at the least, 1459 ms at the median. |
+
 ## What follows for a dispatcher
 
 1. **The guards can be the existing scripts.** A plugin that hands each call

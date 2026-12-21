@@ -2470,9 +2470,9 @@ provider ownership`); the only delivery path this contract covers is a
   "the workflow layer is exactly the named set RP-180 decided on".
 - **The runner layer.** `--layer runner` and the `runner` value of the
   manifest's `layers` are experimental and outside the 1.x guarantee; the
-  layer ships only its own fourteen files, none shared with
+  layer ships only its own fifteen files, none shared with
   `process` or `workflow` — `test/template/layers-split.test.ts` › "ships
-  `runner` as exactly its own fourteen files, overlapping neither other
+  `runner` as exactly its own fifteen files, overlapping neither other
   layer".
   Its payload includes `.claude/runner.json`, the outside-check helper
   `.claude/scripts/runner/checks.mjs`, and its decision record
@@ -2513,6 +2513,21 @@ provider ownership`); the only delivery path this contract covers is a
   installs (RP-680) is inert outside a runner attempt — with no
   `RIG_RUN_DIR` set, as in an operator's own OpenCode session opened by hand
   in the checkout, it registers no hook and judges no call.
+  `runner.json`'s optional `harness` key (RP-680) selects `"claude"` (the
+  default) or `"opencode"`; an unrecognised value is `invalid-harness`.
+  `harness: "opencode"` requires `opencodeModel`, an `opencode/<model>`
+  string restricted to `[A-Za-z0-9._/-]` whose model name never contains
+  `claude` in any letter case — `invalid-opencode-model` otherwise, under
+  either harness (present and invalid under `"opencode"`, or present at all
+  under `"claude"`) — and refuses `claudeTokenFile` with
+  `invalid-claude-token-file`, since no credential ever reaches an OpenCode
+  session.
+  `maxBudgetUsd` together with `harness: "opencode"` is refused
+  `opencode-budget-unsupported`: the measured session there reported a cost of 0 (`runner-opencode-config.test.ts` › "a maxBudgetUsd alongside the
+  opencode harness is refused, though the value itself is valid").
+  A dispatcher hold ends the attempt with terminal reason `opencode-hold`
+  and a `dispatcherReason` field: the dispatcher's last output line when
+  that line is one `opencode-`-prefixed reason word, else `null`.
 
   **`items[<key>].allow` (RP-685) — a per-item rulebook allow-list.** An
   item may name the exact rulebook documents its session may edit: each

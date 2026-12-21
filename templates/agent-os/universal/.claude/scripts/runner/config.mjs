@@ -32,6 +32,18 @@
  * `test/template/runner-config.test.ts` (absent in a generated rig) ›
  * "refuses an items entry with an empty scope or an unknown key".
  *
+ * RP-680 (Decision 8, `docs/decisions/runner-layer.md`) adds the OPTIONAL
+ * `harness` key: `"claude"` (the default, when the key is absent) or
+ * `"opencode"`. `harness: "opencode"` requires `opencodeModel`, a
+ * `provider/model` string whose provider is exactly `opencode`, whose model
+ * name never contains `claude` in any letter case under any provider — the
+ * defence Decision 8 names against a provider alias that fronts a Claude
+ * model — and whose characters are limited to `[A-Za-z0-9._/-]`. It also
+ * refuses `claudeTokenFile` alongside harness: "opencode", and refuses
+ * `opencodeModel` under any other harness. Pinned by
+ * `test/template/runner-opencode-config.test.ts` (absent in a generated rig)
+ * › "a model string containing a space, a newline, or any other character
+ * outside that set is refused".
  * RP-685 — "Per-item allow-list: let a runner item name the rulebook paths
  * its session may edit." `allow` is the one sibling key `scope` gets inside
  * an items entry (never a top-level key — a config that still sets a
@@ -95,6 +107,9 @@ import { isWidening, MAX_ALLOW_ENTRIES } from '../unattended-flag.mjs';
 
 export const ALLOWED_PERMISSION_MODES = Object.freeze(['acceptEdits', 'auto']);
 
+/** RP-680: the closed set `harness` accepts. */
+export const ALLOWED_HARNESSES = Object.freeze(['claude', 'opencode']);
+
 /** The one spelling of each default — nothing else in this module repeats them. */
 export const RUNNER_CONFIG_DEFAULTS = Object.freeze({
   allowedTools: [],
@@ -105,6 +120,13 @@ export const RUNNER_CONFIG_DEFAULTS = Object.freeze({
   maxBudgetUsd: null,
   maxAttemptsPerRun: 1,
 });
+
+// Not in `RUNNER_CONFIG_DEFAULTS`: that object is merged straight into the
+// returned `config`, and `test/template/runner-config.test.ts` (the
+// regression oracle this module never edits — see this file's header)
+// deep-equals the exact key set a harness-less config fills. `harness`'s
+// own default is applied separately, below, after that merge.
+const DEFAULT_HARNESS = 'claude';
 
 const CLOSED_KEYS = Object.freeze([
   'permissionMode',
@@ -118,7 +140,32 @@ const CLOSED_KEYS = Object.freeze([
   'allowedMcpServers',
   'claudeTokenFile',
   'items',
+  'harness',
+  'opencodeModel',
 ]);
+
+// RP-680 round 1 (680b-r1-security): restricted to this character set —
+// `opencodeModel` had no character-class check at all beyond the "claude"
+// substring and the provider-prefix split, so it accepted whitespace,
+// newlines and shell metacharacters. See
+// `test/template/runner-opencode-config.test.ts` (absent in a generated
+// rig) › "a model string containing a space, a newline, or any other
+// character outside that set is refused".
+const OPENCODE_MODEL_CHARSET = /^[A-Za-z0-9._/-]+$/;
+
+// RP-680: `opencodeModel` must be a non-empty `provider/model` string whose
+// provider is exactly `opencode`, and whose model name never contains
+// `claude` (any letter case) — on ANY provider, so a provider alias that
+// fronts a Claude model under a different name is refused by the same rule,
+// not only the `opencode` one.
+const isValidOpencodeModel = (value) => {
+  if (typeof value !== 'string' || value === '') return false;
+  if (!OPENCODE_MODEL_CHARSET.test(value)) return false;
+  if (/claude/i.test(value)) return false;
+  const slashIndex = value.indexOf('/');
+  if (slashIndex <= 0 || slashIndex === value.length - 1) return false;
+  return value.slice(0, slashIndex) === 'opencode';
+};
 
 const ITEM_ENTRY_KEYS = Object.freeze(['scope', 'allow']);
 
@@ -256,6 +303,30 @@ export function loadRunnerConfig(text) {
 
   if (!isValidItems(parsed.items)) {
     return { ok: false, reason: 'invalid-items' };
+  }
+
+  const harness = parsed.harness ?? DEFAULT_HARNESS;
+  if (!ALLOWED_HARNESSES.includes(harness)) {
+    return { ok: false, reason: 'invalid-harness' };
+  }
+  if (harness === 'opencode') {
+    if (!isValidOpencodeModel(parsed.opencodeModel)) {
+      return { ok: false, reason: 'invalid-opencode-model' };
+    }
+    // RP-680 round 1 (680b-r1-code): no credential reaches an OpenCode
+    // session (Decision 8) — a configured claudeTokenFile alongside
+    // harness: "opencode" is dead configuration that contradicts that, not
+    // merely unused.
+    if (Object.hasOwn(parsed, 'claudeTokenFile')) {
+      return { ok: false, reason: 'invalid-claude-token-file' };
+    }
+    // The measured session reported costUsd 0, so the ceiling would be inert.
+    if (Object.hasOwn(parsed, 'maxBudgetUsd')) {
+      return { ok: false, reason: 'opencode-budget-unsupported' };
+    }
+  } else if (Object.hasOwn(parsed, 'opencodeModel')) {
+    // Never silently ignored under harness: "claude" (or absent).
+    return { ok: false, reason: 'invalid-opencode-model' };
   }
 
   const config = { ...RUNNER_CONFIG_DEFAULTS, ...parsed };

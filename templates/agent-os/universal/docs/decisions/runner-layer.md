@@ -20,7 +20,7 @@ generator evidence (absent in a generated rig): `test/e2e/init.test.ts`
 given --layer runner". A rig that never asks for `runner` has no runner
 file, and the `process` array in `layers.json` is unchanged by this
 layer existing — `test/template/layers-split.test.ts` (absent in a
-generated rig) › "ships `runner` as exactly its own fourteen files,
+generated rig) › "ships `runner` as exactly its own fifteen files,
 overlapping neither other layer".
 
 ## Decision 1 — a thin loop over this project's own parts, not an adopted orchestrator
@@ -190,8 +190,9 @@ The runner's v0 scope is narrow on purpose:
 - no Codex runner, no OpenCode runner, no Windows runner, no PR/gate
   automation, no multi-host.
 
-Decision 8 below decides an OpenCode executor. Until it ships, the list
-above is still what a rig has.
+Decision 8 below decides an OpenCode executor, now shipped; the list above
+still holds for every other client (Codex, Windows, PR/gate automation,
+multi-host).
 
 ## Decision 6 — the runner owns none of the gate vocabulary (RP-604)
 
@@ -206,13 +207,12 @@ The preview therefore does not open a PR or run a gate.
   stops, return to native harness loops.
 - No token-savings claim.
 
-## Decision 8 — an OpenCode executor under the same contract (RP-680; the plugin ships, the dispatcher does not)
+## Decision 8 — an OpenCode executor under the same contract (RP-680)
 
 Owner decision RP-535 c26163 brings the runner to OpenCode in 1.9.0. This
-section is the design that decision is built to. The plugin and its decision
-module are on disk; the dispatcher and the configuration key are not, so
-nothing starts an OpenCode session yet. A reader who needs to know what a rig
-can do today reads Decisions 2 and 5, not this one.
+section is the design that decision is built to. The plugin, its decision
+module, the dispatcher and the `harness`/`opencodeModel` configuration keys
+are on disk, so `harness: "opencode"` starts a session under this contract.
 
 **What was measured first.** Decision 7 allows no runner for a client whose
 headless protections cannot be proven, and RP-538 and RP-615 found that
@@ -339,7 +339,7 @@ a thing is there, the limits at the end say so by name.
   judges no call, and writes nothing; that session is not refused by this
   plugin and not protected by it either. A session whose plugin did not
   load, inside a real runner attempt, is the dispatcher's own acceptance
-  gate's job to stop, not this plugin's; this slice ships no dispatcher.
+  gate's job to stop, not this plugin's.
 - The dispatcher starts a fresh `opencode run --standalone --format json`
   session in the attempt worktree. Its environment is exactly this, and
   nothing ambient: `PATH`, `TMPDIR`, `LANG` and `USER` as the Claude
@@ -361,13 +361,13 @@ a thing is there, the limits at the end say so by name.
 - **Before the start**, the dispatcher holds the attempt unless all of this
   is true. What a session loads is settled here, because nothing the
   session reports about itself showed it.
-  - `opencode --version --standalone`, run with the session's environment,
-    exits 0 and prints the version the report measured, and the host is
+  - `opencode --version --standalone`, run with the session's environment
+    without `RIG_RUN_DIR` (result 36), exits 0 and prints the version the report measured, and the host is
     macOS on Apple silicon. A
     newer OpenCode gets in by a new probe and a change to this list, never
     by an upgrade on the operator's machine.
   - `opencode auth list --standalone` and `opencode models --standalone`,
-    run with the session's environment, each exit 0. The first, with
+    run the same way, each exit 0. The first, with
     colour codes removed, prints the line "No authenticated integrations".
     The second prints at least one model, and the provider part of every
     name it prints, the text before the first `/`, is exactly `opencode`
@@ -392,7 +392,7 @@ a thing is there, the limits at the end say so by name.
     guard scripts that file wires with the modules they import, are
     byte-for-byte what the checkout has.
   - OpenCode's own list of what it will read, asked for in the worktree
-    with the session's environment, names three directories and nothing
+    the same way, names three directories and nothing
     else: the attempt-owned configuration directory, the checkout's
     `.opencode/` and the worktree's `.opencode/`. Any configuration
     document in the list holds the attempt, wherever it is and under either
@@ -408,7 +408,19 @@ a thing is there, the limits at the end say so by name.
   whose digest is that file's, and whose working directory is the
   worktree, and then writes the acceptance file. If the first line of the
   session stream arrives and no accepted record is there, or none arrives
-  within a bounded wait, the dispatcher ends the session.
+  within a bounded wait, the dispatcher ends the session. In 30 starts the
+  record was there before the first line each time, by 0.68 s at the least
+  (result 45).
+- `session-digest.json` lists as `beforeStartChecks` the checks that ran and
+  passed before the start of that attempt. Its `init` field is a fixed
+  value; those checks are what backs it —
+  `test/template/runner-opencode-exec.test.ts` (absent in a generated rig) ›
+  "RP-680 — session-digest.json names the before-start checks that ran, matching the exec call log".
+- `maxBudgetUsd` is refused together with `harness: "opencode"`. The
+  measured session reported a cost of 0 (probe 16's digest), so a cost
+  ceiling would never stop one; `maxTurns` is the ceiling that applies —
+  `test/template/runner-opencode-config.test.ts` (absent in a generated rig) ›
+  "a maxBudgetUsd alongside the opencode harness is refused, though the value itself is valid".
 - **After the session**, the dispatcher compares the stream with the
   records. The comparison runs one way: a record with no stream entry is a
   subagent call (result 6). It also compares the checkout's `.opencode/`
@@ -451,8 +463,9 @@ a thing is there, the limits at the end say so by name.
   only, never logged, and its literal value joined to what the pushed diff
   is searched for.
 - Otherwise everything after the session is unchanged: the observer, the
-  scope and credential check over the pushed diff, the outside checks and
-  the terminal record do not know which client ran.
+  scope and credential check over the pushed diff and the outside checks
+  do not know which client ran. The terminal record of a dispatcher hold
+  does: its reason is `opencode-hold`.
 
 **Threat model.** Decision 2's model and its limits line stand, unchanged.
 Decision 2 puts operator account connectors loaded into an unattended
@@ -525,7 +538,7 @@ client.
 
 **How this meets Decision 7.** Decision 7 allows no runner for a client
 whose headless protections cannot be proven. They are proven here for one
-version of the client, and the first check before the start holds any
+version of the client, and a check before the start holds any
 other version and any host that is not macOS on Apple silicon. Not proven
 is every entry of the out-of-scope list above. That list, and not a
 summary of it, is what the release states and what the owner is asked to
