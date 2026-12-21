@@ -370,9 +370,10 @@ const ownerIsConfirmedDead = (owner) => {
   }
 };
 
-// Returns a reason string naming the refusing branch (marker, marker-error,
-// probe-error, or recheck plus what it saw) for the caller's final error, or
-// undefined when the lock was reclaimed, or was already gone - nothing to report.
+// A returned string is the reason the lock was NOT reclaimed, naming the
+// refusing branch: marker, marker-error, read-error, malformed owner marker,
+// live owner, probe-error, recheck, or remove-error. `undefined` means the
+// lock was reclaimed, or was already gone (ENOENT) - nothing to report.
 const tryReclaimCounterLock = (lock) => {
   const marker = `${lock}.reclaim`;
   let markerFd;
@@ -389,8 +390,9 @@ const tryReclaimCounterLock = (lock) => {
     let owner;
     try {
       owner = readFileSync(lock, 'utf8');
-    } catch {
-      return undefined;
+    } catch (error) {
+      if (error?.code === 'ENOENT') return undefined;
+      return `read-error: reading the lock owner failed: ${error?.code ?? 'no error code'}`;
     }
     const first = ownerIsConfirmedDead(owner);
     if (!first.dead) return first.reason;
@@ -408,8 +410,8 @@ const tryReclaimCounterLock = (lock) => {
     if (!second.dead) return `recheck: ${second.reason}`;
     try {
       rmSync(lock, { force: true });
-    } catch {
-      // Gone already: nothing left to reclaim.
+    } catch (error) {
+      return `remove-error: removing the confirmed-dead lock owner failed: ${error?.code ?? 'no error code'}`;
     }
     return undefined;
   } finally {
