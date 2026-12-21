@@ -324,8 +324,13 @@ it('bounds default native Vitest workers across configured projects without chan
 
   expect(projects.map((project) => project.name).sort()).toEqual(['e2e', 'template', 'unit']);
   const defaults = projectsByName(projects);
-  expect(defaults.get('unit')).toMatchObject({ testTimeout: 15_000 });
-  expect(defaults.get('template')).toMatchObject({ testTimeout: 15_000 });
+  // The probe resolves the real config on this real host, inheriting this
+  // process's own env (probeEnv never strips RIG_FULL_E2E_RUN), so
+  // unit/template's testTimeout (RP-688) is checked against that same gate.
+  const baseTimeout =
+    process.platform === 'win32' && process.env.RIG_FULL_E2E_RUN === '1' ? 45_000 : 15_000;
+  expect(defaults.get('unit')).toMatchObject({ testTimeout: baseTimeout });
+  expect(defaults.get('template')).toMatchObject({ testTimeout: baseTimeout });
   expect(defaults.get('e2e')).toMatchObject({
     testTimeout: 300_000,
     hookTimeout: 300_000,
