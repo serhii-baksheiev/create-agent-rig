@@ -137,7 +137,8 @@ own cost figures are read next to the lane they do not cover.
   (`.claude/scripts/unattended-flag.mjs`, Core — usable by hand on any rig),
   and does nothing in an attended session. **On a Core-only rig nothing arms
   this flag automatically** — the `loop` skill, opt-in workflow layer, is
-  what writes it at claim time; without that layer the flag is only ever set
+  what writes it at claim time, and the runner, opt-in runner layer, writes
+  it for each attempt; without those layers the flag is only ever set
   by someone running `unattended-flag.mjs on` directly, so `guard-rulebook`'s
   unattended-only refusal stays dormant unless an operator arms it by hand.
   ⚠ It sees edit tool calls only — a shell redirect into a protected file is

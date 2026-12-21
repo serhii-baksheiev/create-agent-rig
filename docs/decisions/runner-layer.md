@@ -60,6 +60,50 @@ dispatch, observer, scope and recovery contracts. A real macOS Claude attempt,
 its remote branch, outside checks and terminal journal are required release
 acceptance evidence.
 
+## Decision 2 amendment (RP-685) — a per-item rulebook allow-list
+
+The owner accepted this amendment as proposed, 2026-12-20 ("Правку
+принимаю"):
+
+> Amendment (RP-685): a per-item rulebook allow-list.
+> In scope, added: a runner session that edits a rulebook file its item does
+> not name; a session that changes the list it runs under; a list from one
+> attempt reaching another attempt; a rulebook file changed by a route the
+> edit guard does not see, found in the pushed diff.
+> The list is `items[<key>].allow` in the main checkout's `.claude/runner.json`.
+> It is written by the operator, or by an attended session acting for the
+> operator; it is never read from the tracker, the item's text, or the
+> attempt worktree. Each entry is one exact file under `.claude/rules/`,
+> `.claude/skills/` or `.claude/agents/`, or `AGENTS.md` or `CLAUDE.md`. An
+> item with no list may edit no rulebook file. There is no configuration-wide
+> list.
+> Out of scope, stated as limits: a list may not name a guard, the hook
+> wiring, any script, `runner.json`, the queue configuration or selector, the
+> integrity manifest, the exemption file, or any `.codex/`, `.agents/` or
+> `.opencode/` path; a task that needs one stays with an attended session.
+> The check over the pushed diff detects a rulebook change outside the list
+> and holds the attempt; it does not prevent the change reaching the branch,
+> and it does not undo it. What an allowed file says after the edit is not
+> judged by the runner: that is the reviewer gate's, and the change still
+> needs `human-review`. A person with write access to the main checkout's
+> `runner.json` is the operator for this purpose.
+> The limits line is unchanged.
+
+Two things the amendment does not say, both in force:
+
+- A change to a rulebook path in the main checkout during a run holds the
+  current attempt as `runner-scripts-changed` and stops the run. The
+  comparison is a content digest taken once at start; it does not tell an
+  operator's edit or a pull from a session's — `runner-cli.test.ts` (absent
+  in a generated rig) › "holds runner-scripts-changed when the session edits
+  the main checkout's .claude/rules/workflow.md".
+- A skill or agent spec on a list is read by other sessions, so allowing it
+  allows a change to what they do.
+
+The mechanism is `config.mjs`, `runner.mjs` and `verify.mjs` under
+`.claude/scripts/runner/`, and `guard-rulebook.mjs`; their headers carry the
+limits and the tests.
+
 ## Decision 2a — already shipped ahead of the trust model: eligibility and hand-back (RP-618)
 
 RP-618 landed the following ahead of, and separate from, the RP-619 trust
