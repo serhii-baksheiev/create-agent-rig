@@ -14,10 +14,10 @@ import { configDefaults, defineConfig } from 'vitest/config';
 // covered directly, through the real wiring, in the template project, by
 // test/template/guard-acceptance.test.ts.
 
-// ci.yml passes --testTimeout=15000 on every lane, which overrides this. The
-// full `pnpm test` of e2e.yml passes none, so Windows gets 45 s there: both
-// workers on its runners slow down together for 11-15 s at a time.
-const WINDOWS_OR_BASE_TEST_TIMEOUT_MS = process.platform === 'win32' ? 45_000 : 15_000;
+// 45 s only in e2e.yml's Windows jobs, which set RIG_FULL_E2E_RUN: both test
+// workers on those runners slow down together for 11-15 s at a time.
+const WINDOWS_OR_BASE_TEST_TIMEOUT_MS =
+  process.platform === 'win32' && process.env.RIG_FULL_E2E_RUN === '1' ? 45_000 : 15_000;
 
 export default defineConfig({
   test: {
