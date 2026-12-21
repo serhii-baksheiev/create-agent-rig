@@ -96,7 +96,13 @@ Two things the amendment does not say, both in force:
   comparison is a content digest taken once at start; it does not tell an
   operator's edit or a pull from a session's — `runner-cli.test.ts` (absent
   in a generated rig) › "holds runner-scripts-changed when the session edits
-  the main checkout's .claude/rules/workflow.md".
+  the main checkout's .claude/rules/workflow.md". When the same attempt
+  also left the credential in its own records, the reason stays
+  `credential-in-attempt-records` with `runnerScriptsChanged: true` added
+  rather than replaced — `runner-attempt-records-order.test.ts` (absent in
+  a generated rig) › "a credential hit still runs the scripts check, and a
+  mismatch is recorded beside the credential reason rather than replacing
+  it".
 - A skill or agent spec on a list is read by other sessions, so allowing it
   allows a change to what they do.
 
@@ -559,7 +565,7 @@ executor exists only under the runner, for operator-chosen items.
 
 ## Decision 8 amendment (RP-683) — a key file for the OpenCode Go provider
 
-The owner accepted the mechanism on the item, 2026-12-20: a key in a file,
+The owner accepted the mechanism on the item, 2026-12-21: a key in a file,
 its value given to the session child and the three identity-bearing
 before-start checks — never the `--version` probe — detailed with its own
 pointer below. It admits one credentialed provider, `opencode-go`; a local
@@ -596,10 +602,24 @@ model is still not part of Decision 8.
   `test/template/runner-opencode-key-diff.test.ts` (absent in a generated rig) ›
   "a pushed file carrying the configured OpenCode key holds secret-in-diff, through the real runner CLI".
   A value written to a file inside the attempt directory, never committed or
-  pushed, is searched for once the session child has ended, for every
-  outcome — not only a clean finish, and before any hold reason the
-  session's own exit already carries — in the same four forms. A hit holds
-  `credential-in-attempt-records` —
+  pushed, is searched once the session child has ended, before any hold
+  reason the session's own exit otherwise carries, in the same four forms —
+  `test/template/runner-attempt-records-order.test.ts` (absent in a
+  generated rig) › "a hit from the sweep is the reported hold reason", ›
+  "an unreadable sweep is the reported hold reason", › "a bound sweep is
+  the reported hold reason", and › "control: a clean sweep leaves the
+  hold reason as detached-liveness-unknown". Limit: when the runner
+  cannot confirm the check-run child itself has ended, the session may
+  still be writing, so a write made after that point is never searched. A
+  throw while waiting for the child, or from registering it, still runs
+  the search exactly once before the same error is rethrown, and the
+  runner exits with no terminal record for the attempt — same file ›
+  "a wait() rejection is preceded by exactly one sweep call, and
+  runAttempt rejects with the same error" and › "an attempts.register() rejection after the check-run child spawns is preceded by exactly one sweep call, and runAttempt rejects with the same error", and through the real runner
+  CLI, `test/template/runner-opencode-key-attempt-records.test.ts` (absent
+  in a generated rig) › "a malformed line the session appended to its own
+  journal ends the runner nonzero with the leaked file removed". A hit
+  holds `credential-in-attempt-records` —
   `test/template/runner-opencode-key-attempt-records.test.ts` (absent in a
   generated rig) › "a fake opencode run that writes the configured key into
   a file under $RIG_RUN_DIR holds, never completes" and ›
@@ -612,7 +632,13 @@ model is still not part of Decision 8.
   `test/template/runner-claude-key-attempt-records.test.ts` (absent in a
   generated rig) › "a fake claude binary that leaks the token into
   $RIG_RUN_DIR and exits 1 holds credential-in-attempt-records, never
-  session-init-missing, and the file is gone". An entry that cannot be
+  session-init-missing, and the file is gone". A hit found in the same
+  detached-liveness branch that cannot confirm the check-run child ended
+  adds `detachedLiveness: 'unknown'` to whichever of these reasons it
+  carries, instead of the plain `detached-liveness-unknown` reason —
+  `test/template/runner-attempt-records-order.test.ts` (absent in a
+  generated rig) › "a hit from the sweep is the reported hold reason". An
+  entry that cannot be
   listed, stat'ed or read holds `attempt-records-unreadable`, nothing
   removed —
   `test/template/runner-opencode-key-attempt-records.test.ts` (absent in a
@@ -624,11 +650,25 @@ model is still not part of Decision 8.
   "a single file over the size bound, holding no key, holds
   attempt-records-bound and is never deleted" and ›
   "crossing the entry-count bound with many empty directories holds
-  attempt-records-bound". A symlinked entry is excluded, never followed —
+  attempt-records-bound". A `verifyScripts` mismatch found alongside
+  either of those last two reasons keeps the reason as
+  `runner-scripts-changed` and adds `attemptRecords: 'unreadable' |
+  'bound'` naming which one the sweep found —
+  `test/template/runner-attempt-records-order.test.ts` (absent in a
+  generated rig) › "pinning: an unreadable attempt directory leaves the
+  scripts-changed hold in place, naming the records outcome it found" and
+  › "pinning: an over-bound attempt directory leaves the scripts-changed
+  hold in place, naming the records outcome it found". A `verifyScripts`
+  mismatch found alongside a credential hit keeps
+  `credential-in-attempt-records` and adds `runnerScriptsChanged: true`
+  instead of replacing it, ending the attempt the same retain-only way a
+  plain `runner-scripts-changed` hold does — same file › "a credential hit
+  still runs the scripts check, and a mismatch is recorded beside the
+  credential reason rather than replacing it". A symlinked entry is excluded, never followed —
   same file › "a symlink in the attempt directory pointing outside it, at a
   file holding the key, is not followed, never deleted, and does not hold
   the attempt". `opencodeKeyFile` is re-read immediately before the
-  pushed-diff sweep below (not this one), so a rotation mid-session is still
+  pushed-diff sweep above (not this one), so a rotation mid-session is still
   caught there —
   `test/template/runner-opencode-key-rotation.test.ts` (absent in a
   generated rig) › "a pushed file carrying ONLY the value the credential

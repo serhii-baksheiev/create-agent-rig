@@ -416,26 +416,44 @@ export const runAttempt = async (ctx, ports) => {
     return { ...outcome, stop: true };
   }
 
+  // A throw from registering or waiting on the check-run child still runs
+  // the attempt-records sweep once; the same error is then rethrown.
+  const sweepOnceThenRethrow = async (error) => {
+    if (typeof ports.sweepAttemptRecords === 'function') {
+      try {
+        await ports.sweepAttemptRecords();
+      } catch {
+        // the original error above still wins
+      }
+    }
+    throw error;
+  };
+
   let spawned;
-  const armed = await runUnattendedAttempt(ctx, {
-    attempts: ports.attempts,
-    unattended: ports.unattended,
-    run: async () => {
-      await ports.attempts.recordEffectStarted({
-        commonDir: ctx.commonDir,
-        item: ctx.item,
-        effectStarted: { token: ctx.token, ...ports.effectStarted },
-      });
-      spawned = await ports.child.run('check-run', [], { env: ports.env ?? process.env });
-      await ports.attempts.register({
-        commonDir: ctx.commonDir,
-        item: ctx.item,
-        token: ctx.token,
-        checkRunPid: spawned.pid,
-        startTime: ports.now(),
-      });
-    },
-  });
+  let armed;
+  try {
+    armed = await runUnattendedAttempt(ctx, {
+      attempts: ports.attempts,
+      unattended: ports.unattended,
+      run: async () => {
+        await ports.attempts.recordEffectStarted({
+          commonDir: ctx.commonDir,
+          item: ctx.item,
+          effectStarted: { token: ctx.token, ...ports.effectStarted },
+        });
+        spawned = await ports.child.run('check-run', [], { env: ports.env ?? process.env });
+        await ports.attempts.register({
+          commonDir: ctx.commonDir,
+          item: ctx.item,
+          token: ctx.token,
+          checkRunPid: spawned.pid,
+          startTime: ports.now(),
+        });
+      },
+    });
+  } catch (error) {
+    await sweepOnceThenRethrow(error);
+  }
   if (armed.verdict !== 'armed') {
     const outcome = { outcome: 'hold', reason: armed.reason ?? 'unattended-flag-not-owned' };
     await retainTerminal(outcome);
@@ -450,9 +468,13 @@ export const runAttempt = async (ctx, ports) => {
   process.once('SIGINT', interrupt);
   let checkResult;
   try {
-    checkResult = await ports.child.wait(spawned);
-  } finally {
-    process.removeListener('SIGINT', interrupt);
+    try {
+      checkResult = await ports.child.wait(spawned);
+    } finally {
+      process.removeListener('SIGINT', interrupt);
+    }
+  } catch (error) {
+    await sweepOnceThenRethrow(error);
   }
   const stopClass = stopClassOf(checkResult, { interrupted });
 
@@ -476,7 +498,13 @@ export const runAttempt = async (ctx, ports) => {
 
   if (!interrupted && checkResult === null && (await ports.child.detachedLiveness?.(spawned)) === 'unknown') {
     const outcome = recordsReason
-      ? { outcome: 'hold', reason: recordsReason, stopClass: stopClass.class, ...recordsOutcomeFields }
+      ? {
+          outcome: 'hold',
+          reason: recordsReason,
+          stopClass: stopClass.class,
+          detachedLiveness: 'unknown',
+          ...recordsOutcomeFields,
+        }
       : { outcome: 'hold', reason: 'detached-liveness-unknown', stopClass: stopClass.class };
     await retainTerminal(outcome);
     return { ...outcome, stop: true };
@@ -553,12 +581,13 @@ export const runAttempt = async (ctx, ports) => {
   // control, › "does not hold runner-scripts-changed for a session that
   // changes only files inside its own attempt worktree", pins that an
   // ordinary worktree-only change never trips this.
-  if (
-    recordsReason !== 'credential-in-attempt-records' &&
-    typeof ports.verifyScripts === 'function' &&
-    (await ports.verifyScripts())?.ok !== true
-  ) {
-    const outcome = { outcome: 'hold', reason: 'runner-scripts-changed' };
+  if (typeof ports.verifyScripts === 'function' && (await ports.verifyScripts())?.ok !== true) {
+    const outcome =
+      recordsReason === 'credential-in-attempt-records'
+        ? { outcome: 'hold', reason: recordsReason, runnerScriptsChanged: true, ...recordsOutcomeFields }
+        : recordsReason
+          ? { outcome: 'hold', reason: 'runner-scripts-changed', attemptRecords: recordsSweep.outcome }
+          : { outcome: 'hold', reason: 'runner-scripts-changed' };
     await retainTerminal(outcome);
     return { ...outcome, stop: true };
   }
@@ -598,6 +627,9 @@ export const runAttempt = async (ctx, ports) => {
     return {
       outcome: terminalOutcome.outcome,
       reason: terminalOutcome.reason,
+      // `recordsOutcomeFields` is only ever non-empty for this one reason,
+      // so no other terminal outcome's returned shape gains a field here.
+      ...(terminalOutcome.reason === 'credential-in-attempt-records' ? recordsOutcomeFields : {}),
       stop:
         terminalJournaled === false ||
         interrupted ||
@@ -767,7 +799,13 @@ export const reconcileRunner = async (
 
   for (const record of attempts.listRecords({ commonDir })) {
     if (record.terminal) {
-      if (record.terminal.outcome?.reason === 'detached-liveness-unknown') return { stop: true };
+      // A sweep finding can replace the reason; `detachedLiveness` then
+      // carries the unresolved liveness.
+      if (
+        record.terminal.outcome?.reason === 'detached-liveness-unknown' ||
+        record.terminal.outcome?.detachedLiveness === 'unknown'
+      )
+        return { stop: true };
       if (record.terminal.outcome?.stopClass === 'found-reaped') {
         retainedTerminal = true;
         continue;
@@ -870,7 +908,7 @@ const gitResult = (args, cwd) => {
         cwd,
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'pipe'],
-        // RP-619 r4 S2 round 2: the same minimal allowlist S1 gives a DoD
+        // RP-619 r4 S2: the same minimal allowlist S1 gives a DoD
         // check (reused, not re-spelled), never the runner's full ambient
         // `process.env` — `withoutGitLocation` still strips `GIT_DIR` et al.
         // on top, though the allowlist never carries one of those names.
@@ -1375,7 +1413,7 @@ const sweepAttemptDirectoryForSecrets = ({ attemptDir, tokenValues }) => {
 // `config.mjs` never lets this setting coexist with `claudeTokenFile`.
 // Shared by the read below and the mid-attempt rotation re-read
 // (`verifyAttemptDiffPort`'s own `rotatedOpencodeKey`), one message set
-// rather than two copies. RP-683 round 2: `minLength: 16` refuses a
+// rather than two copies. RP-683: `minLength: 16` refuses a
 // trivially short value at attempt start, before `opencode` is ever
 // invoked — `readCredentialFile` otherwise accepts any single non-empty
 // line, however short.
@@ -1668,7 +1706,7 @@ const runCliAttempt = async ({
   // check runs (`runAttempt`'s own `ports.verifyAttemptDiff` seam, above).
   // `scopeKey`/`itemConfig` are the same lookup `ctx.allow` above already made.
   const verifyAttemptDiffPort = async () => {
-    // RP-683 review gap 4 — immediately before the pushed-diff sweep below,
+    // RP-683 — immediately before the pushed-diff sweep below,
     // re-read `opencodeKeyFile`: a rotation that happened strictly after
     // this process's own earlier read (above, before the session) is
     // otherwise a value the sweep has never heard of. A re-read that fails

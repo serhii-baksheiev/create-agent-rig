@@ -12,7 +12,7 @@ import {
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it, type TestContext } from 'vitest';
 import { gitEnv } from '../../packages/cli/src/lib/git-env.js';
 import { modeBitsDeny, skipUnless, symlinksAvailable } from '../helpers/env.js';
@@ -38,6 +38,34 @@ import { stubCommand } from '../helpers/stub-command.js';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const universal = path.join(repoRoot, 'templates', 'agent-os', 'universal');
+const unattendedFlagModuleUrl = pathToFileURL(
+  path.join(universal, '.claude', 'scripts', 'unattended-flag.mjs'),
+).href;
+const loadUnattended = () => import(unattendedFlagModuleUrl);
+const attemptEntries = async (root: string) => {
+  try {
+    return await readdir(path.join(root, '.git', 'rig-runner', 'attempts'));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw error;
+  }
+};
+// Defensive, best-effort cleanup for a path that ends with the unattended
+// flag still armed (a retained-ownership hold never clears it) — mirrors
+// `runner-cli.test.ts`'s own finally blocks for the same holds, so a run of
+// this file never leaves a mirrored flag behind in a real home.
+const clearAnyOwnedFlag = async (root: string) => {
+  const records = await attemptEntries(root);
+  const recordFile = records.length === 1 ? records[0] : null;
+  if (!recordFile) return;
+  const record = JSON.parse(
+    await readFile(path.join(root, '.git', 'rig-runner', 'attempts', recordFile), 'utf8'),
+  ) as { worktree?: unknown };
+  if (typeof record.worktree === 'string') {
+    const { clearUnattended } = await loadUnattended();
+    clearUnattended({ HOME: path.join(root, 'home'), CLAUDE_PROJECT_DIR: record.worktree });
+  }
+};
 
 const onlyOnDarwinArm64 = (): { ok: boolean; reason: string } => ({
   ok: process.platform === 'darwin' && process.arch === 'arm64',
@@ -792,28 +820,58 @@ describe('RP-683 — early holds, unreadable entries, the two bounds, a symlink 
       'gh',
       "process.stderr.write('none of the git remotes configured for this repository point to a known GitHub host\\n'); return { exitCode: 1 };",
     );
-    let result: Result;
+    // The attempt's own worktree path is reconstructed from its token
+    // (`runner.mjs`'s own `runner-${ticket.id}-${tokenPrefix}` naming) rather
+    // than read back off a record the runner may have already reconciled
+    // away by the time this test inspects it — the same deterministic path
+    // the write-side flag scoping used, so this assertion covers the flag's
+    // actual state rather than only the journal's report of it.
+    let worktree: string | null = null;
     try {
-      result = await invoke(rig.root, {
-        ...rig.env,
-        ...gh.env,
-        PATH: `${rig.bin}${path.delimiter}${gh.bin}${path.delimiter}${process.env.PATH ?? ''}`,
+      let result: Result;
+      try {
+        result = await invoke(rig.root, {
+          ...rig.env,
+          ...gh.env,
+          PATH: `${rig.bin}${path.delimiter}${gh.bin}${path.delimiter}${process.env.PATH ?? ''}`,
+        });
+      } finally {
+        gh.restore();
+      }
+
+      expect(result.code, `${result.stdout}\n${result.stderr}`).toBe(0);
+      const mainJournal = path.join(rig.runDir, 'events.jsonl');
+      const allEvents = await journalEventsBelow(rig.runDir);
+      const terminals = allEvents.filter(
+        ({ file, event }) => file === mainJournal && event.kind === 'attempt-terminal',
+      );
+      expect(terminals).toHaveLength(1);
+      expect(terminals[0]?.event.data).toMatchObject({
+        outcome: 'hold',
+        reason: 'attempt-records-bound',
+      });
+
+      const attemptTokens = await readdir(path.join(rig.runDir, 'attempts'));
+      const token = attemptTokens[0];
+      expect(token, 'one attempt directory must exist to read the token from').toBeDefined();
+      worktree = path.join(
+        rig.root,
+        '.claude',
+        'worktrees',
+        `runner-${TITLE}-${token!.slice(0, 8)}`,
+      );
+      const { readUnattended } = await loadUnattended();
+      expect(
+        readUnattended({ HOME: path.join(rig.root, 'home'), CLAUDE_PROJECT_DIR: worktree }),
+      ).toEqual({
+        on: false,
       });
     } finally {
-      gh.restore();
+      if (worktree) {
+        const { clearUnattended } = await loadUnattended();
+        clearUnattended({ HOME: path.join(rig.root, 'home'), CLAUDE_PROJECT_DIR: worktree });
+      }
     }
-
-    expect(result.code, `${result.stdout}\n${result.stderr}`).toBe(0);
-    const mainJournal = path.join(rig.runDir, 'events.jsonl');
-    const allEvents = await journalEventsBelow(rig.runDir);
-    const terminals = allEvents.filter(
-      ({ file, event }) => file === mainJournal && event.kind === 'attempt-terminal',
-    );
-    expect(terminals).toHaveLength(1);
-    expect(terminals[0]?.event.data).toMatchObject({
-      outcome: 'hold',
-      reason: 'attempt-records-bound',
-    });
   });
 
   it('a symlink in the attempt directory pointing outside it, at a file holding the key, is not followed, never deleted, and does not hold the attempt', async (ctx) => {
@@ -924,4 +982,155 @@ describe('RP-683 — early holds, unreadable entries, the two bounds, a symlink 
   it('a file holding only the reversed form of the key holds credential-in-attempt-records', async (ctx) => {
     await runEncodedFormCase(ctx, 'reversed', reversedForm);
   });
+});
+
+// The `run` branch writes the leak file, corrupts the attempt's own journal
+// with a line `JSON.parse` cannot read, then finishes an otherwise ordinary
+// clean push — isolating the malformed line as the only abnormal thing
+// besides the leak itself.
+const malformedJournalScript = (): string =>
+  [
+    ...beforeStartScriptLines(),
+    "if (args[0] === 'run') {",
+    '  const record = {',
+    "    kind: 'load',",
+    '    pluginFile: `${info.checkoutDir}/.opencode/plugins/rig-guard/index.js`,',
+    '    digest: info.pluginDigest,',
+    '    cwd: process.cwd(),',
+    '    pid: process.pid,',
+    '  };',
+    '  appendFileSync(`${runDir}/opencode-guard.jsonl`, `${JSON.stringify(record)}\\n`);',
+    `  writeFileSync(\`\${runDir}/${LEAKED_FILE_NAME}\`, process.env.OPENCODE_API_KEY ?? '');`,
+    "  appendFileSync(`${runDir}/events.jsonl`, 'not a journal record\\n');",
+    "  const plan = readFileSync('PLAN.md', 'utf8').split('\\n');",
+    '  const selected = plan.findIndex((line) => /\\[runner-owned\\]/i.test(line));',
+    '  if (selected >= 0) plan.splice(selected, 1);',
+    "  writeFileSync('PLAN.md', plan.join('\\n'));",
+    "  writeFileSync('clean.txt', 'nothing to see here');",
+    "  exec('git', ['add', 'PLAN.md', 'clean.txt']);",
+    "  exec('git', ['commit', '-m', 'resolve the queued item']);",
+    "  exec('git', ['push', 'origin', 'HEAD']);",
+    '  const stepFinish = {',
+    "    type: 'step_finish',",
+    '    part: { tokens: { input: 1, output: 1, reasoning: 0, cache: { read: 0, write: 0 } }, cost: 0 },',
+    '  };',
+    '  process.stdout.write(`${JSON.stringify(stepFinish)}\\n`);',
+    "  process.stdout.write(`${JSON.stringify({ type: 'probe', note: 'clean' })}\\n`);",
+    '  process.exit(0);',
+    '}',
+    '',
+  ].join('\n');
+
+// A stand-in for `check-run.mjs` that skips the real dispatch entirely: it
+// reads the `--attempt-dir` the runner always passes it, writes the leaked
+// key there itself, and exits 0 without ever appending the `check-result`
+// event the real wrapper would — the same shape `runner-cli.test.ts`'s own
+// "retains native ownership when check-run exits cleanly without the
+// required runner report" stub produces for the Claude harness. `readRun`
+// then finds no matching event, `child.wait` resolves `null`, and the real
+// `detachedLiveness: () => 'unknown'` wiring (runner.mjs) applies exactly as
+// it would after any other check-run exit nobody can confirm a report for.
+const reportlessCheckRunScript = (leakValuePath: string): string =>
+  [
+    "import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';",
+    "const childArgs = process.argv.slice(process.argv.indexOf('--') + 1);",
+    "const attemptDir = childArgs[childArgs.indexOf('--attempt-dir') + 1];",
+    'mkdirSync(attemptDir, { recursive: true });',
+    `writeFileSync(\`\${attemptDir}/${LEAKED_FILE_NAME}\`, readFileSync(${JSON.stringify(leakValuePath)}, 'utf8'));`,
+    'process.exit(0);',
+    '',
+  ].join('\n');
+
+describe('RP-683 — a throw or an unreported check-run still reaches the attempt-records sweep', () => {
+  it('a malformed line the session appended to its own journal ends the runner nonzero with the leaked file removed', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwinArm64().ok, onlyOnDarwinArm64().reason);
+    const keyRoot = await mkdtemp(
+      path.join(tmpdir(), 'runner-opencode-key-attempt-records-throw-'),
+    );
+    roots.push(keyRoot);
+    const keyValue = ['rp683', 'malformed', 'journal', 'key', 'value'].join('-');
+    const keyFile = path.join(keyRoot, 'opencode-key');
+    await writeFile(keyFile, keyValue, { encoding: 'utf8', mode: 0o600 });
+
+    const rig = await fixture(keyFile, { script: malformedJournalScript() });
+    const gh = await stubCommand(
+      'gh',
+      "process.stderr.write('none of the git remotes configured for this repository point to a known GitHub host\\n'); return { exitCode: 1 };",
+    );
+    try {
+      let result: Result;
+      try {
+        result = await invoke(rig.root, {
+          ...rig.env,
+          ...gh.env,
+          PATH: `${rig.bin}${path.delimiter}${gh.bin}${path.delimiter}${process.env.PATH ?? ''}`,
+        });
+      } finally {
+        gh.restore();
+      }
+
+      // `run-journal.mjs`'s `readRun` refuses a journal it cannot parse
+      // (RunJournalError) before `runAttempt` ever reaches the sweep that
+      // would otherwise remove this file — the runner exits nonzero with
+      // the file still on disk.
+      expect(result.code).not.toBe(0);
+      const attemptFiles = await filesBelow(path.join(rig.runDir, 'attempts'));
+      expect(attemptFiles.map((file) => path.basename(file))).not.toContain(LEAKED_FILE_NAME);
+    } finally {
+      await clearAnyOwnedFlag(rig.root);
+    }
+  }, 60000);
+
+  it('a check-run that exits without ever reporting still holds credential-in-attempt-records and removes the leaked file', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwinArm64().ok, onlyOnDarwinArm64().reason);
+    const keyRoot = await mkdtemp(
+      path.join(tmpdir(), 'runner-opencode-key-attempt-records-reportless-'),
+    );
+    roots.push(keyRoot);
+    const keyValue = ['rp683', 'reportless', 'check-run', 'key', 'value'].join('-');
+    const keyFile = path.join(keyRoot, 'opencode-key');
+    await writeFile(keyFile, keyValue, { encoding: 'utf8', mode: 0o600 });
+    const leakValuePath = path.join(keyRoot, 'leak-value-for-stub.txt');
+    await writeFile(leakValuePath, keyValue, 'utf8');
+
+    const rig = await fixture(keyFile, { leak: false });
+    await writeFile(
+      path.join(rig.root, '.claude', 'scripts', 'check-run.mjs'),
+      reportlessCheckRunScript(leakValuePath),
+      'utf8',
+    );
+    const gh = await stubCommand(
+      'gh',
+      "process.stderr.write('none of the git remotes configured for this repository point to a known GitHub host\\n'); return { exitCode: 1 };",
+    );
+    try {
+      let result: Result;
+      try {
+        result = await invoke(rig.root, {
+          ...rig.env,
+          ...gh.env,
+          PATH: `${rig.bin}${path.delimiter}${gh.bin}${path.delimiter}${process.env.PATH ?? ''}`,
+        });
+      } finally {
+        gh.restore();
+      }
+
+      expect(result.code, `${result.stdout}\n${result.stderr}`).toBe(0);
+      const mainJournal = path.join(rig.runDir, 'events.jsonl');
+      const allEvents = await journalEventsBelow(rig.runDir);
+      const terminals = allEvents.filter(
+        ({ file, event }) => file === mainJournal && event.kind === 'attempt-terminal',
+      );
+      expect(terminals).toHaveLength(1);
+      expect(terminals[0]?.event.data).toMatchObject({
+        outcome: 'hold',
+        reason: 'credential-in-attempt-records',
+      });
+
+      const attemptFiles = await filesBelow(path.join(rig.runDir, 'attempts'));
+      expect(attemptFiles.map((file) => path.basename(file))).not.toContain(LEAKED_FILE_NAME);
+    } finally {
+      await clearAnyOwnedFlag(rig.root);
+    }
+  }, 60000);
 });

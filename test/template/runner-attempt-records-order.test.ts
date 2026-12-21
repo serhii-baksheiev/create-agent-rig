@@ -98,7 +98,11 @@ describe('a check-run child the runner cannot confirm live still reaches the att
     });
 
     expect(result).toEqual(
-      expect.objectContaining({ outcome: 'hold', reason: 'credential-in-attempt-records' }),
+      expect.objectContaining({
+        outcome: 'hold',
+        reason: 'credential-in-attempt-records',
+        detachedLiveness: 'unknown',
+      }),
     );
   });
 
@@ -121,7 +125,11 @@ describe('a check-run child the runner cannot confirm live still reaches the att
     });
 
     expect(result).toEqual(
-      expect.objectContaining({ outcome: 'hold', reason: 'attempt-records-unreadable' }),
+      expect.objectContaining({
+        outcome: 'hold',
+        reason: 'attempt-records-unreadable',
+        detachedLiveness: 'unknown',
+      }),
     );
   });
 
@@ -144,7 +152,11 @@ describe('a check-run child the runner cannot confirm live still reaches the att
     });
 
     expect(result).toEqual(
-      expect.objectContaining({ outcome: 'hold', reason: 'attempt-records-bound' }),
+      expect.objectContaining({
+        outcome: 'hold',
+        reason: 'attempt-records-bound',
+        detachedLiveness: 'unknown',
+      }),
     );
   });
 
@@ -200,27 +212,163 @@ describe('a verifyScripts mismatch and an attempt-records sweep finding on the s
     });
   };
 
-  it('a credential hit outranks the scripts-changed hold', async () => {
-    const result = await runWithSweepOutcome({ outcome: 'hit' });
+  it('a credential hit still runs the scripts check, and a mismatch is recorded beside the credential reason rather than replacing it', async () => {
+    const { runAttempt } = await loadRunner();
+    const ctx = context();
+    const armedRef = { armed: false };
+    let verifyScriptsCalls = 0;
+    let commentCalls = 0;
+
+    const result = await runAttempt(ctx, {
+      ...basePorts(ctx, armedRef),
+      adapter: {
+        comment: () => {
+          commentCalls += 1;
+          return { ok: true, journalInstead: null };
+        },
+      },
+      child: { run: runChild, wait: () => cleanCheckResult },
+      readDigest: () => ({
+        init: { trusted: true, servers: [], count: 0 },
+        usage: { source: 'result', numTurns: 1 },
+      }),
+      sweepAttemptRecords: () => ({ outcome: 'hit', recordsRemoved: true }),
+      verifyScripts: async () => {
+        verifyScriptsCalls += 1;
+        return { ok: false };
+      },
+    });
 
     expect(result).toEqual(
-      expect.objectContaining({ outcome: 'hold', reason: 'credential-in-attempt-records' }),
+      expect.objectContaining({
+        outcome: 'hold',
+        reason: 'credential-in-attempt-records',
+        recordsRemoved: true,
+        runnerScriptsChanged: true,
+        stop: true,
+      }),
     );
+    expect(verifyScriptsCalls).toBe(1);
+    // the only comment call on this path is the 'acquired' projection made
+    // before the sweep ever ran; no terminal is ever projected to the tracker
+    expect(commentCalls).toBe(1);
+    expect(armedRef.armed).toBe(true);
   });
 
-  it('pinning: an unreadable attempt directory leaves the scripts-changed hold in place', async () => {
+  it('a credential hit whose scripts check reports clean carries no scripts-changed marker, and clears the flag', async () => {
+    const { runAttempt } = await loadRunner();
+    const ctx = context();
+    const armedRef = { armed: false };
+    let verifyScriptsCalls = 0;
+
+    const result = await runAttempt(ctx, {
+      ...basePorts(ctx, armedRef),
+      child: { run: runChild, wait: () => cleanCheckResult },
+      readDigest: () => ({
+        init: { trusted: true, servers: [], count: 0 },
+        usage: { source: 'result', numTurns: 1 },
+      }),
+      sweepAttemptRecords: () => ({ outcome: 'hit', recordsRemoved: true }),
+      verifyScripts: async () => {
+        verifyScriptsCalls += 1;
+        return { ok: true };
+      },
+    });
+
+    expect(result).toEqual(
+      expect.objectContaining({
+        outcome: 'hold',
+        reason: 'credential-in-attempt-records',
+        recordsRemoved: true,
+      }),
+    );
+    expect(result).not.toHaveProperty('runnerScriptsChanged');
+    expect(verifyScriptsCalls).toBe(1);
+    expect(armedRef.armed).toBe(false);
+  });
+
+  it('pinning: an unreadable attempt directory leaves the scripts-changed hold in place, naming the records outcome it found', async () => {
     const result = await runWithSweepOutcome({ outcome: 'unreadable' });
 
     expect(result).toEqual(
-      expect.objectContaining({ outcome: 'hold', reason: 'runner-scripts-changed' }),
+      expect.objectContaining({
+        outcome: 'hold',
+        reason: 'runner-scripts-changed',
+        attemptRecords: 'unreadable',
+      }),
     );
   });
 
-  it('pinning: an over-bound attempt directory leaves the scripts-changed hold in place', async () => {
+  it('pinning: an over-bound attempt directory leaves the scripts-changed hold in place, naming the records outcome it found', async () => {
     const result = await runWithSweepOutcome({ outcome: 'bound' });
 
     expect(result).toEqual(
-      expect.objectContaining({ outcome: 'hold', reason: 'runner-scripts-changed' }),
+      expect.objectContaining({
+        outcome: 'hold',
+        reason: 'runner-scripts-changed',
+        attemptRecords: 'bound',
+      }),
     );
+  });
+});
+
+describe('a throw from the check-run child or its registration still reaches the attempt-records sweep', () => {
+  it('a wait() rejection is preceded by exactly one sweep call, and runAttempt rejects with the same error', async () => {
+    const { runAttempt } = await loadRunner();
+    const ctx = context();
+    const armedRef = { armed: false };
+    let sweepCalls = 0;
+    const waitError = new Error('malformed events.jsonl line');
+
+    await expect(
+      runAttempt(ctx, {
+        ...basePorts(ctx, armedRef),
+        child: {
+          run: runChild,
+          wait: () => {
+            throw waitError;
+          },
+        },
+        readDigest: () => {
+          throw new Error('reached past the throw this test pins');
+        },
+        sweepAttemptRecords: () => {
+          sweepCalls += 1;
+          return { outcome: 'clean' };
+        },
+      }),
+    ).rejects.toBe(waitError);
+
+    expect(sweepCalls).toBe(1);
+  });
+
+  it('an attempts.register() rejection after the check-run child spawns is preceded by exactly one sweep call, and runAttempt rejects with the same error', async () => {
+    const { runAttempt } = await loadRunner();
+    const ctx = context();
+    const armedRef = { armed: false };
+    let sweepCalls = 0;
+    const registerError = new Error('register failed');
+
+    await expect(
+      runAttempt(ctx, {
+        ...basePorts(ctx, armedRef),
+        attempts: {
+          ...baseAttempts(),
+          register: () => {
+            throw registerError;
+          },
+        },
+        child: { run: runChild, wait: () => null, detachedLiveness: () => 'unknown' },
+        readDigest: () => {
+          throw new Error('reached past the throw this test pins');
+        },
+        sweepAttemptRecords: () => {
+          sweepCalls += 1;
+          return { outcome: 'clean' };
+        },
+      }),
+    ).rejects.toBe(registerError);
+
+    expect(sweepCalls).toBe(1);
   });
 });

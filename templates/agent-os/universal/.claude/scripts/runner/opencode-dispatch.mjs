@@ -1068,7 +1068,7 @@ export async function runOpencodeExec({
     // spawned run keeps RIG_RUN_DIR".
     const beforeStartEnv = { ...sessionEnv };
     delete beforeStartEnv.RIG_RUN_DIR;
-    // RP-683 review gap 3: `--version` is a before-start capability probe,
+    // RP-683: `--version` is a before-start capability probe,
     // never a call that needs an identity — owner decision of 2026-12-21.
     // The three other before-start calls (`auth list`, `models`,
     // `debug config`) answer from the configured account and keep the key.
