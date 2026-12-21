@@ -177,6 +177,12 @@ by the runner script: rig runner: not a sandbox — sessions run with the operat
 Rationale and the two further limits that follow from it:
 `docs/decisions/runner-layer.md`, "Threat model and limits".
 
+A runner item may name the exact rulebook documents its session may edit,
+via `items[<key>].allow` in `runner.json`; an item with no list edits none —
+`test/template/runner-verify.test.ts` (absent in a generated rig) › "refuses
+any changed rulebook path for an item with no allow list at all". Detail:
+`docs/decisions/runner-layer.md`, the amendment to Decision 2.
+
 **A queue claim is advisory, not a lock.** Selecting an item through the
 adapter records that a session took it up; nothing about the mechanism is
 transactional, and nothing prevents two sessions from claiming the same item
