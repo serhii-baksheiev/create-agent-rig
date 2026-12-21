@@ -478,8 +478,8 @@ export const runAttempt = async (ctx, ports) => {
   }
   const stopClass = stopClassOf(checkResult, { interrupted });
 
-  // The attempt directory is searched for the configured credential once
-  // the session child has ended, before any terminal reason is decided.
+  // The attempt directory is searched for the configured credential
+  // before any terminal reason is decided.
   let recordsSweep;
   let recordsReason = null;
   if (typeof ports.sweepAttemptRecords === 'function') {
@@ -1713,9 +1713,8 @@ const runCliAttempt = async ({
     // the file's own rules never fails the attempt for that alone — only
     // the value already read at the start keeps being swept. The attempt
     // directory itself is already swept generically, in `runAttempt`
-    // (`ports.sweepAttemptRecords`, below), using the un-rotated value —
-    // that sweep runs once the session child ends, well before this port
-    // is even reached.
+    // (`ports.sweepAttemptRecords`, below), using the un-rotated value,
+    // before this port is reached.
     let rotatedOpencodeKey;
     if (typeof config.opencodeKeyFile === 'string') {
       try {
@@ -1796,9 +1795,8 @@ const runCliAttempt = async ({
     // the block above `runCliAttempt` for the full rationale and the tests
     // it drives.
     verifyScripts: () => ({ ok: scriptsUnchanged(root, scriptsSnapshot) }),
-    // RP-683 — the attempt directory itself, swept once the session child
-    // has ended, for every outcome (the generic `runAttempt` call site,
-    // before its `runner-scripts-changed`/terminal-outcome early returns):
+    // RP-683 — the attempt directory itself, swept from `runAttempt` before
+    // any terminal reason is decided:
     // a credential left in a file there, never committed or pushed, is a
     // leak no diff-only sweep can see. Uses the un-rotated `claudeToken`/
     // `opencodeKey` read at attempt start — a rotation strictly after this

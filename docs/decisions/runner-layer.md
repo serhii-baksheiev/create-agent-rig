@@ -612,8 +612,7 @@ model is still not part of Decision 8.
   cannot confirm the check-run child itself has ended, the session may
   still be writing, so a write made after that point is never searched. A
   throw while waiting for the child, or from registering it, still runs
-  the search exactly once before the same error is rethrown, and the
-  runner exits with no terminal record for the attempt — same file ›
+  the search exactly once before the same error is rethrown — same file ›
   "a wait() rejection is preceded by exactly one sweep call, and
   runAttempt rejects with the same error" and › "an attempts.register() rejection after the check-run child spawns is preceded by exactly one sweep call, and runAttempt rejects with the same error", and through the real runner
   CLI, `test/template/runner-opencode-key-attempt-records.test.ts` (absent
@@ -664,8 +663,7 @@ model is still not part of Decision 8.
   instead of replacing it, ending the attempt the same retain-only way a
   plain `runner-scripts-changed` hold does — same file › "a credential hit
   still runs the scripts check, and a mismatch is recorded beside the
-  credential reason rather than replacing it". A symlinked entry is excluded, never followed —
-  same file › "a symlink in the attempt directory pointing outside it, at a
+  credential reason rather than replacing it". A symlinked entry is excluded, never followed — `test/template/runner-opencode-key-attempt-records.test.ts` (absent in a generated rig) › "a symlink in the attempt directory pointing outside it, at a
   file holding the key, is not followed, never deleted, and does not hold
   the attempt". `opencodeKeyFile` is re-read immediately before the
   pushed-diff sweep above (not this one), so a rotation mid-session is still

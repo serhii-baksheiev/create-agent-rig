@@ -2555,8 +2555,7 @@ provider ownership`); the only delivery path this contract covers is a
   check-run child itself has ended, the session may still be writing, so
   a write made after that point is never searched. A throw while waiting
   for the child, or from registering it, still runs the search exactly
-  once before the same error is rethrown, and the runner exits with no
-  terminal record for the attempt — same file › "a wait() rejection is
+  once before the same error is rethrown — same file › "a wait() rejection is
   preceded by exactly one sweep call, and runAttempt rejects with the
   same error" and › "an attempts.register() rejection after the check-run child spawns is preceded by exactly one sweep call, and runAttempt rejects with the same error", and through the real runner CLI,
   `test/template/runner-opencode-key-attempt-records.test.ts` › "a

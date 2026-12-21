@@ -820,13 +820,6 @@ describe('RP-683 — early holds, unreadable entries, the two bounds, a symlink 
       'gh',
       "process.stderr.write('none of the git remotes configured for this repository point to a known GitHub host\\n'); return { exitCode: 1 };",
     );
-    // The attempt's own worktree path is reconstructed from its token
-    // (`runner.mjs`'s own `runner-${ticket.id}-${tokenPrefix}` naming) rather
-    // than read back off a record the runner may have already reconciled
-    // away by the time this test inspects it — the same deterministic path
-    // the write-side flag scoping used, so this assertion covers the flag's
-    // actual state rather than only the journal's report of it.
-    let worktree: string | null = null;
     try {
       let result: Result;
       try {
@@ -851,26 +844,18 @@ describe('RP-683 — early holds, unreadable entries, the two bounds, a symlink 
         reason: 'attempt-records-bound',
       });
 
-      const attemptTokens = await readdir(path.join(rig.runDir, 'attempts'));
-      const token = attemptTokens[0];
-      expect(token, 'one attempt directory must exist to read the token from').toBeDefined();
-      worktree = path.join(
-        rig.root,
-        '.claude',
-        'worktrees',
-        `runner-${TITLE}-${token!.slice(0, 8)}`,
-      );
-      const { readUnattended } = await loadUnattended();
-      expect(
-        readUnattended({ HOME: path.join(rig.root, 'home'), CLAUDE_PROJECT_DIR: worktree }),
-      ).toEqual({
-        on: false,
-      });
-    } finally {
-      if (worktree) {
-        const { clearUnattended } = await loadUnattended();
-        clearUnattended({ HOME: path.join(rig.root, 'home'), CLAUDE_PROJECT_DIR: worktree });
+      // Every flag name carries `UNATTENDED`, whichever checkout it is scoped to.
+      const homeClaudeDir = path.join(rig.root, 'home', '.claude');
+      let homeEntries: string[];
+      try {
+        homeEntries = await readdir(homeClaudeDir);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') homeEntries = [];
+        else throw error;
       }
+      expect(homeEntries.filter((name) => name.includes('UNATTENDED'))).toEqual([]);
+    } finally {
+      await clearAnyOwnedFlag(rig.root);
     }
   });
 
@@ -1069,10 +1054,6 @@ describe('RP-683 — a throw or an unreported check-run still reaches the attemp
         gh.restore();
       }
 
-      // `run-journal.mjs`'s `readRun` refuses a journal it cannot parse
-      // (RunJournalError) before `runAttempt` ever reaches the sweep that
-      // would otherwise remove this file — the runner exits nonzero with
-      // the file still on disk.
       expect(result.code).not.toBe(0);
       const attemptFiles = await filesBelow(path.join(rig.runDir, 'attempts'));
       expect(attemptFiles.map((file) => path.basename(file))).not.toContain(LEAKED_FILE_NAME);
