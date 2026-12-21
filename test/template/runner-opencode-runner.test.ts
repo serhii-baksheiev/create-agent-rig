@@ -141,7 +141,18 @@ const waitForAttemptTerminal = async (
   const { readRun } = await import(runJournalUrl);
   const runDir = path.join(root, '.claude', 'runs', 'cli');
   const child = spawn(process.execPath, ['.claude/scripts/runner/runner.mjs'], { cwd: root, env });
-  await new Promise<void>((resolve) => child.once('exit', () => resolve()));
+  const STDERR_TAIL_LIMIT = 2000;
+  let stderrTail = '';
+  child.stderr?.on('data', (chunk: Buffer) => {
+    stderrTail = (stderrTail + chunk.toString('utf8')).slice(-STDERR_TAIL_LIMIT);
+  });
+  let exitCode: number | null = null;
+  await new Promise<void>((resolve) =>
+    child.once('exit', (code) => {
+      exitCode = code;
+      resolve();
+    }),
+  );
   const deadline = Date.now() + timeoutMs;
   let found: Record<string, unknown> | undefined;
   while (!found && Date.now() < deadline) {
@@ -154,7 +165,11 @@ const waitForAttemptTerminal = async (
     }
     if (!found) await new Promise((resolve) => setTimeout(resolve, 15));
   }
-  if (!found) throw new Error('attempt-terminal was never recorded within the bound');
+  if (!found) {
+    throw new Error(
+      `attempt-terminal was never recorded within the bound (child exit code: ${exitCode}, stderr tail: ${stderrTail})`,
+    );
+  }
   return found;
 };
 
@@ -307,7 +322,7 @@ describe('RP-680 — a dispatcher reason outside the opencode- prefix pattern is
   // import. Guarded the same way the real file's own CLI entry is: only when
   // this file is run directly (`node opencode-dispatch.mjs exec ...`), never
   // on import.
-  const writeFakeDispatcher = (root: string, lastLine: string): Promise<void> =>
+  const writeFakeDispatcher = (root: string, stderrText: string): Promise<void> =>
     writeFile(
       path.join(root, '.claude', 'scripts', 'runner', 'opencode-dispatch.mjs'),
       "import { pathToFileURL } from 'node:url';\n" +
@@ -315,7 +330,7 @@ describe('RP-680 — a dispatcher reason outside the opencode- prefix pattern is
         'export const exceedsOpencodeCeiling = () => ({ exceeded: false, reason: null });\n' +
         'export const buildOpencodePrompt = (item) => item;\n' +
         'if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {\n' +
-        `  process.stderr.write(${JSON.stringify(`${lastLine}\n`)});\n` +
+        `  process.stderr.write(${JSON.stringify(stderrText)});\n` +
         '  process.exit(3);\n' +
         '}\n',
       'utf8',
@@ -331,7 +346,7 @@ describe('RP-680 — a dispatcher reason outside the opencode- prefix pattern is
     });
     const gh = await stubCommand('gh', NOT_GITHUB_HOST);
     const hex = `a${randomBytes(20).toString('hex').slice(1)}`;
-    await writeFakeDispatcher(rig.root, hex);
+    await writeFakeDispatcher(rig.root, `${hex}\n`);
 
     let terminal: Record<string, unknown>;
     try {
@@ -353,7 +368,7 @@ describe('RP-680 — a dispatcher reason outside the opencode- prefix pattern is
       opencodeModel: 'opencode/test-model',
     });
     const gh = await stubCommand('gh', NOT_GITHUB_HOST);
-    await writeFakeDispatcher(rig.root, 'opencode-spawn-port-failed: boom');
+    await writeFakeDispatcher(rig.root, 'opencode-spawn-port-failed: boom\n');
 
     let terminal: Record<string, unknown>;
     try {
@@ -375,18 +390,9 @@ describe('RP-680 — a dispatcher reason outside the opencode- prefix pattern is
       opencodeModel: 'opencode/test-model',
     });
     const gh = await stubCommand('gh', NOT_GITHUB_HOST);
-    await writeFile(
-      path.join(rig.root, '.claude', 'scripts', 'runner', 'opencode-dispatch.mjs'),
-      "import { pathToFileURL } from 'node:url';\n" +
-        'export const buildOpencodeArgv = () => [];\n' +
-        'export const exceedsOpencodeCeiling = () => ({ exceeded: false, reason: null });\n' +
-        'if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {\n' +
-        `  process.stderr.write(${JSON.stringify(
-          'opencode-first-line\nsome other text line\nopencode-last-line\n\n',
-        )});\n` +
-        '  process.exit(3);\n' +
-        '}\n',
-      'utf8',
+    await writeFakeDispatcher(
+      rig.root,
+      'opencode-first-line\nsome other text line\nopencode-last-line\n\n',
     );
 
     let terminal: Record<string, unknown>;
@@ -418,7 +424,7 @@ describe('RP-680 — a dispatcher reason outside the opencode- prefix pattern is
         opencodeModel: 'opencode/test-model',
       });
       const gh = await stubCommand('gh', NOT_GITHUB_HOST);
-      await writeFakeDispatcher(rig.root, lastLine);
+      await writeFakeDispatcher(rig.root, `${lastLine}\n`);
 
       let terminal: Record<string, unknown>;
       try {
