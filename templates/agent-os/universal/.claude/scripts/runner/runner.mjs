@@ -50,7 +50,7 @@ import { attributeDefaultMove } from './attribution.mjs';
 import { argvDigest, buildClaudeArgv, buildPrompt, exceedsCeiling, minimalChildEnv, readClaudeToken } from './claude-dispatch.mjs';
 import { runOutsideChecks } from './checks.mjs';
 import { loadRunnerConfig } from './config.mjs';
-import { buildOpencodeArgv, exceedsOpencodeCeiling } from './opencode-dispatch.mjs';
+import { buildOpencodeArgv, exceedsOpencodeCeiling, readOpencodeKey } from './opencode-dispatch.mjs';
 import { outcomeOf } from './observer.mjs';
 import { compileScope } from './scope.mjs';
 import { release } from './attempts.mjs';
@@ -1275,6 +1275,12 @@ const runCliAttempt = async ({
 }) => {
   const claudeToken =
     typeof config.claudeTokenFile === 'string' ? await readClaudeToken(config.claudeTokenFile) : undefined;
+  // RP-683: read the same way, for the same purpose — joining the
+  // pushed-diff credential sweep below — never passed to the child through
+  // this process; `opencode-dispatch.mjs exec` reads `opencodeKeyFile` for
+  // itself.
+  const opencodeKey =
+    typeof config.opencodeKeyFile === 'string' ? await readOpencodeKey(config.opencodeKeyFile) : undefined;
   const commonDir = commonDirOf(root);
   attemptRecordPathOf(commonDir, ticket.id);
   const token = randomUUID();
@@ -1569,7 +1575,7 @@ const runCliAttempt = async ({
       base: ctx.baseSha,
       head: expectedHead,
       scope: compiled.scope,
-      tokenValues: typeof claudeToken === 'string' ? [claudeToken] : [],
+      tokenValues: [claudeToken, opencodeKey].filter((value) => typeof value === 'string'),
       // RP-685: the selected item's own allow list, or none at all —
       // `verifyAttemptDiff` itself refuses any rulebook path when this is
       // empty, never defaulting one open.

@@ -689,6 +689,62 @@ describe('RP-680 — before-start exec calls carry the session env (minus RIG_RU
   });
 });
 
+describe('RP-683 — an opencodeKey reaches every before-start exec call and the spawned run as OPENCODE_API_KEY; nothing does without one', () => {
+  // Assembled at runtime, never a literal name/value pair, per this
+  // repository's own credential scanner.
+  const keyValue = ['fixture', 'opencode', 'key', 'value'].join('-');
+
+  it('every before-start exec call and the spawned run carry OPENCODE_API_KEY when opencodeKey is configured', async () => {
+    const { runOpencodeExec } = await load();
+    const fixture = await buildFixture();
+    const execCalls: Array<{ argv: string[]; env?: Record<string, string> }> = [];
+    let spawnEnv: Record<string, string> | undefined;
+    const ports = basePorts(fixture, (_argv, options) => {
+      spawnEnv = (options as { env?: Record<string, string> } | undefined)?.env;
+      fixture.writeAttestationSync([loadRecordFor(fixture)]);
+      return startFixtureChild([stepFinish()], { exitCode: 0 }, options);
+    });
+    const innerExec = ports.exec;
+    ports.exec = (argv: string[], options?: { env?: Record<string, string> }) => {
+      execCalls.push({ argv, env: options?.env });
+      return innerExec(argv);
+    };
+
+    const result = await runOpencodeExec({ ...baseOptions(fixture, ports), opencodeKey: keyValue });
+
+    expect(result.ok).toBe(true);
+    expect(execCalls.length).toBeGreaterThanOrEqual(4);
+    for (const call of execCalls) {
+      expect(call.env?.OPENCODE_API_KEY, JSON.stringify(call.argv)).toBe(keyValue);
+    }
+    expect(spawnEnv?.OPENCODE_API_KEY).toBe(keyValue);
+  });
+
+  it('REGRESSION CONTROL — no variable whose name starts OPENCODE_ reaches any child when opencodeKey is absent', async () => {
+    const { runOpencodeExec } = await load();
+    const fixture = await buildFixture();
+    const execCalls: Array<{ argv: string[]; env?: Record<string, string> }> = [];
+    let spawnEnv: Record<string, string> | undefined;
+    const ports = basePorts(fixture, (_argv, options) => {
+      spawnEnv = (options as { env?: Record<string, string> } | undefined)?.env;
+      fixture.writeAttestationSync([loadRecordFor(fixture)]);
+      return startFixtureChild([stepFinish()], { exitCode: 0 }, options);
+    });
+    const innerExec = ports.exec;
+    ports.exec = (argv: string[], options?: { env?: Record<string, string> }) => {
+      execCalls.push({ argv, env: options?.env });
+      return innerExec(argv);
+    };
+
+    const result = await runOpencodeExec(baseOptions(fixture, ports));
+
+    expect(result.ok).toBe(true);
+    for (const env of [...execCalls.map((call) => call.env), spawnEnv]) {
+      expect(Object.keys(env ?? {}).some((name) => name.startsWith('OPENCODE_'))).toBe(false);
+    }
+  });
+});
+
 describe('RP-680 — a pre-existing attestation or acceptance file holds before any spawn', () => {
   it('a load record already on disk before runOpencodeExec is ever called holds, and the child is never spawned', async () => {
     const { runOpencodeExec } = await load();

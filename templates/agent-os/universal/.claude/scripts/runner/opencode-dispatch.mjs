@@ -41,9 +41,29 @@ import { tmpdir, userInfo } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadRunnerConfig } from './config.mjs';
+import { readCredentialFile } from './claude-dispatch.mjs';
 import { ATTESTATION_FILE, ACCEPTANCE_FILE, resolveGuardedPaths } from './opencode-guard.mjs';
 
 export { ATTESTATION_FILE, ACCEPTANCE_FILE };
+
+/**
+ * Reads `config.opencodeKeyFile` under the same rules `readClaudeToken`
+ * enforces (`claude-dispatch.mjs`'s shared `readCredentialFile`) — one rule
+ * set, reused rather than copied (`invariants.md`, "one mechanism, one
+ * implementation"). Every failure shape collapses to the single
+ * `opencode-key-file-invalid` reason: unlike the Claude token, this reader
+ * has no caller that distinguishes among them.
+ *
+ * @param {string} keyFilePath
+ * @returns {Promise<string>}
+ */
+export const readOpencodeKey = async (keyFilePath) => {
+  try {
+    return await readCredentialFile(keyFilePath);
+  } catch {
+    throw new Error('opencode-key-file-invalid');
+  }
+};
 
 /**
  * The closed, exactly-eleven-name session environment Decision 8 gives an
@@ -578,25 +598,38 @@ export function checkOpencodeVersion({ exec }) {
 // (`invariants.md`, "no recursion over input... one forward pass").
 const ANSI_ESCAPE = new RegExp(String.fromCharCode(27) + '\\[[0-9;]*m', 'g');
 
+// RP-683, probe 12/13/14 (this item's own measurements): with
+// `OPENCODE_API_KEY` set, the real binary's `auth list --standalone` prints
+// exactly these two lines — never the no-key `No authenticated integrations`
+// form.
+const OPENCODE_KEY_AUTH_LINES =
+  'OpenCode Go  OPENCODE_API_KEY  environment\nOpenCode  OPENCODE_API_KEY  environment';
+
 /**
- * @param {{ exec: (argv: string[]) => { status: number, stdout: string } }} ports
+ * @param {{ exec: (argv: string[]) => { status: number, stdout: string }, hasKey?: boolean }} ports
  * @returns {{ ok: true } | { ok: false, reason: string }}
  */
-export function checkOpencodeAuth({ exec }) {
+export function checkOpencodeAuth({ exec, hasKey = false }) {
   const result = exec(['opencode', 'auth', 'list', '--standalone']);
   if (result.status !== 0) return { ok: false, reason: 'opencode-auth-not-clean' };
   const stripped = result.stdout.replace(ANSI_ESCAPE, '').trim();
-  if (stripped !== 'No authenticated integrations') {
+  const expected = hasKey ? OPENCODE_KEY_AUTH_LINES : 'No authenticated integrations';
+  if (stripped !== expected) {
     return { ok: false, reason: 'opencode-auth-not-clean' };
   }
   return { ok: true };
 }
 
+// RP-683: with a key configured, `opencode-go/*` models are a real, expected
+// answer alongside `opencode/*` — never accepted without one.
+const OPENCODE_MODEL_PROVIDERS = Object.freeze(['opencode']);
+const OPENCODE_KEY_MODEL_PROVIDERS = Object.freeze(['opencode', 'opencode-go']);
+
 /**
- * @param {{ exec: (argv: string[]) => { status: number, stdout: string } }} ports
+ * @param {{ exec: (argv: string[]) => { status: number, stdout: string }, hasKey?: boolean }} ports
  * @returns {{ ok: true } | { ok: false, reason: string }}
  */
-export function checkOpencodeModels({ exec }) {
+export function checkOpencodeModels({ exec, hasKey = false }) {
   const result = exec(['opencode', 'models', '--standalone']);
   if (result.status !== 0) return { ok: false, reason: 'opencode-models-unverified' };
   const lines = result.stdout
@@ -604,6 +637,7 @@ export function checkOpencodeModels({ exec }) {
     .map((line) => line.trim())
     .filter((line) => line.length > 0);
   if (lines.length === 0) return { ok: false, reason: 'opencode-models-unverified' };
+  const allowedProviders = hasKey ? OPENCODE_KEY_MODEL_PROVIDERS : OPENCODE_MODEL_PROVIDERS;
   // A line with no "/" at all has `indexOf('/') === -1`; `slice(0, -1)` then
   // drops only the line's own last character rather than refusing outright,
   // which let a 9-character line with no slash, "opencodeX", slice down to
@@ -612,11 +646,11 @@ export function checkOpencodeModels({ exec }) {
   // `test/template/runner-opencode-before-start.test.ts` (absent in a
   // generated rig) › "a model line with no "/" at all holds, even one that
   // slices down to "opencode" by accident".
-  const everyModelIsOpencode = lines.every((line) => {
+  const everyModelAllowed = lines.every((line) => {
     const slashIndex = line.indexOf('/');
-    return slashIndex > 0 && line.slice(0, slashIndex) === 'opencode';
+    return slashIndex > 0 && allowedProviders.includes(line.slice(0, slashIndex));
   });
-  if (!everyModelIsOpencode) return { ok: false, reason: 'opencode-models-unverified' };
+  if (!everyModelAllowed) return { ok: false, reason: 'opencode-models-unverified' };
   return { ok: true };
 }
 
@@ -744,15 +778,24 @@ export function checkConfigSources({ exec, expectedDirs }) {
 }
 
 /**
+ * RP-683: with `{ hasKey: true }`, the one additional name `OPENCODE_API_KEY`
+ * is also allowed — never silently accepted either way on its own (absent
+ * the flag, a twelve-name env is still a mismatch; present the flag, an
+ * eleven-name env missing the key is still a mismatch too).
+ *
  * @param {Record<string, string>} env
+ * @param {{ hasKey?: boolean }} [options]
  * @returns {{ ok: true } | { ok: false, reason: string }}
  */
-export function checkSessionEnvNames(env) {
+export function checkSessionEnvNames(env, { hasKey = false } = {}) {
+  const allowedNames = hasKey
+    ? [...OPENCODE_SESSION_ENV_NAMES, 'OPENCODE_API_KEY']
+    : OPENCODE_SESSION_ENV_NAMES;
   const keys = Object.keys(env);
-  if (keys.length !== OPENCODE_SESSION_ENV_NAMES.length) {
+  if (keys.length !== allowedNames.length) {
     return { ok: false, reason: 'opencode-session-env-mismatch' };
   }
-  const allowed = new Set(OPENCODE_SESSION_ENV_NAMES);
+  const allowed = new Set(allowedNames);
   for (const key of keys) {
     if (!allowed.has(key)) return { ok: false, reason: 'opencode-session-env-mismatch' };
   }
@@ -782,10 +825,19 @@ export function checkSessionEnvNames(env) {
  *   worktreeSnapshot: Record<string, string>,
  *   expectedConfigDirs: string[],
  *   sessionEnv: Record<string, string>,
+ *   hasKey?: boolean,
  * }} ports
  * @returns {Promise<{ ok: true } | { ok: false, reason: string }>}
  */
 export async function runOpencodeBeforeStartChecks(ports) {
+  // RP-683: whether `sessionEnv` itself carries `OPENCODE_API_KEY` is read
+  // from the env the caller already built, never a second, independent
+  // flag — `checkSessionEnvNames` only has to confirm no OTHER stray name
+  // crept in alongside whichever one the caller put there. `ports.hasKey`,
+  // separately, is the caller's own claim about what the REAL `opencode`
+  // binary will answer once that key reaches it — `checkOpencodeAuth`/
+  // `checkOpencodeModels` have no way to derive that from `sessionEnv` alone.
+  const sessionHasKey = Object.hasOwn(ports.sessionEnv ?? {}, 'OPENCODE_API_KEY');
   const steps = [
     () => checkOpencodeHost(ports.host),
     () => checkSystemWidePaths({ exists: ports.exists, accountName: ports.accountName }),
@@ -795,10 +847,10 @@ export async function runOpencodeBeforeStartChecks(ports) {
         checkout: ports.checkoutSnapshot,
         worktree: ports.worktreeSnapshot,
       }),
-    () => checkSessionEnvNames(ports.sessionEnv),
+    () => checkSessionEnvNames(ports.sessionEnv, { hasKey: sessionHasKey }),
     () => checkOpencodeVersion({ exec: ports.exec }),
-    () => checkOpencodeAuth({ exec: ports.exec }),
-    () => checkOpencodeModels({ exec: ports.exec }),
+    () => checkOpencodeAuth({ exec: ports.exec, hasKey: ports.hasKey }),
+    () => checkOpencodeModels({ exec: ports.exec, hasKey: ports.hasKey }),
     () => checkConfigSources({ exec: ports.exec, expectedDirs: ports.expectedConfigDirs }),
   ];
 
@@ -885,6 +937,7 @@ function readOpencodeAttestationRecords(attemptDir) {
  *   acceptanceTimeoutMs: number,
  *   sessionTimeoutMs: number,
  *   maxStreamTotalBytes?: number,
+ *   opencodeKey?: string,
  *   ports: {
  *     host: { platform: string, arch: string },
  *     exec: (argv: string[]) => { status: number, stdout: string },
@@ -897,6 +950,7 @@ function readOpencodeAttestationRecords(attemptDir) {
  *     worktreeSnapshot: () => Record<string, string>,
  *     git: (args: string[]) => { status: number, stdout: string },
  *     spawn: (argv: string[], options: { cwd: string, env: Record<string, string> }) => import('node:child_process').ChildProcess,
+ *     hasKey?: boolean,
  *   },
  * }} options
  * @returns {Promise<{ ok: true, reason: null } | { ok: false, reason: string }>}
@@ -910,8 +964,15 @@ export async function runOpencodeExec({
   acceptanceTimeoutMs,
   sessionTimeoutMs,
   maxStreamTotalBytes = MAX_OPENCODE_STREAM_TOTAL_BYTES,
+  opencodeKey,
   ports,
 }) {
+  // RP-683: a non-empty `opencodeKey` is merged into the session environment
+  // once, here — every downstream use (the before-start exec calls, the
+  // spawned run itself, and `checkSessionEnvNames`' own leak check) reads
+  // this SAME `sessionEnv`, never a second, independently-built env that
+  // could drift from it.
+  const hasOpencodeKey = typeof opencodeKey === 'string' && opencodeKey !== '';
   // Taken once: the before-start worktree-match check and the post-session
   // drift check both compare against THIS snapshot, never a second fresh
   // read of the same moment (`invariants.md`, "one mechanism, one
@@ -936,6 +997,7 @@ export async function runOpencodeExec({
   // removed after its own success".
   const homeRoot = createOpencodeHomeRoot();
   const sessionEnv = buildOpencodeSessionEnv({ attemptDir, homeRoot });
+  if (hasOpencodeKey) sessionEnv.OPENCODE_API_KEY = opencodeKey;
 
   try {
     // Created, and mode-restricted, before any before-start check runs —
@@ -1005,6 +1067,7 @@ export async function runOpencodeExec({
             ? ports.expectedConfigDirs(sessionEnv)
             : ports.expectedConfigDirs,
         sessionEnv,
+        hasKey: ports.hasKey,
       });
     } catch (error) {
       return { ok: false, reason: `opencode-before-start-port-failed: ${error?.message ?? error}` };
@@ -1139,6 +1202,16 @@ export async function runOpencodeExec({
 
       const handleLine = (lineBuf) => {
         firstLineArrived = true;
+        // RP-683: checked first, before this line is parsed or retained
+        // anywhere — a single bounded scan (`Buffer#includes`) over a line
+        // already capped at `MAX_OPENCODE_STREAM_LINE_BYTES`, never stored
+        // in `events` (so never reaches session-digest.json) and never
+        // echoed to this process's own stdout/stderr (only the fixed reason
+        // string is).
+        if (hasOpencodeKey && lineBuf.includes(opencodeKey)) {
+          finish({ ok: false, reason: 'opencode-key-in-stream' });
+          return;
+        }
         if (lineBuf.length > MAX_OPENCODE_STREAM_LINE_BYTES) {
           finish({ ok: false, reason: 'opencode-stream-line-too-long' });
           return;
@@ -1513,6 +1586,21 @@ async function runOpencodeExecCli(attemptDir, configPath, promptFile, scriptPath
     return 3;
   }
 
+  // RP-683: read before any `opencode` call — `config.mjs` already refused
+  // this key alongside any harness but "opencode", and `readOpencodeKey`
+  // enforces the file itself (regular, owner-only mode, size bound, exactly
+  // one non-empty line) under the same rules `claudeTokenFile` has.
+  let opencodeKey;
+  const hasKey = typeof config.opencodeKeyFile === 'string';
+  if (hasKey) {
+    try {
+      opencodeKey = await readOpencodeKey(config.opencodeKeyFile);
+    } catch (error) {
+      process.stderr.write(`${error.message}\n`);
+      return 3;
+    }
+  }
+
   // Derived from this script's own invocation path (`scriptPath`, the exact
   // `process.argv[1]` the caller used) — three directories up from
   // `.claude/scripts/runner/opencode-dispatch.mjs` — never from `cwd` (that
@@ -1598,6 +1686,7 @@ async function runOpencodeExecCli(attemptDir, configPath, promptFile, scriptPath
     config,
     acceptanceTimeoutMs: 30_000,
     sessionTimeoutMs,
+    opencodeKey,
     ports: {
       host: { platform: process.platform, arch: process.arch },
       exec: (argv, options) => execOpencodeCheck(argv, options),
@@ -1612,6 +1701,7 @@ async function runOpencodeExecCli(attemptDir, configPath, promptFile, scriptPath
         snapshotFileHashes({ root: worktree, paths: [...guardedPaths, ...worktreeOpencodeFiles] }),
       git: (args, options) => gitInCheckoutPort(args, options),
       spawn: (argv, options) => spawn('opencode', argv, { ...options, stdio: ['pipe', 'pipe', 'ignore'] }),
+      hasKey,
     },
   });
 

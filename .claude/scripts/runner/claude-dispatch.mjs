@@ -387,40 +387,62 @@ const parseClaudeToken = (text, { invalid, control }) => {
 };
 
 /**
- * Reads `config.claudeTokenFile` (RP-619 P5, owner decision c25903): a
- * regular file, not a symlink (lstat, never a followed `stat`), mode
- * `& 0o077 === 0` (no group/other access), containing exactly one
- * non-empty line (a single trailing newline is tolerated). The caller
- * (`runExec` below) is the only place the returned value is used.
+ * Reads a one-line credential file under the `claudeTokenFile` rules (RP-619
+ * P5, owner decision c25903): a regular file, not a symlink (lstat, never a
+ * followed `stat`), mode `& 0o077 === 0` (no group/other access), containing
+ * exactly one non-empty line (a single trailing newline is tolerated), within
+ * `maxBytes`. Shared by `readClaudeToken` below and, via RP-683,
+ * `opencode-dispatch.mjs`'s own key reader — one rule set, not a second copy
+ * (`invariants.md`, "one mechanism, one implementation"). The four messages
+ * are overridable so each caller can name its own credential in its own
+ * refusal text; `readClaudeToken` keeps the original `claudeTokenFile`
+ * wording by leaving them at their defaults.
  *
- * @param {string} tokenFilePath
+ * @param {string} filePath
+ * @param {{ maxBytes?: number, notRegularMessage?: string, modeMessage?: string, sizeMessage?: string, invalidLineMessage?: string, controlMessage?: string }} [options]
  * @returns {Promise<string>}
  */
-export const readClaudeToken = async (tokenFilePath) => {
-  const tokenStat = await lstat(tokenFilePath);
-  if (!tokenStat.isFile() || tokenStat.isSymbolicLink()) {
-    throw new Error('claudeTokenFile must be a regular file, not a symlink');
+export const readCredentialFile = async (
+  filePath,
+  {
+    maxBytes = MAX_CLAUDE_TOKEN_FILE_BYTES,
+    notRegularMessage = 'claudeTokenFile must be a regular file, not a symlink',
+    modeMessage = 'claudeTokenFile must be readable by its owner only (mode 0600 or stricter)',
+    sizeMessage = 'claudeTokenFile exceeds its size bound',
+    invalidLineMessage = 'claudeTokenFile must contain exactly one non-empty line',
+    controlMessage = 'refusing a credential file containing a disallowed control byte',
+  } = {},
+) => {
+  const fileStat = await lstat(filePath);
+  if (!fileStat.isFile() || fileStat.isSymbolicLink()) {
+    throw new Error(notRegularMessage);
   }
-  if ((tokenStat.mode & 0o077) !== 0) {
-    throw new Error('claudeTokenFile must be readable by its owner only (mode 0600 or stricter)');
+  if ((fileStat.mode & 0o077) !== 0) {
+    throw new Error(modeMessage);
   }
-  if (!Number.isSafeInteger(tokenStat.size) || tokenStat.size < 0 || tokenStat.size > MAX_CLAUDE_TOKEN_FILE_BYTES) {
-    throw new Error('claudeTokenFile exceeds its size bound');
+  if (!Number.isSafeInteger(fileStat.size) || fileStat.size < 0 || fileStat.size > maxBytes) {
+    throw new Error(sizeMessage);
   }
-  const handle = await open(tokenFilePath, 'r');
+  const handle = await open(filePath, 'r');
   let text;
   try {
-    const bytes = Buffer.alloc(tokenStat.size);
+    const bytes = Buffer.alloc(fileStat.size);
     await handle.read(bytes, 0, bytes.length, 0);
     text = bytes.toString('utf8');
   } finally {
     await handle.close();
   }
-  return parseClaudeToken(text, {
-    invalid: 'claudeTokenFile must contain exactly one non-empty line',
-    control: 'refusing a credential file containing a disallowed control byte',
-  });
+  return parseClaudeToken(text, { invalid: invalidLineMessage, control: controlMessage });
 };
+
+/**
+ * Reads `config.claudeTokenFile` under `readCredentialFile`'s rules. The
+ * caller (`runExec` below) is the only place the returned value is used.
+ *
+ * @param {string} tokenFilePath
+ * @returns {Promise<string>}
+ */
+export const readClaudeToken = (tokenFilePath) => readCredentialFile(tokenFilePath);
 
 const readClaudeTokenFromStdin = async () => {
   const chunks = [];

@@ -142,6 +142,7 @@ const CLOSED_KEYS = Object.freeze([
   'items',
   'harness',
   'opencodeModel',
+  'opencodeKeyFile',
 ]);
 
 // RP-680 round 1 (680b-r1-security): restricted to this character set —
@@ -158,13 +159,21 @@ const OPENCODE_MODEL_CHARSET = /^[A-Za-z0-9._/-]+$/;
 // `claude` (any letter case) — on ANY provider, so a provider alias that
 // fronts a Claude model under a different name is refused by the same rule,
 // not only the `opencode` one.
-const isValidOpencodeModel = (value) => {
+//
+// RP-683: provider `opencode-go` is also accepted, but only when
+// `opencodeKeyFile` is configured — the subscription login the item's
+// probes measured needs that one environment credential to resolve to any
+// `opencode-go/*` model at all (Decision 8 amendment). `opencode` itself
+// never requires it.
+const isValidOpencodeModel = (value, { hasOpencodeKeyFile = false } = {}) => {
   if (typeof value !== 'string' || value === '') return false;
   if (!OPENCODE_MODEL_CHARSET.test(value)) return false;
   if (/claude/i.test(value)) return false;
   const slashIndex = value.indexOf('/');
   if (slashIndex <= 0 || slashIndex === value.length - 1) return false;
-  return value.slice(0, slashIndex) === 'opencode';
+  const provider = value.slice(0, slashIndex);
+  if (provider === 'opencode') return true;
+  return provider === 'opencode-go' && hasOpencodeKeyFile;
 };
 
 const ITEM_ENTRY_KEYS = Object.freeze(['scope', 'allow']);
@@ -310,19 +319,36 @@ export function loadRunnerConfig(text) {
     return { ok: false, reason: 'invalid-harness' };
   }
   if (harness === 'opencode') {
-    if (!isValidOpencodeModel(parsed.opencodeModel)) {
+    // RP-683: opencodeKeyFile is an absolute path, shape-checked here —
+    // `opencode-dispatch.mjs` is where it is read and used, under the same
+    // rules `claudeTokenFile` already has (see that file's own reader).
+    const hasOpencodeKeyFile = Object.hasOwn(parsed, 'opencodeKeyFile');
+    if (
+      hasOpencodeKeyFile &&
+      (typeof parsed.opencodeKeyFile !== 'string' ||
+        parsed.opencodeKeyFile === '' ||
+        !isAbsolute(parsed.opencodeKeyFile))
+    ) {
+      return { ok: false, reason: 'invalid-opencode-key-file' };
+    }
+    if (!isValidOpencodeModel(parsed.opencodeModel, { hasOpencodeKeyFile })) {
       return { ok: false, reason: 'invalid-opencode-model' };
     }
-    // RP-680 round 1 (680b-r1-code): no credential reaches an OpenCode
-    // session (Decision 8) — a configured claudeTokenFile alongside
+    // RP-680 round 1 (680b-r1-code): no Claude credential reaches an
+    // OpenCode session (Decision 8) — a configured claudeTokenFile alongside
     // harness: "opencode" is dead configuration that contradicts that, not
     // merely unused.
     if (Object.hasOwn(parsed, 'claudeTokenFile')) {
       return { ok: false, reason: 'invalid-claude-token-file' };
     }
-  } else if (Object.hasOwn(parsed, 'opencodeModel')) {
-    // Never silently ignored under harness: "claude" (or absent).
-    return { ok: false, reason: 'invalid-opencode-model' };
+  } else {
+    if (Object.hasOwn(parsed, 'opencodeModel')) {
+      // Never silently ignored under harness: "claude" (or absent).
+      return { ok: false, reason: 'invalid-opencode-model' };
+    }
+    if (Object.hasOwn(parsed, 'opencodeKeyFile')) {
+      return { ok: false, reason: 'invalid-opencode-key-file' };
+    }
   }
 
   const config = { ...RUNNER_CONFIG_DEFAULTS, ...parsed };

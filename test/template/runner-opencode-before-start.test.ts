@@ -158,6 +158,60 @@ describe('RP-680 — checkOpencodeAuth holds unless the standalone auth list is 
   });
 });
 
+describe('RP-683 — checkOpencodeAuth, with a key configured, expects exactly the measured two-line OPENCODE_API_KEY answer', () => {
+  it('the exact measured two-line answer (colour codes stripped) passes with { hasKey: true }', async () => {
+    const { checkOpencodeAuth } = await load();
+
+    const stdout =
+      '\u001b[32mOpenCode Go  OPENCODE_API_KEY  environment\u001b[0m\n' +
+      'OpenCode  OPENCODE_API_KEY  environment\n';
+    const result = checkOpencodeAuth({ exec: () => ({ status: 0, stdout }), hasKey: true });
+
+    expect(result).toEqual({ ok: true });
+  });
+
+  it('today\'s no-key answer, a missing line, an extra line, and a line not ending "environment" all hold with { hasKey: true }', async () => {
+    const { checkOpencodeAuth } = await load();
+
+    const rows: Array<[string, string]> = [
+      ["today's no-key answer", 'No authenticated integrations\n'],
+      ['only the OpenCode Go line', 'OpenCode Go  OPENCODE_API_KEY  environment\n'],
+      [
+        'an extra third line',
+        'OpenCode Go  OPENCODE_API_KEY  environment\nOpenCode  OPENCODE_API_KEY  environment\nextra\n',
+      ],
+      [
+        'a line not ending "environment"',
+        'OpenCode Go  OPENCODE_API_KEY  somewhere-else\nOpenCode  OPENCODE_API_KEY  environment\n',
+      ],
+    ];
+    for (const [label, stdout] of rows) {
+      const result = checkOpencodeAuth({ exec: () => ({ status: 0, stdout }), hasKey: true });
+      expect(result.ok, label).toBe(false);
+      // Today's existing no-key mismatch reason — never a newly invented one.
+      expect((result as { reason: string }).reason, label).toBe('opencode-auth-not-clean');
+    }
+  });
+
+  it('control: hasKey absent (or false) still expects "No authenticated integrations" exactly as today, and refuses the two-line answer', async () => {
+    const { checkOpencodeAuth } = await load();
+
+    const passing = checkOpencodeAuth({
+      exec: () => ({ status: 0, stdout: 'No authenticated integrations\n' }),
+    });
+    expect(passing).toEqual({ ok: true });
+
+    const twoLineWithNoKeyConfigured = checkOpencodeAuth({
+      exec: () => ({
+        status: 0,
+        stdout:
+          'OpenCode Go  OPENCODE_API_KEY  environment\nOpenCode  OPENCODE_API_KEY  environment\n',
+      }),
+    });
+    expect(twoLineWithNoKeyConfigured.ok).toBe(false);
+  });
+});
+
 describe('RP-680 — checkOpencodeModels holds unless every printed model has the opencode provider', () => {
   it('at least one model, every one prefixed opencode/, passes', async () => {
     const { checkOpencodeModels } = await load();
@@ -214,6 +268,41 @@ describe('RP-680 — checkOpencodeModels holds unless every printed model has th
 
     const result = checkOpencodeModels({
       exec: () => ({ status: 0, stdout: 'opencodeX\n' }),
+    });
+
+    expect(result.ok).toBe(false);
+  });
+});
+
+describe('RP-683 — checkOpencodeModels, with a key configured, accepts opencode AND opencode-go providers', () => {
+  it('every model under opencode or opencode-go passes with { hasKey: true }', async () => {
+    const { checkOpencodeModels } = await load();
+
+    const result = checkOpencodeModels({
+      exec: () => ({ status: 0, stdout: 'opencode/model-a\nopencode-go/kimi-k3\n' }),
+      hasKey: true,
+    });
+
+    expect(result).toEqual({ ok: true });
+  });
+
+  it("a model under a third provider holds with today's models-mismatch reason, even with { hasKey: true }", async () => {
+    const { checkOpencodeModels } = await load();
+
+    const result = checkOpencodeModels({
+      exec: () => ({ status: 0, stdout: 'opencode/model-a\nanthropic/other-model\n' }),
+      hasKey: true,
+    });
+
+    expect(result.ok).toBe(false);
+    expect((result as { reason: string }).reason).toBe('opencode-models-unverified');
+  });
+
+  it('control: hasKey absent (or false) still refuses an opencode-go model exactly as today', async () => {
+    const { checkOpencodeModels } = await load();
+
+    const result = checkOpencodeModels({
+      exec: () => ({ status: 0, stdout: 'opencode/model-a\nopencode-go/model-x\n' }),
     });
 
     expect(result.ok).toBe(false);
@@ -591,6 +680,43 @@ describe('RP-680 — checkSessionEnvNames holds on any name outside the session 
     const env = Object.fromEntries(names.map((name: string) => [name, 'x']));
 
     expect(checkSessionEnvNames(env).ok).toBe(false);
+  });
+});
+
+describe('RP-683 — checkSessionEnvNames accepts exactly one extra name, OPENCODE_API_KEY, when a key is configured', () => {
+  // Assembled at runtime, never a literal name/value pair, per this
+  // repository's own credential scanner.
+  const keyValue = ['fixture', 'opencode', 'key', 'value'].join('-');
+
+  it('the eleven names plus OPENCODE_API_KEY pass with { hasKey: true } only; neither side accepts it alone', async () => {
+    const { checkSessionEnvNames, OPENCODE_SESSION_ENV_NAMES } = await load();
+
+    const eleven = Object.fromEntries(
+      OPENCODE_SESSION_ENV_NAMES.map((name: string) => [name, 'x']),
+    );
+    const twelve: Record<string, string> = { ...eleven };
+    twelve.OPENCODE_API_KEY = keyValue;
+
+    expect(checkSessionEnvNames(twelve, { hasKey: true })).toEqual({ ok: true });
+    // The same twelve-name env, with hasKey not asserted, is still one name
+    // over the closed eleven — never silently accepted either way.
+    expect(checkSessionEnvNames(twelve).ok).toBe(false);
+    // hasKey: true with the key's own name missing is still a mismatch.
+    expect(checkSessionEnvNames(eleven, { hasKey: true }).ok).toBe(false);
+  });
+
+  it('a second, unrelated extra name alongside OPENCODE_API_KEY still holds even with { hasKey: true }', async () => {
+    const { checkSessionEnvNames, OPENCODE_SESSION_ENV_NAMES } = await load();
+
+    const eleven = Object.fromEntries(
+      OPENCODE_SESSION_ENV_NAMES.map((name: string) => [name, 'x']),
+    );
+    const withExtra: Record<string, string> = { ...eleven, EXTRA_NAME: 'x' };
+    withExtra.OPENCODE_API_KEY = keyValue;
+
+    const result = checkSessionEnvNames(withExtra, { hasKey: true });
+
+    expect(result.ok).toBe(false);
   });
 });
 

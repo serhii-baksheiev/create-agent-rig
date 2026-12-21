@@ -175,6 +175,124 @@ describe('RP-680 — loadRunnerConfig refuses opencodeModel present under harnes
   });
 });
 
+// Not a credential — a config file PATH, same convention as
+// fixturePathForClaudeTokenFile above.
+const fixturePathForOpencodeKeyFile = ['', 'abs', 'path', 'to', 'opencode', 'key'].join('/');
+
+describe('RP-683 — loadRunnerConfig validates opencodeKeyFile as an absolute path, only under harness: "opencode"', () => {
+  it('refuses a relative, empty, or non-string opencodeKeyFile', async () => {
+    const { loadRunnerConfig } = await load();
+
+    const empty = loadRunnerConfig(JSON.stringify({ ...MINIMAL_OPENCODE, opencodeKeyFile: '' }));
+    expect(empty).toEqual({ ok: false, reason: 'invalid-opencode-key-file' });
+
+    const relative = loadRunnerConfig(
+      JSON.stringify({ ...MINIMAL_OPENCODE, opencodeKeyFile: 'rel/opencodekey' }),
+    );
+    expect(relative).toEqual({ ok: false, reason: 'invalid-opencode-key-file' });
+
+    const notAString = loadRunnerConfig(
+      JSON.stringify({ ...MINIMAL_OPENCODE, opencodeKeyFile: 1 }),
+    );
+    expect(notAString).toEqual({ ok: false, reason: 'invalid-opencode-key-file' });
+
+    // Contrast: an absolute path passes this one rule.
+    const absolute = loadRunnerConfig(
+      JSON.stringify({ ...MINIMAL_OPENCODE, opencodeKeyFile: fixturePathForOpencodeKeyFile }),
+    );
+    expect(absolute).toMatchObject({
+      ok: true,
+      config: { opencodeKeyFile: fixturePathForOpencodeKeyFile },
+    });
+  });
+
+  it('refuses opencodeKeyFile under harness: "claude" or with no harness, even though the path shape alone is valid', async () => {
+    const { loadRunnerConfig } = await load();
+
+    const underClaude = loadRunnerConfig(
+      JSON.stringify({
+        ...MINIMAL_CLAUDE,
+        harness: 'claude',
+        opencodeKeyFile: fixturePathForOpencodeKeyFile,
+      }),
+    );
+    expect(underClaude).toEqual({ ok: false, reason: 'invalid-opencode-key-file' });
+
+    const noHarness = loadRunnerConfig(
+      JSON.stringify({ ...MINIMAL_CLAUDE, opencodeKeyFile: fixturePathForOpencodeKeyFile }),
+    );
+    expect(noHarness).toEqual({ ok: false, reason: 'invalid-opencode-key-file' });
+  });
+});
+
+describe('RP-683 — opencodeModel provider opencode-go requires a configured opencodeKeyFile; opencode never does', () => {
+  it('opencode-go/<model> is refused as invalid-opencode-model with no opencodeKeyFile configured', async () => {
+    const { loadRunnerConfig } = await load();
+
+    const result = loadRunnerConfig(
+      JSON.stringify({ ...MINIMAL_OPENCODE, opencodeModel: 'opencode-go/kimi-k3' }),
+    );
+
+    expect(result).toEqual({ ok: false, reason: 'invalid-opencode-model' });
+  });
+
+  it('opencode-go/<model> passes once opencodeKeyFile is configured', async () => {
+    const { loadRunnerConfig } = await load();
+
+    const result = loadRunnerConfig(
+      JSON.stringify({
+        ...MINIMAL_OPENCODE,
+        opencodeModel: 'opencode-go/kimi-k3',
+        opencodeKeyFile: fixturePathForOpencodeKeyFile,
+      }),
+    );
+
+    expect(result.ok).toBe(true);
+  });
+
+  it('opencode/<model> still passes once opencodeKeyFile is configured (unchanged by this rule)', async () => {
+    const { loadRunnerConfig } = await load();
+
+    const result = loadRunnerConfig(
+      JSON.stringify({
+        ...MINIMAL_OPENCODE,
+        opencodeModel: 'opencode/deepseek-v4.1-flash-free',
+        opencodeKeyFile: fixturePathForOpencodeKeyFile,
+      }),
+    );
+
+    expect(result.ok).toBe(true);
+  });
+
+  it('a provider naming neither opencode nor opencode-go stays invalid-opencode-model even with opencodeKeyFile configured', async () => {
+    const { loadRunnerConfig } = await load();
+
+    const result = loadRunnerConfig(
+      JSON.stringify({
+        ...MINIMAL_OPENCODE,
+        opencodeModel: 'anthropic/some-model',
+        opencodeKeyFile: fixturePathForOpencodeKeyFile,
+      }),
+    );
+
+    expect(result).toEqual({ ok: false, reason: 'invalid-opencode-model' });
+  });
+
+  it('a model name containing claude stays refused under opencode-go, even with opencodeKeyFile configured', async () => {
+    const { loadRunnerConfig } = await load();
+
+    const result = loadRunnerConfig(
+      JSON.stringify({
+        ...MINIMAL_OPENCODE,
+        opencodeModel: 'opencode-go/claude-sonnet-4',
+        opencodeKeyFile: fixturePathForOpencodeKeyFile,
+      }),
+    );
+
+    expect(result).toEqual({ ok: false, reason: 'invalid-opencode-model' });
+  });
+});
+
 describe('RP-680 — opencodeModel is limited to [A-Za-z0-9._/-]', () => {
   it('a model string containing a space, a newline, or any other character outside that set is refused', async () => {
     const { loadRunnerConfig } = await load();
