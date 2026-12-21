@@ -415,7 +415,7 @@ a thing is there, the limits at the end say so by name.
   passed before the start of that attempt. Its `init` field is a fixed
   value; those checks are what backs it —
   `test/template/runner-opencode-exec.test.ts` (absent in a generated rig) ›
-  "RP-680 — session-digest.json names the before-start checks that actually ran, matching the real exec call log rather than a constant".
+  "RP-680 — session-digest.json names the before-start checks that ran, matching the exec call log".
 - `maxBudgetUsd` is refused together with `harness: "opencode"`. The
   measured session reported a cost of 0 (probe 16's digest), so a cost
   ceiling would never stop one; `maxTurns` is the ceiling that applies —

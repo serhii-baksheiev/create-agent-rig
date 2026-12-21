@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { chmod, mkdir, mkdtemp, readFile, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -341,29 +341,23 @@ describe('RP-680 — writeAttemptGitConfig refuses a pre-existing attempt git co
     const dir = await tempDir('rig-opencode-gitcfg-exists-');
     const configPath = path.join(dir, 'opencode-git-config');
     await mkdir(configPath);
+    const modeBefore = (await stat(configPath)).mode;
     const calls: string[][] = [];
     const execFile = (_cmd: string, args: string[]) => {
       calls.push(args);
       return { status: 0, stdout: '' };
     };
 
-    let result;
-    try {
-      result = writeAttemptGitConfig({
-        path: configPath,
-        name: 'Operator',
-        email: 'operator@example.invalid',
-        execFile,
-      });
-    } finally {
-      // The current, buggy implementation chmods whatever path it is
-      // handed — restored before the fixture directory is removed in
-      // afterEach, so this test never breaks its own cleanup.
-      await chmod(configPath, 0o700);
-    }
+    const result = writeAttemptGitConfig({
+      path: configPath,
+      name: 'Operator',
+      email: 'operator@example.invalid',
+      execFile,
+    });
 
     expect(result).toEqual({ ok: false, reason: 'opencode-git-config-exists' });
     expect(calls).toEqual([]);
+    expect((await stat(configPath)).mode).toBe(modeBefore);
   });
 
   it('a pre-existing symlink at path is refused, and its target is never followed or written, through the real git binary', async (ctx) => {

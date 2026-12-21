@@ -326,6 +326,13 @@ describe('RP-680 — listFilesUnder treats an unreadable top-level directory as 
 
     expect(listFilesUnder(root, '.opencode')).toEqual([]);
   });
+
+  it('control: a missing top-level directory is simply no files, never null', async () => {
+    const { listFilesUnder } = await load();
+    const root = await tempDir('rig-opencode-top-missing-');
+
+    expect(listFilesUnder(root, '.opencode')).toEqual([]);
+  });
 });
 
 describe('listFilesUnder stops at its file cap', () => {

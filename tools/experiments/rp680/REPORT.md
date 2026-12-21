@@ -288,7 +288,7 @@ first load record. Artefact: `raw/probe19-start-order.jsonl`.
 
 | #   | Question                                                       | Result                                                                                                                                                                      |
 | --- | -------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 45  | Does the first stream line ever arrive before the load record? | No, in 30 of 30 starts. The load record came 284 to 390 ms after the spawn, the first line 974 to 3586 ms after it; the gap was 684 ms at the least, 1484 ms at the median. |
+| 45  | Does the first stream line ever arrive before the load record? | No, in 30 of 30 starts. The load record came 284 to 390 ms after the spawn, the first line 974 to 3586 ms after it; the gap was 684 ms at the least, 1459 ms at the median. |
 
 ## What follows for a dispatcher
 

@@ -178,9 +178,7 @@ describe('RP-680 — loadRunnerConfig refuses opencodeModel present under harnes
 describe('RP-680 — loadRunnerConfig refuses an explicit maxBudgetUsd together with harness: "opencode"', () => {
   // A real OpenCode session records costUsd: 0 even with real token usage
   // (tools/experiments/rp680/raw/probe16-dispatcher.digest.json) — so a
-  // configured maxBudgetUsd can never trip under this harness. Proposed
-  // reason word: 'opencode-budget-unsupported' (see this file's own report
-  // for why it is not the existing 'invalid-max-budget-usd').
+  // configured maxBudgetUsd can never trip under this harness.
   it('a maxBudgetUsd alongside the opencode harness is refused, though the value itself is valid', async () => {
     const { loadRunnerConfig } = await load();
 

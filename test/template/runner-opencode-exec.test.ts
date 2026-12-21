@@ -538,7 +538,7 @@ describe('RP-680 — opencode-dispatch.mjs "exec" CLI entry (Decision 8)', () =>
     expect(result.code).toBe(0);
   });
 
-  it('RP-680 — session-digest.json names the before-start checks that actually ran, matching the real exec call log rather than a constant', async (ctx) => {
+  it('RP-680 — session-digest.json names the before-start checks that ran, matching the exec call log', async (ctx) => {
     skipUnless(ctx, onlyOnDarwinArm64().ok, onlyOnDarwinArm64().reason);
     const fx = await buildFixture('clean');
 
