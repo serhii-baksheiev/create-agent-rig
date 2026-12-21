@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { aroundEach, beforeAll, describe, expect, it } from 'vitest';
+import { onlyOnWindows, skipUnless } from '../helpers/env.js';
 import { stubCommand, type StubHandle } from '../helpers/stub-command.js';
 
 // RP-222 — "Detect duplicate ticket branches and PRs before parallel work".
@@ -775,6 +776,10 @@ describe('duplicate-work CLI — real git evidence, a stubbed gh', () => {
     const noGhRoot = await mkdtemp(path.join(tmpdir(), 'duplicate-work-no-gh-'));
     await git(['init', '-q', '-b', 'master'], noGhRoot);
     await git(['remote', 'add', 'origin', 'bogus://example.invalid/acme/widgets.git'], noGhRoot);
+    // Skip git's similar-command scan for the unknown "remote-bogus" helper —
+    // on Windows it reads every PATH directory, which can make this
+    // fixture's `ls-remote` slow or time out.
+    await git(['config', '--local', 'help.autocorrect', 'never'], noGhRoot);
     const bin = await gitOnlyPath(noGhRoot);
     const env = hermeticEnv({ PATH: bin });
 
@@ -1411,13 +1416,13 @@ describe('duplicate-work CLI — a GitHub-looking origin', () => {
   // applicability now (see the "round 3: no URL heuristic" tests above), so
   // this fixture's `bogus://github.com/...` origin is no longer what makes
   // the PR source reachable. It earns its keep on a narrower, still-useful
-  // property instead: a `bogus://` scheme fails LOCALLY and immediately
-  // ("git: 'remote-bogus' is not a git command" — no DNS, no TCP, no hang)
-  // the moment anything tries to actually reach it, so `git ls-remote
-  // --heads origin` (the branch source) fails fast too, without touching the
-  // real network a sandboxed or offline run cannot rely on. These tests only
-  // assert on the `pr` source and the overall verdict/exit code, never on
-  // the `branch` source's status, for exactly that reason.
+  // property instead: a `bogus://` scheme fails locally, without the network
+  // ("git: 'remote-bogus' is not a git command"), so `git ls-remote --heads
+  // origin` (the branch source) fails fast too — the fixture also sets
+  // `help.autocorrect=never` so git skips the PATH-wide similar-command scan
+  // that failure would otherwise trigger (slow or timed-out on Windows).
+  // These tests only assert on the `pr` source and the overall verdict/exit
+  // code, never on the `branch` source's status, for exactly that reason.
   let ghRoot: string;
   let ghCheckout: string;
   const GH_OWN_BRANCH = 'feat/rp-9020-github-fixture';
@@ -1432,7 +1437,43 @@ describe('duplicate-work CLI — a GitHub-looking origin', () => {
     await git(['commit', '-q', '-m', 'seed'], ghCheckout);
     await git(['checkout', '-q', '-b', GH_OWN_BRANCH], ghCheckout);
     await git(['remote', 'add', 'origin', 'bogus://github.com/acme/widgets.git'], ghCheckout);
+    await git(['config', '--local', 'help.autocorrect', 'never'], ghCheckout);
   }, 20_000);
+
+  // Windows-only evidence (not an assertion) for how much of a bogus-origin
+  // `ls-remote` is git's own PATH-wide similar-command scan: two calls with
+  // the scan on, two with `help.autocorrect=never`, each killed at its own
+  // 30 s bound so a hang here can never stall the suite.
+  it('evidence only: bogus-origin ls-remote timing, scan on vs off', async (ctx) => {
+    skipUnless(ctx, onlyOnWindows().ok, onlyOnWindows().reason);
+    const MEASURE_TIMEOUT_MS = 30_000;
+    const scratch = await mkdtemp(path.join(tmpdir(), 'duplicate-work-gh-timing-'));
+    await git(['init', '-q', '-b', 'master'], scratch);
+    await git(['remote', 'add', 'origin', 'bogus://github.com/acme/widgets.git'], scratch);
+
+    const timedLsRemote = (extraArgs: string[]): Promise<string> =>
+      new Promise((resolve) => {
+        const start = Date.now();
+        execFile(
+          'git',
+          [...extraArgs, 'ls-remote', '--heads', 'origin'],
+          { cwd: scratch, env: withoutGitLocation(), timeout: MEASURE_TIMEOUT_MS },
+          (error) => {
+            const timedOut = Boolean(error) && (error as { killed?: boolean }).killed;
+            resolve(timedOut ? `>${MEASURE_TIMEOUT_MS}` : String(Date.now() - start));
+          },
+        );
+      });
+
+    const defaultMs = [await timedLsRemote([]), await timedLsRemote([])];
+    const neverMs = [
+      await timedLsRemote(['-c', 'help.autocorrect=never']),
+      await timedLsRemote(['-c', 'help.autocorrect=never']),
+    ];
+    console.info(
+      `bogus-origin ls-remote ms: default=[${defaultMs.join(',')}] never=[${neverMs.join(',')}]`,
+    );
+  }, 140_000);
 
   it("exit 0 — the checkout's own open PR (same repository) is excluded", async () => {
     const gh = await ghListing([

@@ -125,6 +125,10 @@ describe('RP-531: every gh child process is bounded, not just preflight.mjs and 
       root,
     );
     expect(remoteResult.code, remoteResult.out).toBe(0);
+    // Skip git's PATH-wide scan for the unknown "remote-bogus" helper,
+    // which can make this fixture's own `ls-remote` slow or time out.
+    const autocorrectResult = await git(['config', '--local', 'help.autocorrect', 'never'], root);
+    expect(autocorrectResult.code, autocorrectResult.out).toBe(0);
 
     const markerPath = path.join(root, 'gh-reached.marker');
     const stub = await stubCommand('gh', HANG_HANDLER);
