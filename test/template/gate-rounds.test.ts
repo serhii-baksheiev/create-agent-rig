@@ -2060,11 +2060,7 @@ describe('the counter is shared with every worktree, and on Windows a reader can
     }
   });
 
-  // RP-690 round 2: the first owner read's own `catch` swallows every error
-  // alike, including the benign race where the lock vanishes between the
-  // EEXIST open and this read. This pins that one case as staying benign: the
-  // acquire retries and succeeds, with no refusal produced at all.
-  it('retries and succeeds, with no refusal, when the lock vanishes between the EEXIST open and the first owner read', async () => {
+  it('records the round when the lock vanishes between the EEXIST open and the first owner read', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'rp688-vanished-lock-fixture-'));
     const roundsPath = path.join(root, 'gate-rounds.json');
     const lockPath = `${roundsPath}.lock`;
@@ -2129,12 +2125,7 @@ describe('the counter is shared with every worktree, and on Windows a reader can
     }
   });
 
-  // RP-690 round 2 (recheck ENOENT, the sibling of the first-read vanish
-  // above): the first owner read succeeds and the first liveness probe
-  // confirms the owner dead, then the lock file is gone (real ENOENT) when
-  // the recheck re-reads it. That is the benign already-gone case too: the
-  // acquire retries and succeeds, with no refusal produced at all.
-  it('retries and succeeds, with no refusal, when the lock vanishes between the first dead-owner probe and the recheck re-read', async () => {
+  it('records the round when the lock vanishes between the first dead-owner probe and the recheck re-read', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'rp688-second-owner-read-gone-'));
     const roundsPath = path.join(root, 'gate-rounds.json');
     const lockPath = `${roundsPath}.lock`;
@@ -2207,10 +2198,6 @@ describe('the counter is shared with every worktree, and on Windows a reader can
     }
   });
 
-  // RP-690 round 2: the same first-read `catch` swallows a real failure the
-  // same way it swallows the benign race above. These two inject a real
-  // failure instead and expect the `read-error` branch word plus the exact
-  // code, not a silent retry.
   it.each(['EBUSY', 'ENOTDIR'] as const)(
     'names the read-error branch and the %s code when the first owner read fails for a reason other than the lock being gone',
     async (injectedCode) => {
@@ -2283,11 +2270,6 @@ describe('the counter is shared with every worktree, and on Windows a reader can
     },
   );
 
-  // RP-690 round 2: removing a confirmed-dead owner's lock can fail too — a
-  // permissions change, a mount gone read-only — and that `catch` swallows
-  // every code alike. These two inject a real removal failure and expect the
-  // `remove-error` branch word plus the exact code, with the lock still on
-  // disk.
   it.each(['EPERM', 'ENOTEMPTY'] as const)(
     'names the remove-error branch and the %s code when removing a confirmed-dead lock owner fails',
     async (injectedCode) => {
@@ -2368,11 +2350,6 @@ describe('the counter is shared with every worktree, and on Windows a reader can
     },
   );
 
-  // RP-690 round 2 (table completeness): the `finally` block's own marker
-  // removal can fail too; the comment beside that catch says this is
-  // deliberately swallowed rather than becoming a second ownership judgement.
-  // This pins that claim: the dead owner is still reclaimed, the caller still
-  // succeeds, and the marker is left stranded on disk rather than reported.
   it('reclaims a confirmed-dead owner and still succeeds when removing the reclaim marker itself fails, leaving it stranded', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'rp688-stranded-janitor-fixture-'));
     const roundsPath = path.join(root, 'gate-rounds.json');
@@ -2447,11 +2424,6 @@ describe('the counter is shared with every worktree, and on Windows a reader can
     }
   });
 
-  // RP-690 round 2 (table completeness): the second liveness probe can fail
-  // for a reason the first one did not, with the owner confirmed dead on the
-  // first probe and unchanged on reread. This pins the resulting composite —
-  // the `recheck` branch word plus the second probe's own `probe-error` — as
-  // it already reads.
   it('names the recheck branch and a probe-error from the second liveness probe, when it fails differently than the first', async () => {
     // The prefix deliberately avoids "recheck" and "probe-error" (so the lock
     // path embedded in the message cannot satisfy either assertion by itself).
