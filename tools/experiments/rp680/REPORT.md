@@ -279,6 +279,17 @@ same free model. Artefacts: `raw/probe17-runner.*`.
 
 The push went to a local repository and needed no credential.
 
+## Probe 19 — which comes first at the start, the load record or the first stream line
+
+`probe19-start-order.mjs`: 30 starts of `opencode run` with the dispatcher's own
+session environment and command line, one prompt that asks for one word. For
+each start it times the first stream line and, polling every millisecond, the
+first load record. Artefact: `raw/probe19-start-order.jsonl`.
+
+| #   | Question                                                       | Result                                                                                                                                                                      |
+| --- | -------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 45  | Does the first stream line ever arrive before the load record? | No, in 30 of 30 starts. The load record came 284 to 390 ms after the spawn, the first line 974 to 3586 ms after it; the gap was 684 ms at the least, 1484 ms at the median. |
+
 ## What follows for a dispatcher
 
 1. **The guards can be the existing scripts.** A plugin that hands each call

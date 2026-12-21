@@ -1,10 +1,11 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { gitEnv } from '../../packages/cli/src/lib/git-env.js';
+import { skipUnless, symlinksAvailable } from '../helpers/env.js';
 import { removeFixture } from '../helpers/remove-fixture.js';
 
 /**
@@ -313,6 +314,98 @@ describe('RP-680 — writeAttemptGitConfig refuses a control character or line b
       .split('\n')
       .map((line) => line.split('=')[0]);
     expect(keys.sort()).toEqual(['user.email', 'user.name']);
+  });
+});
+
+describe('RP-680 — writeAttemptGitConfig refuses a pre-existing attempt git config, never overwriting or following it', () => {
+  it('a pre-existing regular file at path is refused, with its content left exactly as it was, through the real git binary', async () => {
+    const { writeAttemptGitConfig } = await load();
+    const dir = await tempDir('rig-opencode-gitcfg-exists-');
+    const configPath = path.join(dir, 'opencode-git-config');
+    const before = '[user]\n\tname = Attacker\n\temail = attacker@example.invalid\n';
+    await writeFile(configPath, before, 'utf8');
+
+    const result = writeAttemptGitConfig({
+      path: configPath,
+      name: 'Operator',
+      email: 'operator@example.invalid',
+      execFile: (cmd: string, args: string[]) => execFileSync(cmd, args, { env: gitEnv() }),
+    });
+
+    expect(result).toEqual({ ok: false, reason: 'opencode-git-config-exists' });
+    expect(await readFile(configPath, 'utf8')).toBe(before);
+  });
+
+  it('a pre-existing directory at path is refused the same way, and the stub execFile is never called', async () => {
+    const { writeAttemptGitConfig } = await load();
+    const dir = await tempDir('rig-opencode-gitcfg-exists-');
+    const configPath = path.join(dir, 'opencode-git-config');
+    await mkdir(configPath);
+    const calls: string[][] = [];
+    const execFile = (_cmd: string, args: string[]) => {
+      calls.push(args);
+      return { status: 0, stdout: '' };
+    };
+
+    let result;
+    try {
+      result = writeAttemptGitConfig({
+        path: configPath,
+        name: 'Operator',
+        email: 'operator@example.invalid',
+        execFile,
+      });
+    } finally {
+      // The current, buggy implementation chmods whatever path it is
+      // handed — restored before the fixture directory is removed in
+      // afterEach, so this test never breaks its own cleanup.
+      await chmod(configPath, 0o700);
+    }
+
+    expect(result).toEqual({ ok: false, reason: 'opencode-git-config-exists' });
+    expect(calls).toEqual([]);
+  });
+
+  it('a pre-existing symlink at path is refused, and its target is never followed or written, through the real git binary', async (ctx) => {
+    skipUnless(ctx, symlinksAvailable().ok, symlinksAvailable().reason);
+    const { writeAttemptGitConfig } = await load();
+    const dir = await tempDir('rig-opencode-gitcfg-exists-');
+    const decoy = path.join(dir, 'decoy-target');
+    const before = '[user]\n\tname = Decoy\n\temail = decoy@example.invalid\n';
+    await writeFile(decoy, before, 'utf8');
+    const configPath = path.join(dir, 'opencode-git-config');
+    await symlink(decoy, configPath);
+
+    const result = writeAttemptGitConfig({
+      path: configPath,
+      name: 'Operator',
+      email: 'operator@example.invalid',
+      execFile: (cmd: string, args: string[]) => execFileSync(cmd, args, { env: gitEnv() }),
+    });
+
+    expect(result).toEqual({ ok: false, reason: 'opencode-git-config-exists' });
+    expect(await readFile(decoy, 'utf8')).toBe(before);
+  });
+
+  it('control: an attempt directory without a pre-existing config gets the file written and returns ok: true', async () => {
+    const { writeAttemptGitConfig } = await load();
+    const dir = await tempDir('rig-opencode-gitcfg-fresh-');
+    const configPath = path.join(dir, 'opencode-git-config');
+    const calls: string[][] = [];
+    const execFile = (_cmd: string, args: string[]) => {
+      calls.push(args);
+      return { status: 0, stdout: '' };
+    };
+
+    const result = writeAttemptGitConfig({
+      path: configPath,
+      name: 'Operator',
+      email: 'operator@example.invalid',
+      execFile,
+    });
+
+    expect(result).toEqual({ ok: true });
+    expect(calls.length).toBe(2);
   });
 });
 

@@ -40,7 +40,8 @@
  * defence Decision 8 names against a provider alias that fronts a Claude
  * model — and whose characters are limited to `[A-Za-z0-9._/-]`. It also
  * refuses `claudeTokenFile` alongside harness: "opencode", and refuses
- * `opencodeModel` under any other harness. Pinned by
+ * `opencodeModel` under any other harness. It also refuses `maxBudgetUsd`
+ * alongside harness: "opencode" as `opencode-budget-unsupported`. Pinned by
  * `test/template/runner-opencode-config.test.ts` (absent in a generated rig)
  * › "a model string containing a space, a newline, or any other character
  * outside that set is refused".
@@ -319,6 +320,10 @@ export function loadRunnerConfig(text) {
     // merely unused.
     if (Object.hasOwn(parsed, 'claudeTokenFile')) {
       return { ok: false, reason: 'invalid-claude-token-file' };
+    }
+    // The measured session reported costUsd 0, so the ceiling would be inert.
+    if (Object.hasOwn(parsed, 'maxBudgetUsd')) {
+      return { ok: false, reason: 'opencode-budget-unsupported' };
     }
   } else if (Object.hasOwn(parsed, 'opencodeModel')) {
     // Never silently ignored under harness: "claude" (or absent).

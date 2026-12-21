@@ -843,7 +843,7 @@ describe('RP-680 — a failed git-identity file write holds before any spawn', (
 
     const result = await runOpencodeExec(baseOptions(fixture, ports));
 
-    expect(result.ok).toBe(false);
+    expect(result).toEqual({ ok: false, reason: 'opencode-git-config-exists' });
     expect(spawnCalls).toEqual([]);
   });
 });
@@ -1123,6 +1123,7 @@ describe('RP-680 — session HOME/XDG directories are mkdtemp-created for every 
         'opencode-guard.jsonl',
         'opencode-guard.accepted',
         'session-digest.json',
+        'opencode-git-config',
       ]) {
         rmSync(path.join(fixture.attemptDir, name), { force: true });
       }

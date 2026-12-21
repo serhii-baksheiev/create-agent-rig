@@ -170,16 +170,13 @@ const hasControlChar = (text) => {
 /**
  * Writes `path` through `git config --file <path> <key> <value>` via
  * `execFile` (no shell), after refusing — before `execFile` is ever called —
- * a `name`/`email` carrying a control character or a line break. Best-effort
- * pre-creation (`openSync` with the `wx` flag, then `chmodSync`); either
- * step's failure is swallowed — it cannot succeed when the parent directory
- * does not exist (a test double with an unwritable path, or a caller that
- * has not created the attempt directory yet), and in that same situation
- * nothing is written to disk by the two `execFile` calls either when
- * `execFile` is itself a stub.
+ * a `name`/`email` carrying a control character or a line break, or a `path`
+ * that already exists: the exclusive create fails EEXIST for a file, a
+ * directory or a symlink, and nothing is written. Any other create or chmod
+ * failure is swallowed.
  *
  * @param {{ path: string, name: string, email: string, execFile: (cmd: string, args: string[]) => unknown }} options
- * @returns {void}
+ * @returns {{ ok: true } | { ok: false, reason: string }}
  */
 export function writeAttemptGitConfig({ path, name, email, execFile }) {
   if (hasControlChar(name) || hasControlChar(email)) {
@@ -188,7 +185,10 @@ export function writeAttemptGitConfig({ path, name, email, execFile }) {
 
   try {
     closeSync(openSync(path, 'wx', 0o600));
-  } catch {
+  } catch (error) {
+    if (error?.code === 'EEXIST') {
+      return { ok: false, reason: 'opencode-git-config-exists' };
+    }
     // See this function's own limit above.
   }
   try {
@@ -199,6 +199,7 @@ export function writeAttemptGitConfig({ path, name, email, execFile }) {
 
   execFile('git', ['config', '--file', path, 'user.name', name]);
   execFile('git', ['config', '--file', path, 'user.email', email]);
+  return { ok: true };
 }
 
 /**
@@ -364,7 +365,10 @@ export const MAX_OPENCODE_TREE_FILES = 4096;
  * directory that cannot be read, or more files than `MAX_OPENCODE_TREE_FILES`
  * makes the WHOLE walk return `null` rather than a partial or silently
  * incomplete list — a symlink under `.opencode/plugins/` is never silently
- * excluded from the tree it is planted in. Every caller holds on `null`. See
+ * excluded from the tree it is planted in. Every caller holds on `null`. The
+ * starting directory is the one ENOENT exception above; any other error
+ * reading it (e.g. unreadable) is the same failure a nested unreadable
+ * directory gives. See
  * `test/template/runner-opencode-exec.test.ts` (absent in a generated rig) ›
  * "a symlinked file under the checkout .opencode/plugins/ holds before run"
  * and the sibling symlinked-directory/worktree cases in the same describe
@@ -381,11 +385,12 @@ export function listFilesUnder(root, sub) {
     let entries;
     try {
       entries = readdirSync(dir, { withFileTypes: true });
-    } catch {
+    } catch (error) {
       // Only the walk's own starting directory (relBase === '') is allowed
-      // to simply not exist; a nested directory that cannot be read (once
-      // inside the tree) is a refusal, not an empty subtree.
-      if (relBase !== '') failed = true;
+      // to simply not exist (ENOENT); any other error there — e.g.
+      // unreadable — or a nested directory that cannot be read (once inside
+      // the tree) is a refusal, not an empty subtree.
+      if (relBase !== '' || error?.code !== 'ENOENT') failed = true;
       return;
     }
     for (const entry of entries) {
@@ -783,28 +788,37 @@ export function checkSessionEnvNames(env) {
  *   expectedConfigDirs: string[],
  *   sessionEnv: Record<string, string>,
  * }} ports
+ * @param {string[]} [trace] - when given, the name of each check that ran
+ *   and passed is pushed onto it, in execution order.
  * @returns {Promise<{ ok: true } | { ok: false, reason: string }>}
  */
-export async function runOpencodeBeforeStartChecks(ports) {
+export async function runOpencodeBeforeStartChecks(ports, trace) {
   const steps = [
-    () => checkOpencodeHost(ports.host),
-    () => checkSystemWidePaths({ exists: ports.exists, accountName: ports.accountName }),
-    () => checkCheckoutOpencodeTree({ manifest: ports.checkoutManifest, actual: ports.checkoutActual }),
-    () =>
-      checkWorktreeMatchesCheckout({
-        checkout: ports.checkoutSnapshot,
-        worktree: ports.worktreeSnapshot,
-      }),
-    () => checkSessionEnvNames(ports.sessionEnv),
-    () => checkOpencodeVersion({ exec: ports.exec }),
-    () => checkOpencodeAuth({ exec: ports.exec }),
-    () => checkOpencodeModels({ exec: ports.exec }),
-    () => checkConfigSources({ exec: ports.exec, expectedDirs: ports.expectedConfigDirs }),
+    ['host', () => checkOpencodeHost(ports.host)],
+    ['system-wide-paths', () => checkSystemWidePaths({ exists: ports.exists, accountName: ports.accountName })],
+    [
+      'checkout-opencode-tree',
+      () => checkCheckoutOpencodeTree({ manifest: ports.checkoutManifest, actual: ports.checkoutActual }),
+    ],
+    [
+      'worktree-matches-checkout',
+      () =>
+        checkWorktreeMatchesCheckout({
+          checkout: ports.checkoutSnapshot,
+          worktree: ports.worktreeSnapshot,
+        }),
+    ],
+    ['session-env-names', () => checkSessionEnvNames(ports.sessionEnv)],
+    ['opencode-version', () => checkOpencodeVersion({ exec: ports.exec })],
+    ['opencode-auth', () => checkOpencodeAuth({ exec: ports.exec })],
+    ['opencode-models', () => checkOpencodeModels({ exec: ports.exec })],
+    ['config-sources', () => checkConfigSources({ exec: ports.exec, expectedDirs: ports.expectedConfigDirs })],
   ];
 
-  for (const step of steps) {
+  for (const [name, step] of steps) {
     const result = step();
     if (!result.ok) return result;
+    if (Array.isArray(trace)) trace.push(name);
   }
   return { ok: true };
 }
@@ -986,26 +1000,30 @@ export async function runOpencodeExec({
     // than answering with its own failing status — holds with a named
     // reason instead of rejecting this call outright.
     let beforeStart;
+    const beforeStartChecks = [];
     try {
-      beforeStart = await runOpencodeBeforeStartChecks({
-        host: ports.host,
-        exec: execInSession,
-        exists: ports.exists,
-        accountName: ports.accountName,
-        checkoutManifest: ports.checkoutManifest,
-        checkoutActual: ports.checkoutActual,
-        checkoutSnapshot: checkoutBefore,
-        worktreeSnapshot: worktreeSnap,
-        // `ports.expectedConfigDirs` is a plain array in every test fixture;
-        // the CLI entry below passes a function instead, because its own
-        // attempt-config entry can only be known once `homeRoot` — created a
-        // moment ago, fresh and random — is. Resolved here, after it exists.
-        expectedConfigDirs:
-          typeof ports.expectedConfigDirs === 'function'
-            ? ports.expectedConfigDirs(sessionEnv)
-            : ports.expectedConfigDirs,
-        sessionEnv,
-      });
+      beforeStart = await runOpencodeBeforeStartChecks(
+        {
+          host: ports.host,
+          exec: execInSession,
+          exists: ports.exists,
+          accountName: ports.accountName,
+          checkoutManifest: ports.checkoutManifest,
+          checkoutActual: ports.checkoutActual,
+          checkoutSnapshot: checkoutBefore,
+          worktreeSnapshot: worktreeSnap,
+          // `ports.expectedConfigDirs` is a plain array in every test fixture;
+          // the CLI entry below passes a function instead, because its own
+          // attempt-config entry can only be known once `homeRoot` — created a
+          // moment ago, fresh and random — is. Resolved here, after it exists.
+          expectedConfigDirs:
+            typeof ports.expectedConfigDirs === 'function'
+              ? ports.expectedConfigDirs(sessionEnv)
+              : ports.expectedConfigDirs,
+          sessionEnv,
+        },
+        beforeStartChecks,
+      );
     } catch (error) {
       return { ok: false, reason: `opencode-before-start-port-failed: ${error?.message ?? error}` };
     }
@@ -1057,15 +1075,11 @@ export async function runOpencodeExec({
       return { ok: false, reason: 'opencode-guard-plugin-unreadable' };
     }
 
-    // A failure writing the attempt's own git identity — e.g. GIT_CONFIG_GLOBAL
-    // already existing as a directory — holds before any spawn, rather than
-    // being swallowed. See `test/template/runner-opencode-session.test.ts`
-    // (absent in a generated rig) › "GIT_CONFIG_GLOBAL already existing as a
-    // directory (so git config --file cannot write it) holds, and the child
-    // is never spawned".
+    // A refused or failed write of the attempt's git identity holds before any spawn.
     let gitConfigWriteFailed = false;
+    let gitConfigResult;
     try {
-      writeAttemptGitConfig({
+      gitConfigResult = writeAttemptGitConfig({
         path: sessionEnv.GIT_CONFIG_GLOBAL,
         name: identity.name,
         email: identity.email,
@@ -1082,6 +1096,9 @@ export async function runOpencodeExec({
     }
     if (gitConfigWriteFailed) {
       return { ok: false, reason: 'opencode-git-config-write-failed' };
+    }
+    if (!gitConfigResult.ok) {
+      return gitConfigResult;
     }
 
     const effectiveSessionTimeoutMs =
@@ -1432,7 +1449,7 @@ export async function runOpencodeExec({
       try {
         writeFileSync(
           join(attemptDir, 'session-digest.json'),
-          JSON.stringify({ init: OPENCODE_TRUSTED_INIT, usage }),
+          JSON.stringify({ init: OPENCODE_TRUSTED_INIT, usage, beforeStartChecks }),
           'utf8',
         );
       } catch {
