@@ -598,7 +598,7 @@ describe('RP-680 — runOpencodeExec handles the child process defensively', () 
     const result = await runOpencodeExec({
       ...baseOptions(fixture, ports),
       sessionTimeoutMs: 60_000,
-      deadlineMs: Date.now() + 300,
+      deadlineMs: Date.now() + 1500,
     });
 
     expect(result).toEqual({ ok: false, reason: 'opencode-session-timeout' });

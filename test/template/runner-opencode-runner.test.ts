@@ -398,4 +398,36 @@ describe('RP-680 — a dispatcher reason outside the opencode- prefix pattern is
     expect(terminal.reason).toBe('opencode-hold');
     expect(terminal.dispatcherReason).toBe('opencode-last-line');
   });
+
+  const outsidePatternCases: Array<[string, string]> = [
+    ['text before the word, no opencode- at the start', 'some text opencode-last-word'],
+    ['a bare opencode- prefix with nothing after it', 'opencode-'],
+    ['an uppercase letter and an underscore after the prefix', 'opencode-Some_Thing'],
+    ['a dot and a slash after the prefix', 'opencode-a.b/c'],
+  ];
+
+  it.for(outsidePatternCases)(
+    '%s holds opencode-hold with dispatcherReason: null',
+    async ([, lastLine], ctx) => {
+      skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+      const rig = await fixture({
+        permissionMode: 'auto',
+        maxTurns: 1,
+        harness: 'opencode',
+        opencodeModel: 'opencode/test-model',
+      });
+      const gh = await stubCommand('gh', NOT_GITHUB_HOST);
+      await writeFakeDispatcher(rig.root, lastLine);
+
+      let terminal: Record<string, unknown>;
+      try {
+        terminal = await waitForAttemptTerminal(rig.root, { ...rig.env, ...gh.env });
+      } finally {
+        gh.restore();
+      }
+
+      expect(terminal.reason).toBe('opencode-hold');
+      expect(terminal.dispatcherReason).toBeNull();
+    },
+  );
 });
