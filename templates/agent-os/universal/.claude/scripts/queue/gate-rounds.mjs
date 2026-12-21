@@ -349,46 +349,71 @@ const COUNTER_LOCK_BACKOFF_MS = 10;
 
 const counterLockOwner = () => `${process.pid}:${randomBytes(8).toString('hex')}`;
 
+// Reports which branch decided the owner is not provably dead, so a final
+// refusal can name it instead of a single generic sentence (RP-688).
 const ownerIsConfirmedDead = (owner) => {
   const match = /^(0|[1-9]\d*):[\da-f]{16}$/.exec(owner);
-  if (!match) return false;
+  if (!match) return { dead: false, reason: 'malformed owner marker' };
 
   const pid = Number(match[1]);
-  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  if (!Number.isSafeInteger(pid) || pid <= 0) return { dead: false, reason: 'malformed owner marker' };
 
   try {
     process.kill(pid, 0);
-    return false;
+    return { dead: false, reason: 'live owner: process.kill returned without error' };
   } catch (error) {
-    return error?.code === 'ESRCH';
+    if (error?.code === 'ESRCH') return { dead: true, reason: null };
+    return {
+      dead: false,
+      reason: `probe-error: process.kill reported ${error?.code ?? 'no error code'}`,
+    };
   }
 };
 
+// A returned string is the reason the lock was NOT reclaimed, naming the
+// refusing branch: marker, marker-error, read-error, malformed owner marker,
+// live owner, probe-error, recheck, or remove-error. `undefined` means the
+// lock was reclaimed, or was already gone (ENOENT) - nothing to report.
 const tryReclaimCounterLock = (lock) => {
   const marker = `${lock}.reclaim`;
   let markerFd;
   try {
     markerFd = openSync(marker, 'wx');
-  } catch {
-    return;
+  } catch (error) {
+    if (error?.code === 'EEXIST') {
+      return 'marker: a reclaim marker already exists; refusing to race another reclaimer';
+    }
+    return `marker-error: opening the reclaim marker failed: ${error?.code ?? 'no error code'}`;
   }
   try {
     closeSync(markerFd);
     let owner;
     try {
       owner = readFileSync(lock, 'utf8');
-    } catch {
-      return;
+    } catch (error) {
+      if (error?.code === 'ENOENT') return undefined;
+      return `read-error: reading the lock owner failed: ${error?.code ?? 'no error code'}`;
     }
-    if (!ownerIsConfirmedDead(owner)) return;
+    const first = ownerIsConfirmedDead(owner);
+    if (!first.dead) return first.reason;
 
+    let reread;
     try {
-      if (readFileSync(lock, 'utf8') === owner && ownerIsConfirmedDead(owner)) {
-        rmSync(lock, { force: true });
-      }
-    } catch {
-      // Gone or unreadable: this caller has nothing safe to reclaim.
+      reread = readFileSync(lock, 'utf8');
+    } catch (error) {
+      // Gone: the benign already-gone case: let the outer loop retry acquisition.
+      if (error?.code === 'ENOENT') return undefined;
+      return `recheck: re-reading the lock owner failed: ${error?.code ?? 'no error code'}`;
     }
+    if (reread !== owner) return 'recheck: changed; the lock owner changed between reads';
+    const second = ownerIsConfirmedDead(owner);
+    if (!second.dead) return `recheck: ${second.reason}`;
+    try {
+      rmSync(lock, { force: true });
+    } catch (error) {
+      return `remove-error: removing the confirmed-dead lock owner failed: ${error?.code ?? 'no error code'}`;
+    }
+    return undefined;
   } finally {
     try {
       rmSync(marker, { force: true });
@@ -419,6 +444,7 @@ const withCounterLock = (file, work) => {
   const owner = counterLockOwner();
   let held = false;
   let reclaimAttempted = false;
+  let refusalReason;
   for (let attempt = 1; attempt <= COUNTER_LOCK_ATTEMPTS; attempt += 1) {
     try {
       const fd = openSync(lock, 'wx');
@@ -430,7 +456,7 @@ const withCounterLock = (file, work) => {
       if (error?.code !== 'EEXIST') throw error;
       if (!reclaimAttempted) {
         reclaimAttempted = true;
-        tryReclaimCounterLock(lock);
+        refusalReason = tryReclaimCounterLock(lock);
         continue;
       }
       if (attempt < COUNTER_LOCK_ATTEMPTS) pause(COUNTER_LOCK_BACKOFF_MS);
@@ -438,8 +464,9 @@ const withCounterLock = (file, work) => {
   }
   if (!held) {
     throw new Error(
-      `${lock} remained held while recording a gate round; cannot prove its owner is absent. ` +
-        'Inspect the owner and diagnose the lock state with an operator before continuing; nothing was counted.',
+      `${lock} remained held while recording a gate round; cannot prove its owner is absent` +
+        (refusalReason ? ` (${refusalReason})` : '') +
+        '. Inspect the owner and diagnose the lock state with an operator before continuing; nothing was counted.',
     );
   }
   try {

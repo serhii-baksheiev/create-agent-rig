@@ -303,7 +303,7 @@ const hashLocalArtifact = (file, cwd, projectRoot) => {
   const absolute = isAbsolute(file) ? file : resolve(cwd, file);
   let pathStat;
   try {
-    pathStat = lstatSync(absolute);
+    pathStat = lstatSync(absolute, { bigint: true });
   } catch (error) {
     throw new Error(`--file ${JSON.stringify(file)} cannot be read — ${error.code ?? error.message}.`, {
       cause: error,
@@ -325,7 +325,7 @@ const hashLocalArtifact = (file, cwd, projectRoot) => {
 
   const fd = openSync(real, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
   try {
-    const stat = fstatSync(fd);
+    const stat = fstatSync(fd, { bigint: true });
     if (!stat.isFile() || stat.dev !== pathStat.dev || stat.ino !== pathStat.ino) {
       throw new Error(`--file ${JSON.stringify(file)} changed under the check.`);
     }

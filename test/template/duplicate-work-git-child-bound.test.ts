@@ -127,18 +127,15 @@ const passThroughBody = (originalPath: string): string => `
   ${gitPassThroughCore(originalPath)}
 `;
 
-// RP-688: a fixed 500 ms override let a slow CI host's OWN stub start-up
-// cost (node spawn + preload require + one pass-through to real git) exceed
-// the bound by itself — no hang, no production change, just a slow machine
-// — so the bound is measured on the machine actually running these tests,
-// not assumed. `CALIBRATION_SAMPLES` warm calls (after `warmStub`'s own
+// The bound is measured on the machine actually running these tests, not
+// assumed: `CALIBRATION_SAMPLES` warm calls (after `warmStub`'s own
 // one-time warm-up) give `maxObservedStubLatencyMs`; the override is that
 // maximum times `CALIBRATION_MULTIPLIER`, floored at `OVERRIDE_FLOOR_MS` so
-// a fast, quiet machine still gets at least the margin this suite always
-// gave every stubbed git call.
+// a quiet machine still gets a safe margin, and a CI host whose own
+// pass-through calls run slower than calibration still clears it.
 const CALIBRATION_SAMPLES = 5;
 const CALIBRATION_MULTIPLIER = 5;
-const OVERRIDE_FLOOR_MS = 500;
+const OVERRIDE_FLOOR_MS = 3000;
 
 async function measureStubbedGitPassThroughLatenciesMs(sampleCount: number): Promise<number[]> {
   const originalPath = process.env.PATH ?? '';

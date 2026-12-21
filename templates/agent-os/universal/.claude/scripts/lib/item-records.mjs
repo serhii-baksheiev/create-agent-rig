@@ -138,7 +138,7 @@ export const appendItemRecordLine = (recordPath, line) => {
   // the opened record is on another device than a re-open of its path").
   let pathStat = null;
   try {
-    pathStat = lstatSync(recordPath);
+    pathStat = lstatSync(recordPath, { bigint: true });
   } catch (error) {
     if (error?.code !== 'ENOENT') {
       throw new Error(`${recordPath} is unreadable — ${error.message}`, { cause: error });
@@ -147,7 +147,7 @@ export const appendItemRecordLine = (recordPath, line) => {
   if (pathStat?.isSymbolicLink()) {
     throw new Error(`${recordPath} is a symlink; refusing to follow it out of the project.`);
   }
-  if (pathStat && (!pathStat.isFile() || pathStat.nlink !== 1)) {
+  if (pathStat && (!pathStat.isFile() || Number(pathStat.nlink) !== 1)) {
     throw new Error(`${recordPath} is not a regular file with a single name; refusing to write.`);
   }
   const flags =
@@ -170,8 +170,8 @@ export const appendItemRecordLine = (recordPath, line) => {
     throw new Error(`${recordPath} is unreadable — ${error.message}`, { cause: error });
   }
   try {
-    const stat = fstatSync(fd);
-    if (!stat.isFile() || stat.nlink !== 1) {
+    const stat = fstatSync(fd, { bigint: true });
+    if (!stat.isFile() || Number(stat.nlink) !== 1) {
       throw new Error(`${recordPath} is not a regular file with a single name; refusing to write.`);
     }
     if (
@@ -181,8 +181,8 @@ export const appendItemRecordLine = (recordPath, line) => {
       throw new Error(`${recordPath} changed under the check; refusing to write.`);
     }
     if (pathStat) {
-      const current = lstatSync(recordPath);
-      if (current.isSymbolicLink() || !current.isFile() || current.nlink !== 1) {
+      const current = lstatSync(recordPath, { bigint: true });
+      if (current.isSymbolicLink() || !current.isFile() || Number(current.nlink) !== 1) {
         throw new Error(`${recordPath} changed under the check; refusing to write.`);
       }
       const currentFd = openSync(
@@ -190,10 +190,10 @@ export const appendItemRecordLine = (recordPath, line) => {
         constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
       );
       try {
-        const currentOpened = fstatSync(currentFd);
+        const currentOpened = fstatSync(currentFd, { bigint: true });
         if (
           !currentOpened.isFile() ||
-          currentOpened.nlink !== 1 ||
+          Number(currentOpened.nlink) !== 1 ||
           currentOpened.dev !== stat.dev ||
           currentOpened.ino !== stat.ino
         ) {

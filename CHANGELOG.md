@@ -83,6 +83,15 @@ is accepted or frozen. Entries are added here as their changes merge.
   job. A session procedure with no mechanism behind it
   (`docs/decisions/windows-ci-convergence.md`, "Failures outside the
   change").
+- **RP-690 — file identity is compared as 64-bit integers.** The
+  replaced-file checks in `lib/item-records.mjs`, `run-state.mjs`,
+  `evidence-attach.mjs`, `lib/claim-records.mjs` and `check-run.mjs`
+  compared `ino`/`dev` as JavaScript Numbers, so two distinct file ids
+  above 2^53 could compare equal. They now read them as BigInt, and
+  `assertRepositoryDirectory` is exported from `lib/claim-records.mjs`
+  — `test/template/file-identity-bigint.test.ts` and the 64-bit-collapse
+  tests in `item-records.test.ts`, `evidence-attach.test.ts` and
+  `check-run-graceful.test.ts`.
 
 ## 1.8.0
 
