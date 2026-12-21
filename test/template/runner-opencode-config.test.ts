@@ -3,33 +3,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
 /**
- * RP-680 — `runner/config.mjs`'s `loadRunnerConfig(text)` gains an optional
- * `harness` key (Decision 8, `docs/decisions/runner-layer.md`): `"opencode"`
- * selects the OpenCode dispatcher and requires `opencodeModel`, a
- * `provider/model` string whose provider is `opencode` and whose model name
- * never contains `claude` (any letter case, any provider — a defence against
- * a provider alias that fronts a Claude model, measured in
- * `tools/experiments/rp680/REPORT.md` result 26's `opencode-go` row).
- * `harness` absent or `"claude"` must behave exactly as it does today —
- * this file never edits `runner-config.test.ts`, which stays the regression
- * oracle for that half.
- *
- * `loadRunnerConfig` already exists; every assertion below that names the
- * NEW reason `'invalid-opencode-model'`, or expects a `harness: "opencode"`/
- * `harness: "claude"` config to be accepted, is red today — the module does
- * not know the key `harness` at all yet, so every one of these configs is
- * currently refused with `reason: 'unknown-key'` instead. The one exception
- * is explicitly marked a REGRESSION CONTROL: a config with no `harness` key
- * at all is accepted today and must stay accepted — that assertion is not
- * expected to go red, and exists only so a later change cannot silently
- * break the unharnessed case while every other test in this file still
- * passes.
- *
- * `MINIMAL_OPENCODE` carries every field the module validates unconditionally
- * today (`permissionMode`, `maxTurns`) alongside the new `harness`/
- * `opencodeModel` keys, so a refusal in a test below can only come from the
- * one opencode-specific rule under test — never from an unrelated existing
- * rule this file does not intend to exercise.
+ * `runner/config.mjs`: the `harness` and `opencodeModel` keys (Decision 8,
+ * `docs/decisions/runner-layer.md`). `runner-config.test.ts` covers the rest.
  */
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -156,12 +131,6 @@ describe('RP-680 — loadRunnerConfig refuses a harness value outside the closed
 // possibly a literal secret) reads it as an ordinary identifier.
 const fixturePathForClaudeTokenFile = ['', 'abs', 'path', 'to', 'fixture'].join('/');
 
-// code-review blocker: config.mjs accepts claudeTokenFile alongside
-// harness: "opencode" (680b-r1-code, opencode-dispatch.mjs|contract-drift)
-// and never refuses opencodeModel under harness: "claude". RP-680's own
-// decision text (Decision 8) says no credential reaches an OpenCode session
-// under this change — a configured claudeTokenFile there is a contradiction
-// of that, not merely dead configuration.
 describe('RP-680 — loadRunnerConfig refuses claudeTokenFile together with harness: "opencode"', () => {
   it('a claudeTokenFile present alongside harness: "opencode" is refused, even though the path shape alone is valid', async () => {
     const { loadRunnerConfig } = await load();
@@ -206,9 +175,6 @@ describe('RP-680 — loadRunnerConfig refuses opencodeModel present under harnes
   });
 });
 
-// security-scanner advisory (680b-r1-security): opencodeModel accepts
-// whitespace and newlines today — isValidOpencodeModel has no character-class
-// check at all beyond the "claude" substring and the provider-prefix split.
 describe('RP-680 — opencodeModel is limited to [A-Za-z0-9._/-]', () => {
   it('a model string containing a space, a newline, or any other character outside that set is refused', async () => {
     const { loadRunnerConfig } = await load();

@@ -6,25 +6,8 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { removeFixture } from '../helpers/remove-fixture.js';
 
 /**
- * RP-680 (680b-r1-code, opencode-dispatch.mjs|contract-drift|
- * before-start/after-session inputs only injected) — `checkoutManifest`,
- * `checkoutActual`, `checkoutSnapshot` and `worktreeSnapshot` have no
- * production implementation; every existing test hand-builds them. This
- * file pins the two real-filesystem primitives a production wiring would
- * compose them from:
- *
- *   readRigManifestHashes({ manifestPath, prefix }) -> Record<string, string>
- *     (reads a `.rig-manifest.json`-shaped file's `files` map, filtered to
- *     keys starting with `prefix`)
- *
- *   snapshotFileHashes({ root, paths }) -> Record<string, string>
- *     (sha256 hex of the real file at `root/<path>` for each `paths` entry;
- *     a missing file is simply absent from the result)
- *
- * Every expected hash below is a literal, precomputed hex string — never
- * computed by calling the module's own hashing code — so a production bug
- * in the hash computation itself cannot satisfy its own test
- * (`invariants.md`, "the independent-oracle invariant").
+ * The two filesystem primitives the dispatcher's tree checks are built from:
+ * `readRigManifestHashes` and `snapshotFileHashes`.
  */
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');

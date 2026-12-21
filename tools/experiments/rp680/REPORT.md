@@ -249,6 +249,22 @@ One session, one model, one refusing guard: this does not measure `write` or
 `edit` through the shipped plugin in the host, a guard that times out, or a
 session with no acceptance file.
 
+## Probe 16 — the shipped dispatcher, one real session
+
+A rig generated from this branch (`init --layer runner`), a worktree under
+its `.claude/worktrees/`, and `opencode-dispatch.mjs exec` with
+`harness: "opencode"` and a model OpenCode offers with no login. The prompt
+asked for one file through `shell`. Artefacts: `raw/probe16-dispatcher.*`.
+
+| #   | Question                                                         | Result                                                                                                                                                         |
+| --- | ---------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 35  | What does `opencode --version --standalone` print?               | `opencode v2.5.1` and a newline.                                                                                                                               |
+| 36  | Does a before-start command load the plugin?                     | Yes, when its environment carries `RIG_RUN_DIR`: two before-start commands each appended a `load` record. Without the variable none did.                       |
+| 37  | Does a real session run to the end under the shipped dispatcher? | Yes: exit 0, a trusted digest, one `load` record and one `call` record for `shell`, the file written in the worktree, and the session home removed afterwards. |
+
+This was the dispatcher's own entry, not `runner.mjs` end to end: no queue
+item, no push, no verification step.
+
 ## What follows for a dispatcher
 
 1. **The guards can be the existing scripts.** A plugin that hands each call

@@ -1,0 +1,2 @@
+{"kind":"load","pluginFile":"<fixture>/rig/.opencode/plugins/rig-guard/index.js","digest":"b1e83f6bf659930859ed13a33ab99b7588c17b49b4a981da9b2a5ae61b153ff8","cwd":"<fixture>/rig/.claude/worktrees/probe"}
+{"kind":"call","id":"call-7bf62e4a-a65b-491b-a862-3e0eb52843ea","tool":"shell","session":"ses_d69f9031cffeRVfXReRX5sHdP9","verdict":"allow","guards":[{"guard":".claude/hooks/block-no-verify.mjs","verdict":"allow"},{"guard":".claude/hooks/guard-bash.mjs","verdict":"allow"}]}

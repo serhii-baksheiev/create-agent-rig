@@ -65,19 +65,46 @@ describe('RP-680 — checkOpencodeHost holds on any host but macOS on Apple sili
 });
 
 describe('RP-680 — checkOpencodeVersion holds on a nonzero exit or unexpected output', () => {
-  it('exit 0 with the measured 2.5.1 output passes; a nonzero exit or different text holds', async () => {
+  // Measured: `opencode --version --standalone` on the real 2.5.1 binary
+  // prints exactly `opencode v2.5.1\n` (bytes confirmed with `od -c`, in a
+  // scratch home) — never the bare `2.5.1` this check used to compare
+  // against. Each refusal row below holds for its own reason: `2.5.2` and
+  // `2.5.10` are a different released version in the same printed shape;
+  // the bare `2.5.1` is exactly the invented form this check must stop
+  // accepting; `v2.5.1` is missing the `opencode ` prefix; the trailing
+  // `extra` is unexpected text after an otherwise-correct match.
+  it('exit 0 with the measured "opencode v2.5.1" output passes', async () => {
     const { checkOpencodeVersion } = await load();
 
     const passing = checkOpencodeVersion({
-      exec: () => ({ status: 0, stdout: '2.5.1\n' }),
+      exec: () => ({ status: 0, stdout: 'opencode v2.5.1\n' }),
     });
     expect(passing).toEqual({ ok: true });
+  });
 
-    const nonzero = checkOpencodeVersion({ exec: () => ({ status: 1, stdout: '' }) });
-    expect(nonzero.ok).toBe(false);
+  it('a nonzero exit, empty output, a different version, or a near-miss of the exact measured text all hold', async () => {
+    const { checkOpencodeVersion } = await load();
 
-    const empty = checkOpencodeVersion({ exec: () => ({ status: 0, stdout: '' }) });
-    expect(empty.ok).toBe(false);
+    const rows: Array<[string, { status: number; stdout: string }]> = [
+      ['nonzero exit', { status: 1, stdout: '' }],
+      ['empty output', { status: 0, stdout: '' }],
+      ['a different released version, same shape', { status: 0, stdout: 'opencode v2.5.2\n' }],
+      [
+        'a different released version, same shape (two-digit patch)',
+        { status: 0, stdout: 'opencode v2.5.10\n' },
+      ],
+      ['the bare invented form this check used to accept', { status: 0, stdout: '2.5.1\n' }],
+      ['missing the "opencode " prefix', { status: 0, stdout: 'v2.5.1\n' }],
+      [
+        'trailing text after an otherwise-correct match',
+        { status: 0, stdout: 'opencode v2.5.1 extra\n' },
+      ],
+    ];
+    for (const [label, result] of rows) {
+      const outcome = checkOpencodeVersion({ exec: () => result });
+      expect(outcome.ok, label).toBe(false);
+      expect((outcome as { reason: string }).reason, label).toBe('opencode-version-unexpected');
+    }
   });
 
   it('calls opencode --version --standalone, never the bare --version', async () => {
@@ -87,7 +114,7 @@ describe('RP-680 — checkOpencodeVersion holds on a nonzero exit or unexpected 
     checkOpencodeVersion({
       exec: (argv: string[]) => {
         calls.push(argv);
-        return { status: 0, stdout: '2.5.1\n' };
+        return { status: 0, stdout: 'opencode v2.5.1\n' };
       },
     });
 
@@ -182,12 +209,6 @@ describe('RP-680 — checkOpencodeModels holds unless every printed model has th
     expect(calls).toEqual([['opencode', 'models', '--standalone']]);
   });
 
-  // code-review blocker (680b-r1-code, opencode-dispatch.mjs|contract-drift|
-  // models provider check without slash): `line.slice(0, line.indexOf('/'))`
-  // on a line with NO slash computes `indexOf('/') === -1`, and
-  // `line.slice(0, -1)` drops only the LAST character rather than refusing
-  // outright — so a 9-character line with no slash at all, "opencodeX",
-  // slices down to "opencode" and passes this check by accident.
   it('a model line with no "/" at all holds, even one that slices down to "opencode" by accident', async () => {
     const { checkOpencodeModels } = await load();
 
@@ -255,13 +276,6 @@ describe('RP-680 — opencodeSystemWidePaths names exactly the seven measured pa
   });
 });
 
-// code-review blocker (680b-r1-code, opencode-dispatch.mjs|contract-drift|
-// independent-oracle): the existing "none existing passes; any one existing
-// holds" test above derives its 7 targets by CALLING opencodeSystemWidePaths
-// itself, so a two-path mutation in that function is invisible to it — the
-// test and the code it checks are the same computation run twice. This block
-// is the independent oracle: every path is written out literally, from
-// REPORT.md result 27, never read back out of the production function.
 describe('RP-680 — checkSystemWidePaths holds on each of the seven measured paths, named literally (independent oracle)', () => {
   const LITERAL_SYSTEM_WIDE_PATHS = [
     '/Library/Application Support/opencode',
@@ -479,13 +493,8 @@ describe('RP-680 — checkConfigSources rejects the invented {directories, docum
   });
 });
 
-// code-review blocker (680b-r1-code, opencode-dispatch.mjs|contract-drift|
-// debug config shape invented): the measured `opencode debug config
-// --standalone` output (tools/experiments/rp680/raw/probe7-H/J/K) is a
-// top-level ARRAY of `{ type: 'directory' | 'document', path }` entries, never
-// an object with `directories`/`documents` keys. checkConfigSources today
-// requires the invented object shape, so every probe fixture below is
-// unparsable to it.
+// Measured shape: tools/experiments/rp680/raw/probe7-H/J/K — a top-level array
+// of `{ type: 'directory' | 'document', path }`.
 describe('RP-680 — checkConfigSources parses the measured array-of-{type,path} shape (probe7-H/J/K, verbatim)', () => {
   it('probe7-H verbatim — three directories, no document — passes when the three match expectedDirs', async () => {
     const { checkConfigSources } = await load();
@@ -598,7 +607,8 @@ const passingPorts = () => {
     host: { platform: 'darwin', arch: 'arm64' },
     exec: (argv: string[]) => {
       const joined = argv.join(' ');
-      if (joined === 'opencode --version --standalone') return { status: 0, stdout: '2.5.1\n' };
+      if (joined === 'opencode --version --standalone')
+        return { status: 0, stdout: 'opencode v2.5.1\n' };
       if (joined === 'opencode auth list --standalone') {
         return { status: 0, stdout: 'No authenticated integrations\n' };
       }
@@ -725,12 +735,6 @@ describe('RP-680 — runOpencodeBeforeStartChecks holds on each check failing al
     expect(result.ok).toBe(false);
   });
 
-  // code-review blocker (680b-r1-code, opencode-dispatch.mjs|test-integrity|
-  // untested composition): dropping the auth step, the models step, the
-  // worktree-match step, or the env-name step from runOpencodeBeforeStartChecks'
-  // own `steps` array survives the suite unnoticed. These four close that gap,
-  // one step at a time, matching the pattern every other step above already
-  // has.
   it('a failing auth check holds, with every other check still passing', async () => {
     const { runOpencodeBeforeStartChecks } = await load();
     const base = passingPorts();

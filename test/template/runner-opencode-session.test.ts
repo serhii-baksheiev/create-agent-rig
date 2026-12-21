@@ -192,7 +192,8 @@ const basePorts = (
     host: { platform: 'darwin', arch: 'arm64' },
     exec: (argv: string[]) => {
       const joined = argv.join(' ');
-      if (joined === 'opencode --version --standalone') return { status: 0, stdout: '2.5.1\n' };
+      if (joined === 'opencode --version --standalone')
+        return { status: 0, stdout: 'opencode v2.5.1\n' };
       if (joined === 'opencode auth list --standalone') {
         return { status: 0, stdout: 'No authenticated integrations\n' };
       }
@@ -495,12 +496,12 @@ describe('RP-680 — runOpencodeExec compares the stream against the call record
       fixture.writeAttestationSync([loadRecordFor(fixture)]);
       return startFixtureChild([], { exitCode: 0 }, options);
     });
-    ports.checkoutSnapshot = () => {
+    ports.checkoutSnapshot = ((): Record<string, string> => {
       calls += 1;
       return calls === 1
-        ? { '.opencode/plugins/rig-guard/index.js': 'aaa' }
-        : { '.opencode/plugins/rig-guard/index.js': 'changed' };
-    };
+        ? { '.claude/hooks/guard-bash.mjs': 'aaa' }
+        : { '.claude/hooks/guard-bash.mjs': 'changed' };
+    }) as typeof ports.checkoutSnapshot;
 
     const result = await runOpencodeExec(baseOptions(fixture, ports));
 
@@ -570,28 +571,63 @@ describe('RP-680 — runOpencodeExec handles the child process defensively', () 
       child = startFixtureChild([], { hang: true }, options);
       return child;
     });
+    const started = Date.now();
 
     const result = await runOpencodeExec({
       ...baseOptions(fixture, ports),
-      sessionTimeoutMs: 80,
+      sessionTimeoutMs: 400,
     });
+    const elapsedMs = Date.now() - started;
 
-    expect(result.ok).toBe(false);
+    expect(result).toEqual({ ok: false, reason: 'opencode-session-timeout' });
+    expect(elapsedMs).toBeGreaterThanOrEqual(400);
     await waitExit(child!);
     expect(isAlive(child!.pid)).toBe(false);
   });
 });
 
-// findings (680b-r1-code/security) — before-start exec/git ports never
-// receive the session environment or a cwd, and the attempt-owned directories
-// are created AFTER the before-start checks already ran against them.
-describe('RP-680 — before-start exec calls carry the session env and worktree cwd, after the attempt dirs exist', () => {
-  it('each of the four opencode exec calls receives { cwd: worktree, env: <closed session env> }, after HOME/XDG exist', async () => {
+describe('RP-680 — a session that keeps working well past acceptance before exiting cleanly still succeeds', () => {
+  it('a child alive ~600ms after acceptance, then exiting 0 with a clean stream, is reported ok: true', async () => {
+    const { runOpencodeExec } = await load();
+    const fixture = await buildFixture();
+    let child: ChildProcess | undefined;
+    const script =
+      'setTimeout(() => { process.stdout.write(' +
+      JSON.stringify(`${stepFinish()}\n`) +
+      '); process.exit(0); }, 600);';
+    const ports = basePorts(fixture, (_argv, options) => {
+      // Written synchronously the moment the child is spawned, so the
+      // dispatcher's acceptance poll (10ms) accepts almost immediately —
+      // the 600ms of continued work below happens entirely AFTER
+      // acceptance, which is exactly the window Decision 8 says the session
+      // is trusted to keep running in.
+      fixture.writeAttestationSync([loadRecordFor(fixture)]);
+      child = spawn(process.execPath, ['-e', script], {
+        ...(options as SpawnOptions),
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
+      children.push(child);
+      return child;
+    });
+
+    const result = await runOpencodeExec({
+      ...baseOptions(fixture, ports),
+      sessionTimeoutMs: 5000,
+    });
+
+    expect(result).toEqual({ ok: true, reason: null });
+  }, 8000);
+});
+
+describe('RP-680 — before-start exec calls carry the session env (minus RIG_RUN_DIR) and worktree cwd, after the attempt dirs exist', () => {
+  it('each of the four opencode exec calls receives { cwd: worktree, env: <closed session env, minus RIG_RUN_DIR> }; the spawned run keeps RIG_RUN_DIR', async () => {
     const { runOpencodeExec, OPENCODE_SESSION_ENV_NAMES } = await load();
     const fixture = await buildFixture();
     const execCalls: Array<{ argv: string[]; options: unknown; homeExistedAtCallTime: boolean }> =
       [];
+    let spawnEnv: Record<string, string> | undefined;
     const ports = basePorts(fixture, (_argv, options) => {
+      spawnEnv = (options as { env?: Record<string, string> } | undefined)?.env;
       fixture.writeAttestationSync([loadRecordFor(fixture)]);
       return startFixtureChild([stepFinish()], { exitCode: 0 }, options);
     });
@@ -610,14 +646,21 @@ describe('RP-680 — before-start exec calls carry the session env and worktree 
 
     expect(result.ok).toBe(true);
     expect(execCalls.length).toBeGreaterThanOrEqual(4);
+    const namesMinusRunDir = OPENCODE_SESSION_ENV_NAMES.filter(
+      (name: string) => name !== 'RIG_RUN_DIR',
+    );
     for (const call of execCalls) {
       const options = call.options as { cwd?: string; env?: Record<string, string> } | undefined;
       expect(options?.cwd, JSON.stringify(call.argv)).toBe(fixture.worktree);
+      expect(options?.env?.RIG_RUN_DIR, JSON.stringify(call.argv)).toBeUndefined();
       expect(Object.keys(options?.env ?? {}).sort(), JSON.stringify(call.argv)).toEqual(
-        [...OPENCODE_SESSION_ENV_NAMES].sort(),
+        [...namesMinusRunDir].sort(),
       );
       expect(call.homeExistedAtCallTime, JSON.stringify(call.argv)).toBe(true);
     }
+    expect(spawnEnv?.RIG_RUN_DIR, 'the spawned run must still carry RIG_RUN_DIR').toBe(
+      fixture.attemptDir,
+    );
   });
 
   it('readCheckoutGitIdentity reads with cwd: checkoutDir, never the worktree or no cwd at all', async () => {
@@ -646,9 +689,6 @@ describe('RP-680 — before-start exec calls carry the session env and worktree 
   });
 });
 
-// security blocker (680b-r1-security, stale-load-record): no
-// pre-spawn absence check for the attestation or acceptance file — a file
-// already on disk is trusted exactly as if the plugin had just written it.
 describe('RP-680 — a pre-existing attestation or acceptance file holds before any spawn', () => {
   it('a load record already on disk before runOpencodeExec is ever called holds, and the child is never spawned', async () => {
     const { runOpencodeExec } = await load();
@@ -683,27 +723,73 @@ describe('RP-680 — a pre-existing attestation or acceptance file holds before 
   });
 });
 
-// code-review blocker — an unreadable line in the attestation file is
-// silently skipped today (readOpencodeAttestationRecords' own catch), so a
-// corrupted line next to an otherwise-valid load record is invisible rather
-// than refused.
 describe('RP-680 — an unparseable attestation line holds the attempt rather than being silently skipped', () => {
-  it('a load record on one line and an unparseable line on another holds', async () => {
+  // The child hangs rather than exiting cleanly: disabling the
+  // BEFORE-acceptance unparseable check alone (as opposed to the
+  // AFTER-session one the next test in this block pins) must be
+  // distinguishable from it — with the before-acceptance check disabled,
+  // the file would accept and this hanging child would run on to be killed
+  // by the session timer instead (`opencode-child-exit-null`), never
+  // reaching the after-session check at all.
+  it('a load record on one line and an unparseable line on another, written before acceptance, holds with the unparseable reason', async () => {
     const { runOpencodeExec, ATTESTATION_FILE } = await load();
     const fixture = await buildFixture();
-    writeFileSync(
-      path.join(fixture.attemptDir, ATTESTATION_FILE),
-      `${JSON.stringify(loadRecordFor(fixture))}\nnot-json-at-all\n`,
-      'utf8',
-    );
-    const ports = basePorts(fixture, (_argv, options) =>
-      startFixtureChild([stepFinish()], { exitCode: 0 }, options),
-    );
+    let child: ChildProcess | undefined;
+    const ports = basePorts(fixture, (_argv, options) => {
+      writeFileSync(
+        path.join(fixture.attemptDir, ATTESTATION_FILE),
+        `${JSON.stringify(loadRecordFor(fixture))}\nnot-json-at-all\n`,
+        'utf8',
+      );
+      child = startFixtureChild([], { hang: true }, options);
+      return child;
+    });
+    const started = Date.now();
 
-    const result = await runOpencodeExec(baseOptions(fixture, ports));
+    const result = await runOpencodeExec({
+      ...baseOptions(fixture, ports),
+      sessionTimeoutMs: 2000,
+    });
+    const elapsedMs = Date.now() - started;
 
-    expect(result.ok).toBe(false);
+    expect(result).toEqual({ ok: false, reason: 'opencode-attestation-unparseable' });
+    expect(elapsedMs).toBeLessThan(1000);
+    await waitExit(child!);
+    expect(isAlive(child!.pid)).toBe(false);
   });
+
+  // The append (20ms) and the child's own exit (100ms) are both kept well
+  // inside the 200ms post-acceptance grace window the next describe block
+  // pins — otherwise this test would hold on that unrelated timer instead
+  // of on the unparseable-line check this describe block means to prove.
+  it('an unparseable line appended 20ms into an otherwise clean, fully-accepted session holds after the session with the unparseable reason', async () => {
+    const { runOpencodeExec, ATTESTATION_FILE } = await load();
+    const fixture = await buildFixture();
+    const ports = basePorts(fixture, (_argv, options) => {
+      fixture.writeAttestationSync([loadRecordFor(fixture)]);
+      setTimeout(() => {
+        appendFileSync(path.join(fixture.attemptDir, ATTESTATION_FILE), 'not-json-at-all\n');
+      }, 20);
+      const script =
+        'setTimeout(() => { process.stdout.write(' +
+        JSON.stringify(`${stepFinish()}\n`) +
+        '); process.exit(0); }, 100);';
+      const child = spawn(process.execPath, ['-e', script], {
+        ...(options as SpawnOptions),
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
+      children.push(child);
+      return child;
+    });
+
+    const result = await runOpencodeExec({
+      ...baseOptions(fixture, ports),
+      acceptanceTimeoutMs: 2000,
+      sessionTimeoutMs: 3000,
+    });
+
+    expect(result).toEqual({ ok: false, reason: 'opencode-attestation-unparseable' });
+  }, 8000);
 });
 
 // security advisory — a tool_use stream event with no string
@@ -729,10 +815,6 @@ describe('RP-680 — a tool_use stream event with no string part.id holds, rathe
   });
 });
 
-// code-review blocker — writeAttemptGitConfig's execFile failures are
-// swallowed inside runOpencodeExec's own inline closure (a try/catch around
-// execFileSync with no rethrow), so a broken git identity write never stops
-// the attempt from spawning.
 describe('RP-680 — a failed git-identity file write holds before any spawn', () => {
   it('GIT_CONFIG_GLOBAL already existing as a directory (so git config --file cannot write it) holds, and the child is never spawned', async () => {
     const { runOpencodeExec } = await load();
@@ -756,8 +838,6 @@ describe('RP-680 — a failed git-identity file write holds before any spawn', (
   });
 });
 
-// code-review blocker — the session-digest.json write failure is
-// swallowed and the attempt still reports ok: true.
 describe('RP-680 — a failed session-digest.json write is never reported as ok: true', () => {
   it('session-digest.json pre-existing as a directory (so the write fails) turns an otherwise-clean session into a failure', async () => {
     const { runOpencodeExec } = await load();
@@ -774,9 +854,6 @@ describe('RP-680 — a failed session-digest.json write is never reported as ok:
   });
 });
 
-// security blocker (bounded-work) — pendingLine accumulates every
-// newline-less chunk with no size check at all; only a FINISHED line (one
-// that found its newline) is ever measured against the cap.
 describe('RP-680 — an unbounded, newline-less stream ends the session promptly with a named reason, never accumulating it', () => {
   it('200 KiB fed in 10 KiB newline-less chunks ends with a bounded-stream reason well before the session timeout', async () => {
     const { runOpencodeExec } = await load();
@@ -810,11 +887,6 @@ describe('RP-680 — an unbounded, newline-less stream ends the session promptly
   }, 8000);
 });
 
-// security blocker (unbounded-wait) — `await child.once('close',
-// resolve)` has no bound of its own; a grandchild that inherits the child's
-// stdout keeps that pipe's write end open after the direct child exits, so
-// Node never reports the ChildProcess as closed and runOpencodeExec hangs
-// past its own sessionTimeoutMs.
 describe('RP-680 — runOpencodeExec returns within a bound even when a grandchild keeps the child stdout pipe open', () => {
   it('a child that spawns a long-lived grandchild inheriting its stdout, then exits itself, still lets runOpencodeExec return promptly', async (ctx) => {
     skipUnless(ctx, onlyOnPosix().ok, onlyOnPosix().reason);
@@ -1023,13 +1095,13 @@ describe('RP-680 — session HOME/XDG directories are mkdtemp-created for every 
   });
 });
 
-// security blocker (second-load-record) — the post-session
-// comparison only ever reads `kind === 'call'` records; a second `kind ===
-// 'load'` record written to the attestation file AFTER acceptance is never
-// re-checked, so a late/duplicate plugin load is invisible to the terminal
-// verdict.
 describe('RP-680 — a second load record appearing after acceptance holds the attempt after the session', () => {
-  it('one accepted load record, a second one appended 50ms into the session, a clean exit — still holds', async () => {
+  // The append (20ms) and the child's own exit (100ms) are both kept well
+  // inside the 200ms post-acceptance grace window the next describe block
+  // pins — otherwise this test would hold on that unrelated timer instead
+  // of on the post-session load-record-count check this describe block
+  // means to prove.
+  it('one accepted load record, a second one appended 20ms into the session, a clean exit — still holds', async () => {
     const { runOpencodeExec } = await load();
     const fixture = await buildFixture();
     const ports = basePorts(fixture, (_argv, options) => {
@@ -1043,11 +1115,11 @@ describe('RP-680 — a second load record appearing after acceptance holds the a
           path.join(fixture.attemptDir, 'opencode-guard.jsonl'),
           `${JSON.stringify(loadRecordFor(fixture, { pid: 999999 }))}\n`,
         );
-      }, 80);
+      }, 20);
       const script =
         'setTimeout(() => { process.stdout.write(' +
         JSON.stringify(`${stepFinish()}\n`) +
-        '); process.exit(0); }, 250);';
+        '); process.exit(0); }, 100);';
       const child = spawn(process.execPath, ['-e', script], {
         ...(options as SpawnOptions),
         stdio: ['ignore', 'pipe', 'ignore'],
@@ -1062,8 +1134,114 @@ describe('RP-680 — a second load record appearing after acceptance holds the a
       sessionTimeoutMs: 3000,
     });
 
-    expect(result.ok).toBe(false);
+    expect(result).toEqual({ ok: false, reason: 'opencode-load-record-count-invalid' });
   }, 8000);
+});
+
+describe('RP-680 — the acceptance file is written, with empty content, once the load record is accepted', () => {
+  it('a child that refuses to proceed until the acceptance file exists with empty content still completes', async () => {
+    const { runOpencodeExec, ACCEPTANCE_FILE } = await load();
+    const fixture = await buildFixture();
+    const acceptancePath = path.join(fixture.attemptDir, ACCEPTANCE_FILE);
+    const script =
+      '(async () => {' +
+      "const fs = require('fs');" +
+      `const p = ${JSON.stringify(acceptancePath)};` +
+      'const deadline = Date.now() + 2000;' +
+      'while (Date.now() < deadline) {' +
+      "if (fs.existsSync(p) && fs.readFileSync(p, 'utf8') === '') {" +
+      `process.stdout.write(${JSON.stringify(`${stepFinish()}\n`)});` +
+      'process.exit(0);' +
+      '}' +
+      'await new Promise((r) => setTimeout(r, 10));' +
+      '}' +
+      'process.exit(1);' +
+      '})();';
+    const ports = basePorts(fixture, (_argv, options) => {
+      fixture.writeAttestationSync([loadRecordFor(fixture)]);
+      const child = spawn(process.execPath, ['-e', script], {
+        ...(options as SpawnOptions),
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
+      children.push(child);
+      return child;
+    });
+
+    const result = await runOpencodeExec({
+      ...baseOptions(fixture, ports),
+      sessionTimeoutMs: 5000,
+    });
+
+    expect(result).toEqual({ ok: true, reason: null });
+  }, 8000);
+});
+
+describe('RP-680 — the stream-event cap ends an over-long stream with a named reason', () => {
+  it('a stream of just over 10,000 events holds as opencode-stream-events-exceeded', async () => {
+    const { runOpencodeExec } = await load();
+    const fixture = await buildFixture();
+    let child: ChildProcess | undefined;
+    const script =
+      'const lines = [];' +
+      'for (let i = 0; i < 10005; i += 1) lines.push(JSON.stringify({ type: "probe", i }));' +
+      "process.stdout.write(lines.join('\\n') + '\\n');" +
+      'setInterval(() => {}, 1000);';
+    const ports = basePorts(fixture, (_argv, options) => {
+      fixture.writeAttestationSync([loadRecordFor(fixture)]);
+      child = spawn(process.execPath, ['-e', script], {
+        ...(options as SpawnOptions),
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
+      children.push(child);
+      return child;
+    });
+    const started = Date.now();
+
+    const result = await runOpencodeExec({
+      ...baseOptions(fixture, ports),
+      sessionTimeoutMs: 5000,
+    });
+    const elapsedMs = Date.now() - started;
+
+    expect(result).toEqual({ ok: false, reason: 'opencode-stream-events-exceeded' });
+    expect(elapsedMs).toBeLessThan(4000);
+    await waitExit(child!);
+    expect(isAlive(child!.pid)).toBe(false);
+  }, 8000);
+});
+
+describe('RP-680 — an attestation file over the size cap is read as unparseable, never loaded fully into memory', () => {
+  it('an attestation file just over 10 MiB holds as opencode-attestation-unparseable, before any record is read', async () => {
+    const { runOpencodeExec, ATTESTATION_FILE } = await load();
+    const fixture = await buildFixture();
+    // Every line here is individually valid, parseable JSON (never a `load`
+    // record) — only its total SIZE is the violation. A test built from one
+    // big unparseable blob instead would stay "unparseable" even with the
+    // size cap itself disabled (one giant non-JSON line is still
+    // unparseable on its own), which would never go red under that
+    // mutation; this shape isolates the cap from the parse check next to
+    // it.
+    const noiseLine = '{"kind":"noise"}\n';
+    const lineBytes = Buffer.byteLength(noiseLine);
+    const cap = 10 * 1024 * 1024;
+    const lineCount = Math.ceil((cap + 1) / lineBytes);
+    const oversized = noiseLine.repeat(lineCount);
+    const ports = basePorts(fixture, (_argv, options) => {
+      writeFileSync(path.join(fixture.attemptDir, ATTESTATION_FILE), oversized, 'utf8');
+      return startFixtureChild([], { hang: true }, options);
+    });
+    const started = Date.now();
+
+    const result = await runOpencodeExec({
+      ...baseOptions(fixture, ports),
+      acceptanceTimeoutMs: 5000,
+      sessionTimeoutMs: 8000,
+    });
+    const elapsedMs = Date.now() - started;
+
+    expect(result).toEqual({ ok: false, reason: 'opencode-attestation-unparseable' });
+    expect(elapsedMs).toBeLessThan(2000);
+  });
 });
 
 // Keep a reference so an unused-import lint rule never flags a fixture

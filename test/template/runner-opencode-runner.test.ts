@@ -173,12 +173,6 @@ describe('RP-680 — effectStarted.harness follows config.harness', () => {
   });
 });
 
-// findings (680b-r1-code, 680b-r1-security, 680b-r1-prose) — harness:
-// "opencode" still spawns claude-dispatch.mjs exec regardless of config, and
-// opencode-dispatch.mjs has no CLI exec entry for it to spawn instead. Fake
-// `claude` AND `opencode` binaries are installed on a controlled PATH so
-// neither call reaches a real executable; this test's own point is the
-// NEGATIVE assertion — the fake claude binary is never invoked.
 const FAKE_CLAUDE_STREAM_FOR_RUNNER = `${JSON.stringify({ type: 'system', subtype: 'init', mcp_servers: [], tools: [] })}\n${JSON.stringify({ type: 'result', subtype: 'success', usage: { input_tokens: 1, output_tokens: 1 }, num_turns: 1 })}\n`;
 
 describe('RP-680 — harness: opencode never spawns the real claude binary, and no Claude token is read', () => {
@@ -204,11 +198,12 @@ describe('RP-680 — harness: opencode never spawns the real claude binary, and 
       'utf8',
     );
     await chmod(path.join(fakeBin, 'claude'), 0o755);
-    // No fake `opencode` binary is installed on purpose — Decision 8's own
-    // before-start check holds the attempt on a missing/unexpected opencode
-    // binary rather than ever reaching `opencode run`, so the assertion
-    // below (claude never invoked) must hold whether or not the dispatcher
-    // itself is wired in yet.
+    await writeFile(
+      path.join(fakeBin, 'opencode'),
+      `#!${process.execPath}\nprocess.exit(1);\n`,
+      'utf8',
+    );
+    await chmod(path.join(fakeBin, 'opencode'), 0o755);
     const envWithFakeClaude = {
       ...rig.env,
       ...gh.env,

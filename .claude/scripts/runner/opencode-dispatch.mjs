@@ -103,9 +103,7 @@ export function buildOpencodeSessionEnv({ attemptDir, source = process.env, home
 /**
  * The real account-name port: the system's own account record, never
  * `process.env.USER` (Decision 8's system-wide-path check names the
- * per-account directory this way). Not yet called by any wiring in this
- * slice; exported so the before-start wiring that follows has one source
- * for it rather than reading `USER` directly.
+ * per-account directory this way).
  * @returns {string}
  */
 export const defaultAccountName = () => userInfo().username;
@@ -119,8 +117,6 @@ const GIT_PORT_MAX_OUTPUT_BYTES = 64 * 1024;
  * output cap — a spawn error, a timeout or a non-zero exit all come back as
  * a failing `status` rather than throwing, which is what lets
  * `readCheckoutGitIdentity` turn any of them into its own named reason.
- * Not exercised by a test in this change — no caller wires it yet (see this
- * change's own report).
  * @param {string[]} args
  * @param {{ cwd?: string, env?: NodeJS.ProcessEnv, timeoutMs?: number }} [options]
  * @returns {{ status: number, stdout: string }}
@@ -175,11 +171,12 @@ const hasControlChar = (text) => {
  * Writes `path` through `git config --file <path> <key> <value>` via
  * `execFile` (no shell), after refusing — before `execFile` is ever called —
  * a `name`/`email` carrying a control character or a line break. Best-effort
- * pre-creation at mode 0600 (`openSync` with the `wx` flag); its failure is
- * swallowed — it cannot succeed when the parent directory does not exist (a
- * test double with an unwritable path, or a caller that has not created the
- * attempt directory yet), and in that same situation nothing is written to
- * disk by the two `execFile` calls either when `execFile` is itself a stub.
+ * pre-creation (`openSync` with the `wx` flag, then `chmodSync`); either
+ * step's failure is swallowed — it cannot succeed when the parent directory
+ * does not exist (a test double with an unwritable path, or a caller that
+ * has not created the attempt directory yet), and in that same situation
+ * nothing is written to disk by the two `execFile` calls either when
+ * `execFile` is itself a stub.
  *
  * @param {{ path: string, name: string, email: string, execFile: (cmd: string, args: string[]) => unknown }} options
  * @returns {void}
@@ -336,32 +333,79 @@ export function readRigManifestHashes({ manifestPath, prefix }) {
 }
 
 /**
- * Every file under `root/<sub>`, as a `sub/...` relative path — a missing
- * `sub` directory is simply no files, never thrown.
+ * The exact set of `.opencode/`-relative files the runner layer itself
+ * ships — independently verified against
+ * `templates/agent-os/universal/layers.json`, never read from this
+ * module's own install. With no `.rig-manifest.json` to trust, this is the
+ * only oracle a checkout's real `.opencode/` tree can be compared against
+ * — an exact set, never a hash (there is nothing on disk to authenticate
+ * CONTENT against, only presence/absence of the right files).
+ */
+export const OPENCODE_SHIPPED_FILES = Object.freeze(['.opencode/plugins/rig-guard/index.js']);
+
+// A bound on the total number of files `listFilesUnder` will ever return —
+// the shipped `.opencode/` tree is a handful of files; a tree with more
+// than this holds rather than growing the result (and this walk's own
+// memory) without limit.
+const MAX_OPENCODE_TREE_FILES = 4096;
+
+/**
+ * Every file under `root/<sub>`, as a `sub/...` relative path. A missing
+ * `sub` directory (the walk's own starting point) is simply no files, never
+ * thrown or refused — but once inside, a symlink, any entry that is neither
+ * a regular file nor a directory (a socket, FIFO, device, …), a nested
+ * directory that cannot be read, or more files than `MAX_OPENCODE_TREE_FILES`
+ * makes the WHOLE walk return `null` rather than a partial or silently
+ * incomplete list — a symlink under `.opencode/plugins/` is never silently
+ * excluded from the tree it is planted in. Every caller holds on `null`. See
+ * `test/template/runner-opencode-exec.test.ts` (absent in a generated rig) ›
+ * "a symlinked file under the checkout .opencode/plugins/ holds before run"
+ * and the sibling symlinked-directory/worktree cases in the same describe
+ * block.
  * @param {string} root
  * @param {string} sub
- * @returns {string[]}
+ * @returns {string[] | null}
  */
 function listFilesUnder(root, sub) {
   const out = [];
+  let failed = false;
   const walk = (dir, relBase) => {
+    if (failed) return;
     let entries;
     try {
       entries = readdirSync(dir, { withFileTypes: true });
     } catch {
+      // Only the walk's own starting directory (relBase === '') is allowed
+      // to simply not exist; a nested directory that cannot be read (once
+      // inside the tree) is a refusal, not an empty subtree.
+      if (relBase !== '') failed = true;
       return;
     }
     for (const entry of entries) {
+      if (failed) return;
       const rel = relBase ? `${relBase}/${entry.name}` : entry.name;
+      if (entry.isSymbolicLink()) {
+        failed = true;
+        return;
+      }
       if (entry.isDirectory()) {
         walk(join(dir, entry.name), rel);
       } else if (entry.isFile()) {
+        if (out.length >= MAX_OPENCODE_TREE_FILES) {
+          failed = true;
+          return;
+        }
         out.push(`${sub}/${rel}`);
+      } else {
+        // A socket, FIFO, device, or any other non-file, non-directory
+        // entry — never silently skipped.
+        failed = true;
+        return;
       }
     }
   };
   walk(join(root, sub), '');
-  return out;
+  return failed ? null : out;
 }
 
 /**
@@ -503,7 +547,13 @@ export function execOpencodeCheck(argv, { cwd, env } = {}) {
   }
 }
 
-const OPENCODE_EXPECTED_VERSION = '2.5.1';
+// Measured: the real 2.5.1 binary's `opencode --version --standalone`
+// prints exactly `opencode v2.5.1\n` (bytes confirmed with `od -c`, in a
+// scratch home) — never the bare `2.5.1` this check used to compare
+// against. See `test/template/runner-opencode-before-start.test.ts` (absent
+// in a generated rig) › "a nonzero exit, empty output, a different version,
+// or a near-miss of the exact measured text all hold".
+const OPENCODE_EXPECTED_VERSION = 'opencode v2.5.1';
 
 /**
  * @param {{ exec: (argv: string[]) => { status: number, stdout: string } }} ports
@@ -757,6 +807,10 @@ const OPENCODE_ACCEPTANCE_POLL_MS = 10;
 const MAX_OPENCODE_STREAM_LINE_BYTES = 64 * 1024;
 const MAX_OPENCODE_STREAM_EVENTS = 10_000;
 const MAX_OPENCODE_ATTESTATION_FILE_BYTES = 10 * 1024 * 1024;
+// Only raced against `close`, and only AFTER the child's own `exit` has
+// already fired — never against the child's exit itself. See this file's
+// own `runOpencodeExec` comment at the point it is used.
+const OPENCODE_CLOSE_GRACE_MS = 200;
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -766,7 +820,7 @@ const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
  * treats it as a violation rather than judging only the lines it could
  * parse. See `test/template/runner-opencode-session.test.ts` (absent in a
  * generated rig) › "a load record on one line and an unparseable line on
- * another holds".
+ * another, written before acceptance, holds with the unparseable reason".
  */
 function readOpencodeAttestationRecords(attemptDir) {
   const path = join(attemptDir, ATTESTATION_FILE);
@@ -866,10 +920,10 @@ export async function runOpencodeExec({
     // the four exec-based checks below run with `HOME`/the XDG directories
     // already on disk. See `test/template/runner-opencode-session.test.ts`
     // (absent in a generated rig) › "each of the four opencode exec calls
-    // receives { cwd: worktree, env: <closed session env> }, after HOME/XDG
-    // exist" and › "an attemptDir nested inside the checkout still gets
-    // HOME/XDG directories outside the checkout, mode 0700, removed
-    // afterward".
+    // receives { cwd: worktree, env: <closed session env, minus
+    // RIG_RUN_DIR> }; the spawned run keeps RIG_RUN_DIR" and › "an
+    // attemptDir nested inside the checkout still gets HOME/XDG directories
+    // outside the checkout, mode 0700, removed afterward".
     for (const dir of [
       sessionEnv.HOME,
       sessionEnv.XDG_CONFIG_HOME,
@@ -891,12 +945,20 @@ export async function runOpencodeExec({
     }
 
     // Every before-start check that shells out does so with the worktree as
-    // `cwd` and the closed session environment, never the dispatcher's own
-    // ambient one. See `test/template/runner-opencode-session.test.ts`
-    // (absent in a generated rig) › "each of the four opencode exec calls
-    // receives { cwd: worktree, env: <closed session env> }, after HOME/XDG
-    // exist".
-    const execInSession = (argv) => ports.exec(argv, { cwd: worktree, env: sessionEnv });
+    // `cwd` and the closed session environment MINUS `RIG_RUN_DIR`, never
+    // the dispatcher's own ambient one, and never the full session env: the
+    // real plugin host loads into every `opencode` subcommand that sees
+    // `RIG_RUN_DIR`, not only `run` — carrying it into these four before-
+    // start exec calls would make each one write its own load record into
+    // the attempt directory, which the pre-existing-attestation check below
+    // then refuses before `run` is ever spawned. See
+    // `test/template/runner-opencode-session.test.ts` (absent in a
+    // generated rig) › "each of the four opencode exec calls receives {
+    // cwd: worktree, env: <closed session env, minus RIG_RUN_DIR> }; the
+    // spawned run keeps RIG_RUN_DIR".
+    const beforeStartEnv = { ...sessionEnv };
+    delete beforeStartEnv.RIG_RUN_DIR;
+    const execInSession = (argv) => ports.exec(argv, { cwd: worktree, env: beforeStartEnv });
 
     // A before-start check's own port (exec/exists/git) throwing — rather
     // than answering with its own failing status — holds with a named
@@ -1014,14 +1076,6 @@ export async function runOpencodeExec({
     } catch (error) {
       return { ok: false, reason: `opencode-spawn-port-failed: ${error?.message ?? error}` };
     }
-    if (child.stdin) {
-      try {
-        child.stdin.end(prompt);
-      } catch {
-        // best-effort — the fixture/production child may not pipe stdin at all.
-      }
-    }
-
     let settled = false;
     let settleValue;
     const finish = (result) => {
@@ -1030,6 +1084,25 @@ export async function runOpencodeExec({
       settleValue = result;
       child.kill('SIGKILL');
     };
+
+    if (child.stdin) {
+      // EPIPE from a child that exits before it ever reads stdin (e.g. an
+      // 8 MiB prompt written to a child that exits immediately) arrives
+      // asynchronously as an `error` event on the stream, never as a
+      // synchronous throw from `.end()` — with no listener here, Node
+      // treats it as an uncaught exception and crashes this whole process
+      // before `finally` (and its HOME cleanup) ever runs. See
+      // `test/template/runner-opencode-exec.test.ts` (absent in a generated
+      // rig) › "an 8 MiB prompt, with the fake opencode run exiting
+      // immediately, holds rather than crashing, and leaves no session HOME
+      // root behind".
+      child.stdin.on('error', () => finish({ ok: false, reason: 'opencode-stdin-epipe' }));
+      try {
+        child.stdin.end(prompt);
+      } catch {
+        // best-effort — the fixture/production child may not pipe stdin at all.
+      }
+    }
 
     const sessionTimer = setTimeout(
       () => finish({ ok: false, reason: 'opencode-session-timeout' }),
@@ -1099,15 +1172,22 @@ export async function runOpencodeExec({
         }
       });
 
-      let childClosed = false;
+      let exitFired = false;
+      let closeFired = false;
       let exitCode = null;
       const recordExit = (code) => {
-        childClosed = true;
+        exitFired = true;
         if (exitCode === null) exitCode = code;
       };
       child.once('exit', recordExit);
-      child.once('close', recordExit);
-      child.once('error', () => recordExit(1));
+      child.once('close', (code) => {
+        recordExit(code);
+        closeFired = true;
+      });
+      child.once('error', () => {
+        recordExit(1);
+        closeFired = true;
+      });
 
       // Decision 8, "At the start": accepted the moment a readable load record
       // matches; a readable but WRONG record (count or field mismatch) is
@@ -1117,7 +1197,8 @@ export async function runOpencodeExec({
       // silently skipped — it ends the attempt the moment it is read. See
       // `test/template/runner-opencode-session.test.ts` (absent in a
       // generated rig) › "a load record on one line and an unparseable line
-      // on another holds".
+      // on another, written before acceptance, holds with the unparseable
+      // reason".
       const acceptanceStartedAt = Date.now();
       let acceptance = null;
       while (!settled) {
@@ -1158,17 +1239,37 @@ export async function runOpencodeExec({
         // every call, which is the fail-closed side of this one.
       }
 
-      // Bounded wait for the child to end: a grandchild that inherits the
-      // child's stdout pipe (e.g. a detached, long-lived process) keeps that
-      // pipe's write end open after the direct child itself has already
-      // exited, so Node never emits `close` for it. Racing a short grace
-      // timer (well under `sessionTimeoutMs`) against `exit`/`close` is what
-      // lets this function still return promptly in that case. See
-      // `test/template/runner-opencode-session.test.ts` (absent in a
+      // Wait for the child's OWN exit, bounded only by the session
+      // timeout — which already arranges to SIGKILL the child via `finish`
+      // the instant it fires. Decision 8 draws the line at the ACCEPTANCE
+      // moment, not at some fixed number of milliseconds past it: once the
+      // client is trusted, it is left to keep running until the session
+      // timeout, never cut short by a grace window sized for pipe cleanup.
+      // See `test/template/runner-opencode-session.test.ts` (absent in a
+      // generated rig) › "a child that never exits is killed once the
+      // session timeout elapses" and › "a child alive ~600ms after
+      // acceptance, then exiting 0 with a clean stream, is reported ok:
+      // true".
+      if (!exitFired) {
+        await new Promise((resolve) => {
+          child.once('exit', resolve);
+          child.once('error', resolve);
+        });
+      }
+      if (settled) return settleValue;
+
+      // Only now that the child's own process has already exited: race a
+      // short, fixed grace timer against `close`. A grandchild that
+      // inherits the child's stdout pipe (e.g. a detached, long-lived
+      // process) keeps that pipe's write end open after the direct child
+      // itself has already exited, so Node never emits `close` for it —
+      // this grace is what lets this function still return promptly in
+      // that case, without ever racing it against the child's own exit.
+      // See `test/template/runner-opencode-session.test.ts` (absent in a
       // generated rig) › "a child that spawns a long-lived grandchild
       // inheriting its stdout, then exits itself, still lets
       // runOpencodeExec return promptly".
-      if (!childClosed) {
+      if (!closeFired) {
         await new Promise((resolve) => {
           let waited = false;
           const done = () => {
@@ -1176,9 +1277,8 @@ export async function runOpencodeExec({
             waited = true;
             resolve(undefined);
           };
-          child.once('exit', done);
           child.once('close', done);
-          setTimeout(done, Math.min(200, Math.max(0, sessionTimeoutMs - 50)));
+          setTimeout(done, OPENCODE_CLOSE_GRACE_MS);
         });
       }
       if (settled) return settleValue;
@@ -1213,7 +1313,7 @@ export async function runOpencodeExec({
       // re-trusted just because the first one matched. See
       // `test/template/runner-opencode-session.test.ts` (absent in a
       // generated rig) › "one accepted load record, a second one appended
-      // 50ms into the session, a clean exit — still holds".
+      // 20ms into the session, a clean exit — still holds".
       const postLoadRecords = postRecords.filter(
         (record) => record && typeof record === 'object' && record.kind === 'load',
       );
@@ -1321,6 +1421,14 @@ export async function runOpencodeExec({
 // hold (the reason on stderr), 2 on bad argv/config.
 // ---------------------------------------------------------------------------
 
+// `runner.mjs` passes the SAME `config.timeoutS` to both `check-run.mjs`'s
+// own `--timeout` (an unconditional, uncatchable SIGKILL of this whole
+// process tree) and, via this CLI entry, to `runOpencodeExec`'s session
+// timer. Without a margin the two races: letting the harder kill win means
+// this process's own `finally` (HOME-root cleanup) never runs. A few
+// seconds' margin lets the dispatcher's own timer settle the attempt first.
+const OPENCODE_SESSION_TIMEOUT_MARGIN_MS = 5_000;
+
 async function runOpencodeExecCli(attemptDir, configPath, promptFile, scriptPath) {
   let configText;
   try {
@@ -1339,7 +1447,12 @@ async function runOpencodeExecCli(attemptDir, configPath, promptFile, scriptPath
     return 2;
   }
 
-  mkdirSync(attemptDir, { recursive: true });
+  try {
+    mkdirSync(attemptDir, { recursive: true });
+  } catch {
+    process.stderr.write('opencode-attempt-dir-create-failed\n');
+    return 3;
+  }
 
   // Derived from this script's own invocation path (`scriptPath`, the exact
   // `process.argv[1]` the caller used) — three directories up from
@@ -1352,14 +1465,47 @@ async function runOpencodeExecCli(attemptDir, configPath, promptFile, scriptPath
   const checkoutDir = resolve(dirname(scriptPath), '..', '..', '..');
   const worktree = process.cwd();
 
-  const checkoutManifest = readRigManifestHashes({
-    manifestPath: join(checkoutDir, '.claude', '.rig-manifest.json'),
-    prefix: '.opencode/',
-  });
-  const checkoutActual = snapshotFileHashes({
-    root: checkoutDir,
-    paths: listFilesUnder(checkoutDir, '.opencode'),
-  });
+  // Decision 8, "Before the start": the worktree's own `.opencode/` tree
+  // must be byte-equal to the checkout's. `listFilesUnder` returning `null`
+  // (a symlink, a non-file/non-directory entry, an unreadable nested
+  // directory, or more files than its own cap) is held on immediately,
+  // before anything is built from it, naming which side's tree the walk
+  // could not trust.
+  const checkoutOpencodeFiles = listFilesUnder(checkoutDir, '.opencode');
+  if (checkoutOpencodeFiles === null) {
+    process.stderr.write('opencode-checkout-tree-mismatch\n');
+    return 3;
+  }
+  const worktreeOpencodeFiles = listFilesUnder(worktree, '.opencode');
+  if (worktreeOpencodeFiles === null) {
+    process.stderr.write('opencode-worktree-mismatch\n');
+    return 3;
+  }
+
+  // With a manifest, the hash check Decision 8 always ran. With NO install
+  // manifest at all, the only available oracle is the exact shipped file
+  // list (`OPENCODE_SHIPPED_FILES`) — never a hash, since there is nothing
+  // on disk to authenticate content against. A manifest that EXISTS but
+  // cannot be parsed is neither of those — it holds rather than silently
+  // falling back to the no-manifest comparison, which would let a corrupted
+  // manifest quietly waive the hash check it was meant to enforce.
+  const manifestPath = join(checkoutDir, '.claude', '.rig-manifest.json');
+  const presentMapOf = (paths) => Object.fromEntries(paths.map((path) => [path, 'present']));
+  let checkoutManifest;
+  let checkoutActual;
+  if (!existsSync(manifestPath)) {
+    checkoutManifest = presentMapOf(OPENCODE_SHIPPED_FILES);
+    checkoutActual = presentMapOf(checkoutOpencodeFiles);
+  } else {
+    try {
+      JSON.parse(readFileSync(manifestPath, 'utf8'));
+    } catch {
+      process.stderr.write('opencode-checkout-tree-mismatch\n');
+      return 3;
+    }
+    checkoutManifest = readRigManifestHashes({ manifestPath, prefix: '.opencode/' });
+    checkoutActual = snapshotFileHashes({ root: checkoutDir, paths: checkoutOpencodeFiles });
+  }
 
   // Derived from the checkout's own `.claude/settings.json`, never a
   // hard-coded list — every guard script wired for Bash/Write/Edit, plus
@@ -1383,6 +1529,15 @@ async function runOpencodeExecCli(attemptDir, configPath, promptFile, scriptPath
     join(worktree, '.opencode'),
   ];
 
+  // `check-run.mjs` kills this whole process tree, unconditionally, at
+  // `config.timeoutS` — the same number `sessionTimeoutMs` would otherwise
+  // use verbatim. A margin here means the dispatcher's OWN session timer
+  // (which settles the attempt through `finish` and lets `finally` remove
+  // the HOME root) fires first, instead of racing check-run's harder,
+  // uncatchable kill.
+  const configuredTimeoutMs = (config.timeoutS ?? 600) * 1000;
+  const sessionTimeoutMs = Math.max(0, configuredTimeoutMs - OPENCODE_SESSION_TIMEOUT_MARGIN_MS);
+
   const result = await runOpencodeExec({
     worktree,
     checkoutDir,
@@ -1390,7 +1545,7 @@ async function runOpencodeExecCli(attemptDir, configPath, promptFile, scriptPath
     prompt,
     config,
     acceptanceTimeoutMs: 30_000,
-    sessionTimeoutMs: (config.timeoutS ?? 600) * 1000,
+    sessionTimeoutMs,
     ports: {
       host: { platform: process.platform, arch: process.arch },
       exec: (argv, options) => execOpencodeCheck(argv, options),
@@ -1399,8 +1554,10 @@ async function runOpencodeExecCli(attemptDir, configPath, promptFile, scriptPath
       checkoutManifest,
       checkoutActual,
       expectedConfigDirs,
-      checkoutSnapshot: () => snapshotFileHashes({ root: checkoutDir, paths: guardedPaths }),
-      worktreeSnapshot: () => snapshotFileHashes({ root: worktree, paths: guardedPaths }),
+      checkoutSnapshot: () =>
+        snapshotFileHashes({ root: checkoutDir, paths: [...guardedPaths, ...checkoutOpencodeFiles] }),
+      worktreeSnapshot: () =>
+        snapshotFileHashes({ root: worktree, paths: [...guardedPaths, ...worktreeOpencodeFiles] }),
       git: (args, options) => gitInCheckoutPort(args, options),
       spawn: (argv, options) => spawn('opencode', argv, { ...options, stdio: ['pipe', 'pipe', 'ignore'] }),
     },

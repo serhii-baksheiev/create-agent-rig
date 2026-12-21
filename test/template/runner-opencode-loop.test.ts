@@ -14,22 +14,11 @@ import { describe, expect, it } from 'vitest';
  * ran") means `runAttempt` itself needs no opencode-specific branch for the
  * observer/checks/terminal machinery — `digest.init` is already the
  * harness-neutral `{ trusted, servers, count }` shape both dispatchers
- * produce. What IS harness-specific, and not yet wired at all, is the
- * CEILING check: today `runAttempt` always reads `digest.usage` through
- * `claude-dispatch.mjs`'s `exceedsCeiling`, whose `KNOWN_USAGE_SOURCES` is
- * `['result', 'stream-partial', 'none']` — an OpenCode `usageOfOpencode`
- * digest's `source: 'steps'` is UNRECOGNISED there, so it reads as
- * `usage-unknown` regardless of whether the real ceiling was exceeded. Both
- * tests below are red today for exactly that reason: the first expects a
- * `'steps'`-sourced usage safely under both ceilings to reach `completed`
- * (today it holds as `usage-unknown` instead), and the second expects a
- * `'steps'`-sourced usage over `maxTurns` to hold with the SPECIFIC reason
- * `'max-turns-exceeded'` (today it also holds, but as `usage-unknown`,
- * which is the wrong reason for the wrong cause — a budget-ceiling check
- * that has gone entirely unverified, not one that measured a real
- * overrun). A production fix must select `exceedsOpencodeCeiling` when
- * `ctx.config.harness === 'opencode'`; this file does not prescribe HOW
- * that seam is injected, only the externally observable behaviour.
+ * produce. The CEILING check IS harness-specific: `runAttempt` selects
+ * `exceedsOpencodeCeiling` over `exceedsCeiling` when
+ * `ctx.config.harness === 'opencode'`, so a `'steps'`-sourced usage is read
+ * on its own terms rather than through `claude-dispatch.mjs`'s
+ * `KNOWN_USAGE_SOURCES`. Both tests below pin that selection.
  *
  * `runAttempt`'s CLI wiring itself (`runCliAttempt`, same file) is not
  * exercised here — selecting which dispatch module to spawn by
