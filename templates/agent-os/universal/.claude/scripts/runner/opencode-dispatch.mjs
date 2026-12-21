@@ -22,7 +22,7 @@
  */
 
 import { execFileSync, spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   chmodSync,
   closeSync,
@@ -285,9 +285,13 @@ export function guardedPathsChanged(before, after) {
 
 /**
  * sha256 hex of the real file at `root/<path>`, for each `paths` entry; a
- * missing file is simply absent from the result, never a thrown error or a
- * null entry. See `test/template/runner-opencode-tree-snapshot.test.ts`
- * (absent in a generated rig).
+ * missing (ENOENT) file is simply absent from the result, never a thrown
+ * error or a null entry. Any OTHER read failure (e.g. unreadable
+ * permissions) is never silently treated as unchanged: it is recorded under
+ * a marker unique to that one call, so two snapshots of the same unreadable
+ * file never compare equal to each other. See
+ * `test/template/runner-opencode-tree-snapshot.test.ts` (absent in a
+ * generated rig).
  * @param {{ root: string, paths: string[] }} options
  * @returns {Record<string, string>}
  */
@@ -297,7 +301,9 @@ export function snapshotFileHashes({ root, paths }) {
     let bytes;
     try {
       bytes = readFileSync(join(root, relPath));
-    } catch {
+    } catch (error) {
+      if (error?.code === 'ENOENT') continue;
+      result[relPath] = `unreadable:${randomUUID()}`;
       continue;
     }
     result[relPath] = createHash('sha256').update(bytes).digest('hex');
@@ -333,13 +339,14 @@ export function readRigManifestHashes({ manifestPath, prefix }) {
 }
 
 /**
- * The exact set of `.opencode/`-relative files the runner layer itself
- * ships — independently verified against
- * `templates/agent-os/universal/layers.json`, never read from this
- * module's own install. With no `.rig-manifest.json` to trust, this is the
- * only oracle a checkout's real `.opencode/` tree can be compared against
- * — an exact set, never a hash (there is nothing on disk to authenticate
- * CONTENT against, only presence/absence of the right files).
+ * The exact set of `.opencode/`-relative files the runner layer ships. With
+ * no `.rig-manifest.json` to trust, this is the only oracle a checkout's
+ * real `.opencode/` tree can be compared against — an exact set, never a
+ * hash (nothing on disk to authenticate content against, only
+ * presence/absence of the right files). See
+ * `test/template/runner-opencode-dispatch.test.ts` (absent in a generated
+ * rig) › "matches exactly, and the comparison is sensitive to an extra
+ * entry on either side".
  */
 export const OPENCODE_SHIPPED_FILES = Object.freeze(['.opencode/plugins/rig-guard/index.js']);
 
@@ -347,7 +354,7 @@ export const OPENCODE_SHIPPED_FILES = Object.freeze(['.opencode/plugins/rig-guar
 // the shipped `.opencode/` tree is a handful of files; a tree with more
 // than this holds rather than growing the result (and this walk's own
 // memory) without limit.
-const MAX_OPENCODE_TREE_FILES = 4096;
+export const MAX_OPENCODE_TREE_FILES = 4096;
 
 /**
  * Every file under `root/<sub>`, as a `sub/...` relative path. A missing
@@ -366,7 +373,7 @@ const MAX_OPENCODE_TREE_FILES = 4096;
  * @param {string} sub
  * @returns {string[] | null}
  */
-function listFilesUnder(root, sub) {
+export function listFilesUnder(root, sub) {
   const out = [];
   let failed = false;
   const walk = (dir, relBase) => {
@@ -755,7 +762,15 @@ export function checkSessionEnvNames(env) {
 /**
  * Runs every before-start check in order, stopping and naming the first one
  * that holds. No `opencode run` session is ever started by this function —
- * it only decides whether one may be.
+ * it only decides whether one may be. Every filesystem-only check (host,
+ * system-wide paths, the checkout tree, the worktree-vs-checkout match, the
+ * session env names) runs before any check that execs `opencode`, so a
+ * filesystem-only mismatch never lets the real binary run even once, and
+ * the checkout-tree check runs ahead of the worktree-vs-checkout match so
+ * the more specific reason wins when a checkout mismatch also desyncs an
+ * unaffected worktree. See `test/template/runner-opencode-exec.test.ts`
+ * (absent in a generated rig) › "a worktree-only extra plugin file holds
+ * with the fake opencode binary never invoked at all".
  * @param {{
  *   host: { platform: string, arch: string },
  *   exec: (argv: string[]) => { status: number, stdout: string },
@@ -773,9 +788,6 @@ export function checkSessionEnvNames(env) {
 export async function runOpencodeBeforeStartChecks(ports) {
   const steps = [
     () => checkOpencodeHost(ports.host),
-    () => checkOpencodeVersion({ exec: ports.exec }),
-    () => checkOpencodeAuth({ exec: ports.exec }),
-    () => checkOpencodeModels({ exec: ports.exec }),
     () => checkSystemWidePaths({ exists: ports.exists, accountName: ports.accountName }),
     () => checkCheckoutOpencodeTree({ manifest: ports.checkoutManifest, actual: ports.checkoutActual }),
     () =>
@@ -783,8 +795,11 @@ export async function runOpencodeBeforeStartChecks(ports) {
         checkout: ports.checkoutSnapshot,
         worktree: ports.worktreeSnapshot,
       }),
-    () => checkConfigSources({ exec: ports.exec, expectedDirs: ports.expectedConfigDirs }),
     () => checkSessionEnvNames(ports.sessionEnv),
+    () => checkOpencodeVersion({ exec: ports.exec }),
+    () => checkOpencodeAuth({ exec: ports.exec }),
+    () => checkOpencodeModels({ exec: ports.exec }),
+    () => checkConfigSources({ exec: ports.exec, expectedDirs: ports.expectedConfigDirs }),
   ];
 
   for (const step of steps) {
@@ -804,8 +819,13 @@ export async function runOpencodeBeforeStartChecks(ports) {
 const OPENCODE_TRUSTED_INIT = Object.freeze({ trusted: true, servers: [], count: 0 });
 
 const OPENCODE_ACCEPTANCE_POLL_MS = 10;
-const MAX_OPENCODE_STREAM_LINE_BYTES = 64 * 1024;
+export const MAX_OPENCODE_STREAM_LINE_BYTES = 8 * 1024 * 1024;
+// Retained memory (the `events` array) is bounded by MAX_OPENCODE_STREAM_TOTAL_BYTES
+// below, not by this count alone — a single event can carry up to
+// MAX_OPENCODE_STREAM_LINE_BYTES, so events × line size is no longer a
+// useful bound on its own; this cap only stops a flood of many small events.
 const MAX_OPENCODE_STREAM_EVENTS = 10_000;
+export const MAX_OPENCODE_STREAM_TOTAL_BYTES = 256 * 1024 * 1024;
 const MAX_OPENCODE_ATTESTATION_FILE_BYTES = 10 * 1024 * 1024;
 // Only raced against `close`, and only AFTER the child's own `exit` has
 // already fired — never against the child's exit itself. See this file's
@@ -864,6 +884,7 @@ function readOpencodeAttestationRecords(attemptDir) {
  *   config: { opencodeModel: string, maxTurns: number, maxBudgetUsd: number | null },
  *   acceptanceTimeoutMs: number,
  *   sessionTimeoutMs: number,
+ *   maxStreamTotalBytes?: number,
  *   ports: {
  *     host: { platform: string, arch: string },
  *     exec: (argv: string[]) => { status: number, stdout: string },
@@ -888,6 +909,7 @@ export async function runOpencodeExec({
   config,
   acceptanceTimeoutMs,
   sessionTimeoutMs,
+  maxStreamTotalBytes = MAX_OPENCODE_STREAM_TOTAL_BYTES,
   ports,
 }) {
   // Taken once: the before-start worktree-match check and the post-session
@@ -1113,6 +1135,7 @@ export async function runOpencodeExec({
       let firstLineArrived = false;
       const events = [];
       let pendingLine = Buffer.alloc(0);
+      let totalStreamBytes = 0;
 
       const handleLine = (lineBuf) => {
         firstLineArrived = true;
@@ -1144,6 +1167,14 @@ export async function runOpencodeExec({
 
       child.stdout.on('data', (chunk) => {
         if (settled) return;
+        // Counted as raw bytes arrive, independent of line boundaries — the
+        // total a session may ever stream, however it is shaped (one huge
+        // line or many small ones).
+        totalStreamBytes += chunk.length;
+        if (totalStreamBytes > maxStreamTotalBytes) {
+          finish({ ok: false, reason: 'opencode-stream-too-large' });
+          return;
+        }
         let start = 0;
         while (start < chunk.length) {
           const newlineIndex = chunk.indexOf(0x0a, start);
@@ -1365,8 +1396,21 @@ export async function runOpencodeExec({
         return settleValue;
       }
 
+      // The hash-based drift check below only re-hashes the paths it
+      // listed BEFORE the session started, so a file ADDED under the
+      // checkout's `.opencode/` tree during the session is in neither
+      // side's path list and goes unseen there — re-walk the tree itself
+      // instead of trusting that frozen list. `null` (the walk refuses)
+      // counts as changed too.
+      const afterOpencodeFiles = listFilesUnder(checkoutDir, '.opencode');
+      const expectedOpencodeFiles = new Set(Object.keys(ports.checkoutManifest));
+      const opencodeTreeChanged =
+        afterOpencodeFiles === null ||
+        afterOpencodeFiles.length !== expectedOpencodeFiles.size ||
+        !afterOpencodeFiles.every((relPath) => expectedOpencodeFiles.has(relPath));
+
       const drift = guardedPathsChanged(checkoutBefore, ports.checkoutSnapshot());
-      if (drift.changed) {
+      if (drift.changed || opencodeTreeChanged) {
         finish({ ok: false, reason: 'opencode-guard-files-changed' });
         return settleValue;
       }
@@ -1422,14 +1466,29 @@ export async function runOpencodeExec({
 // ---------------------------------------------------------------------------
 
 // `runner.mjs` passes the SAME `config.timeoutS` to both `check-run.mjs`'s
-// own `--timeout` (an unconditional, uncatchable SIGKILL of this whole
-// process tree) and, via this CLI entry, to `runOpencodeExec`'s session
-// timer. Without a margin the two races: letting the harder kill win means
-// this process's own `finally` (HOME-root cleanup) never runs. A few
-// seconds' margin lets the dispatcher's own timer settle the attempt first.
+// own `--timeout` (which SIGTERMs this whole process tree, then SIGKILLs it
+// after its own `--grace`) and, via this CLI entry, to `runOpencodeExec`'s
+// session timer. Without a margin the two race: letting check-run's kill
+// win means this process's own `finally` (HOME-root cleanup) never runs. A
+// few seconds' margin lets the dispatcher's own timer settle the attempt
+// first.
 const OPENCODE_SESSION_TIMEOUT_MARGIN_MS = 5_000;
 
+/**
+ * The session timer's own budget: the configured timeout, minus the margin
+ * above, minus whatever time this process has already spent (measured from
+ * its own start to the moment just before spawning `opencode run`). Not
+ * positive means there is no margin left to give the real session — held as
+ * `opencode-timeout-too-short` before any spawn, never clamped to zero.
+ * @param {{ timeoutS: number, elapsedMs: number }} options
+ * @returns {number}
+ */
+export function sessionTimeoutMsFor({ timeoutS, elapsedMs }) {
+  return timeoutS * 1000 - OPENCODE_SESSION_TIMEOUT_MARGIN_MS - elapsedMs;
+}
+
 async function runOpencodeExecCli(attemptDir, configPath, promptFile, scriptPath) {
+  const dispatcherStartedAt = Date.now();
   let configText;
   try {
     configText = readFileSync(configPath, 'utf8');
@@ -1482,13 +1541,8 @@ async function runOpencodeExecCli(attemptDir, configPath, promptFile, scriptPath
     return 3;
   }
 
-  // With a manifest, the hash check Decision 8 always ran. With NO install
-  // manifest at all, the only available oracle is the exact shipped file
-  // list (`OPENCODE_SHIPPED_FILES`) — never a hash, since there is nothing
-  // on disk to authenticate content against. A manifest that EXISTS but
-  // cannot be parsed is neither of those — it holds rather than silently
-  // falling back to the no-manifest comparison, which would let a corrupted
-  // manifest quietly waive the hash check it was meant to enforce.
+  // With an install manifest the oracle is its hashes; without one, the
+  // shipped file list. An unparseable manifest reads as empty and mismatches.
   const manifestPath = join(checkoutDir, '.claude', '.rig-manifest.json');
   const presentMapOf = (paths) => Object.fromEntries(paths.map((path) => [path, 'present']));
   let checkoutManifest;
@@ -1497,12 +1551,6 @@ async function runOpencodeExecCli(attemptDir, configPath, promptFile, scriptPath
     checkoutManifest = presentMapOf(OPENCODE_SHIPPED_FILES);
     checkoutActual = presentMapOf(checkoutOpencodeFiles);
   } else {
-    try {
-      JSON.parse(readFileSync(manifestPath, 'utf8'));
-    } catch {
-      process.stderr.write('opencode-checkout-tree-mismatch\n');
-      return 3;
-    }
     checkoutManifest = readRigManifestHashes({ manifestPath, prefix: '.opencode/' });
     checkoutActual = snapshotFileHashes({ root: checkoutDir, paths: checkoutOpencodeFiles });
   }
@@ -1529,14 +1577,18 @@ async function runOpencodeExecCli(attemptDir, configPath, promptFile, scriptPath
     join(worktree, '.opencode'),
   ];
 
-  // `check-run.mjs` kills this whole process tree, unconditionally, at
-  // `config.timeoutS` — the same number `sessionTimeoutMs` would otherwise
-  // use verbatim. A margin here means the dispatcher's OWN session timer
-  // (which settles the attempt through `finish` and lets `finally` remove
-  // the HOME root) fires first, instead of racing check-run's harder,
-  // uncatchable kill.
-  const configuredTimeoutMs = (config.timeoutS ?? 600) * 1000;
-  const sessionTimeoutMs = Math.max(0, configuredTimeoutMs - OPENCODE_SESSION_TIMEOUT_MARGIN_MS);
+  // Measured from this CLI entry's own start to right here, the moment
+  // before `runOpencodeExec` spawns anything — never clamped to zero: a
+  // configured timeout too small to leave the dispatcher its own margin
+  // holds instead, before any spawn.
+  const sessionTimeoutMs = sessionTimeoutMsFor({
+    timeoutS: config.timeoutS ?? 600,
+    elapsedMs: Date.now() - dispatcherStartedAt,
+  });
+  if (sessionTimeoutMs <= 0) {
+    process.stderr.write('opencode-timeout-too-short\n');
+    return 3;
+  }
 
   const result = await runOpencodeExec({
     worktree,

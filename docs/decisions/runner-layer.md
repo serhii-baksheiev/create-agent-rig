@@ -317,13 +317,13 @@ a thing is there, the limits at the end say so by name.
 - **Before the start**, the dispatcher holds the attempt unless all of this
   is true. What a session loads is settled here, because nothing the
   session reports about itself showed it.
-  - `opencode --version --standalone`, run with the session's environment,
-    exits 0 and prints the version the report measured, and the host is
+  - `opencode --version --standalone`, run with the session's environment
+    without `RIG_RUN_DIR` (result 36), exits 0 and prints the version the report measured, and the host is
     macOS on Apple silicon. A
     newer OpenCode gets in by a new probe and a change to this list, never
     by an upgrade on the operator's machine.
   - `opencode auth list --standalone` and `opencode models --standalone`,
-    run with the session's environment, each exit 0. The first, with
+    run the same way, each exit 0. The first, with
     colour codes removed, prints the line "No authenticated integrations".
     The second prints at least one model, and the provider part of every
     name it prints, the text before the first `/`, is exactly `opencode`
@@ -348,7 +348,7 @@ a thing is there, the limits at the end say so by name.
     guard scripts that file wires with the modules they import, are
     byte-for-byte what the checkout has.
   - OpenCode's own list of what it will read, asked for in the worktree
-    with the session's environment, names three directories and nothing
+    the same way, names three directories and nothing
     else: the attempt-owned configuration directory, the checkout's
     `.opencode/` and the worktree's `.opencode/`. Any configuration
     document in the list holds the attempt, wherever it is and under either

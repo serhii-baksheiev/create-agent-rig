@@ -724,13 +724,6 @@ describe('RP-680 — a pre-existing attestation or acceptance file holds before 
 });
 
 describe('RP-680 — an unparseable attestation line holds the attempt rather than being silently skipped', () => {
-  // The child hangs rather than exiting cleanly: disabling the
-  // BEFORE-acceptance unparseable check alone (as opposed to the
-  // AFTER-session one the next test in this block pins) must be
-  // distinguishable from it — with the before-acceptance check disabled,
-  // the file would accept and this hanging child would run on to be killed
-  // by the session timer instead (`opencode-child-exit-null`), never
-  // reaching the after-session check at all.
   it('a load record on one line and an unparseable line on another, written before acceptance, holds with the unparseable reason', async () => {
     const { runOpencodeExec, ATTESTATION_FILE } = await load();
     const fixture = await buildFixture();
@@ -758,10 +751,6 @@ describe('RP-680 — an unparseable attestation line holds the attempt rather th
     expect(isAlive(child!.pid)).toBe(false);
   });
 
-  // The append (20ms) and the child's own exit (100ms) are both kept well
-  // inside the 200ms post-acceptance grace window the next describe block
-  // pins — otherwise this test would hold on that unrelated timer instead
-  // of on the unparseable-line check this describe block means to prove.
   it('an unparseable line appended 20ms into an otherwise clean, fully-accepted session holds after the session with the unparseable reason', async () => {
     const { runOpencodeExec, ATTESTATION_FILE } = await load();
     const fixture = await buildFixture();
@@ -884,6 +873,62 @@ describe('RP-680 — an unbounded, newline-less stream ends the session promptly
     expect(elapsedMs).toBeLessThan(2500);
     await waitExit(child!);
     expect(isAlive(child!.pid)).toBe(false);
+  }, 8000);
+});
+
+// The real client's own `read` of one large file produced a single stream
+// line over the current 64 KiB per-line cap, holding a clean session —
+// the cap widens to 8 MiB.
+describe('RP-680 — a single large, complete stream line is accepted up to the widened per-line cap', () => {
+  it('a single 200 KiB JSON stream line is accepted and the session still exits ok: true', async () => {
+    const { runOpencodeExec } = await load();
+    const fixture = await buildFixture();
+    let child: ChildProcess | undefined;
+    const bigLineSize = 200 * 1024;
+    // `process.exit()` right after a write larger than one pipe buffer
+    // truncates whatever is still queued, unflushed, in libuv — each write
+    // below only fires the next once its own callback confirms it left the
+    // process, so nothing here is cut short by an early exit.
+    const script =
+      `process.stdout.write(JSON.stringify({ type: 'text', part: { text: 'x'.repeat(${bigLineSize}) } }) + '\\n', () => {` +
+      `process.stdout.write(${JSON.stringify(stepFinish())} + '\\n', () => { process.exit(0); });` +
+      '});';
+    const ports = basePorts(fixture, (_argv, options) => {
+      fixture.writeAttestationSync([loadRecordFor(fixture)]);
+      child = spawn(process.execPath, ['-e', script], {
+        ...(options as SpawnOptions),
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
+      children.push(child);
+      return child;
+    });
+
+    const result = await runOpencodeExec(baseOptions(fixture, ports));
+
+    expect(result).toEqual({ ok: true, reason: null });
+  }, 8000);
+
+  it('a single stream line just over 8 MiB still holds opencode-stream-line-too-long', async () => {
+    const { runOpencodeExec } = await load();
+    const fixture = await buildFixture();
+    let child: ChildProcess | undefined;
+    const overCapSize = 8 * 1024 * 1024 + 1024;
+    const script = `process.stdout.write(JSON.stringify({ type: 'text', part: { text: 'x'.repeat(${overCapSize}) } }) + '\\n');`;
+    const ports = basePorts(fixture, (_argv, options) => {
+      fixture.writeAttestationSync([loadRecordFor(fixture)]);
+      child = spawn(process.execPath, ['-e', script], {
+        ...(options as SpawnOptions),
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
+      children.push(child);
+      return child;
+    });
+
+    const result = await runOpencodeExec(baseOptions(fixture, ports));
+
+    expect(result.ok).toBe(false);
+    expect(result.reason).toBe('opencode-stream-line-too-long');
+    await waitExit(child!);
   }, 8000);
 });
 
@@ -1096,11 +1141,6 @@ describe('RP-680 — session HOME/XDG directories are mkdtemp-created for every 
 });
 
 describe('RP-680 — a second load record appearing after acceptance holds the attempt after the session', () => {
-  // The append (20ms) and the child's own exit (100ms) are both kept well
-  // inside the 200ms post-acceptance grace window the next describe block
-  // pins — otherwise this test would hold on that unrelated timer instead
-  // of on the post-session load-record-count check this describe block
-  // means to prove.
   it('one accepted load record, a second one appended 20ms into the session, a clean exit — still holds', async () => {
     const { runOpencodeExec } = await load();
     const fixture = await buildFixture();

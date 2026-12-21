@@ -20,8 +20,11 @@ import { execFileSync, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   chmodSync,
+  closeSync,
   mkdirSync,
+  openSync,
   readFileSync,
+  readSync,
   readdirSync,
   realpathSync,
   statSync,
@@ -75,6 +78,53 @@ export const RUNNER_OWNED_LABEL = 'runner-owned';
  */
 export const RUNNER_LIMITS_LINE =
   "rig runner: not a sandbox — sessions run with the operator's privileges and can reach what the operator's user can reach; use it only for runner-owned items the operator chose, never for items from an untrusted source.";
+
+const DISPATCHER_REASON_PATTERN = /^[a-z][a-z0-9-]{0,80}$/;
+const MAX_DISPATCHER_LOG_READ_BYTES = 4 * 1024;
+
+/**
+ * The OpenCode dispatcher's own hold reason, read from check-run's own
+ * capture of the dispatcher's stdout/stderr — `checkResult.tail` (present
+ * whenever the check failed) first, falling back to a bounded read of its
+ * `checkResult.log` file (at most its last `MAX_DISPATCHER_LOG_READ_BYTES`)
+ * only when no tail was recorded at all. `null` when neither is readable, or
+ * the last non-empty line does not look like one of this module's own
+ * reason strings.
+ * @param {{ tail?: string, log?: string } | null} checkResult
+ * @param {string} attemptDir
+ * @returns {string | null}
+ */
+const dispatcherReasonFrom = (checkResult, attemptDir) => {
+  let text = typeof checkResult?.tail === 'string' ? checkResult.tail : null;
+  if (text === null && typeof checkResult?.log === 'string') {
+    try {
+      const logPath = join(attemptDir, checkResult.log);
+      const { size } = statSync(logPath);
+      const readSize = Math.min(size, MAX_DISPATCHER_LOG_READ_BYTES);
+      const fd = openSync(logPath, 'r');
+      try {
+        const buffer = Buffer.alloc(readSize);
+        readSync(fd, buffer, 0, readSize, Math.max(0, size - readSize));
+        text = buffer.toString('utf8');
+      } finally {
+        closeSync(fd);
+      }
+    } catch {
+      text = null;
+    }
+  }
+  if (text === null) return null;
+  const lines = text.split('\n');
+  let lastLine = null;
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const trimmed = lines[i].trim();
+    if (trimmed !== '') {
+      lastLine = trimmed;
+      break;
+    }
+  }
+  return lastLine !== null && DISPATCHER_REASON_PATTERN.test(lastLine) ? lastLine : null;
+};
 
 /** Is this ticket the runner's to work? The bare topic label `runner` is not. */
 export const runnerEligible = (ticket) => (ticket?.labels ?? []).includes(RUNNER_OWNED_LABEL);
@@ -434,7 +484,18 @@ export const runAttempt = async (ctx, ports) => {
     try {
       digest = await ports.readDigest();
     } catch {
-      terminalOutcome = { outcome: 'hold', reason: 'digest-unreadable' };
+      // OpenCode's own dispatcher exit (3) never writes a digest at all —
+      // its hold reason is carried separately, via check-run's own capture
+      // of the dispatcher's output, rather than read as a plain
+      // digest-unreadable hold.
+      terminalOutcome =
+        ctx.config.harness === 'opencode'
+          ? {
+              outcome: 'hold',
+              reason: 'opencode-hold',
+              dispatcherReason: dispatcherReasonFrom(checkResult, ctx.attemptDir),
+            }
+          : { outcome: 'hold', reason: 'digest-unreadable' };
     }
     if (!terminalOutcome) {
       if (digest.init?.trusted !== true) {

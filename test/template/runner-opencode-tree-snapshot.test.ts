@@ -1,8 +1,9 @@
-import { mkdir, mkdtemp, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
+import { modeBitsDeny, skipUnless } from '../helpers/env.js';
 import { removeFixture } from '../helpers/remove-fixture.js';
 
 /**
@@ -275,5 +276,42 @@ describe('RP-680 — checkWorktreeMatchesCheckout over two real directory trees,
     const worktree = snapshotFileHashes({ root: worktreeDir, paths: GUARDED_PATHS });
 
     expect(checkWorktreeMatchesCheckout({ checkout, worktree }).ok).toBe(false);
+  });
+});
+
+// A file unreadable on both sides is dropped from BOTH snapshots today
+// (`snapshotFileHashes`'s own "a missing file is simply absent" branch
+// catches every read error, not only ENOENT) — so the same missing key on
+// each side compares as unchanged. Two independent snapshots of the one
+// unreadable file must never agree with each other on that account.
+describe('RP-680 — a file unreadable when hashed is never treated as unchanged, even against another reading of itself', () => {
+  it('two snapshots of the same mode-0 file report changed, not equal', async (ctx) => {
+    skipUnless(ctx, modeBitsDeny().ok, modeBitsDeny().reason);
+    const { snapshotFileHashes, guardedPathsChanged } = await load();
+    const root = await tempDir('rig-opencode-unreadable-');
+    const file = path.join(root, 'secret.js');
+    await writeFile(file, 'content-v1', 'utf8');
+    await chmod(file, 0o000);
+
+    const before = snapshotFileHashes({ root, paths: ['secret.js'] });
+    const after = snapshotFileHashes({ root, paths: ['secret.js'] });
+
+    expect(guardedPathsChanged(before, after).changed).toBe(true);
+  });
+});
+
+describe('listFilesUnder stops at its file cap', () => {
+  it('returns every file at the cap, and null one file past it', async () => {
+    const { listFilesUnder, MAX_OPENCODE_TREE_FILES } = await load();
+    const root = await tempDir('rig-opencode-tree-cap-');
+    const dir = path.join(root, '.opencode', 'plugins');
+    await mkdir(dir, { recursive: true });
+    for (let i = 0; i < MAX_OPENCODE_TREE_FILES; i += 1) {
+      await writeFile(path.join(dir, `f${i}.js`), '');
+    }
+    expect(listFilesUnder(root, '.opencode')).toHaveLength(MAX_OPENCODE_TREE_FILES);
+
+    await writeFile(path.join(dir, 'one-more.js'), '');
+    expect(listFilesUnder(root, '.opencode')).toBeNull();
   });
 });

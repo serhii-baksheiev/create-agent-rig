@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { chmod, cp, mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { gitEnv } from '../../packages/cli/src/lib/git-env.js';
 import { onlyOnDarwin, skipUnless } from '../helpers/env.js';
@@ -125,6 +125,43 @@ const effectStartedHarness = async (
   return harness;
 };
 
+// The run journal's own `attempt-terminal` event, never the attempt record
+// file `effectStartedHarness` reads above — `reconcileTerminal` deletes
+// that record once the terminal is journaled, which races this poll; the
+// journal is append-only and carries no such race.
+const runJournalUrl = pathToFileURL(
+  path.join(universal, '.claude', 'scripts', 'run-journal.mjs'),
+).href;
+const waitForAttemptTerminal = async (
+  root: string,
+  env: NodeJS.ProcessEnv,
+  timeoutMs = 10000,
+): Promise<Record<string, unknown>> => {
+  const { readRun } = await import(runJournalUrl);
+  const runDir = path.join(root, '.claude', 'runs', 'cli');
+  const child = spawn(process.execPath, ['.claude/scripts/runner/runner.mjs'], { cwd: root, env });
+  await new Promise<void>((resolve) => child.once('exit', () => resolve()));
+  const deadline = Date.now() + timeoutMs;
+  let found: Record<string, unknown> | undefined;
+  while (!found && Date.now() < deadline) {
+    try {
+      found = readRun({ runDir }).events.find(
+        (event: { kind: string }) => event.kind === 'attempt-terminal',
+      )?.data;
+    } catch {
+      // the run directory, or its events file, is not there yet
+    }
+    if (!found) await new Promise((resolve) => setTimeout(resolve, 15));
+  }
+  if (!found) throw new Error('attempt-terminal was never recorded within the bound');
+  return found;
+};
+
+const onlyOnDarwinArm64 = (): { ok: boolean; reason: string } => ({
+  ok: process.platform === 'darwin' && process.arch === 'arm64',
+  reason: 'Decision 8 pins the OpenCode executor to macOS on Apple silicon',
+});
+
 // duplicate-work.mjs runs, via `gh`, before effectStarted is ever recorded;
 // this answer is "not a known GitHub host" (verdict clean).
 const NOT_GITHUB_HOST =
@@ -223,5 +260,76 @@ describe('RP-680 — harness: opencode never spawns the real claude binary, and 
 
     expect(harness).toBe('opencode');
     await expect(readFile(claudeMarker, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+});
+
+describe("RP-680 — an OpenCode dispatcher hold is recorded as opencode-hold, carrying the dispatcher's own reason", () => {
+  it('a checkout with no .opencode tree holds the attempt as opencode-hold, with dispatcherReason: "opencode-checkout-tree-mismatch"', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwinArm64().ok, onlyOnDarwinArm64().reason);
+    const rig = await fixture({
+      permissionMode: 'auto',
+      maxTurns: 1,
+      harness: 'opencode',
+      opencodeModel: 'opencode/test-model',
+    });
+    const gh = await stubCommand('gh', NOT_GITHUB_HOST);
+    const fakeBin = path.join(rig.root, 'fake-bin-for-opencode-hold-test');
+    await mkdir(fakeBin);
+    await writeFile(
+      path.join(fakeBin, 'opencode'),
+      `#!${process.execPath}\nprocess.exit(1);\n`,
+      'utf8',
+    );
+    await chmod(path.join(fakeBin, 'opencode'), 0o755);
+    const env = {
+      ...rig.env,
+      ...gh.env,
+      PATH: `${fakeBin}${path.delimiter}${gh.env['PATH'] ?? rig.env.PATH ?? process.env.PATH ?? ''}`,
+    };
+
+    let terminal: Record<string, unknown>;
+    try {
+      terminal = await waitForAttemptTerminal(rig.root, env);
+    } finally {
+      gh.restore();
+    }
+
+    expect(terminal.reason).toBe('opencode-hold');
+    expect(terminal.dispatcherReason).toBe('opencode-checkout-tree-mismatch');
+  });
+});
+
+describe('RP-680 — a Claude-harness attempt is unaffected: never opencode-hold, never a dispatcherReason field', () => {
+  it('a fake claude that exits 1 with no digest holds on its own existing reason, with no dispatcherReason field', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    const rig = await fixture({ permissionMode: 'auto', maxTurns: 1 });
+    const gh = await stubCommand('gh', NOT_GITHUB_HOST);
+    const fakeBin = path.join(rig.root, 'fake-bin-for-claude-control-test');
+    await mkdir(fakeBin);
+    await writeFile(
+      path.join(fakeBin, 'claude'),
+      `#!${process.execPath}\nprocess.exit(1);\n`,
+      'utf8',
+    );
+    await chmod(path.join(fakeBin, 'claude'), 0o755);
+    const env = {
+      ...rig.env,
+      ...gh.env,
+      PATH: `${fakeBin}${path.delimiter}${gh.env['PATH'] ?? rig.env.PATH ?? process.env.PATH ?? ''}`,
+    };
+
+    let terminal: Record<string, unknown>;
+    try {
+      terminal = await waitForAttemptTerminal(rig.root, env);
+    } finally {
+      gh.restore();
+    }
+
+    // Whatever claude-dispatch's own existing reason is for this exact
+    // scenario (today: "session-init-missing") — the opencode-only
+    // dispatcherReason field, and the opencode-hold reason, are never a
+    // Claude-harness attempt's own.
+    expect(terminal.reason).not.toBe('opencode-hold');
+    expect(Object.hasOwn(terminal, 'dispatcherReason')).toBe(false);
   });
 });

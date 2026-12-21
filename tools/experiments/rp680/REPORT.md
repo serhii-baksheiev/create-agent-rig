@@ -265,6 +265,20 @@ asked for one file through `shell`. Artefacts: `raw/probe16-dispatcher.*`.
 This was the dispatcher's own entry, not `runner.mjs` end to end: no queue
 item, no push, no verification step.
 
+## Probe 17 — one runner attempt, from the queue to a terminal record
+
+A rig generated from this branch with a local bare repository as `origin`,
+one `[runner-owned]` item in `PLAN.md` asking for a one-word file, and
+`node .claude/scripts/runner/runner.mjs` with `harness: "opencode"` and the
+same free model. Artefacts: `raw/probe17-runner.*`.
+
+| #   | Question                                                    | Result                                                                                                                                                                                                                               |
+| --- | ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 38  | Does one stream line stay under 64 KiB?                     | No. A `read` of a rulebook file produced a longer line, and the attempt was held `opencode-stream-line-too-long` under that limit.                                                                                                   |
+| 39  | Does the runner take an item to a terminal record this way? | Yes: terminal outcome `completed`, reason `pushed-ahead-checks-green`. The session made eight tool calls, each recorded `allow`, committed with the attempt's git identity, and pushed its branch; the outside check ran and passed. |
+
+The push went to a local repository and needed no credential.
+
 ## What follows for a dispatcher
 
 1. **The guards can be the existing scripts.** A plugin that hands each call

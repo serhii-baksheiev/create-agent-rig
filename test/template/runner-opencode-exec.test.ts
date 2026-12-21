@@ -1,5 +1,6 @@
-import { spawn, execFile } from 'node:child_process';
+import { spawn, execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { writeFileSync } from 'node:fs';
 import {
   chmod,
   cp,
@@ -17,7 +18,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { gitEnv } from '../../packages/cli/src/lib/git-env.js';
-import { skipUnless, symlinksAvailable } from '../helpers/env.js';
+import { fifosAvailable, modeBitsDeny, skipUnless, symlinksAvailable } from '../helpers/env.js';
 import { removeFixture } from '../helpers/remove-fixture.js';
 
 /**
@@ -82,7 +83,7 @@ const expectMissingMessage = (file: string, what: string) =>
 // rather than any extra, non-closed-list environment variable.
 const FAKE_OPENCODE = [
   '#!/usr/bin/env node',
-  "import { appendFileSync, existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';",
+  "import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';",
   "import path from 'node:path';",
   '',
   'const args = process.argv.slice(2);',
@@ -94,6 +95,13 @@ const FAKE_OPENCODE = [
   '  // left empty — every branch below falls back to a safe default',
   '}',
   "const joined = args.join(' ');",
+  '',
+  // Every invocation of this fake binary, logged before anything else —
+  // so a test can assert no opencode exec happened at all before a given
+  // before-start hold.
+  'if (info.callLogFile) {',
+  '  appendFileSync(info.callLogFile, `${joined}\\n`);',
+  '}',
   '',
   // The real plugin host loads into ANY opencode subcommand, not only
   // `run`, as long as the environment carries RIG_RUN_DIR — and it does so
@@ -178,6 +186,10 @@ const FAKE_OPENCODE = [
   '      pid: process.pid,',
   '    };',
   "    appendFileSync(path.join(runDir, 'opencode-guard.jsonl'), `${JSON.stringify(record)}\\n`);",
+  '    if (info.lateFileCheckoutPath) {',
+  '      mkdirSync(path.dirname(info.lateFileCheckoutPath), { recursive: true });',
+  "      writeFileSync(info.lateFileCheckoutPath, '// written during the session, after the load record');",
+  '    }',
   '    if (info.sleepAfterAcceptanceMs) {',
   "      const acceptancePath = path.join(runDir, 'opencode-guard.accepted');",
   '      const deadline = Date.now() + 10000;',
@@ -215,7 +227,13 @@ type Scenario =
   | 'checkout-symlink-dir'
   | 'worktree-symlink-file'
   | 'worktree-symlink-dir'
-  | 'guarded-paths-unresolved';
+  | 'guarded-paths-unresolved'
+  | 'late-added-checkout-file'
+  | 'timeout-too-short'
+  | 'checkout-unreadable-nested-dir'
+  | 'checkout-too-many-files'
+  | 'checkout-fifo'
+  | 'corrupted-manifest';
 
 const PLUGIN_REL_PATH = '.opencode/plugins/rig-guard/index.js';
 const GUARD_SCRIPT_REL_PATH = '.claude/hooks/guard-bash.mjs';
@@ -240,6 +258,11 @@ const buildFixture = async (scenario: Scenario) => {
       JSON.stringify({ files: { [PLUGIN_REL_PATH]: pluginDigest } }),
       'utf8',
     );
+  }
+  if (scenario === 'corrupted-manifest') {
+    // A manifest that EXISTS but cannot be parsed — never the no-manifest
+    // fallback.
+    await writeFile(path.join(checkoutDir, '.claude', '.rig-manifest.json'), '{not json', 'utf8');
   }
 
   if (scenario === 'guarded-paths-unresolved') {
@@ -281,6 +304,31 @@ const buildFixture = async (scenario: Scenario) => {
     await writeFile(path.join(checkoutDir, '.opencode', 'tool', 'stray.js'), 'stray', 'utf8');
   }
 
+  // listFilesUnder's own refusal branches, each exercised through the real
+  // CLI entry rather than by calling the (unexported) function directly.
+  if (scenario === 'checkout-unreadable-nested-dir') {
+    const lockedDir = path.join(checkoutDir, '.opencode', 'plugins', 'locked');
+    await mkdir(lockedDir, { recursive: true });
+    await writeFile(path.join(lockedDir, 'inner.js'), '// never read', 'utf8');
+    await chmod(lockedDir, 0o000);
+  }
+  if (scenario === 'checkout-too-many-files') {
+    const manyDir = path.join(checkoutDir, '.opencode', 'plugins', 'manyfiles');
+    await mkdir(manyDir, { recursive: true });
+    // One more than the shipped tree's own cap (MAX_OPENCODE_TREE_FILES,
+    // 4096, per that constant's own comment in opencode-dispatch.mjs) —
+    // written with the synchronous fs API, never awaited one at a time, so
+    // building this fixture stays fast.
+    for (let index = 0; index < 4097; index += 1) {
+      writeFileSync(path.join(manyDir, `f${index}.js`), 'x');
+    }
+  }
+  if (scenario === 'checkout-fifo') {
+    const fifoDir = path.join(checkoutDir, '.opencode', 'plugins', 'fifo-holder');
+    await mkdir(fifoDir, { recursive: true });
+    execFileSync('mkfifo', [path.join(fifoDir, 'pipe')]);
+  }
+
   // Decision 8 ("Before the start") requires the worktree's own `.opencode/`
   // tree to be byte-equal to the checkout's — both scenarios below leave
   // the checkout untouched and mutate only the worktree's own working copy.
@@ -296,13 +344,6 @@ const buildFixture = async (scenario: Scenario) => {
     await writeFile(worktreePlugin, `${original}\n// worktree-only plugin mutation\n`, 'utf8');
   }
 
-  // listFilesUnder (opencode-dispatch.mjs) walks a Dirent's own type; a
-  // symlink entry is neither `isFile()` nor `isDirectory()` without
-  // following it, so today it is silently dropped from the walk rather than
-  // being read (or refused) as content. Each fixture symlinks to a target
-  // OUTSIDE the `.opencode/` tree it is planted in, so the symlink's own
-  // content is never what the test means to exercise — only whether its
-  // mere presence is noticed at all.
   if (scenario === 'checkout-symlink-file') {
     await symlink(pluginFile, path.join(checkoutDir, '.opencode', 'plugins', 'symlinked-file.js'));
   }
@@ -338,12 +379,18 @@ const buildFixture = async (scenario: Scenario) => {
 
   const runInvokedMarker = path.join(root, 'opencode-run-invoked');
   const envDumpFile = path.join(root, 'opencode-run-env-dump.json');
+  const callLogFile = path.join(attemptDir, 'opencode-call-log.jsonl');
+  const lateFileCheckoutPath =
+    scenario === 'late-added-checkout-file'
+      ? path.join(checkoutDir, '.opencode', 'plugins', 'late', 'index.js')
+      : null;
 
   const fixtureInfo = {
     checkoutDir,
     worktreeDir,
     runInvokedMarker,
     envDumpFile,
+    callLogFile,
     pluginFile,
     pluginDigest,
     version: scenario === 'bad-version' ? '1.0.0' : '2.5.1',
@@ -353,6 +400,7 @@ const buildFixture = async (scenario: Scenario) => {
     writeLoadRecord: scenario !== 'no-load-record',
     sleepAfterAcceptanceMs: scenario === 'slow-after-acceptance' ? 600 : null,
     exitImmediately: scenario === 'epipe-immediate-exit',
+    lateFileCheckoutPath,
   };
   await writeFile(path.join(attemptDir, '.fixture-info.json'), JSON.stringify(fixtureInfo), 'utf8');
 
@@ -370,6 +418,10 @@ const buildFixture = async (scenario: Scenario) => {
       maxTurns: 5,
       harness: 'opencode',
       opencodeModel: 'opencode/test-model',
+      // Below the dispatcher's own OPENCODE_SESSION_TIMEOUT_MARGIN_MS
+      // (5s) for 'timeout-too-short' — every other scenario keeps the
+      // existing 600s default.
+      timeoutS: scenario === 'timeout-too-short' ? 1 : 600,
     }),
     'utf8',
   );
@@ -386,6 +438,7 @@ const buildFixture = async (scenario: Scenario) => {
     promptFile,
     runInvokedMarker,
     envDumpFile,
+    callLogFile,
     dispatchScript: path.join(checkoutDir, '.claude', 'scripts', 'runner', 'opencode-dispatch.mjs'),
     env: {
       PATH: `${bin}${path.delimiter}${process.env.PATH ?? ''}`,
@@ -765,20 +818,17 @@ describe('RP-680 — a checkout with no install manifest compares against the sh
 describe('RP-680 — a child that exits before reading stdin never crashes the dispatcher, through the real CLI entry', () => {
   it('an 8 MiB prompt, with the fake opencode run exiting immediately, holds rather than crashing, and leaves no session HOME root behind', async (ctx) => {
     skipUnless(ctx, onlyOnDarwinArm64().ok, onlyOnDarwinArm64().reason);
-    const before = new Set(
-      (await readdir(tmpdir())).filter((name) => name.startsWith('rig-opencode-session-')),
-    );
     const fx = await buildFixture('epipe-immediate-exit');
+    const ownTmp = path.join(fx.root, 'own-tmp');
+    await mkdir(ownTmp);
 
-    const result = await invokeExec(fx);
+    const result = await invokeExec({ ...fx, env: { ...fx.env, TMPDIR: ownTmp } });
 
-    const after = await readdir(tmpdir());
-    const leaked = after.filter(
-      (name) => name.startsWith('rig-opencode-session-') && !before.has(name),
-    );
+    const leaked = await readdir(ownTmp);
 
     expect(result.code).toBe(3);
     expect(result.stderr.trim().split('\n').length).toBe(1);
+    expect(result.stderr).toContain('opencode-stdin-epipe');
     expect(result.stderr).not.toMatch(/\bat\s+\S+\s*\(/);
     expect(leaked).toEqual([]);
   });
@@ -794,5 +844,115 @@ describe('RP-680 — an unresolvable guarded-path wiring holds before any before
     expect(result.code).toBe(3);
     expect(result.stderr).toContain('opencode-guarded-paths-unresolved');
     expect(await readIfWritten(fx.runInvokedMarker)).toBe(NOT_WRITTEN);
+  });
+});
+
+// The post-session drift check only re-hashes the paths it listed BEFORE
+// the session started — a file added under the checkout's .opencode/
+// WHILE the session runs is never in that list on either side, so the
+// drift it represents goes unseen.
+describe('RP-680 — a file added under the checkout .opencode/ tree during the session holds, through the real CLI entry', () => {
+  it('a plugin file the fake opencode run writes into checkout .opencode/ after accepting holds opencode-guard-files-changed', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwinArm64().ok, onlyOnDarwinArm64().reason);
+    const fx = await buildFixture('late-added-checkout-file');
+
+    const result = await invokeExec(fx);
+
+    expect(result.code).toBe(3);
+    expect(result.stderr).toContain('opencode-guard-files-changed');
+  });
+});
+
+// Decision 8's before-start sequence today runs the three exec-based
+// checks (version, auth, models) ahead of the filesystem-only ones
+// (system-wide paths, the checkout tree, the worktree match) — so a
+// filesystem-only mismatch still lets the fake opencode binary run at
+// least once before the hold.
+describe('RP-680 — every filesystem-only before-start check runs before the first opencode exec, through the real CLI entry', () => {
+  it('a worktree-only extra plugin file holds with the fake opencode binary never invoked at all', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwinArm64().ok, onlyOnDarwinArm64().reason);
+    const fx = await buildFixture('worktree-opencode-extra-file');
+
+    const result = await invokeExec(fx);
+
+    expect(result.code).toBe(3);
+    expect(result.stderr).toContain('opencode-worktree-mismatch');
+    expect(await readIfWritten(fx.callLogFile)).toBe(NOT_WRITTEN);
+  });
+});
+
+// `check-run.mjs` kills this whole process tree at `config.timeoutS`,
+// unconditionally — a session timer computed without leaving its own
+// margin for THAT kill, from the moment this CLI entry itself started
+// (not from the moment `opencode run` is spawned), can end up negative or
+// zero. That must hold before any spawn, never silently clamp to zero and
+// let the real session timeout fire instead.
+describe('RP-680 — a configured timeout too small to leave the dispatcher its own margin holds before any spawn, through the real CLI entry', () => {
+  it("timeoutS: 1 (below the dispatcher's own margin) holds opencode-timeout-too-short, and opencode run is never invoked", async (ctx) => {
+    skipUnless(ctx, onlyOnDarwinArm64().ok, onlyOnDarwinArm64().reason);
+    const fx = await buildFixture('timeout-too-short');
+
+    const result = await invokeExec(fx);
+
+    expect(result.code).toBe(3);
+    expect(result.stderr).toContain('opencode-timeout-too-short');
+    expect(await readIfWritten(fx.runInvokedMarker)).toBe(NOT_WRITTEN);
+  });
+});
+
+// listFilesUnder's own refusal branches (unreadable nested directory, more
+// files than its cap, a non-file/non-directory entry), each reached only
+// through the real CLI entry — the function itself is not exported.
+describe('RP-680 — listFilesUnder refuses an unreadable nested directory, too many files, and a FIFO entry, through the real CLI entry', () => {
+  it('an unreadable nested directory under the checkout .opencode/ tree holds before run', async (ctx) => {
+    skipUnless(
+      ctx,
+      onlyOnDarwinArm64().ok && modeBitsDeny().ok,
+      `${onlyOnDarwinArm64().reason} / ${modeBitsDeny().reason}`,
+    );
+    const fx = await buildFixture('checkout-unreadable-nested-dir');
+    const lockedDir = path.join(fx.checkoutDir, '.opencode', 'plugins', 'locked');
+
+    let result: Run;
+    try {
+      result = await invokeExec(fx);
+    } finally {
+      // Restored before the fixture directory is removed in afterEach — a
+      // mode-0 directory left behind would make the recursive cleanup
+      // itself fail with EACCES.
+      await chmod(lockedDir, 0o700);
+    }
+
+    expect(result.code).toBe(3);
+    expect(result.stderr).toContain('opencode-checkout-tree-mismatch');
+    expect(await readIfWritten(fx.runInvokedMarker)).toBe(NOT_WRITTEN);
+  });
+
+  it('a FIFO entry under the checkout .opencode/ tree holds before run', async (ctx) => {
+    skipUnless(
+      ctx,
+      onlyOnDarwinArm64().ok && fifosAvailable().ok,
+      `${onlyOnDarwinArm64().reason} / ${fifosAvailable().reason}`,
+    );
+    const fx = await buildFixture('checkout-fifo');
+
+    const result = await invokeExec(fx);
+
+    expect(result.code).toBe(3);
+    expect(result.stderr).toContain('opencode-checkout-tree-mismatch');
+    expect(await readIfWritten(fx.runInvokedMarker)).toBe(NOT_WRITTEN);
+  });
+});
+
+describe('RP-680 — a manifest that exists but cannot be parsed holds before any opencode call, through the real CLI entry', () => {
+  it('invalid JSON in .rig-manifest.json holds opencode-checkout-tree-mismatch, never falling back to the no-manifest comparison', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwinArm64().ok, onlyOnDarwinArm64().reason);
+    const fx = await buildFixture('corrupted-manifest');
+
+    const result = await invokeExec(fx);
+
+    expect(result.code).toBe(3);
+    expect(result.stderr).toContain('opencode-checkout-tree-mismatch');
+    expect(await readIfWritten(fx.callLogFile)).toBe(NOT_WRITTEN);
   });
 });

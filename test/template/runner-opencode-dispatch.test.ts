@@ -666,6 +666,54 @@ describe('RP-680 — ATTESTATION_FILE/ACCEPTANCE_FILE are one spelling, imported
   });
 });
 
+describe('RP-680 — sessionTimeoutMsFor counts its margin from dispatcher start, not from spawn', () => {
+  it('elapsedMs and timeoutS each move the result 1:1, in opposite directions', async () => {
+    const { sessionTimeoutMsFor } = await load();
+
+    const zeroElapsed = sessionTimeoutMsFor({ timeoutS: 600, elapsedMs: 0 });
+    const oneSecondElapsed = sessionTimeoutMsFor({ timeoutS: 600, elapsedMs: 1000 });
+    expect(zeroElapsed - oneSecondElapsed).toBe(1000);
+
+    const oneMoreTimeoutSecond = sessionTimeoutMsFor({ timeoutS: 601, elapsedMs: 0 });
+    expect(oneMoreTimeoutSecond - zeroElapsed).toBe(1000);
+  });
+});
+
+describe("RP-680 — OPENCODE_SHIPPED_FILES is exactly the runner layer's own .opencode/ entries in layers.json", () => {
+  it('matches exactly, and the comparison is sensitive to an extra entry on either side', async () => {
+    const { OPENCODE_SHIPPED_FILES } = await load();
+    const layers = JSON.parse(await readFile(path.join(universal, 'layers.json'), 'utf8'));
+    const runnerOpencodeFiles = (layers.runner ?? []).filter((entry: string) =>
+      entry.startsWith('.opencode/'),
+    );
+
+    const setsEqual = (a: string[], b: string[]) => {
+      const left = new Set(a);
+      const right = new Set(b);
+      return left.size === right.size && [...left].every((entry) => right.has(entry));
+    };
+
+    expect(setsEqual(OPENCODE_SHIPPED_FILES, runnerOpencodeFiles)).toBe(true);
+    // Sensitivity in both directions, proved against copies — never the
+    // real exported array or the real layers.json file.
+    expect(setsEqual([...OPENCODE_SHIPPED_FILES, '.opencode/extra.js'], runnerOpencodeFiles)).toBe(
+      false,
+    );
+    expect(setsEqual(OPENCODE_SHIPPED_FILES, [...runnerOpencodeFiles, '.opencode/extra.js'])).toBe(
+      false,
+    );
+  });
+});
+
+describe('RP-680 — the stream byte caps are exported, at the new, widened values', () => {
+  it('MAX_OPENCODE_STREAM_LINE_BYTES is 8 MiB and MAX_OPENCODE_STREAM_TOTAL_BYTES is 256 MiB', async () => {
+    const dispatch = await load();
+
+    expect(dispatch.MAX_OPENCODE_STREAM_LINE_BYTES).toBe(8 * 1024 * 1024);
+    expect(dispatch.MAX_OPENCODE_STREAM_TOTAL_BYTES).toBe(256 * 1024 * 1024);
+  });
+});
+
 // Keep a reference to writeFile so the import is not flagged unused if a
 // future edit trims a fixture that used it directly.
 void writeFile;
