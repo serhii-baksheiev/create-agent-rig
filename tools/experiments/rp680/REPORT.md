@@ -279,6 +279,20 @@ same free model. Artefacts: `raw/probe17-runner.*`.
 
 The push went to a local repository and needed no credential.
 
+## Probe 18 — a key for the OpenCode Go provider
+
+The session environment of probe 9 plus `OPENCODE_API_KEY`, then the runner
+of probe 17 with `opencodeModel: "opencode-go/kimi-k3"` and `opencodeKeyFile`.
+Artefacts: `raw/probe18-*`.
+
+| #   | Question                                                                    | Result                                                                                                                                                      |
+| --- | --------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 40  | What does `auth list --standalone` print with the key?                      | Two rows, `OpenCode Go` and `OpenCode`, each with `OPENCODE_API_KEY` and `environment`; the columns are padded with spaces.                                 |
+| 41  | Which models does `models --standalone` list with the key?                  | 10 under `opencode/` and 32 under `opencode-go/`.                                                                                                           |
+| 42  | Does the key value appear in what these commands or the runner print?       | No: 0 occurrences in the output of `auth list`, `models` and `debug config`, in the runner's output, in the attempt directories and in the pushed branches. |
+| 43  | Does the runner take an item to a terminal record on `opencode-go/kimi-k3`? | With a prompt that named the tools without saying which do not exist: held `opencode-call-record-tool-disallowed`, the model called `glob` (1 of 1).        |
+| 44  | And with a prompt that also names the tools that do not exist?              | `completed`, `pushed-ahead-checks-green` (2 of 2).                                                                                                          |
+
 ## What follows for a dispatcher
 
 1. **The guards can be the existing scripts.** A plugin that hands each call

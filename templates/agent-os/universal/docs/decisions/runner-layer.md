@@ -373,7 +373,8 @@ a thing is there, the limits at the end say so by name.
     name it prints, the text before the first `/`, is exactly `opencode`
     (result 26). Any other answer holds the attempt, an empty one
     included: without `--standalone` these commands can fail and print
-    nothing, which is not an answer.
+    nothing, which is not an answer. With a key file, the amendment below
+    states the two expected answers.
   - None of the seven system-wide paths the report found in the client
     exists (result 27): the client's own directory under
     `/Library/Application Support/`, `/etc/opencode`, its managed-preferences
@@ -400,7 +401,8 @@ a thing is there, the limits at the end say so by name.
     all, which is what the Claude dispatcher's server list does when it is
     left at its empty default.
   - The session's environment holds the names listed above and no other,
-    so none whose name begins `OPENCODE_` is among them.
+    so none whose name begins `OPENCODE_` is among them; the amendment
+    below adds one.
 - `.opencode/` joins the protected rulebook paths, so an unattended session
   may not edit it.
 - **At the start**, the dispatcher reads the load record. It expects
@@ -430,29 +432,24 @@ a thing is there, the limits at the end say so by name.
   holds the attempt afterwards.
 - The executor model is one of the `opencode` provider's models, the ones
   OpenCode offers with no login and no configuration. A provider that
-  needs a configuration entry or a credential, a local model or a
-  subscription for two, is not part of this decision: the check above
-  holds an attempt that is offered one, and each gets in by its own probe
-  and a change to this record. Decision 5 still stands: a Claude model
+  needs a configuration entry or a credential, a local model for one, is
+  not part of this decision: the check above holds an attempt that is
+  offered one, and each gets in by its own probe and a change to this
+  record. The amendment below is one such change. Decision 5 still stands: a Claude model
   runs only through Claude Code. The rule is about the model, so the
   configuration refuses the model by name, on any provider: an executor
   model whose provider is Anthropic, or whose model name contains `claude`
   in any letter case, is not a valid configuration. A provider that serves
   a Claude model under a name without that word is not recognised; that is
   a limit of a check by name.
-- No provider credential is passed to a session under this decision, and
-  no ambient value is: the session's environment is the list above. The
-  item this decision answers asks for credential handling equal to
-  `claudeTokenFile`. With no credentialed provider admitted there is no
-  credential to handle, so that part of the item is moved, as a scope
-  correction recorded on the item, to RP-681 and RP-683, the two items
-  that admit such a provider. What they inherit from here is the shape: a file
-  under the `claudeTokenFile` rules, the value given to the session child
-  only, never logged, and its literal value joined to what the pushed diff
-  is searched for.
+- No ambient credential reaches a session: its environment is the list
+  above. The one provider credential a session can be given is the key file
+  of the amendment below.
 - Otherwise everything after the session is unchanged: the observer, the
-  scope and credential check over the pushed diff, the outside checks and
-  the terminal record do not know which client ran.
+  scope and credential check over the pushed diff and the outside checks
+  do not know which client ran. The terminal record of a dispatcher hold
+  does: its reason is `opencode-hold`, with the dispatcher's reason beside
+  it.
 
 **Threat model.** Decision 2's model and its limits line stand, unchanged.
 Decision 2 puts operator account connectors loaded into an unattended
@@ -525,7 +522,7 @@ client.
 
 **How this meets Decision 7.** Decision 7 allows no runner for a client
 whose headless protections cannot be proven. They are proven here for one
-version of the client, and the first check before the start holds any
+version of the client, and a check before the start holds any
 other version and any host that is not macOS on Apple silicon. Not proven
 is every entry of the out-of-scope list above. That list, and not a
 summary of it, is what the release states and what the owner is asked to
@@ -540,6 +537,45 @@ Claude Code has no counterpart here. It does not make OpenCode a third
 harness. There is no OpenCode projection of the rules, skills, agents, stop
 gate or usage hooks, and `doctor` does not certify an OpenCode session. The
 executor exists only under the runner, for operator-chosen items.
+
+## Decision 8 amendment (RP-683) — a key file for the OpenCode Go provider
+
+The owner accepted the mechanism on the item, 2026-12-20: a key in a file,
+its value given to the session child only. It admits one credentialed
+provider, `opencode-go`; a local model is still not part of Decision 8.
+
+- `opencodeKeyFile` in `.claude/runner.json` is an absolute path, valid only
+  with `harness: "opencode"`, and provider `opencode-go` is valid only with
+  it — `test/template/runner-opencode-config.test.ts` (absent in a generated
+  rig) › "refuses a relative, empty, or non-string opencodeKeyFile" and ›
+  "opencode-go/<model> is refused as invalid-opencode-model with no opencodeKeyFile configured".
+- The dispatcher reads the file under the `claudeTokenFile` rules before any
+  `opencode` call —
+  `test/template/runner-opencode-key-exec.test.ts` (absent in a generated rig) ›
+  "a group-readable key file holds opencode-key-file-invalid, and the fake opencode binary is never invoked at all".
+- The value is `OPENCODE_API_KEY` in the environment of the before-start
+  commands and the session, the one name added to Decision 8's list —
+  `test/template/runner-opencode-before-start.test.ts` (absent in a generated rig) ›
+  "a second, unrelated extra name alongside OPENCODE_API_KEY still holds even with { hasKey: true }".
+- With a key, `opencode auth list --standalone` must print two rows, `OpenCode
+  Go` and `OpenCode`, each `OPENCODE_API_KEY` and `environment` (result 40),
+  and every model's provider must be `opencode` or `opencode-go` (result 41) —
+  `test/template/runner-opencode-before-start.test.ts` (absent in a generated rig) ›
+  "a model under a third provider holds with today's models-mismatch reason, even with { hasKey: true }".
+- The value in the session's output holds the attempt, and the pushed diff is
+  searched for it —
+  `test/template/runner-opencode-key-exec.test.ts` (absent in a generated rig) ›
+  "a fake opencode run that echoes OPENCODE_API_KEY into its own stdout holds, and no attempt-dir file carries the value";
+  `test/template/runner-opencode-key-diff.test.ts` (absent in a generated rig) ›
+  "a pushed file carrying the configured OpenCode key holds secret-in-diff, through the real runner CLI".
+  Both look for the literal value; an encoded copy is not found.
+- The session holds the key. Decision 2's limit covers it like the operator's
+  other credentials: a session that sends it elsewhere on purpose is out of
+  scope.
+- The prompt of an OpenCode session names the tools of Decision 8's list
+  (results 43 and 44) —
+  `test/template/runner-opencode-runner.test.ts` (absent in a generated rig) ›
+  "contains every OPENCODE_CLOSED_TOOLS name".
 
 ## What this does not cover, and what it supersedes
 

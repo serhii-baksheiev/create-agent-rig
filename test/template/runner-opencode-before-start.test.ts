@@ -158,31 +158,42 @@ describe('RP-680 — checkOpencodeAuth holds unless the standalone auth list is 
   });
 });
 
+// RP-683 — the real `opencode auth list --standalone` answer once
+// `OPENCODE_API_KEY` is configured, measured byte-for-byte from the real
+// 2.5.1 client (see the scratchpad capture this item's probe recorded):
+// two spaces after "OpenCode Go", five after "OpenCode", twelve before
+// "environment" either way — built from parts here, never typed as one
+// literal, so the padding counts stay legible.
+const sp = (n: number) => ' '.repeat(n);
+const MEASURED_KEY_AUTH_LINE_1 = `OpenCode Go${sp(2)}OPENCODE_API_KEY${sp(12)}environment`;
+const MEASURED_KEY_AUTH_LINE_2 = `OpenCode${sp(5)}OPENCODE_API_KEY${sp(12)}environment`;
+const MEASURED_KEY_AUTH_STDOUT = `${MEASURED_KEY_AUTH_LINE_1}\n${MEASURED_KEY_AUTH_LINE_2}\n`;
+
 describe('RP-683 — checkOpencodeAuth, with a key configured, expects exactly the measured two-line OPENCODE_API_KEY answer', () => {
   it('the exact measured two-line answer (colour codes stripped) passes with { hasKey: true }', async () => {
     const { checkOpencodeAuth } = await load();
 
     const stdout =
-      '\u001b[32mOpenCode Go  OPENCODE_API_KEY  environment\u001b[0m\n' +
-      'OpenCode  OPENCODE_API_KEY  environment\n';
+      `\u001b[32m${MEASURED_KEY_AUTH_LINE_1}\u001b[0m\n` + `${MEASURED_KEY_AUTH_LINE_2}\n`;
     const result = checkOpencodeAuth({ exec: () => ({ status: 0, stdout }), hasKey: true });
 
     expect(result).toEqual({ ok: true });
   });
 
-  it('today\'s no-key answer, a missing line, an extra line, and a line not ending "environment" all hold with { hasKey: true }', async () => {
+  it('today\'s no-key answer, a missing line, an extra line, a line not ending "environment", and a line whose first column is another integration name all hold with { hasKey: true }', async () => {
     const { checkOpencodeAuth } = await load();
 
     const rows: Array<[string, string]> = [
       ["today's no-key answer", 'No authenticated integrations\n'],
-      ['only the OpenCode Go line', 'OpenCode Go  OPENCODE_API_KEY  environment\n'],
-      [
-        'an extra third line',
-        'OpenCode Go  OPENCODE_API_KEY  environment\nOpenCode  OPENCODE_API_KEY  environment\nextra\n',
-      ],
+      ['only the OpenCode Go line', `${MEASURED_KEY_AUTH_LINE_1}\n`],
+      ['an extra third line', `${MEASURED_KEY_AUTH_LINE_1}\n${MEASURED_KEY_AUTH_LINE_2}\nextra\n`],
       [
         'a line not ending "environment"',
-        'OpenCode Go  OPENCODE_API_KEY  somewhere-else\nOpenCode  OPENCODE_API_KEY  environment\n',
+        `OpenCode Go${sp(2)}OPENCODE_API_KEY${sp(12)}somewhere-else\n${MEASURED_KEY_AUTH_LINE_2}\n`,
+      ],
+      [
+        'a line whose first column is another integration name',
+        `Anthropic${sp(2)}OPENCODE_API_KEY${sp(12)}environment\n${MEASURED_KEY_AUTH_LINE_2}\n`,
       ],
     ];
     for (const [label, stdout] of rows) {
@@ -204,8 +215,7 @@ describe('RP-683 — checkOpencodeAuth, with a key configured, expects exactly t
     const twoLineWithNoKeyConfigured = checkOpencodeAuth({
       exec: () => ({
         status: 0,
-        stdout:
-          'OpenCode Go  OPENCODE_API_KEY  environment\nOpenCode  OPENCODE_API_KEY  environment\n',
+        stdout: MEASURED_KEY_AUTH_STDOUT,
       }),
     });
     expect(twoLineWithNoKeyConfigured.ok).toBe(false);

@@ -41,7 +41,7 @@ import { tmpdir, userInfo } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadRunnerConfig } from './config.mjs';
-import { readCredentialFile } from './claude-dispatch.mjs';
+import { buildPrompt, readCredentialFile } from './claude-dispatch.mjs';
 import { ATTESTATION_FILE, ACCEPTANCE_FILE, resolveGuardedPaths } from './opencode-guard.mjs';
 
 export { ATTESTATION_FILE, ACCEPTANCE_FILE };
@@ -262,6 +262,15 @@ export function shouldEndSessionForMissingAcceptance({
 
 /** The closed list of tools the plugin understands (Decision 8, result 2). */
 export const OPENCODE_CLOSED_TOOLS = Object.freeze(['read', 'shell', 'write', 'edit', 'subagent']);
+
+/**
+ * The runner prompt for an OpenCode session: the shared prompt, then the tools.
+ * @param {string} item
+ * @param {string} branch
+ * @returns {string}
+ */
+export const buildOpencodePrompt = (item, branch) =>
+  `${buildPrompt(item, branch)}\n\nOnly these tools exist in this session: ${OPENCODE_CLOSED_TOOLS.join(', ')}. A call to any other tool ends the attempt: there is no glob, grep, list, skill, task or todo tool, so find and list files with shell.`;
 
 /**
  * @param {{ streamToolCallIds: string[], callRecords: unknown[] }} options
@@ -598,12 +607,9 @@ export function checkOpencodeVersion({ exec }) {
 // (`invariants.md`, "no recursion over input... one forward pass").
 const ANSI_ESCAPE = new RegExp(String.fromCharCode(27) + '\\[[0-9;]*m', 'g');
 
-// RP-683, probe 12/13/14 (this item's own measurements): with
-// `OPENCODE_API_KEY` set, the real binary's `auth list --standalone` prints
-// exactly these two lines — never the no-key `No authenticated integrations`
-// form.
-const OPENCODE_KEY_AUTH_LINES =
-  'OpenCode Go  OPENCODE_API_KEY  environment\nOpenCode  OPENCODE_API_KEY  environment';
+// The columns of `auth list --standalone` with the key set; the client pads
+// them with spaces.
+const OPENCODE_KEY_AUTH_ROWS = 'OpenCode Go|OPENCODE_API_KEY|environment\nOpenCode|OPENCODE_API_KEY|environment';
 
 /**
  * @param {{ exec: (argv: string[]) => { status: number, stdout: string }, hasKey?: boolean }} ports
@@ -613,8 +619,14 @@ export function checkOpencodeAuth({ exec, hasKey = false }) {
   const result = exec(['opencode', 'auth', 'list', '--standalone']);
   if (result.status !== 0) return { ok: false, reason: 'opencode-auth-not-clean' };
   const stripped = result.stdout.replace(ANSI_ESCAPE, '').trim();
-  const expected = hasKey ? OPENCODE_KEY_AUTH_LINES : 'No authenticated integrations';
-  if (stripped !== expected) {
+  const answer = hasKey
+    ? stripped
+        .split('\n')
+        .map((line) => line.trim().split(/ {2,}/).join('|'))
+        .join('\n')
+    : stripped;
+  const expected = hasKey ? OPENCODE_KEY_AUTH_ROWS : 'No authenticated integrations';
+  if (answer !== expected) {
     return { ok: false, reason: 'opencode-auth-not-clean' };
   }
   return { ok: true };
@@ -872,10 +884,7 @@ const OPENCODE_TRUSTED_INIT = Object.freeze({ trusted: true, servers: [], count:
 
 const OPENCODE_ACCEPTANCE_POLL_MS = 10;
 export const MAX_OPENCODE_STREAM_LINE_BYTES = 8 * 1024 * 1024;
-// Retained memory (the `events` array) is bounded by MAX_OPENCODE_STREAM_TOTAL_BYTES
-// below, not by this count alone — a single event can carry up to
-// MAX_OPENCODE_STREAM_LINE_BYTES, so events × line size is no longer a
-// useful bound on its own; this cap only stops a flood of many small events.
+// Stops a flood of many small events.
 const MAX_OPENCODE_STREAM_EVENTS = 10_000;
 export const MAX_OPENCODE_STREAM_TOTAL_BYTES = 256 * 1024 * 1024;
 const MAX_OPENCODE_ATTESTATION_FILE_BYTES = 10 * 1024 * 1024;
@@ -926,7 +935,8 @@ function readOpencodeAttestationRecords(attemptDir) {
 /**
  * Runs before-start, spawns the `opencode run` child, waits for the plugin's
  * load record, and judges the finished session against the attestation and
- * the checkout's guarded paths.
+ * the checkout's guarded paths. With `deadlineMs`, the session timer is
+ * `deadlineMs - now` at the spawn; otherwise `sessionTimeoutMs`.
  *
  * @param {{
  *   worktree: string,
@@ -935,7 +945,8 @@ function readOpencodeAttestationRecords(attemptDir) {
  *   prompt: string,
  *   config: { opencodeModel: string, maxTurns: number, maxBudgetUsd: number | null },
  *   acceptanceTimeoutMs: number,
- *   sessionTimeoutMs: number,
+ *   sessionTimeoutMs?: number,
+ *   deadlineMs?: number,
  *   maxStreamTotalBytes?: number,
  *   opencodeKey?: string,
  *   ports: {
@@ -963,6 +974,7 @@ export async function runOpencodeExec({
   config,
   acceptanceTimeoutMs,
   sessionTimeoutMs,
+  deadlineMs,
   maxStreamTotalBytes = MAX_OPENCODE_STREAM_TOTAL_BYTES,
   opencodeKey,
   ports,
@@ -1147,6 +1159,12 @@ export async function runOpencodeExec({
       return { ok: false, reason: 'opencode-git-config-write-failed' };
     }
 
+    const effectiveSessionTimeoutMs =
+      typeof deadlineMs === 'number' ? deadlineMs - Date.now() : sessionTimeoutMs;
+    if (effectiveSessionTimeoutMs <= 0) {
+      return { ok: false, reason: 'opencode-timeout-too-short' };
+    }
+
     // `buildOpencodeArgv` throwing on an invalid model is a real,
     // pre-existing throw path this call never turns into a hold — see
     // `test/template/runner-opencode-session.test.ts` (absent in a
@@ -1191,7 +1209,7 @@ export async function runOpencodeExec({
 
     const sessionTimer = setTimeout(
       () => finish({ ok: false, reason: 'opencode-session-timeout' }),
-      sessionTimeoutMs,
+      effectiveSessionTimeoutMs,
     );
 
     try {
@@ -1540,19 +1558,16 @@ export async function runOpencodeExec({
 
 // `runner.mjs` passes the SAME `config.timeoutS` to both `check-run.mjs`'s
 // own `--timeout` (which SIGTERMs this whole process tree, then SIGKILLs it
-// after its own `--grace`) and, via this CLI entry, to `runOpencodeExec`'s
-// session timer. Without a margin the two race: letting check-run's kill
-// win means this process's own `finally` (HOME-root cleanup) never runs. A
-// few seconds' margin lets the dispatcher's own timer settle the attempt
-// first.
+// after its own `--grace`) and this CLI entry's own deadline. Without a
+// margin the two race: letting check-run's kill win means this process's
+// own `finally` (HOME-root cleanup) never runs.
 const OPENCODE_SESSION_TIMEOUT_MARGIN_MS = 5_000;
 
 /**
- * The session timer's own budget: the configured timeout, minus the margin
- * above, minus whatever time this process has already spent (measured from
- * its own start to the moment just before spawning `opencode run`). Not
- * positive means there is no margin left to give the real session — held as
- * `opencode-timeout-too-short` before any spawn, never clamped to zero.
+ * The remaining budget at a given elapsed time, measured from this CLI
+ * entry's own start: the configured timeout minus the margin above minus
+ * `elapsedMs`. Not positive means there is no margin left to give the real
+ * session.
  * @param {{ timeoutS: number, elapsedMs: number }} options
  * @returns {number}
  */
@@ -1665,10 +1680,8 @@ async function runOpencodeExecCli(attemptDir, configPath, promptFile, scriptPath
     join(worktree, '.opencode'),
   ];
 
-  // Measured from this CLI entry's own start to right here, the moment
-  // before `runOpencodeExec` spawns anything — never clamped to zero: a
-  // configured timeout too small to leave the dispatcher its own margin
-  // holds instead, before any spawn.
+  // A configured timeout too small to leave the dispatcher its own margin
+  // holds here, before any spawn — never clamped to zero.
   const sessionTimeoutMs = sessionTimeoutMsFor({
     timeoutS: config.timeoutS ?? 600,
     elapsedMs: Date.now() - dispatcherStartedAt,
@@ -1678,6 +1691,8 @@ async function runOpencodeExecCli(attemptDir, configPath, promptFile, scriptPath
     return 3;
   }
 
+  const deadlineMs = dispatcherStartedAt + (config.timeoutS ?? 600) * 1000 - OPENCODE_SESSION_TIMEOUT_MARGIN_MS;
+
   const result = await runOpencodeExec({
     worktree,
     checkoutDir,
@@ -1685,7 +1700,7 @@ async function runOpencodeExecCli(attemptDir, configPath, promptFile, scriptPath
     prompt,
     config,
     acceptanceTimeoutMs: 30_000,
-    sessionTimeoutMs,
+    deadlineMs,
     opencodeKey,
     ports: {
       host: { platform: process.platform, arch: process.arch },

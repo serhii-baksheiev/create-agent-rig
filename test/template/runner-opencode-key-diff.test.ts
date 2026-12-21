@@ -53,6 +53,16 @@ const run = (cmd: string, args: string[], options: Record<string, unknown> = {})
 const PLUGIN_REL_PATH = '.opencode/plugins/rig-guard/index.js';
 const TITLE = 'push a file carrying the opencode key';
 
+// RP-683 — the real `opencode auth list --standalone` answer once
+// `OPENCODE_API_KEY` is configured, measured byte-for-byte from the real
+// 2.5.1 client: two spaces after "OpenCode Go", five after "OpenCode",
+// twelve before "environment" either way — built from parts rather than
+// typed as one literal, so the padding counts stay legible.
+const sp = (n: number) => ' '.repeat(n);
+const MEASURED_KEY_AUTH_STDOUT =
+  `OpenCode Go${sp(2)}OPENCODE_API_KEY${sp(12)}environment\n` +
+  `OpenCode${sp(5)}OPENCODE_API_KEY${sp(12)}environment\n`;
+
 // Fixture data the fake binary needs (the checkout root, the plugin's
 // digest) is read from a file beside the binary itself, never an
 // environment variable — the real dispatcher's child only ever sees the
@@ -75,7 +85,7 @@ const fakeOpencodeScript = (leakKey: boolean): string =>
     "if (joined === 'auth list --standalone') {",
     '  process.stdout.write(',
     '    hasKey',
-    "      ? 'OpenCode Go  OPENCODE_API_KEY  environment\\nOpenCode  OPENCODE_API_KEY  environment\\n'",
+    `      ? ${JSON.stringify(MEASURED_KEY_AUTH_STDOUT)}`,
     "      : 'No authenticated integrations\\n',",
     '  );',
     '  process.exit(0);',

@@ -49,6 +49,16 @@ const sha256Hex = async (file: string): Promise<string> =>
 
 const PLUGIN_REL_PATH = '.opencode/plugins/rig-guard/index.js';
 
+// RP-683 — the real `opencode auth list --standalone` answer once
+// `OPENCODE_API_KEY` is configured, measured byte-for-byte from the real
+// 2.5.1 client: two spaces after "OpenCode Go", five after "OpenCode",
+// twelve before "environment" either way — built from parts rather than
+// typed as one literal, so the padding counts stay legible.
+const sp = (n: number) => ' '.repeat(n);
+const MEASURED_KEY_AUTH_STDOUT =
+  `OpenCode Go${sp(2)}OPENCODE_API_KEY${sp(12)}environment\n` +
+  `OpenCode${sp(5)}OPENCODE_API_KEY${sp(12)}environment\n`;
+
 // A minimal fake `opencode` binary: enough of the before-start handshake to
 // start a session, and the two behaviours this file needs from `run` —
 // accept cleanly, or leak OPENCODE_API_KEY into its own stdout stream.
@@ -77,7 +87,7 @@ const fakeOpencodeScript = (leakKeyInStream: boolean): string =>
     "if (joined === 'auth list --standalone') {",
     '  process.stdout.write(',
     '    hasKey',
-    "      ? 'OpenCode Go  OPENCODE_API_KEY  environment\\nOpenCode  OPENCODE_API_KEY  environment\\n'",
+    `      ? ${JSON.stringify(MEASURED_KEY_AUTH_STDOUT)}`,
     "      : 'No authenticated integrations\\n',",
     '  );',
     '  process.exit(0);',

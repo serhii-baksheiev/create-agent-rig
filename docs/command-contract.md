@@ -2516,12 +2516,18 @@ provider ownership`); the only delivery path this contract covers is a
   `runner.json`'s optional `harness` key (RP-680) selects `"claude"` (the
   default) or `"opencode"`; an unrecognised value is `invalid-harness`.
   `harness: "opencode"` requires `opencodeModel`, an `opencode/<model>`
-  string restricted to `[A-Za-z0-9._/-]` whose model name never contains
+  string, or `opencode-go/<model>` when `opencodeKeyFile` is set, restricted to `[A-Za-z0-9._/-]` whose model name never contains
   `claude` in any letter case — `invalid-opencode-model` otherwise, under
   either harness (present and invalid under `"opencode"`, or present at all
   under `"claude"`) — and refuses `claudeTokenFile` with
-  `invalid-claude-token-file`, since no credential ever reaches an OpenCode
-  session.
+  `invalid-claude-token-file`.
+  `opencodeKeyFile` (RP-683), valid only under `harness: "opencode"`, is the
+  absolute path of a file holding one OpenCode key under the
+  `claudeTokenFile` file rules — `invalid-opencode-key-file` otherwise. The
+  dispatcher passes its value to the session as `OPENCODE_API_KEY`.
+  A dispatcher hold ends the attempt with terminal reason `opencode-hold`
+  and a `dispatcherReason` field: the dispatcher's own reason, or `null`
+  when its last output line is not one.
 
   **`items[<key>].allow` (RP-685) — a per-item rulebook allow-list.** An
   item may name the exact rulebook documents its session may edit: each

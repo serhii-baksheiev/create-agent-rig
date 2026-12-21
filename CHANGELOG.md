@@ -22,6 +22,14 @@ entry has shipped.** The heading keeps the candidate form the release
 tooling reads for the version in `package.json`; it does not say the release
 is accepted or frozen. Entries are added here as their changes merge.
 
+- **RP-683 — a runner session under `harness: "opencode"` can use an
+  OpenCode Go model.** `opencodeKeyFile` in `.claude/runner.json` names a
+  key file; with it, `opencodeModel` may be `opencode-go/<model>`
+  (`runner-opencode-config.test.ts` › "opencode-go/<model> passes once
+  opencodeKeyFile is configured", absent in a generated rig). The prompt of
+  an OpenCode session now names the tools it may call. Measured:
+  `tools/experiments/rp680/REPORT.md`, probe 18.
+
 - **RP-685 — a runner item can name the exact rulebook documents its
   session may edit.** `items[<key>].allow` in `.claude/runner.json` takes
   one exact Markdown file per entry, under `.claude/rules/`,
