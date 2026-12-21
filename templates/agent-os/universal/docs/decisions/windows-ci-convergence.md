@@ -60,15 +60,20 @@ rule applies.
 A second ground for the one rerun, which needs no confirmed runner fault.
 Before launching it, record all of the following in the existing item:
 
-1. Every failing test is in a file the candidate's diff against the default
-   branch does not change.
+1. Every failing test is in a file the candidate does not change relative
+   to its merge base with the default branch.
 2. The same logical job passed on the default branch at a commit the
-   candidate contains, with those test files unchanged since; cite the run.
+   candidate contains, and those test files are the same at the candidate's
+   head; cite the run.
 3. A diagnosis of each failure. The rerun closes none of them.
 
-Points 1 to 4 of the previous section apply, reading "the evidence
-confirming an external runner fault" as the three records above. The
-allowance is shared: one rerun per exact head and logical job in total,
+Also record the original run and job, the exact source SHA and the attempts
+already made for that head and logical job, as points 1 and 2 of the previous
+section describe. Keep source, workflow, inputs, commands, assertions and
+deadlines unchanged, and do not manufacture a commit to reset the history.
+The rerun grants no new review round.
+
+The allowance is shared: one rerun per exact head and logical job in total,
 whichever ground is used. A failure, cancellation, missing result or timeout
 of that rerun leaves HOLD, and a success is an exact-head check result only.
 

@@ -68,6 +68,14 @@ is accepted or frozen. Entries are added here as their changes merge.
   RULEBOOK_PREFIXES entry is covered by exactly one representative test
   path", absent in a generated rig).
 
+- **Windows CI: a second ground for the one rerun.** A Windows job may be
+  re-requested once when every failing test is in a file the candidate does
+  not change, the same job passed on the default branch, and each failure
+  is diagnosed on the item; the two grounds share one rerun per head and
+  job. A session procedure with no mechanism behind it
+  (`docs/decisions/windows-ci-convergence.md`, "Failures outside the
+  change").
+
 ## 1.8.0
 
 **1.8.0 — "Runner Preview & Stabilization" — is additive on the 1.7 line.**
