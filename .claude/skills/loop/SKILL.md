@@ -295,9 +295,10 @@ red.
 What a hook CAN see is a file, so the unattended signal is one:
 
 ```bash
-# at claim time, from the paths the item names (repo-relative prefixes, with
-# their trailing slash); the guard refuses every other rulebook edit while it is on
-node .claude/scripts/unattended-flag.mjs on --root "$PWD" --item <item-id> --run-dir "$RIG_RUN_DIR" --allow <prefix> [<prefix>…]
+# at claim time, from the paths the item names, repo-relative: an entry
+# ending in / covers its whole subtree, any other entry matches that one
+# exact file; the guard refuses every other rulebook edit while it is on
+node .claude/scripts/unattended-flag.mjs on --root "$PWD" --item <item-id> --run-dir "$RIG_RUN_DIR" --allow <path> [<path>…]
 
 # 🔴 THEN READ IT BACK, and stop the run if it is not armed. Not optional.
 node .claude/scripts/unattended-flag.mjs verify --root "$PWD" --item <item-id>
@@ -332,8 +333,9 @@ a flag is all it sees.
 
 `guard-rulebook` reads it (`.claude/rules/autonomy.md`, "Never"): with the flag
 on, a Write/Edit/MultiEdit/NotebookEdit/`apply_patch` under the generated
-rulebook is refused unless its
-path starts with an allowed prefix. 🔴 **Which paths that covers is
+rulebook is refused unless an `allow` entry covers its path — a directory
+entry (trailing slash) covers itself and its subtree, a file entry matches
+only that exact path. 🔴 **Which paths that covers is
 `RULEBOOK_PREFIXES` in `.claude/scripts/unattended-flag.mjs`** — read it before
 composing an allow-list, rather than working from a summary here. A summary is a
 second copy, and the one that used to sit in this sentence had gone stale against

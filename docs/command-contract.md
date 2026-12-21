@@ -2513,6 +2513,40 @@ provider ownership`); the only delivery path this contract covers is a
   installs (RP-680) is inert outside a runner attempt — with no
   `RIG_RUN_DIR` set, as in an operator's own OpenCode session opened by hand
   in the checkout, it registers no hook and judges no call.
+
+  **`items[<key>].allow` (RP-685) — a per-item rulebook allow-list.** An
+  item may name the exact rulebook documents its session may edit: each
+  entry is one exact Markdown file under `.claude/rules/`,
+  `.claude/skills/` or `.claude/agents/`, or exactly `AGENTS.md`/`CLAUDE.md`
+  — never a glob, a directory, or a script —
+  `test/template/runner-config.test.ts` › "accepts one exact file from each
+  of the five allow-eligible families, together in one list, and accepts an
+  empty list" and › "still accepts a plain, lowercase-.md document in each
+  allow-eligible family (unchanged by this rule)". A top-level `allow` key
+  is refused; there is no configuration-wide list — same file › "refuses
+  allow at the top level now that the per-item list replaced it, even as a
+  plain string array". The list is capped at 64 entries — same file ›
+  "refuses an allow list one entry past the cap, and accepts one at the
+  cap". The runner arms the unattended flag with the selected item's own
+  list for that attempt only — `test/template/runner-cli.test.ts` › "arms
+  the unattended flag with the selected item's own allow list". In the
+  pushed diff, a rulebook path is checked against the item's `allow`
+  instead of `scope`; an item with no list edits no rulebook file —
+  `test/template/runner-verify.test.ts` › "accepts a changed rulebook path
+  that is exactly on the item's allow list, even though it is outside scope
+  entirely" and › "refuses any changed rulebook path for an item with no
+  allow list at all", refused `rulebook-outside-allow`. A change to a
+  watched rulebook path in the main checkout during the run — the
+  comparison is a content digest and does not distinguish who wrote it —
+  holds the attempt `runner-scripts-changed` and stops the run, the baseline
+  taken once at CLI start over every `RULEBOOK_PREFIXES` path —
+  `test/template/runner-cli.test.ts` › "holds runner-scripts-changed when
+  the session edits the main checkout's .claude/rules/workflow.md". The
+  runner does not judge what an allow-listed file says after the edit; that
+  stays the reviewer gate's, and the change still needs `human-review`.
+  Rationale: `docs/decisions/runner-layer.md`, "Decision 2 amendment
+  (RP-685) — a per-item rulebook allow-list".
+
 - **Basic Memory.** A wiring-only preview (`## setup integrations
 (RP-22)`); outside the guarantee until it graduates.
 
