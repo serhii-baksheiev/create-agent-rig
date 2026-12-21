@@ -715,7 +715,13 @@ describe('RP-683 — an opencodeKey reaches every before-start exec call and the
   // repository's own credential scanner.
   const keyValue = ['fixture', 'opencode', 'key', 'value'].join('-');
 
-  it('every before-start exec call and the spawned run carry OPENCODE_API_KEY when opencodeKey is configured', async () => {
+  // RP-683 review: `--version` is a before-start capability probe, never a
+  // call that needs an identity — narrowed from the prior assertion (every
+  // before-start call, with no exception) to this one: the three before-start
+  // calls that answer from the configured account (`auth list`, `models`,
+  // `debug config`) and the spawned run still carry OPENCODE_API_KEY; the
+  // `--version` call never does.
+  it('the three identity-bearing before-start exec calls and the spawned run carry OPENCODE_API_KEY when opencodeKey is configured; --version never does', async () => {
     const { runOpencodeExec } = await load();
     const fixture = await buildFixture();
     const execCalls: Array<{ argv: string[]; env?: Record<string, string> }> = [];
@@ -735,7 +741,14 @@ describe('RP-683 — an opencodeKey reaches every before-start exec call and the
 
     expect(result.ok).toBe(true);
     expect(execCalls.length).toBeGreaterThanOrEqual(4);
-    for (const call of execCalls) {
+    const versionCalls = execCalls.filter((call) => call.argv.includes('--version'));
+    const otherCalls = execCalls.filter((call) => !call.argv.includes('--version'));
+    expect(versionCalls.length).toBeGreaterThanOrEqual(1);
+    expect(otherCalls.length).toBeGreaterThanOrEqual(3);
+    for (const call of versionCalls) {
+      expect(call.env?.OPENCODE_API_KEY, JSON.stringify(call.argv)).toBeUndefined();
+    }
+    for (const call of otherCalls) {
       expect(call.env?.OPENCODE_API_KEY, JSON.stringify(call.argv)).toBe(keyValue);
     }
     expect(spawnEnv?.OPENCODE_API_KEY).toBe(keyValue);

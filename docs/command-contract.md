@@ -2521,10 +2521,19 @@ provider ownership`); the only delivery path this contract covers is a
   either harness (present and invalid under `"opencode"`, or present at all
   under `"claude"`) — and refuses `claudeTokenFile` with
   `invalid-claude-token-file`.
-  `opencodeKeyFile` (RP-683), valid only under `harness: "opencode"`, is the
-  absolute path of a file holding one OpenCode key under the
-  `claudeTokenFile` file rules — `invalid-opencode-key-file` otherwise. The
-  dispatcher passes its value to the session as `OPENCODE_API_KEY`.
+  `opencodeKeyFile` (RP-683), valid only under `harness: "opencode"`, is an
+  absolute-path string — `invalid-opencode-key-file` otherwise, for either
+  the path's own shape or the wrong harness
+  (`test/template/runner-opencode-config.test.ts` › "refuses a relative,
+  empty, or non-string opencodeKeyFile"). The file itself is read at attempt
+  start under the `claudeTokenFile` content rules (regular file, owner-only
+  mode, size bound, exactly one non-empty line); a file that breaks one of
+  those is refused by a message naming `opencodeKeyFile`, never
+  `claudeTokenFile` and never the single `invalid-opencode-key-file` word —
+  `test/template/runner-opencode-key-diff.test.ts` › "a mode-0644
+  opencodeKeyFile is refused naming opencodeKeyFile, never claudeTokenFile,
+  and never invokes opencode". The dispatcher passes the value to the
+  session as `OPENCODE_API_KEY`.
   `maxBudgetUsd` together with `harness: "opencode"` is refused
   `opencode-budget-unsupported`: the measured session there reported a cost of 0 (`runner-opencode-config.test.ts` › "a maxBudgetUsd alongside the
   opencode harness is refused, though the value itself is valid").

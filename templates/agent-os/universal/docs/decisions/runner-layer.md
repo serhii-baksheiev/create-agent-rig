@@ -464,10 +464,18 @@ a thing is there, the limits at the end say so by name.
 
 **Threat model.** Decision 2's model and its limits line stand, unchanged.
 Decision 2 puts operator account connectors loaded into an unattended
-session in scope. Here that case is closed before the start and not
-narrowed: a session with a stored login in effect is held, so there is no
-login for OpenCode to fetch configuration for. The rest is specific to this
-client.
+session in scope. With no key file configured that case is closed before the
+start: a session with a stored login in effect is held, so there is no login
+for OpenCode to fetch configuration for. With the amendment's key file, the
+session runs with an environment credential instead, and the case is closed
+by the config-sources check: it holds the attempt when `debug config` lists a
+source outside the session's own configuration directory, with the key
+present exactly as without one — the before-start calls that answer from the
+configured account, and the spawned run, carry the key; see
+`test/template/runner-opencode-session.test.ts` (absent in a generated rig) ›
+"the three identity-bearing before-start exec calls and the spawned run
+carry OPENCODE_API_KEY when opencodeKey is configured; --version never
+does". The rest is specific to this client.
 
 - In scope: a session that runs with the plugin or the guards it runs
   missing or different from what the operator's checkout has when the
@@ -564,22 +572,36 @@ provider, `opencode-go`; a local model is still not part of Decision 8.
   `opencode` call —
   `test/template/runner-opencode-key-exec.test.ts` (absent in a generated rig) ›
   "a group-readable key file holds opencode-key-file-invalid, and the fake opencode binary is never invoked at all".
-- The value is `OPENCODE_API_KEY` in the environment of the before-start
-  commands and the session, the one name added to Decision 8's list —
-  `test/template/runner-opencode-before-start.test.ts` (absent in a generated rig) ›
-  "a second, unrelated extra name alongside OPENCODE_API_KEY still holds even with { hasKey: true }".
+- The value is `OPENCODE_API_KEY`, the one name added to Decision 8's list,
+  in the environment of `auth list`, `models`, `debug config` and the
+  session itself — never the before-start `--version` probe, which needs no
+  identity — `test/template/runner-opencode-session.test.ts` (absent in a
+  generated rig) › "the three identity-bearing before-start exec calls and
+  the spawned run carry OPENCODE_API_KEY when opencodeKey is configured;
+  --version never does".
 - With a key, `opencode auth list --standalone` must print two rows, `OpenCode
   Go` and `OpenCode`, each `OPENCODE_API_KEY` and `environment` (result 40),
   and every model's provider must be `opencode` or `opencode-go` (result 41) —
   `test/template/runner-opencode-before-start.test.ts` (absent in a generated rig) ›
-  "a model under a third provider holds with today's models-mismatch reason, even with { hasKey: true }".
-- The value in the session's output holds the attempt, and the pushed diff is
-  searched for it —
-  `test/template/runner-opencode-key-exec.test.ts` (absent in a generated rig) ›
-  "a fake opencode run that echoes OPENCODE_API_KEY into its own stdout holds, and no attempt-dir file carries the value";
+  "the exact measured two-line answer (colour codes stripped) passes with { hasKey: true }".
+- The value in the session's output holds the attempt, literal and per
+  line — `test/template/runner-opencode-key-exec.test.ts` (absent in a
+  generated rig) › "a fake opencode run that echoes OPENCODE_API_KEY into
+  its own stdout holds, and no attempt-dir file carries the value". The
+  pushed diff is swept for the literal value and its base64, hex and
+  reversed forms —
   `test/template/runner-opencode-key-diff.test.ts` (absent in a generated rig) ›
   "a pushed file carrying the configured OpenCode key holds secret-in-diff, through the real runner CLI".
-  Both look for the literal value; an encoded copy is not found.
+  A value written to a file inside the attempt directory, never committed
+  or pushed, is swept the same four ways after the session —
+  `test/template/runner-opencode-key-attempt-records.test.ts` (absent in a
+  generated rig) › "a fake opencode run that writes the configured key into
+  a file under $RIG_RUN_DIR holds, never completes". `opencodeKeyFile` is
+  re-read immediately before both sweeps, so a rotation mid-session is swept
+  too —
+  `test/template/runner-opencode-key-rotation.test.ts` (absent in a
+  generated rig) › "a pushed file carrying ONLY the value the credential
+  file was rotated to mid-session is also found as secret-in-diff".
 - The session holds the key. Decision 2's limit covers it like the operator's
   other credentials: a session that sends it elsewhere on purpose is out of
   scope.

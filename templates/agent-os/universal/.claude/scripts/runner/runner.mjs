@@ -24,6 +24,7 @@ import {
   readFileSync,
   readdirSync,
   realpathSync,
+  rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
@@ -47,7 +48,8 @@ import { attributeDefaultMove } from './attribution.mjs';
 import {
   argvDigest,
   buildClaudeArgv,
-  buildPrompt, exceedsCeiling,
+  buildPrompt,
+  exceedsCeiling,
   minimalChildEnv,
   readClaudeToken,
   readCredentialFile,
@@ -59,6 +61,7 @@ import { outcomeOf } from './observer.mjs';
 import { compileScope } from './scope.mjs';
 import { release } from './attempts.mjs';
 import { RULEBOOK_PREFIXES, clearUnattended, readUnattended, writeUnattended } from '../unattended-flag.mjs';
+import { sweepVariants } from '../lib/secrets.mjs';
 import { stopClassOf } from './stop-class.mjs';
 import { verifyAttemptDiff } from './verify.mjs';
 
@@ -1243,6 +1246,96 @@ const scriptsUnchanged = (root, baseline) => {
   }
 };
 
+// RP-683 review gap 2 — `verifyAttemptDiff`'s own tokenValues sweep only
+// ever reads the pushed branch diff; a session that writes a configured
+// credential into a file inside its own attempt directory, never committed
+// or pushed, reaches no sweep at all. Bounded (file count, bytes per file)
+// and never follows a symlink: `.claude/rules/invariants.md`'s "a guard
+// that fails open must do provably bounded work" — crossing either bound
+// holds rather than silently skipping the unread file. Every matched file
+// is removed before this returns, so a held attempt never leaves the
+// leaked value on disk.
+const MAX_ATTEMPT_RECORDS_FILES = 2000;
+const MAX_ATTEMPT_RECORDS_FILE_BYTES = 10 * 1024 * 1024;
+
+const sweepAttemptDirectoryForSecrets = ({ attemptDir, tokenValues }) => {
+  const variants = sweepVariants(tokenValues);
+  if (variants.length === 0) return { hit: false };
+
+  const matches = [];
+  let fileCount = 0;
+  let boundExceeded = false;
+
+  const walk = (dir) => {
+    if (boundExceeded) return;
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (boundExceeded) return;
+      // Never followed, in either direction — a symlinked entry is simply
+      // excluded from this sweep, never read or recursed through.
+      if (entry.isSymbolicLink()) continue;
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      fileCount += 1;
+      if (fileCount > MAX_ATTEMPT_RECORDS_FILES) {
+        boundExceeded = true;
+        return;
+      }
+      let size;
+      try {
+        size = statSync(full).size;
+      } catch {
+        continue;
+      }
+      if (size > MAX_ATTEMPT_RECORDS_FILE_BYTES) {
+        // Unreadable-for-this-sweep, never silently skipped: held the same
+        // as a match.
+        boundExceeded = true;
+        matches.push(full);
+        return;
+      }
+      let text;
+      try {
+        text = readFileSync(full, 'utf8');
+      } catch {
+        continue;
+      }
+      if (variants.some((variant) => text.includes(variant))) matches.push(full);
+    }
+  };
+  walk(attemptDir);
+
+  for (const file of matches) {
+    try {
+      rmSync(file, { force: true });
+    } catch {
+      // best-effort — the hold below still stands either way.
+    }
+  }
+  return { hit: boundExceeded || matches.length > 0 };
+};
+
+// Message overrides naming `opencodeKeyFile`, never `claudeTokenFile` —
+// `config.mjs` never lets this setting coexist with `claudeTokenFile`.
+// Shared by the read below and the mid-attempt rotation re-read
+// (`verifyAttemptDiffPort`'s own `rotatedOpencodeKey`), one message set
+// rather than two copies.
+const OPENCODE_KEY_FILE_MESSAGES = {
+  notRegularMessage: 'opencodeKeyFile must be a regular file, not a symlink',
+  modeMessage: 'opencodeKeyFile must be readable by its owner only (mode 0600 or stricter)',
+  sizeMessage: 'opencodeKeyFile exceeds its size bound',
+  invalidLineMessage: 'opencodeKeyFile must contain exactly one non-empty line',
+};
+
 const runCliAttempt = async ({
   root,
   configPath,
@@ -1258,7 +1351,9 @@ const runCliAttempt = async ({
     typeof config.claudeTokenFile === 'string' ? await readClaudeToken(config.claudeTokenFile) : undefined;
   // Joins the pushed-diff credential search; the dispatcher reads the file itself.
   const opencodeKey =
-    typeof config.opencodeKeyFile === 'string' ? await readCredentialFile(config.opencodeKeyFile) : undefined;
+    typeof config.opencodeKeyFile === 'string'
+      ? await readCredentialFile(config.opencodeKeyFile, OPENCODE_KEY_FILE_MESSAGES)
+      : undefined;
   const commonDir = commonDirOf(root);
   attemptRecordPathOf(commonDir, ticket.id);
   const token = randomUUID();
@@ -1521,6 +1616,33 @@ const runCliAttempt = async ({
   // check runs (`runAttempt`'s own `ports.verifyAttemptDiff` seam, above).
   // `scopeKey`/`itemConfig` are the same lookup `ctx.allow` above already made.
   const verifyAttemptDiffPort = async () => {
+    // RP-683 review gap 2 — the attempt directory itself, swept before
+    // anything about the pushed diff: a credential value left in a file
+    // there, never committed or pushed, is a leak the diff-only sweep below
+    // cannot see at all. RP-683 review gap 4 — immediately before this
+    // sweep (and the diff sweep below), re-read `opencodeKeyFile`: a
+    // rotation that happened strictly after this process's own earlier read
+    // (above, before the session) is otherwise a value neither sweep has
+    // ever heard of. A re-read that fails the file's own rules never fails
+    // the attempt for that alone — only the value already read at the start
+    // keeps being swept.
+    let rotatedOpencodeKey;
+    if (typeof config.opencodeKeyFile === 'string') {
+      try {
+        rotatedOpencodeKey = await readCredentialFile(config.opencodeKeyFile, OPENCODE_KEY_FILE_MESSAGES);
+      } catch {
+        // keep sweeping the value already read at the start only.
+      }
+    }
+    const tokenValues = [claudeToken, opencodeKey, rotatedOpencodeKey].filter(
+      (value) => typeof value === 'string',
+    );
+
+    const recordsSweep = sweepAttemptDirectoryForSecrets({ attemptDir, tokenValues });
+    if (recordsSweep.hit) {
+      return { refused: 'opencode-key-in-attempt-records', stop: true };
+    }
+
     if (!itemConfig) return { refused: 'item-scope-missing', stop: false };
 
     const compiled = compileScope(itemConfig.scope);
@@ -1556,7 +1678,7 @@ const runCliAttempt = async ({
       base: ctx.baseSha,
       head: expectedHead,
       scope: compiled.scope,
-      tokenValues: [claudeToken, opencodeKey].filter((value) => typeof value === 'string'),
+      tokenValues,
       // RP-685: the selected item's own allow list, or none at all —
       // `verifyAttemptDiff` itself refuses any rulebook path when this is
       // empty, never defaulting one open.

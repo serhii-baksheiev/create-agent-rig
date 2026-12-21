@@ -293,6 +293,11 @@ Artefacts: `raw/probe18-*`.
 | 43  | Does the runner take an item to a terminal record on `opencode-go/kimi-k3`? | With a prompt that named the tools without saying which do not exist: held `opencode-call-record-tool-disallowed`, the model called `glob` (1 of 1).        |
 | 44  | And with a prompt that also names the tools that do not exist?              | `completed`, `pushed-ahead-checks-green` (2 of 2).                                                                                                          |
 
+A later measurement, 2026-12-21, same isolated session environment and
+`--standalone`, a dedicated key, no runner attempt: with the key,
+`debug config --standalone` lists the session's own configuration directory
+only and does not contain the key.
+
 ## Probe 19 — which comes first at the start, the load record or the first stream line
 
 `probe19-start-order.mjs`: 30 starts of `opencode run` with the dispatcher's own

@@ -35,7 +35,8 @@
  * RP-680 (Decision 8, `docs/decisions/runner-layer.md`) adds the OPTIONAL
  * `harness` key: `"claude"` (the default, when the key is absent) or
  * `"opencode"`. `harness: "opencode"` requires `opencodeModel`, a
- * `provider/model` string whose provider is exactly `opencode`, whose model
+ * `provider/model` string whose provider is `opencode`, or `opencode-go`
+ * when `opencodeKeyFile` is also configured, whose model
  * name never contains `claude` in any letter case under any provider — the
  * defence Decision 8 names against a provider alias that fronts a Claude
  * model — and whose characters are limited to `[A-Za-z0-9._/-]`. It also

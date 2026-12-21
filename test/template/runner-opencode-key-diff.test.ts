@@ -8,6 +8,7 @@ import {
   readFile,
   readdir,
   realpath,
+  symlink,
   writeFile,
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -344,5 +345,178 @@ describe('RP-683 — the pushed-diff credential sweep also carries the configure
     );
     expect(terminals).toHaveLength(1);
     expect(terminals[0]?.event.data).toMatchObject({ outcome: 'completed' });
+  });
+});
+
+// RP-683 review gap 1 — `runner.mjs` reads `config.opencodeKeyFile` itself
+// (the read that joins the pushed-diff sweep above) through the SAME
+// `readCredentialFile` the Claude-token reader uses, but with none of its
+// message overrides supplied — so today a bad `opencodeKeyFile` is refused
+// with text naming `claudeTokenFile`, a setting this config never has
+// alongside `harness: "opencode"` at all. Wanted: the refusal names
+// `opencodeKeyFile`, never `claudeTokenFile`, and no `opencode` binary is
+// ever invoked.
+describe('RP-683 — a bad opencodeKeyFile is refused by name, through the real runner CLI', () => {
+  const markerName = 'opencode-invoked.marker';
+
+  // The marker's absolute path is baked into the script's own text (known at
+  // fixture-build time), never read from an env var — the real dispatcher's
+  // closed session env would not carry a test-only variable through to the
+  // spawned `opencode` binary anyway.
+  const markerOpencodeScript = (markerFile: string): string =>
+    [
+      '#!/usr/bin/env node',
+      "import { appendFileSync } from 'node:fs';",
+      '',
+      `appendFileSync(${JSON.stringify(markerFile)}, 'invoked\\n');`,
+      'process.exit(1);',
+      '',
+    ].join('\n');
+
+  const badKeyFixture = async (keyFile: string) => {
+    const root = await mkdtemp(path.join(tmpdir(), 'runner-opencode-key-diff-bad-'));
+    roots.push(root);
+    await run('git', ['init', '-q', root], { env: gitEnv() });
+    await cp(path.join(universal, '.claude'), path.join(root, '.claude'), { recursive: true });
+    await cp(path.join(universal, '.opencode'), path.join(root, '.opencode'), { recursive: true });
+    await writeFile(
+      path.join(root, 'PLAN.md'),
+      `## Agent queue\n- ${TITLE} [runner-owned]\n\n## Operator queue\n`,
+      'utf8',
+    );
+    await writeFile(
+      path.join(root, '.claude', 'runner.json'),
+      JSON.stringify({
+        permissionMode: 'auto',
+        maxTurns: 1,
+        harness: 'opencode',
+        opencodeModel: 'opencode/test-model',
+        opencodeKeyFile: keyFile,
+        items: { [TITLE]: { scope: ['**'] } },
+      }),
+      'utf8',
+    );
+    await run('git', ['-C', root, 'config', 'user.name', 'Opencode Key Diff Bad-Key Fixture'], {
+      env: gitEnv(),
+    });
+    await run(
+      'git',
+      ['-C', root, 'config', 'user.email', 'opencode-key-diff-bad-key-fixture@example.invalid'],
+      { env: gitEnv() },
+    );
+    await mkdir(path.join(root, '.claude', 'hooks'), { recursive: true });
+    await writeFile(
+      path.join(root, '.claude', 'hooks', 'dod-checks.json'),
+      JSON.stringify([`${process.execPath} -e "process.exit(0)"`]),
+      'utf8',
+    );
+    await run('git', ['-C', root, 'add', '.'], { env: gitEnv() });
+    await run('git', ['-C', root, 'commit', '-qm', 'baseline'], { env: gitEnv() });
+    const origin = path.join(root, 'origin.git');
+    await run('git', ['init', '--bare', '-q', origin], { env: gitEnv() });
+    await run('git', ['-C', root, 'remote', 'add', 'origin', origin], { env: gitEnv() });
+    await run('git', ['-C', root, 'push', '-u', 'origin', 'HEAD'], { env: gitEnv() });
+
+    const runDir = path.join(root, '.claude', 'runs', 'cli');
+    await mkdir(runDir, { recursive: true });
+
+    const markerFile = path.join(root, markerName);
+    const bin = path.join(root, 'bin');
+    await mkdir(bin);
+    await writeFile(path.join(bin, 'opencode'), markerOpencodeScript(markerFile), 'utf8');
+    await chmod(path.join(bin, 'opencode'), 0o755);
+
+    return {
+      root,
+      runDir,
+      markerFile,
+      env: {
+        ...process.env,
+        HOME: path.join(root, 'home'),
+        PATH: `${bin}${path.delimiter}${process.env.PATH ?? ''}`,
+        RIG_RUN_DIR: runDir,
+      },
+    };
+  };
+
+  const invokeBadKey = async (rig: Awaited<ReturnType<typeof badKeyFixture>>) => {
+    const gh = await stubCommand(
+      'gh',
+      "process.stderr.write('none of the git remotes configured for this repository point to a known GitHub host\\n'); return { exitCode: 1 };",
+    );
+    try {
+      return await invoke(rig.root, {
+        ...rig.env,
+        ...gh.env,
+        PATH: `${path.join(rig.root, 'bin')}${path.delimiter}${gh.bin}${path.delimiter}${process.env.PATH ?? ''}`,
+      });
+    } finally {
+      gh.restore();
+    }
+  };
+
+  it('a mode-0644 opencodeKeyFile is refused naming opencodeKeyFile, never claudeTokenFile, and never invokes opencode', async (ctx) => {
+    if (!onlyOnDarwinArm64().ok) {
+      ctx.skip(onlyOnDarwinArm64().reason);
+      return;
+    }
+    const keyRoot = await mkdtemp(path.join(tmpdir(), 'runner-opencode-key-diff-bad-key-'));
+    roots.push(keyRoot);
+    const keyValue = ['rp683', 'bad', 'mode', 'key', 'value'].join('-');
+    const keyFile = path.join(keyRoot, 'opencode-key');
+    await writeFile(keyFile, keyValue, { encoding: 'utf8', mode: 0o644 });
+
+    const rig = await badKeyFixture(keyFile);
+    const result = await invokeBadKey(rig);
+
+    expect(result.code).not.toBe(0);
+    expect(result.stderr).toContain('opencodeKeyFile');
+    expect(result.stderr).not.toContain('claudeTokenFile');
+    expect(result.stdout.includes(keyValue)).toBe(false);
+    expect(result.stderr.includes(keyValue)).toBe(false);
+    await expect(readFile(rig.markerFile, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('a symlinked opencodeKeyFile is refused naming opencodeKeyFile, never claudeTokenFile, and never invokes opencode', async (ctx) => {
+    if (!onlyOnDarwinArm64().ok) {
+      ctx.skip(onlyOnDarwinArm64().reason);
+      return;
+    }
+    const keyRoot = await mkdtemp(path.join(tmpdir(), 'runner-opencode-key-diff-bad-key-'));
+    roots.push(keyRoot);
+    const keyValue = ['rp683', 'bad', 'symlink', 'key', 'value'].join('-');
+    const realKeyFile = path.join(keyRoot, 'opencode-key-real');
+    const linkedKeyFile = path.join(keyRoot, 'opencode-key-link');
+    await writeFile(realKeyFile, keyValue, { encoding: 'utf8', mode: 0o600 });
+    await symlink(realKeyFile, linkedKeyFile);
+
+    const rig = await badKeyFixture(linkedKeyFile);
+    const result = await invokeBadKey(rig);
+
+    expect(result.code).not.toBe(0);
+    expect(result.stderr).toContain('opencodeKeyFile');
+    expect(result.stderr).not.toContain('claudeTokenFile');
+    expect(result.stdout.includes(keyValue)).toBe(false);
+    expect(result.stderr.includes(keyValue)).toBe(false);
+    await expect(readFile(rig.markerFile, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('an empty opencodeKeyFile is refused naming opencodeKeyFile, never claudeTokenFile, and never invokes opencode', async (ctx) => {
+    if (!onlyOnDarwinArm64().ok) {
+      ctx.skip(onlyOnDarwinArm64().reason);
+      return;
+    }
+    const keyRoot = await mkdtemp(path.join(tmpdir(), 'runner-opencode-key-diff-bad-key-'));
+    roots.push(keyRoot);
+    const keyFile = path.join(keyRoot, 'opencode-key-empty');
+    await writeFile(keyFile, '', { encoding: 'utf8', mode: 0o600 });
+
+    const rig = await badKeyFixture(keyFile);
+    const result = await invokeBadKey(rig);
+
+    expect(result.code).not.toBe(0);
+    expect(result.stderr).toContain('opencodeKeyFile');
+    expect(result.stderr).not.toContain('claudeTokenFile');
+    await expect(readFile(rig.markerFile, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
   });
 });
