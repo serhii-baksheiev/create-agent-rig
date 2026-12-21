@@ -20,11 +20,8 @@ import { execFileSync, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   chmodSync,
-  closeSync,
   mkdirSync,
-  openSync,
   readFileSync,
-  readSync,
   readdirSync,
   realpathSync,
   statSync,
@@ -79,40 +76,17 @@ export const RUNNER_OWNED_LABEL = 'runner-owned';
 export const RUNNER_LIMITS_LINE =
   "rig runner: not a sandbox — sessions run with the operator's privileges and can reach what the operator's user can reach; use it only for runner-owned items the operator chose, never for items from an untrusted source.";
 
-const DISPATCHER_REASON_PATTERN = /^[a-z][a-z0-9-]{0,80}$/;
-const MAX_DISPATCHER_LOG_READ_BYTES = 4 * 1024;
+const DISPATCHER_REASON_PATTERN = /^opencode-[a-z0-9-]{1,72}$/;
 
 /**
- * The OpenCode dispatcher's own hold reason, read from check-run's own
- * capture of the dispatcher's stdout/stderr — `checkResult.tail` (present
- * whenever the check failed) first, falling back to a bounded read of its
- * `checkResult.log` file (at most its last `MAX_DISPATCHER_LOG_READ_BYTES`)
- * only when no tail was recorded at all. `null` when neither is readable, or
- * the last non-empty line does not look like one of this module's own
- * reason strings.
- * @param {{ tail?: string, log?: string } | null} checkResult
- * @param {string} attemptDir
+ * The OpenCode dispatcher's own hold reason, from check-run's own capture of
+ * its stderr tail (`checkResult.tail`). `null` when absent, or the last
+ * non-empty line does not match `DISPATCHER_REASON_PATTERN`.
+ * @param {{ tail?: string } | null} checkResult
  * @returns {string | null}
  */
-const dispatcherReasonFrom = (checkResult, attemptDir) => {
-  let text = typeof checkResult?.tail === 'string' ? checkResult.tail : null;
-  if (text === null && typeof checkResult?.log === 'string') {
-    try {
-      const logPath = join(attemptDir, checkResult.log);
-      const { size } = statSync(logPath);
-      const readSize = Math.min(size, MAX_DISPATCHER_LOG_READ_BYTES);
-      const fd = openSync(logPath, 'r');
-      try {
-        const buffer = Buffer.alloc(readSize);
-        readSync(fd, buffer, 0, readSize, Math.max(0, size - readSize));
-        text = buffer.toString('utf8');
-      } finally {
-        closeSync(fd);
-      }
-    } catch {
-      text = null;
-    }
-  }
+const dispatcherReasonFrom = (checkResult) => {
+  const text = typeof checkResult?.tail === 'string' ? checkResult.tail : null;
   if (text === null) return null;
   const lines = text.split('\n');
   let lastLine = null;
@@ -493,7 +467,7 @@ export const runAttempt = async (ctx, ports) => {
           ? {
               outcome: 'hold',
               reason: 'opencode-hold',
-              dispatcherReason: dispatcherReasonFrom(checkResult, ctx.attemptDir),
+              dispatcherReason: dispatcherReasonFrom(checkResult),
             }
           : { outcome: 'hold', reason: 'digest-unreadable' };
     }

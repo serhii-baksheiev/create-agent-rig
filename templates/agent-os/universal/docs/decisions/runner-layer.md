@@ -451,8 +451,10 @@ a thing is there, the limits at the end say so by name.
   only, never logged, and its literal value joined to what the pushed diff
   is searched for.
 - Otherwise everything after the session is unchanged: the observer, the
-  scope and credential check over the pushed diff, the outside checks and
-  the terminal record do not know which client ran.
+  scope and credential check over the pushed diff and the outside checks
+  do not know which client ran. The terminal record of a dispatcher hold
+  does: its reason is `opencode-hold`, with the dispatcher's reason beside
+  it.
 
 **Threat model.** Decision 2's model and its limits line stand, unchanged.
 Decision 2 puts operator account connectors loaded into an unattended
@@ -525,7 +527,7 @@ client.
 
 **How this meets Decision 7.** Decision 7 allows no runner for a client
 whose headless protections cannot be proven. They are proven here for one
-version of the client, and the first check before the start holds any
+version of the client, and a check before the start holds any
 other version and any host that is not macOS on Apple silicon. Not proven
 is every entry of the out-of-scope list above. That list, and not a
 summary of it, is what the release states and what the owner is asked to

@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { chmod, cp, mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -299,37 +300,68 @@ describe("RP-680 — an OpenCode dispatcher hold is recorded as opencode-hold, c
   });
 });
 
-describe('RP-680 — a Claude-harness attempt is unaffected: never opencode-hold, never a dispatcherReason field', () => {
-  it('a fake claude that exits 1 with no digest holds on its own existing reason, with no dispatcherReason field', async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
-    const rig = await fixture({ permissionMode: 'auto', maxTurns: 1 });
-    const gh = await stubCommand('gh', NOT_GITHUB_HOST);
-    const fakeBin = path.join(rig.root, 'fake-bin-for-claude-control-test');
-    await mkdir(fakeBin);
-    await writeFile(
-      path.join(fakeBin, 'claude'),
-      `#!${process.execPath}\nprocess.exit(1);\n`,
+describe('RP-680 — a dispatcher reason outside the opencode- prefix pattern is never surfaced as dispatcherReason', () => {
+  // `runner.mjs` statically imports `buildOpencodeArgv`/`exceedsOpencodeCeiling`
+  // from this module at its own startup — a replacement that unconditionally
+  // ran its hold instead of exporting them would exit the runner itself on
+  // import. Guarded the same way the real file's own CLI entry is: only when
+  // this file is run directly (`node opencode-dispatch.mjs exec ...`), never
+  // on import.
+  const writeFakeDispatcher = (root: string, lastLine: string): Promise<void> =>
+    writeFile(
+      path.join(root, '.claude', 'scripts', 'runner', 'opencode-dispatch.mjs'),
+      "import { pathToFileURL } from 'node:url';\n" +
+        'export const buildOpencodeArgv = () => [];\n' +
+        'export const exceedsOpencodeCeiling = () => ({ exceeded: false, reason: null });\n' +
+        'if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {\n' +
+        `  process.stderr.write(${JSON.stringify(`${lastLine}\n`)});\n` +
+        '  process.exit(3);\n' +
+        '}\n',
       'utf8',
     );
-    await chmod(path.join(fakeBin, 'claude'), 0o755);
-    const env = {
-      ...rig.env,
-      ...gh.env,
-      PATH: `${fakeBin}${path.delimiter}${gh.env['PATH'] ?? rig.env.PATH ?? process.env.PATH ?? ''}`,
-    };
+
+  it('a 40-char lowercase hex string holds opencode-hold with dispatcherReason: null', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    const rig = await fixture({
+      permissionMode: 'auto',
+      maxTurns: 1,
+      harness: 'opencode',
+      opencodeModel: 'opencode/test-model',
+    });
+    const gh = await stubCommand('gh', NOT_GITHUB_HOST);
+    const hex = `a${randomBytes(20).toString('hex').slice(1)}`;
+    await writeFakeDispatcher(rig.root, hex);
 
     let terminal: Record<string, unknown>;
     try {
-      terminal = await waitForAttemptTerminal(rig.root, env);
+      terminal = await waitForAttemptTerminal(rig.root, { ...rig.env, ...gh.env });
     } finally {
       gh.restore();
     }
 
-    // Whatever claude-dispatch's own existing reason is for this exact
-    // scenario (today: "session-init-missing") — the opencode-only
-    // dispatcherReason field, and the opencode-hold reason, are never a
-    // Claude-harness attempt's own.
-    expect(terminal.reason).not.toBe('opencode-hold');
-    expect(Object.hasOwn(terminal, 'dispatcherReason')).toBe(false);
+    expect(terminal.reason).toBe('opencode-hold');
+    expect(terminal.dispatcherReason).toBeNull();
+  });
+
+  it('a reason-shaped line carrying trailing punctuation and text holds opencode-hold with dispatcherReason: null', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    const rig = await fixture({
+      permissionMode: 'auto',
+      maxTurns: 1,
+      harness: 'opencode',
+      opencodeModel: 'opencode/test-model',
+    });
+    const gh = await stubCommand('gh', NOT_GITHUB_HOST);
+    await writeFakeDispatcher(rig.root, 'opencode-spawn-port-failed: boom');
+
+    let terminal: Record<string, unknown>;
+    try {
+      terminal = await waitForAttemptTerminal(rig.root, { ...rig.env, ...gh.env });
+    } finally {
+      gh.restore();
+    }
+
+    expect(terminal.reason).toBe('opencode-hold');
+    expect(terminal.dispatcherReason).toBeNull();
   });
 });

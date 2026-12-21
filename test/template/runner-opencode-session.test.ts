@@ -932,6 +932,38 @@ describe('RP-680 — a single large, complete stream line is accepted up to the 
   }, 8000);
 });
 
+describe('RP-680 — an injected total stream byte cap ends an over-budget stream with a named reason', () => {
+  it('many small lines exceeding a 10 KiB injected total cap hold as opencode-stream-too-large', async () => {
+    const { runOpencodeExec } = await load();
+    const fixture = await buildFixture();
+    let child: ChildProcess | undefined;
+    const script =
+      'const lines = [];' +
+      'for (let i = 0; i < 20; i += 1) lines.push(JSON.stringify({ type: "probe", filler: "x".repeat(1024) }));' +
+      "process.stdout.write(lines.join('\\n') + '\\n');" +
+      'setInterval(() => {}, 1000);';
+    const ports = basePorts(fixture, (_argv, options) => {
+      fixture.writeAttestationSync([loadRecordFor(fixture)]);
+      child = spawn(process.execPath, ['-e', script], {
+        ...(options as SpawnOptions),
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
+      children.push(child);
+      return child;
+    });
+
+    const result = await runOpencodeExec({
+      ...baseOptions(fixture, ports),
+      sessionTimeoutMs: 5000,
+      maxStreamTotalBytes: 10 * 1024,
+    });
+
+    expect(result).toEqual({ ok: false, reason: 'opencode-stream-too-large' });
+    await waitExit(child!);
+    expect(isAlive(child!.pid)).toBe(false);
+  }, 8000);
+});
+
 describe('RP-680 — runOpencodeExec returns within a bound even when a grandchild keeps the child stdout pipe open', () => {
   it('a child that spawns a long-lived grandchild inheriting its stdout, then exits itself, still lets runOpencodeExec return promptly', async (ctx) => {
     skipUnless(ctx, onlyOnPosix().ok, onlyOnPosix().reason);

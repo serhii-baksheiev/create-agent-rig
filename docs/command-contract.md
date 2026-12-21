@@ -2522,6 +2522,9 @@ provider ownership`); the only delivery path this contract covers is a
   under `"claude"`) — and refuses `claudeTokenFile` with
   `invalid-claude-token-file`, since no credential ever reaches an OpenCode
   session.
+  A dispatcher hold ends the attempt with terminal reason `opencode-hold`
+  and a `dispatcherReason` field: the dispatcher's own reason, or `null`
+  when its last output line is not one.
 
   **`items[<key>].allow` (RP-685) — a per-item rulebook allow-list.** An
   item may name the exact rulebook documents its session may edit: each

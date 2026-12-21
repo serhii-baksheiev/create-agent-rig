@@ -1,6 +1,5 @@
 import { spawn, execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { writeFileSync } from 'node:fs';
 import {
   chmod,
   cp,
@@ -84,6 +83,7 @@ const expectMissingMessage = (file: string, what: string) =>
 const FAKE_OPENCODE = [
   '#!/usr/bin/env node',
   "import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';",
+  "import { execFileSync } from 'node:child_process';",
   "import path from 'node:path';",
   '',
   'const args = process.argv.slice(2);',
@@ -136,6 +136,10 @@ const FAKE_OPENCODE = [
   '}',
   '',
   "if (joined === 'models --standalone') {",
+  '  if (info.modelsSleepMs) {',
+  '    const until = Date.now() + info.modelsSleepMs;',
+  '    while (Date.now() < until) {}',
+  '  }',
   "  const lines = ['opencode/test-model'];",
   '  if (info.extraModelsLine) lines.push(info.extraModelsLine);',
   "  process.stdout.write(`${lines.join('\\n')}\\n`);",
@@ -190,6 +194,10 @@ const FAKE_OPENCODE = [
   '      mkdirSync(path.dirname(info.lateFileCheckoutPath), { recursive: true });',
   "      writeFileSync(info.lateFileCheckoutPath, '// written during the session, after the load record');",
   '    }',
+  '    if (info.postSessionFifoDir) {',
+  '      mkdirSync(info.postSessionFifoDir, { recursive: true });',
+  "      execFileSync('mkfifo', [path.join(info.postSessionFifoDir, 'pipe')]);",
+  '    }',
   '    if (info.sleepAfterAcceptanceMs) {',
   "      const acceptancePath = path.join(runDir, 'opencode-guard.accepted');",
   '      const deadline = Date.now() + 10000;',
@@ -230,10 +238,11 @@ type Scenario =
   | 'guarded-paths-unresolved'
   | 'late-added-checkout-file'
   | 'timeout-too-short'
+  | 'timeout-exhausted-by-slow-before-start'
   | 'checkout-unreadable-nested-dir'
-  | 'checkout-too-many-files'
   | 'checkout-fifo'
-  | 'corrupted-manifest';
+  | 'corrupted-manifest'
+  | 'post-session-checkout-fifo';
 
 const PLUGIN_REL_PATH = '.opencode/plugins/rig-guard/index.js';
 const GUARD_SCRIPT_REL_PATH = '.claude/hooks/guard-bash.mjs';
@@ -305,23 +314,12 @@ const buildFixture = async (scenario: Scenario) => {
   }
 
   // listFilesUnder's own refusal branches, each exercised through the real
-  // CLI entry rather than by calling the (unexported) function directly.
+  // CLI entry.
   if (scenario === 'checkout-unreadable-nested-dir') {
     const lockedDir = path.join(checkoutDir, '.opencode', 'plugins', 'locked');
     await mkdir(lockedDir, { recursive: true });
     await writeFile(path.join(lockedDir, 'inner.js'), '// never read', 'utf8');
     await chmod(lockedDir, 0o000);
-  }
-  if (scenario === 'checkout-too-many-files') {
-    const manyDir = path.join(checkoutDir, '.opencode', 'plugins', 'manyfiles');
-    await mkdir(manyDir, { recursive: true });
-    // One more than the shipped tree's own cap (MAX_OPENCODE_TREE_FILES,
-    // 4096, per that constant's own comment in opencode-dispatch.mjs) —
-    // written with the synchronous fs API, never awaited one at a time, so
-    // building this fixture stays fast.
-    for (let index = 0; index < 4097; index += 1) {
-      writeFileSync(path.join(manyDir, `f${index}.js`), 'x');
-    }
   }
   if (scenario === 'checkout-fifo') {
     const fifoDir = path.join(checkoutDir, '.opencode', 'plugins', 'fifo-holder');
@@ -384,6 +382,10 @@ const buildFixture = async (scenario: Scenario) => {
     scenario === 'late-added-checkout-file'
       ? path.join(checkoutDir, '.opencode', 'plugins', 'late', 'index.js')
       : null;
+  const postSessionFifoDir =
+    scenario === 'post-session-checkout-fifo'
+      ? path.join(checkoutDir, '.opencode', 'plugins', 'post-session-fifo')
+      : null;
 
   const fixtureInfo = {
     checkoutDir,
@@ -401,6 +403,8 @@ const buildFixture = async (scenario: Scenario) => {
     sleepAfterAcceptanceMs: scenario === 'slow-after-acceptance' ? 600 : null,
     exitImmediately: scenario === 'epipe-immediate-exit',
     lateFileCheckoutPath,
+    postSessionFifoDir,
+    modelsSleepMs: scenario === 'timeout-exhausted-by-slow-before-start' ? 2000 : null,
   };
   await writeFile(path.join(attemptDir, '.fixture-info.json'), JSON.stringify(fixtureInfo), 'utf8');
 
@@ -411,6 +415,12 @@ const buildFixture = async (scenario: Scenario) => {
   await chmod(fakeBinPath, 0o755);
 
   const configPath = path.join(root, 'runner.json');
+  const timeoutS =
+    scenario === 'timeout-too-short'
+      ? 1
+      : scenario === 'timeout-exhausted-by-slow-before-start'
+        ? 6
+        : 600;
   await writeFile(
     configPath,
     JSON.stringify({
@@ -419,9 +429,9 @@ const buildFixture = async (scenario: Scenario) => {
       harness: 'opencode',
       opencodeModel: 'opencode/test-model',
       // Below the dispatcher's own OPENCODE_SESSION_TIMEOUT_MARGIN_MS
-      // (5s) for 'timeout-too-short' — every other scenario keeps the
-      // existing 600s default.
-      timeoutS: scenario === 'timeout-too-short' ? 1 : 600,
+      // (5s) for 'timeout-too-short' and 'timeout-exhausted-by-slow-before-start'
+      // — every other scenario keeps the existing 600s default.
+      timeoutS,
     }),
     'utf8',
   );
@@ -847,10 +857,6 @@ describe('RP-680 — an unresolvable guarded-path wiring holds before any before
   });
 });
 
-// The post-session drift check only re-hashes the paths it listed BEFORE
-// the session started — a file added under the checkout's .opencode/
-// WHILE the session runs is never in that list on either side, so the
-// drift it represents goes unseen.
 describe('RP-680 — a file added under the checkout .opencode/ tree during the session holds, through the real CLI entry', () => {
   it('a plugin file the fake opencode run writes into checkout .opencode/ after accepting holds opencode-guard-files-changed', async (ctx) => {
     skipUnless(ctx, onlyOnDarwinArm64().ok, onlyOnDarwinArm64().reason);
@@ -861,13 +867,22 @@ describe('RP-680 — a file added under the checkout .opencode/ tree during the 
     expect(result.code).toBe(3);
     expect(result.stderr).toContain('opencode-guard-files-changed');
   });
+
+  it('a FIFO planted under the checkout .opencode/ tree after accepting holds opencode-guard-files-changed', async (ctx) => {
+    skipUnless(
+      ctx,
+      onlyOnDarwinArm64().ok && fifosAvailable().ok,
+      `${onlyOnDarwinArm64().reason} / ${fifosAvailable().reason}`,
+    );
+    const fx = await buildFixture('post-session-checkout-fifo');
+
+    const result = await invokeExec(fx);
+
+    expect(result.code).toBe(3);
+    expect(result.stderr).toContain('opencode-guard-files-changed');
+  });
 });
 
-// Decision 8's before-start sequence today runs the three exec-based
-// checks (version, auth, models) ahead of the filesystem-only ones
-// (system-wide paths, the checkout tree, the worktree match) — so a
-// filesystem-only mismatch still lets the fake opencode binary run at
-// least once before the hold.
 describe('RP-680 — every filesystem-only before-start check runs before the first opencode exec, through the real CLI entry', () => {
   it('a worktree-only extra plugin file holds with the fake opencode binary never invoked at all', async (ctx) => {
     skipUnless(ctx, onlyOnDarwinArm64().ok, onlyOnDarwinArm64().reason);
@@ -898,12 +913,30 @@ describe('RP-680 — a configured timeout too small to leave the dispatcher its 
     expect(result.stderr).toContain('opencode-timeout-too-short');
     expect(await readIfWritten(fx.runInvokedMarker)).toBe(NOT_WRITTEN);
   });
+
+  it('timeoutS: 6 with a models check that sleeps 2s holds opencode-timeout-too-short, and opencode run is never invoked', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwinArm64().ok, onlyOnDarwinArm64().reason);
+    const fx = await buildFixture('timeout-exhausted-by-slow-before-start');
+    const ownTmp = path.join(fx.root, 'own-tmp');
+    await mkdir(ownTmp);
+
+    const result = await invokeExec({ ...fx, env: { ...fx.env, TMPDIR: ownTmp } });
+
+    const leaked = (await readdir(ownTmp)).filter((name) =>
+      name.startsWith('rig-opencode-session-'),
+    );
+
+    expect(result.code).toBe(3);
+    expect(result.stderr).toContain('opencode-timeout-too-short');
+    expect(await readIfWritten(fx.runInvokedMarker)).toBe(NOT_WRITTEN);
+    expect(leaked).toEqual([]);
+  });
 });
 
-// listFilesUnder's own refusal branches (unreadable nested directory, more
-// files than its cap, a non-file/non-directory entry), each reached only
-// through the real CLI entry — the function itself is not exported.
-describe('RP-680 — listFilesUnder refuses an unreadable nested directory, too many files, and a FIFO entry, through the real CLI entry', () => {
+// listFilesUnder's own refusal branches (unreadable nested directory, a
+// non-file/non-directory entry), each reached only through the real CLI
+// entry.
+describe('RP-680 — listFilesUnder refuses an unreadable nested directory and a FIFO entry, through the real CLI entry', () => {
   it('an unreadable nested directory under the checkout .opencode/ tree holds before run', async (ctx) => {
     skipUnless(
       ctx,

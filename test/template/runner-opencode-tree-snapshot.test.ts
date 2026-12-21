@@ -279,11 +279,10 @@ describe('RP-680 — checkWorktreeMatchesCheckout over two real directory trees,
   });
 });
 
-// A file unreadable on both sides is dropped from BOTH snapshots today
-// (`snapshotFileHashes`'s own "a missing file is simply absent" branch
-// catches every read error, not only ENOENT) — so the same missing key on
-// each side compares as unchanged. Two independent snapshots of the one
-// unreadable file must never agree with each other on that account.
+// `snapshotFileHashes` marks a non-ENOENT read failure (e.g. permission
+// denied) with a fresh random `unreadable:<uuid>` value rather than
+// dropping the key, so two independent snapshots of the one unreadable
+// file must never agree with each other.
 describe('RP-680 — a file unreadable when hashed is never treated as unchanged, even against another reading of itself', () => {
   it('two snapshots of the same mode-0 file report changed, not equal', async (ctx) => {
     skipUnless(ctx, modeBitsDeny().ok, modeBitsDeny().reason);
