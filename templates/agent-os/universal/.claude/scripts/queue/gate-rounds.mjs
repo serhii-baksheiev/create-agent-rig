@@ -370,16 +370,19 @@ const ownerIsConfirmedDead = (owner) => {
   }
 };
 
-// Returns the refusal reason (a branch word, for the caller's final error),
-// or undefined when there is nothing to report (reclaimed, or the lock was
-// already gone).
+// Returns a reason string naming the refusing branch (marker, marker-error,
+// probe-error, or recheck plus what it saw) for the caller's final error, or
+// undefined when the lock was reclaimed, or was already gone - nothing to report.
 const tryReclaimCounterLock = (lock) => {
   const marker = `${lock}.reclaim`;
   let markerFd;
   try {
     markerFd = openSync(marker, 'wx');
-  } catch {
-    return 'marker: a reclaim marker already exists; refusing to race another reclaimer';
+  } catch (error) {
+    if (error?.code === 'EEXIST') {
+      return 'marker: a reclaim marker already exists; refusing to race another reclaimer';
+    }
+    return `marker-error: opening the reclaim marker failed: ${error?.code ?? 'no error code'}`;
   }
   try {
     closeSync(markerFd);
@@ -392,12 +395,21 @@ const tryReclaimCounterLock = (lock) => {
     const first = ownerIsConfirmedDead(owner);
     if (!first.dead) return first.reason;
 
+    let reread;
     try {
-      if (readFileSync(lock, 'utf8') === owner && ownerIsConfirmedDead(owner).dead) {
-        rmSync(lock, { force: true });
-      }
+      reread = readFileSync(lock, 'utf8');
+    } catch (error) {
+      // Gone: the benign already-gone case: let the outer loop retry acquisition.
+      if (error?.code === 'ENOENT') return undefined;
+      return `recheck: re-reading the lock owner failed: ${error?.code ?? 'no error code'}`;
+    }
+    if (reread !== owner) return 'recheck: changed; the lock owner changed between reads';
+    const second = ownerIsConfirmedDead(owner);
+    if (!second.dead) return `recheck: ${second.reason}`;
+    try {
+      rmSync(lock, { force: true });
     } catch {
-      // Gone or unreadable: this caller has nothing safe to reclaim.
+      // Gone already: nothing left to reclaim.
     }
     return undefined;
   } finally {
