@@ -112,8 +112,8 @@ afterEach(() => {
 describe('RP-531: every gh child process is bounded, not just preflight.mjs and github-issues.mjs', () => {
   it("duplicate-work.mjs: a hung gh fails the pr source closed as `unavailable` (exit 3, verdict unverifiable) within the bound, not this test's own kill", async () => {
     // Same trick as the existing "gh missing from PATH entirely" fixture in
-    // duplicate-work.test.ts: a `bogus://` origin makes git refuse LOCALLY
-    // and immediately, so this stays fast and offline while still giving
+    // duplicate-work.test.ts: a `bogus://` origin makes git refuse locally,
+    // without the network, so this stays offline while still giving
     // `openPrs` a real `origin` to call `gh` against (an absent origin would
     // make the pr source `not-applicable` without ever spawning `gh` at all,
     // which would pass vacuously).
@@ -125,8 +125,7 @@ describe('RP-531: every gh child process is bounded, not just preflight.mjs and 
       root,
     );
     expect(remoteResult.code, remoteResult.out).toBe(0);
-    // Skip git's PATH-wide scan for the unknown "remote-bogus" helper,
-    // which can make this fixture's own `ls-remote` slow or time out.
+    // Turns off git's similar-command scan for the unknown `remote-bogus` helper.
     const autocorrectResult = await git(['config', '--local', 'help.autocorrect', 'never'], root);
     expect(autocorrectResult.code, autocorrectResult.out).toBe(0);
 

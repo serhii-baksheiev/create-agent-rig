@@ -847,8 +847,7 @@ describe('duplicate-work REST discovery', () => {
     expect(
       (await runGit(['remote', 'add', 'origin', 'bogus://github.com/acme/widgets.git'])).code,
     ).toBe(0);
-    // Skip git's PATH-wide scan for the unknown "remote-bogus" helper, which
-    // can make this fixture's own `ls-remote` slow or time out.
+    // Turns off git's similar-command scan for the unknown `remote-bogus` helper.
     expect((await runGit(['config', '--local', 'help.autocorrect', 'never'])).code).toBe(0);
 
     const bin = await mkdtemp(path.join(tmpdir(), 'rp524-rest-gh-'));
@@ -979,8 +978,7 @@ describe('duplicate-work REST discovery', () => {
     expect(
       (await runGit(['remote', 'add', 'origin', 'bogus://github.com/acme/widgets.git'])).code,
     ).toBe(0);
-    // Skip git's PATH-wide scan for the unknown "remote-bogus" helper, which
-    // can make this fixture's own `ls-remote` slow or time out.
+    // Turns off git's similar-command scan for the unknown `remote-bogus` helper.
     expect((await runGit(['config', '--local', 'help.autocorrect', 'never'])).code).toBe(0);
     const gh = await stubCommand(
       'gh',
@@ -1039,8 +1037,7 @@ describe('duplicate-work REST discovery', () => {
     expect(
       (await runGit(['remote', 'add', 'origin', 'bogus://github.com/acme/widgets.git'])).code,
     ).toBe(0);
-    // Skip git's PATH-wide scan for the unknown "remote-bogus" helper, which
-    // can make this fixture's own `ls-remote` slow or time out.
+    // Turns off git's similar-command scan for the unknown `remote-bogus` helper.
     expect((await runGit(['config', '--local', 'help.autocorrect', 'never'])).code).toBe(0);
     const bin = await mkdtemp(path.join(tmpdir(), 'rp607-duplicate-cap-gh-'));
     const calls = path.join(bin, 'calls.jsonl');
@@ -1115,8 +1112,7 @@ describe('duplicate-work REST discovery', () => {
     expect(
       (await runGit(['remote', 'add', 'origin', 'bogus://github.com/acme/widgets.git'])).code,
     ).toBe(0);
-    // Skip git's PATH-wide scan for the unknown "remote-bogus" helper, which
-    // can make this fixture's own `ls-remote` slow or time out.
+    // Turns off git's similar-command scan for the unknown `remote-bogus` helper.
     expect((await runGit(['config', '--local', 'help.autocorrect', 'never'])).code).toBe(0);
     const gh = await stubCommand(
       'gh',
