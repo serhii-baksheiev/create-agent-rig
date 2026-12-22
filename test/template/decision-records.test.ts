@@ -1,7 +1,9 @@
-import { readdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, writeFile } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { removeFixture } from '../helpers/remove-fixture.js';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const universalDir = path.join(repoRoot, 'templates', 'agent-os', 'universal');
@@ -11,15 +13,8 @@ const layersJsonPath = path.join(universalDir, 'layers.json');
 const rel = (p: string) => path.relative(repoRoot, p);
 
 /**
- * RP-619a (red step, no production change): the runner layer
- * (`manifest.runner`) can cite a decision record that neither `process` nor
- * `workflow` lists. `layersDecisionEntries` below currently reads only
- * `process` and `workflow`, so such a record is wrongly reported as "missing
- * from the manifest" even though a real layer ships it. This test proves
- * that bug directly against the real, unmodified `layersDecisionEntries`:
- * it patches a temporary copy of the real `layers.json` with one entry
- * listed ONLY under `runner`, and restores the original bytes in `finally`
- * — pass or fail — so the repository is unchanged once the test has run.
+ * RP-619a: a record listed only under `runner` counts as listed. The
+ * patched manifest is a copy in a temp directory, never the real file.
  */
 describe('RP-619a — layersDecisionEntries and the runner layer (red, no helper change yet)', () => {
   it('counts a record listed only under the runner layer as listed', async () => {
@@ -27,12 +22,14 @@ describe('RP-619a — layersDecisionEntries and the runner layer (red, no helper
     const original = await readFile(layersJsonPath, 'utf8');
     const manifest = JSON.parse(original) as Record<string, string[]>;
     const patched = { ...manifest, runner: [...(manifest.runner ?? []), entry] };
-    await writeFile(layersJsonPath, JSON.stringify(patched), 'utf8');
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'rp619a-layers-'));
+    const tmpManifestPath = path.join(tmpDir, 'layers.json');
     try {
-      const listed = await layersDecisionEntries();
+      await writeFile(tmpManifestPath, JSON.stringify(patched), 'utf8');
+      const listed = await layersDecisionEntries(tmpManifestPath);
       expect(listed).toContain(entry);
     } finally {
-      await writeFile(layersJsonPath, original, 'utf8');
+      await removeFixture(tmpDir);
     }
   });
 });
@@ -114,10 +111,8 @@ async function decisionRecords(): Promise<Record_[]> {
  * by Core specifically", which `test/template/layers-split.test.ts` pins for
  * the one topic (the workflow set) that actually is a classification call.
  */
-async function layersDecisionEntries(): Promise<string[]> {
-  const manifest = JSON.parse(
-    await readFile(path.join(universalDir, 'layers.json'), 'utf8'),
-  ) as Record<string, string[]>;
+async function layersDecisionEntries(manifestPath: string = layersJsonPath): Promise<string[]> {
+  const manifest = JSON.parse(await readFile(manifestPath, 'utf8')) as Record<string, string[]>;
   return Object.values(manifest)
     .flat()
     .filter((entry) => entry.startsWith('docs/decisions/'));
