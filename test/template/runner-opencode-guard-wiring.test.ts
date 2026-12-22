@@ -33,6 +33,9 @@ const moduleUrl = pathToFileURL(
 ).href;
 const load = () => import(moduleUrl);
 
+// Reads stdin to EOF first, so the parent's write cannot fail.
+const DRAIN_STDIN = "import { readFileSync } from 'node:fs';\ntry { readFileSync(0); } catch {}\n";
+
 const pending: string[] = [];
 afterEach(async () => {
   while (pending.length > 0) {
@@ -60,7 +63,7 @@ describe("RP-680 Decision 8 — defaultRunGuard resolves the CHECKOUT's copy of 
     await writeHook(
       checkoutDir,
       'fixture-guard',
-      "process.stderr.write('refused-by-checkout-copy');process.exit(2);\n",
+      DRAIN_STDIN + "process.stderr.write('refused-by-checkout-copy');process.exit(2);\n",
     );
     await writeHook(worktreeDir, 'fixture-guard', 'process.exit(0);\n');
 
@@ -83,7 +86,7 @@ describe("RP-680 Decision 8 — defaultRunGuard resolves the CHECKOUT's copy of 
       await writeHook(
         checkoutDir,
         'fixture-guard',
-        "process.stderr.write('checkout-still-refuses');process.exit(2);\n",
+        DRAIN_STDIN + "process.stderr.write('checkout-still-refuses');process.exit(2);\n",
       );
       await writeHook(worktreeDir, 'fixture-guard', 'process.exit(0);\n');
 

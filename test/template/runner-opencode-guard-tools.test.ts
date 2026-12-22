@@ -966,7 +966,8 @@ describe('RP-680 — wiring arguments are literal tokens only', () => {
       await writeFile(
         path.join(hooksDir, 'fixture-guard.mjs'),
         `
-import { writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
+try { readFileSync(0); } catch {}
 writeFileSync(${JSON.stringify(outFile)}, JSON.stringify(process.argv.slice(2)));
 process.exit(0);
 `,
