@@ -22,6 +22,76 @@ entry has shipped.** The heading keeps the candidate form the release
 tooling reads for the version in `package.json`; it does not say the release
 is accepted or frozen. Entries are added here as their changes merge.
 
+- **RP-683 — a runner session under `harness: "opencode"` can use an
+  OpenCode Go model.** `opencodeKeyFile` in `.claude/runner.json` names a
+  key file; with it, `opencodeModel` may be `opencode-go/<model>`
+  (`runner-opencode-config.test.ts` › "opencode-go/<model> passes once
+  opencodeKeyFile is configured", absent in a generated rig). The prompt of
+  an OpenCode session now names the tools it may call. Measured:
+  `tools/experiments/rp680/REPORT.md`, probe 18.
+
+- **RP-685 — a runner item can name the exact rulebook documents its
+  session may edit.** `items[<key>].allow` in `.claude/runner.json` takes
+  one exact Markdown file per entry, under `.claude/rules/`,
+  `.claude/skills/` or `.claude/agents/`, or exactly `AGENTS.md`/`CLAUDE.md`
+  — never a glob, a directory, or a script
+  (`runner-config.test.ts` › "still accepts a plain, lowercase-.md document
+  in each allow-eligible family (unchanged by this rule)", absent in a
+  generated rig). The prior configuration-wide `allow` key is gone; a
+  config that still sets it at the top level is now refused `unknown-key`
+  (`runner-config.test.ts` › "refuses allow at the top level now that the
+  per-item list replaced it, even as a plain string array", absent in a
+  generated rig). An item with no list edits no rulebook file
+  (`runner-verify.test.ts` › "refuses any changed rulebook path for an item
+  with no allow list at all", absent in a generated rig), and a list past
+  64 entries is refused (`runner-config.test.ts` › "refuses an allow list
+  one entry past the cap, and accepts one at the cap", absent in a
+  generated rig). **Upgrade note:** a `runner.json` carrying a top-level
+  `allow` key now fails to load; move each path that still belongs into the
+  owning item's own `allow` list, or drop it.
+- **RP-685 — `guard-rulebook`'s allow-list entries are exact, not
+  prefixes.** A file entry (no trailing slash) now authorizes only that one
+  path; it no longer also authorizes a longer path that merely starts with
+  it. An entry ending in `/` still covers its whole subtree
+  (`guard-rulebook.test.ts` › "allows the exact file the entry names" and ›
+  "blocks .claude/rules/a.md.bak, which the entry does not name exactly",
+  absent in a generated rig). **Upgrade note:** an existing allow-list entry
+  without a trailing slash that relied on matching a longer sibling path
+  (for example `.claude/rules/workflow` also covering
+  `.claude/rules/workflow2.md`) now covers only the exact path named; add
+  the sibling path explicitly, or a trailing slash, if the wider match was
+  intended.
+- **RP-685 — the runner now watches the whole main-checkout rulebook, not
+  only its own scripts.** The digest `runner.mjs` takes once at start and compares
+  after each session now covers every `RULEBOOK_PREFIXES` path —
+  rules, hooks, skills, agents, `AGENTS.md`, `CLAUDE.md` and
+  `.claude/settings.json` — not only `.claude/scripts/**` and
+  `.claude/runner.json` as before. A change to any of them in the main
+  checkout during the run — the comparison is a content digest and does not
+  distinguish who wrote it — holds the attempt `runner-scripts-changed` and
+  stops the run
+  (`runner-cli.test.ts` › "holds runner-scripts-changed when the session
+  edits the main checkout's .claude/rules/workflow.md", absent in a
+  generated rig; `runner-rulebook-snapshot.test.ts` › "every imported
+  RULEBOOK_PREFIXES entry is covered by exactly one representative test
+  path", absent in a generated rig).
+
+- **Windows CI: a second ground for the one rerun.** A Windows job may be
+  re-requested once when every failing test is in a file the candidate does
+  not change, the same job passed on the default branch, and each failure
+  is diagnosed on the item; the two grounds share one rerun per head and
+  job. A session procedure with no mechanism behind it
+  (`docs/decisions/windows-ci-convergence.md`, "Failures outside the
+  change").
+- **RP-690 — file identity is compared as 64-bit integers.** The
+  replaced-file checks in `lib/item-records.mjs`, `run-state.mjs`,
+  `evidence-attach.mjs`, `lib/claim-records.mjs` and `check-run.mjs`
+  compared `ino`/`dev` as JavaScript Numbers, so two distinct file ids
+  above 2^53 could compare equal. They now read them as BigInt, and
+  `assertRepositoryDirectory` is exported from `lib/claim-records.mjs`
+  — `test/template/file-identity-bigint.test.ts` and the 64-bit-collapse
+  tests in `item-records.test.ts`, `evidence-attach.test.ts` and
+  `check-run-graceful.test.ts`.
 - **RP-680 — an OpenCode executor for the runner layer, experimental.**
   `harness: "opencode"` in `.claude/runner.json` starts a runner attempt as
   an OpenCode session instead of Claude Code (`runner-opencode-config.test.ts`
@@ -52,22 +122,6 @@ is accepted or frozen. Entries are added here as their changes merge.
   refusing branch** (`gate-rounds.test.ts` › "names the marker branch when a
   stranded reclaim marker refuses, even over an owner that reads live",
   absent in a generated rig).
-- **Windows CI: a second ground for the one rerun.** A Windows job may be
-  re-requested once when every failing test is in a file the candidate does
-  not change, the same job passed on the default branch, and each failure
-  is diagnosed on the item; the two grounds share one rerun per head and
-  job. A session procedure with no mechanism behind it
-  (`docs/decisions/windows-ci-convergence.md`, "Failures outside the
-  change").
-- **RP-690 — file identity is compared as 64-bit integers.** The
-  replaced-file checks in `lib/item-records.mjs`, `run-state.mjs`,
-  `evidence-attach.mjs`, `lib/claim-records.mjs` and `check-run.mjs`
-  compared `ino`/`dev` as JavaScript Numbers, so two distinct file ids
-  above 2^53 could compare equal. They now read them as BigInt, and
-  `assertRepositoryDirectory` is exported from `lib/claim-records.mjs`
-  — `test/template/file-identity-bigint.test.ts` and the 64-bit-collapse
-  tests in `item-records.test.ts`, `evidence-attach.test.ts` and
-  `check-run-graceful.test.ts`.
 
 ## 1.8.0
 
