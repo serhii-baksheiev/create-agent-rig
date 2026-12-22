@@ -45,6 +45,9 @@ async function writeHook(dir: string, name: string, source: string): Promise<voi
   await writeFile(path.join(hooksDir, `${name}.mjs`), source, 'utf8');
 }
 
+// Reads stdin to EOF first, so the parent's write cannot fail.
+const DRAIN_STDIN = "import { readFileSync } from 'node:fs';\ntry { readFileSync(0); } catch {}\n";
+
 /** A real, non-node executable present on every macOS/Linux CI box this suite runs on, that exits non-zero with no arguments. Skipped on win32, which has neither this path nor the POSIX exec semantics this file's `spawn(process.execPath, ...)` regression depends on. */
 const NON_NODE_BINARY = '/usr/bin/false';
 
@@ -87,7 +90,7 @@ describe.skipIf(!canRunThisFile)(
     it('defaultRunGuard still runs the guard and allows it, even when process.execPath names a real binary that exits non-zero', async () => {
       const checkoutDir = await scratchDir('rig-opencode-checkout-');
       const worktreeDir = await scratchDir('rig-opencode-worktree-');
-      await writeHook(checkoutDir, 'fixture-guard', 'process.exit(0);\n');
+      await writeHook(checkoutDir, 'fixture-guard', DRAIN_STDIN + 'process.exit(0);\n');
       const { defaultRunGuard } = await load();
       const runGuard = defaultRunGuard({ checkoutDir, worktreeDir });
 
@@ -208,7 +211,8 @@ describe('RP-680 — the guard child PATH drops relative, empty and in-worktree 
    * (an empty redirect target) that would read as a refusal by accident.
    */
   const STUB_NODE_SOURCE = '#!/bin/sh\nif [ -n "$2" ]; then : > "$2"; fi\nexit 0\n';
-  const REFUSING_GUARD_SOURCE = "process.stderr.write('refused: fixture\\n');\nprocess.exit(2);\n";
+  const REFUSING_GUARD_SOURCE =
+    DRAIN_STDIN + "process.stderr.write('refused: fixture\\n');\nprocess.exit(2);\n";
 
   it.each<[string, (worktreeDir: string, realNodeDir: string) => string[]]>([
     ['an empty leading entry', (_worktreeDir, realNodeDir) => ['', realNodeDir]],
@@ -280,7 +284,7 @@ describe('RP-680 — the guard child PATH drops relative, empty and in-worktree 
     const realNodeDir = findRealNodeDir();
     const checkoutDir = await scratchDir('rig-opencode-checkout-');
     const worktreeDir = await scratchDir('rig-opencode-worktree-');
-    await writeHook(checkoutDir, 'fixture-guard', 'process.exit(0);\n');
+    await writeHook(checkoutDir, 'fixture-guard', DRAIN_STDIN + 'process.exit(0);\n');
     const { defaultRunGuard } = await load();
     const runGuard = defaultRunGuard({ checkoutDir, worktreeDir });
 
@@ -390,7 +394,7 @@ describe('RP-680 — the guard child PATH drops relative, empty and in-worktree 
     const realNodeDir = findRealNodeDir();
     const checkoutDir = await scratchDir('rig-opencode-checkout-');
     const worktreeDir = await scratchDir('rig-opencode-worktree-');
-    await writeHook(checkoutDir, 'fixture-guard', 'process.exit(0);\n');
+    await writeHook(checkoutDir, 'fixture-guard', DRAIN_STDIN + 'process.exit(0);\n');
     const siblingBin = `${worktreeDir}-x`;
     await mkdir(siblingBin, { recursive: true });
     pending.push(siblingBin);
@@ -409,7 +413,7 @@ describe('RP-680 — the guard child PATH drops relative, empty and in-worktree 
     const realNodeDir = findRealNodeDir();
     const checkoutDir = await scratchDir('rig-opencode-checkout-');
     const worktreeDir = await scratchDir('rig-opencode-worktree-');
-    await writeHook(checkoutDir, 'fixture-guard', 'process.exit(0);\n');
+    await writeHook(checkoutDir, 'fixture-guard', DRAIN_STDIN + 'process.exit(0);\n');
     const missingDir = path.join(worktreeDir, '..', 'rig-opencode-does-not-exist');
     const { defaultRunGuard } = await load();
     const runGuard = defaultRunGuard({ checkoutDir, worktreeDir });

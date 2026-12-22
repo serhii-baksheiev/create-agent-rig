@@ -15,6 +15,9 @@ const moduleUrl = pathToFileURL(
 ).href;
 const load = () => import(moduleUrl);
 
+// Reads stdin to EOF first, so the parent's write cannot fail.
+const DRAIN_STDIN = "import { readFileSync } from 'node:fs';\ntry { readFileSync(0); } catch {}\n";
+
 const pending: string[] = [];
 afterEach(async () => {
   while (pending.length > 0) {
@@ -83,7 +86,7 @@ async function waitUntilGone(pid: number, deadlineMs: number): Promise<boolean> 
 
 describe('RP-680 Decision 8 — the guard verdict rule', () => {
   it('passes when the guard exits 0 and prints nothing', async () => {
-    const { runGuard } = await withFixtureGuard('process.exit(0);\n');
+    const { runGuard } = await withFixtureGuard(DRAIN_STDIN + 'process.exit(0);\n');
 
     const result = await runGuard('fixture-guard', {});
 
@@ -92,7 +95,7 @@ describe('RP-680 Decision 8 — the guard verdict rule', () => {
 
   it('passes when the guard exits 0 and prints nothing to stdout, even after writing to stderr', async () => {
     const { runGuard } = await withFixtureGuard(
-      "process.stderr.write('a warning, not a refusal');process.exit(0);\n",
+      DRAIN_STDIN + "process.stderr.write('a warning, not a refusal');process.exit(0);\n",
     );
 
     const result = await runGuard('fixture-guard', {});
@@ -102,7 +105,7 @@ describe('RP-680 Decision 8 — the guard verdict rule', () => {
 
   it('passes when the guard exits 0 and prints an explicit allow decision', async () => {
     const { runGuard } = await withFixtureGuard(
-      "process.stdout.write(JSON.stringify({decision:'allow'}));process.exit(0);\n",
+      DRAIN_STDIN + "process.stdout.write(JSON.stringify({decision:'allow'}));process.exit(0);\n",
     );
 
     const result = await runGuard('fixture-guard', {});
@@ -112,7 +115,7 @@ describe('RP-680 Decision 8 — the guard verdict rule', () => {
 
   it("refuses on exit 2, carrying the guard's own stderr as the reason", async () => {
     const { runGuard } = await withFixtureGuard(
-      "process.stderr.write('refused: no.');process.exit(2);\n",
+      DRAIN_STDIN + "process.stderr.write('refused: no.');process.exit(2);\n",
     );
 
     const result = await runGuard('fixture-guard', {});
@@ -123,7 +126,8 @@ describe('RP-680 Decision 8 — the guard verdict rule', () => {
 
   it('refuses a printed deny decision even though the guard exited 0', async () => {
     const { runGuard } = await withFixtureGuard(
-      "process.stdout.write(JSON.stringify({decision:'deny',reason:'nope'}));process.exit(0);\n",
+      DRAIN_STDIN +
+        "process.stdout.write(JSON.stringify({decision:'deny',reason:'nope'}));process.exit(0);\n",
     );
 
     const result = await runGuard('fixture-guard', {});
