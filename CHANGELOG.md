@@ -22,60 +22,36 @@ entry has shipped.** The heading keeps the candidate form the release
 tooling reads for the version in `package.json`; it does not say the release
 is accepted or frozen. Entries are added here as their changes merge.
 
-- **RP-683 — a runner session under `harness: "opencode"` can use an
-  OpenCode Go model.** `opencodeKeyFile` in `.claude/runner.json` names a
-  key file; with it, `opencodeModel` may be `opencode-go/<model>`
-  (`runner-opencode-config.test.ts` › "opencode-go/<model> passes once
-  opencodeKeyFile is configured", absent in a generated rig). The prompt of
-  an OpenCode session now names the tools it may call. Measured:
-  `tools/experiments/rp680/REPORT.md`, probe 18.
-
-- **RP-685 — a runner item can name the exact rulebook documents its
-  session may edit.** `items[<key>].allow` in `.claude/runner.json` takes
-  one exact Markdown file per entry, under `.claude/rules/`,
-  `.claude/skills/` or `.claude/agents/`, or exactly `AGENTS.md`/`CLAUDE.md`
-  — never a glob, a directory, or a script
-  (`runner-config.test.ts` › "still accepts a plain, lowercase-.md document
-  in each allow-eligible family (unchanged by this rule)", absent in a
-  generated rig). The prior configuration-wide `allow` key is gone; a
-  config that still sets it at the top level is now refused `unknown-key`
-  (`runner-config.test.ts` › "refuses allow at the top level now that the
-  per-item list replaced it, even as a plain string array", absent in a
-  generated rig). An item with no list edits no rulebook file
-  (`runner-verify.test.ts` › "refuses any changed rulebook path for an item
-  with no allow list at all", absent in a generated rig), and a list past
-  64 entries is refused (`runner-config.test.ts` › "refuses an allow list
-  one entry past the cap, and accepts one at the cap", absent in a
-  generated rig). **Upgrade note:** a `runner.json` carrying a top-level
-  `allow` key now fails to load; move each path that still belongs into the
-  owning item's own `allow` list, or drop it.
-- **RP-685 — `guard-rulebook`'s allow-list entries are exact, not
-  prefixes.** A file entry (no trailing slash) now authorizes only that one
-  path; it no longer also authorizes a longer path that merely starts with
-  it. An entry ending in `/` still covers its whole subtree
-  (`guard-rulebook.test.ts` › "allows the exact file the entry names" and ›
-  "blocks .claude/rules/a.md.bak, which the entry does not name exactly",
-  absent in a generated rig). **Upgrade note:** an existing allow-list entry
-  without a trailing slash that relied on matching a longer sibling path
-  (for example `.claude/rules/workflow` also covering
-  `.claude/rules/workflow2.md`) now covers only the exact path named; add
-  the sibling path explicitly, or a trailing slash, if the wider match was
-  intended.
-- **RP-685 — the runner now watches the whole main-checkout rulebook, not
-  only its own scripts.** The digest `runner.mjs` takes once at start and compares
-  after each session now covers every `RULEBOOK_PREFIXES` path —
-  rules, hooks, skills, agents, `AGENTS.md`, `CLAUDE.md` and
-  `.claude/settings.json` — not only `.claude/scripts/**` and
-  `.claude/runner.json` as before. A change to any of them in the main
-  checkout during the run — the comparison is a content digest and does not
-  distinguish who wrote it — holds the attempt `runner-scripts-changed` and
-  stops the run
-  (`runner-cli.test.ts` › "holds runner-scripts-changed when the session
-  edits the main checkout's .claude/rules/workflow.md", absent in a
-  generated rig; `runner-rulebook-snapshot.test.ts` › "every imported
-  RULEBOOK_PREFIXES entry is covered by exactly one representative test
-  path", absent in a generated rig).
-
+- **RP-680 — an OpenCode executor for the runner layer, experimental.**
+  `harness: "opencode"` in `.claude/runner.json` starts a runner attempt as
+  an OpenCode session instead of Claude Code (`runner-opencode-config.test.ts`
+  › "a valid harness: \"opencode\" config with a well-formed opencodeModel
+  passes", absent in a generated rig). The runner layer ships a project
+  plugin for it, `.opencode/plugins/rig-guard`, which refuses a tool call
+  outside a closed list (`runner-opencode-guard-tools.test.ts` › "refuses a
+  tool name outside the closed list even when it is not a string", absent in
+  a generated rig). `maxBudgetUsd` is refused together with
+  `harness: "opencode"` (`runner-opencode-config.test.ts` › "a maxBudgetUsd
+  alongside the opencode harness is refused, though the value itself is
+  valid", absent in a generated rig). `.opencode/` joins the protected
+  rulebook paths (`runner-opencode-install.test.ts` › "protects .opencode/
+  through the existing exported rulebook-path mechanism", absent in a
+  generated rig). Design: `docs/decisions/runner-layer.md`, Decision 8.
+- **RP-668 — a Tier-2 design note carries a "Threat model" section, and the
+  `security-scanner` brief carries it.** The wording is in
+  `.claude/rules/autonomy.md` ("Tier 2") and
+  `.claude/agents/security-scanner.md` ("Threat model"). This is a reviewer
+  instruction; no hook checks a brief for it.
+- **RP-684 — the `git` children of `duplicate-work.mjs` are bounded by a
+  timeout**, `GIT_CHILD_TIMEOUT_MS` (`duplicate-work-git-child-bound.test.ts`
+  › "defaults to 10_000 when RIG_GIT_CHILD_TIMEOUT_MS is unset", absent in a
+  generated rig). A timed-out call is named by its subcommand and the bound
+  (same file › "originStatus: names \"remote\"/\"get-url\" and the
+  configured bound, never the origin URL or the checkout directory").
+- **RP-688 — a gate-round counter lock that cannot be reclaimed names the
+  refusing branch** (`gate-rounds.test.ts` › "names the marker branch when a
+  stranded reclaim marker refuses, even over an owner that reads live",
+  absent in a generated rig).
 - **Windows CI: a second ground for the one rerun.** A Windows job may be
   re-requested once when every failing test is in a file the candidate does
   not change, the same job passed on the default branch, and each failure
