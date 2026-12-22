@@ -363,6 +363,78 @@ describe('RP-619 G16 — native runner CLI startup reconciliation', () => {
     ]);
   });
 
+  it('retains an unresolved detached-liveness terminal across native startup recovery even when a credential hit replaced its reason', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'runner-cli-reconcile-detached-credential-'));
+    roots.push(root);
+    const runDir = path.join(root, 'fresh-run');
+    const item = 'RP-683-detached-credential';
+    const attemptId = 'startup-detached-credential-id';
+
+    await run('git', ['init', '-q', root], { env: gitEnv() });
+    await cp(path.join(universal, '.claude'), path.join(root, '.claude'), { recursive: true });
+    await writeFile(path.join(root, 'PLAN.md'), '## Agent queue\n\n## Operator queue\n', 'utf8');
+    await writeFile(
+      path.join(root, '.claude', 'runner.json'),
+      JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }),
+      'utf8',
+    );
+    await mkdir(runDir, { recursive: true });
+    const attempts = await loadAttempts();
+    const commonDir = attempts.commonDirOf(root);
+    attempts.acquire({
+      commonDir,
+      item,
+      token: attemptId,
+      baseSha: 'base',
+      branch: `runner/${item}`,
+      worktree: root,
+      now: '2026-12-10T00:00:00.000Z',
+    });
+    attempts.recordTerminal({
+      commonDir,
+      item,
+      token: attemptId,
+      outcome: {
+        outcome: 'hold',
+        reason: 'credential-in-attempt-records',
+        detachedLiveness: 'unknown',
+      },
+      now: '2026-12-10T00:01:00.000Z',
+    });
+    const env = {
+      ...gitEnv(),
+      HOME: path.join(root, 'home'),
+      USERPROFILE: path.join(root, 'home'),
+      RIG_RUN_DIR: runDir,
+    };
+    const result = await new Promise<{ code: number; stderr: string }>((resolve) => {
+      execFile(
+        process.execPath,
+        ['.claude/scripts/runner/runner.mjs'],
+        { cwd: root, env },
+        (error, _stdout, stderr) =>
+          resolve({ code: error ? ((error as { code?: number }).code ?? 1) : 0, stderr }),
+      );
+    });
+    if (process.platform !== 'darwin') {
+      expect(result.code).not.toBe(0);
+      return;
+    }
+    expect(result.code).toBe(0);
+    expect(attempts.listRecords({ commonDir })).toEqual([
+      expect.objectContaining({
+        item,
+        token: attemptId,
+        terminal: expect.objectContaining({
+          outcome: expect.objectContaining({
+            reason: 'credential-in-attempt-records',
+            detachedLiveness: 'unknown',
+          }),
+        }),
+      }),
+    ]);
+  });
+
   it('records a confirmed-dead registered check-run as interrupted, clears its owned flag, and stops before a new runner-owned item dispatches', async (ctx) => {
     skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
     const root = await mkdtemp(path.join(tmpdir(), 'runner-cli-reconcile-dead-'));

@@ -58,10 +58,13 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { removeFixture } from '../helpers/remove-fixture.js';
 import { stubCommand, type StubHandle } from '../helpers/stub-command.js';
 
-// The first run of a just-written executable can cost more than the 500 ms
-// bound these tests give each git call; run the stub once before it is timed.
+// The first run of a just-written executable can cost more than a
+// steady-state call; run the stub once before it is timed (or measured,
+// below), so neither reflects one-time process-creation cost rather than
+// the repeated cost a bounded call actually pays.
 async function warmStub(...input: Parameters<typeof stubCommand>): Promise<StubHandle> {
   const handle = await stubCommand(...input);
   try {
@@ -76,25 +79,118 @@ const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'
 const scriptsDir = path.join(repoRoot, 'templates', 'agent-os', 'universal', '.claude', 'scripts');
 const scriptPath = (...parts: string[]) => path.join(scriptsDir, ...parts);
 
-// Same three scales as `gh-child-bound.test.ts`, kept well apart for the
-// same reason: the override every hang test asks the shared module to
-// honour; the outer safety net this test's own `execFile` applies so an
-// unbounded script cannot hang the suite; and how long the stubbed `git`
-// call actually blocks for.
-//
-// `OVERRIDE_MS` is kept small (500, not 1000) and `OUTER_DEADLINE_MS` is
-// derived with a wide margin — ten times the override plus a fixed
-// allowance for node's own start-up — rather than a fixed 3s, so a slow
-// Windows runner's node start-up time cannot by itself make a bounded call
-// look unbounded (a false "it hung" red with no code change at fault).
-// Measured locally: at 300 the "RP-684 round 1" describe's own
-// already-bounded calls (unrelated to this round's findings) occasionally
-// missed their own marker file under load — 500 removed that across
-// repeated runs; see this round's own report for the measurement.
-const OVERRIDE_MS = '500';
+// A test-only, test-file-local knob for the delay proof below:
+// `RIG_TEST_STUB_DELAY_MS`, read ONLY inside the generated stub handler
+// bodies this file writes (never by production — `duplicate-work.mjs`,
+// `queue/checkout.mjs` and `git-env.mjs` know nothing of it) so a slow
+// machine's own stub start-up cost can be simulated on a fast one. Placed
+// first in every handler body, hang or pass-through alike, because the real
+// cost it stands in for — node spawn + preload require, before the handler
+// does anything else — happens before either branch runs.
+const RIG_TEST_STUB_DELAY_ENV_VAR = 'RIG_TEST_STUB_DELAY_MS';
+const stubDelayPrelude = `
+  const __rigTestStubDelayMs = Number(process.env.${RIG_TEST_STUB_DELAY_ENV_VAR} || 0);
+  if (__rigTestStubDelayMs > 0) {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, __rigTestStubDelayMs);
+  }
+`;
+
+/**
+ * The pass-through every narrow hang stub (`narrowGitHang`, below) falls
+ * back to for any argv that is not the one call under test: real git, routed
+ * through the PATH captured before the stub replaced it.
+ */
+const gitPassThroughCore = (originalPath: string): string => `
+  const cp = require('node:child_process');
+  const result = cp.spawnSync('git', args, {
+    cwd: process.cwd(),
+    env: { ...process.env, PATH: ${JSON.stringify(originalPath)} },
+    encoding: 'utf8',
+  });
+  if (result.error) {
+    process.stderr.write(String(result.error) + '\\n');
+    return { exitCode: 1 };
+  }
+  if (result.stderr) process.stderr.write(result.stderr);
+  return { stdout: result.stdout || '', exitCode: result.status ?? 0 };
+`;
+
+/**
+ * `stubDelayPrelude` + `gitPassThroughCore`, standalone — what calibration
+ * (immediately below) spawns a stub with, no hang branch at all, so what it
+ * measures — the delay (when the proof below sets one), stub start, preload,
+ * and one pass-through to real git — is the same cost every hang fixture's
+ * OTHER git calls pay.
+ */
+const passThroughBody = (originalPath: string): string => `
+  ${stubDelayPrelude}
+  ${gitPassThroughCore(originalPath)}
+`;
+
+// The bound is measured on the machine actually running these tests, not
+// assumed: `CALIBRATION_SAMPLES` warm calls (after `warmStub`'s own
+// one-time warm-up) give `maxObservedStubLatencyMs`; the override is that
+// maximum times `CALIBRATION_MULTIPLIER`, floored at `OVERRIDE_FLOOR_MS` so
+// a quiet machine still gets a safe margin, and a CI host whose own
+// pass-through calls run slower than calibration still clears it.
+const CALIBRATION_SAMPLES = 5;
+const CALIBRATION_MULTIPLIER = 5;
+const OVERRIDE_FLOOR_MS = 3000;
+
+async function measureStubbedGitPassThroughLatenciesMs(sampleCount: number): Promise<number[]> {
+  const originalPath = process.env.PATH ?? '';
+  const probeDir = await mkdtemp(path.join(tmpdir(), 'rp688-calibrate-'));
+  const stub = await warmStub('git', passThroughBody(originalPath));
+  try {
+    const latencies: number[] = [];
+    for (let i = 0; i < sampleCount; i += 1) {
+      const start = Date.now();
+      // 'version', not '--version': the latter is a node CLI flag the stub's
+      // own node process would intercept itself (printing node's version and
+      // exiting before `NODE_OPTIONS`'s `--require` preload ever runs) —
+      // the same reason `warmStub`'s own one-time warm-up call, above, uses
+      // the same bare word.
+      execFileSync('git', ['version'], { cwd: probeDir, stdio: 'ignore', timeout: 5_000 });
+      latencies.push(Date.now() - start);
+    }
+    return latencies;
+  } finally {
+    try {
+      stub.restore();
+    } finally {
+      await removeFixture(probeDir);
+    }
+  }
+}
+
+const measuredStubLatenciesMs = await measureStubbedGitPassThroughLatenciesMs(CALIBRATION_SAMPLES);
+const maxObservedStubLatencyMs = Math.max(...measuredStubLatenciesMs);
+
+const OVERRIDE_MS = String(
+  Math.max(OVERRIDE_FLOOR_MS, Math.ceil(CALIBRATION_MULTIPLIER * maxObservedStubLatencyMs)),
+);
+// `OUTER_DEADLINE_MS` keeps the same wide margin as before — ten times the
+// (now calibrated) override plus a fixed allowance for node's own
+// start-up — rather than a fixed figure, so a slow Windows runner's own node
+// start-up time cannot by itself make a bounded call look unbounded (a false
+// "it hung" red with no code change at fault). `STUB_HANG_MS` only has to
+// outlast `OUTER_DEADLINE_MS` — the outer `execFile` kill always arrives
+// first — so it is that deadline plus the same allowance again, never a
+// fixed literal of its own.
 const NODE_STARTUP_ALLOWANCE_MS = 5_000;
 const OUTER_DEADLINE_MS = Number(OVERRIDE_MS) * 10 + NODE_STARTUP_ALLOWANCE_MS;
-const STUB_HANG_MS = 15_000;
+const STUB_HANG_MS = OUTER_DEADLINE_MS + NODE_STARTUP_ALLOWANCE_MS;
+// Every `it` below that runs a bounded child through `runBounded` also pays
+// for its own git fixture setup (init, clone, commit, push) around that
+// bounded call — this is that allowance, stacked on the worst case the
+// bounded call itself can take (`STUB_HANG_MS`), rather than a fixed figure
+// chosen per test.
+const SETUP_ALLOWANCE_MS = 10_000;
+const TEST_TIMEOUT_MS = STUB_HANG_MS + SETUP_ALLOWANCE_MS;
+
+console.info(
+  `RP-688 git-child-bound calibration: stubbed git pass-through latencies(ms)=${JSON.stringify(measuredStubLatenciesMs)} max=${maxObservedStubLatencyMs} -> OVERRIDE_MS=${OVERRIDE_MS} OUTER_DEADLINE_MS=${OUTER_DEADLINE_MS} STUB_HANG_MS=${STUB_HANG_MS} TEST_TIMEOUT_MS=${TEST_TIMEOUT_MS}`,
+);
 
 type BoundedRun = {
   code: number | null;
@@ -149,23 +245,13 @@ const hermeticEnv = (markerPath: string): NodeJS.ProcessEnv => {
  * (same ordering `duplicate-work.test.ts`'s own partial git wrapper uses).
  */
 const narrowGitHang = (hangWhen: string, originalPath: string): string => `
+  ${stubDelayPrelude}
   if (${hangWhen}) {
     require('node:fs').writeFileSync(process.env.RP684_GIT_MARKER, 'reached\\n');
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ${STUB_HANG_MS});
     return {};
   }
-  const cp = require('node:child_process');
-  const result = cp.spawnSync('git', args, {
-    cwd: process.cwd(),
-    env: { ...process.env, PATH: ${JSON.stringify(originalPath)} },
-    encoding: 'utf8',
-  });
-  if (result.error) {
-    process.stderr.write(String(result.error) + '\\n');
-    return { exitCode: 1 };
-  }
-  if (result.stderr) process.stderr.write(result.stderr);
-  return { stdout: result.stdout || '', exitCode: result.status ?? 0 };
+  ${gitPassThroughCore(originalPath)}
 `;
 
 /** `gh api repos/{owner}/{repo}/pulls…` always answers an empty page — the
@@ -196,36 +282,40 @@ afterEach(() => {
 });
 
 describe('RP-684 round 1: currentBranch, originStatus, remoteBranches (duplicate-work.mjs) and commonDirOf (queue/checkout.mjs) are bounded', () => {
-  it('currentBranch: a hung "git rev-parse --abbrev-ref HEAD" still exits within the bound, not this test\'s own kill (no-origin fixture stays clean — same expectation duplicate-work.test.ts already pins for "no origin remote at all")', async () => {
-    const repo = await mkdtemp(path.join(tmpdir(), 'rp684-current-branch-'));
-    const initResult = await git(['init', '-q', '-b', 'master'], repo);
-    expect(initResult.code, initResult.out).toBe(0);
+  it(
+    'currentBranch: a hung "git rev-parse --abbrev-ref HEAD" still exits within the bound, not this test\'s own kill (no-origin fixture stays clean — same expectation duplicate-work.test.ts already pins for "no origin remote at all")',
+    async () => {
+      const repo = await mkdtemp(path.join(tmpdir(), 'rp684-current-branch-'));
+      const initResult = await git(['init', '-q', '-b', 'master'], repo);
+      expect(initResult.code, initResult.out).toBe(0);
 
-    const markerPath = path.join(repo, 'git-reached.marker');
-    const originalPath = process.env.PATH ?? '';
-    const stub = await warmStub(
-      'git',
-      narrowGitHang("args[0] === 'rev-parse' && args.includes('--abbrev-ref')", originalPath),
-    );
-    stubs.push(stub);
+      const markerPath = path.join(repo, 'git-reached.marker');
+      const originalPath = process.env.PATH ?? '';
+      const stub = await warmStub(
+        'git',
+        narrowGitHang("args[0] === 'rev-parse' && args.includes('--abbrev-ref')", originalPath),
+      );
+      stubs.push(stub);
 
-    const result = await runBounded(
-      process.execPath,
-      [scriptPath('duplicate-work.mjs'), '--ticket', 'RP-9684', '--json'],
-      { cwd: repo, env: hermeticEnv(markerPath) },
-    );
+      const result = await runBounded(
+        process.execPath,
+        [scriptPath('duplicate-work.mjs'), '--ticket', 'RP-9684', '--json'],
+        { cwd: repo, env: hermeticEnv(markerPath) },
+      );
 
-    expect(existsSync(markerPath), `git was never invoked with --abbrev-ref: ${result.out}`).toBe(
-      true,
-    );
-    expect(
-      result.signal,
-      `must exit on its own bound, not this test's outer kill (signal ${result.signal}): ${result.out}`,
-    ).toBeNull();
-    expect(result.code, result.out).toBe(0);
-    const parsed = JSON.parse(result.stdout.trim()) as DuplicateWorkResult;
-    expect(parsed.verdict, JSON.stringify(parsed)).toBe('clean');
-  });
+      expect(existsSync(markerPath), `git was never invoked with --abbrev-ref: ${result.out}`).toBe(
+        true,
+      );
+      expect(
+        result.signal,
+        `must exit on its own bound, not this test's outer kill (signal ${result.signal}): ${result.out}`,
+      ).toBeNull();
+      expect(result.code, result.out).toBe(0);
+      const parsed = JSON.parse(result.stdout.trim()) as DuplicateWorkResult;
+      expect(parsed.verdict, JSON.stringify(parsed)).toBe('clean');
+    },
+    TEST_TIMEOUT_MS,
+  );
 
   describe('with a real bare origin and a clone (branch/pr otherwise read clean)', () => {
     let root: string;
@@ -250,100 +340,115 @@ describe('RP-684 round 1: currentBranch, originStatus, remoteBranches (duplicate
       expect(push.code, push.out).toBe(0);
     }, 30_000);
 
-    it('originStatus: a hung "git remote get-url origin" fails the branch source closed as `unavailable` (exit 3, verdict unverifiable) within the bound — same expectation duplicate-work.test.ts already pins for "a non-repo cwd fails with git\'s fatal exit 128"', async () => {
-      const markerPath = path.join(root, 'git-reached-origin.marker');
-      const originalPath = process.env.PATH ?? '';
-      const gitStub = await warmStub(
-        'git',
-        narrowGitHang(
-          "args[0] === 'remote' && args.includes('get-url') && args.includes('origin')",
-          originalPath,
-        ),
-      );
-      stubs.push(gitStub);
-      const ghStub = await warmStub('gh', EMPTY_GH_BODY);
-      stubs.push(ghStub);
+    it(
+      'originStatus: a hung "git remote get-url origin" fails the branch source closed as `unavailable` (exit 3, verdict unverifiable) within the bound — same expectation duplicate-work.test.ts already pins for "a non-repo cwd fails with git\'s fatal exit 128"',
+      async () => {
+        const markerPath = path.join(root, 'git-reached-origin.marker');
+        const originalPath = process.env.PATH ?? '';
+        const gitStub = await warmStub(
+          'git',
+          narrowGitHang(
+            "args[0] === 'remote' && args.includes('get-url') && args.includes('origin')",
+            originalPath,
+          ),
+        );
+        stubs.push(gitStub);
+        const ghStub = await warmStub('gh', EMPTY_GH_BODY);
+        stubs.push(ghStub);
 
-      const result = await runBounded(
-        process.execPath,
-        [scriptPath('duplicate-work.mjs'), '--ticket', 'RP-9685', '--json'],
-        { cwd: checkout, env: hermeticEnv(markerPath) },
-      );
+        const result = await runBounded(
+          process.execPath,
+          [scriptPath('duplicate-work.mjs'), '--ticket', 'RP-9685', '--json'],
+          { cwd: checkout, env: hermeticEnv(markerPath) },
+        );
 
-      expect(
-        existsSync(markerPath),
-        `git was never invoked with remote get-url origin: ${result.out}`,
-      ).toBe(true);
-      expect(
-        result.signal,
-        `must exit on its own bound, not this test's outer kill (signal ${result.signal}): ${result.out}`,
-      ).toBeNull();
-      expect(result.code, result.out).toBe(3);
-      const parsed = JSON.parse(result.stdout.trim()) as DuplicateWorkResult;
-      expect(parsed.verdict, JSON.stringify(parsed)).toBe('unverifiable');
-      const branchSource = parsed.sources.find((s) => s.name === 'branch');
-      expect(branchSource?.status, JSON.stringify(parsed)).toBe('unavailable');
-    });
+        expect(
+          existsSync(markerPath),
+          `git was never invoked with remote get-url origin: ${result.out}`,
+        ).toBe(true);
+        expect(
+          result.signal,
+          `must exit on its own bound, not this test's outer kill (signal ${result.signal}): ${result.out}`,
+        ).toBeNull();
+        expect(result.code, result.out).toBe(3);
+        const parsed = JSON.parse(result.stdout.trim()) as DuplicateWorkResult;
+        expect(parsed.verdict, JSON.stringify(parsed)).toBe('unverifiable');
+        const branchSource = parsed.sources.find((s) => s.name === 'branch');
+        expect(branchSource?.status, JSON.stringify(parsed)).toBe('unavailable');
+      },
+      TEST_TIMEOUT_MS,
+    );
 
-    it('remoteBranches: a hung "git ls-remote --heads origin" fails the branch source closed as `unavailable` (exit 3, verdict unverifiable) within the bound — same expectation duplicate-work.test.ts already pins for the ref-cap fail-closed case', async () => {
-      const markerPath = path.join(root, 'git-reached-ls-remote.marker');
-      const originalPath = process.env.PATH ?? '';
-      const gitStub = await warmStub('git', narrowGitHang("args[0] === 'ls-remote'", originalPath));
-      stubs.push(gitStub);
-      const ghStub = await warmStub('gh', EMPTY_GH_BODY);
-      stubs.push(ghStub);
+    it(
+      'remoteBranches: a hung "git ls-remote --heads origin" fails the branch source closed as `unavailable` (exit 3, verdict unverifiable) within the bound — same expectation duplicate-work.test.ts already pins for the ref-cap fail-closed case',
+      async () => {
+        const markerPath = path.join(root, 'git-reached-ls-remote.marker');
+        const originalPath = process.env.PATH ?? '';
+        const gitStub = await warmStub(
+          'git',
+          narrowGitHang("args[0] === 'ls-remote'", originalPath),
+        );
+        stubs.push(gitStub);
+        const ghStub = await warmStub('gh', EMPTY_GH_BODY);
+        stubs.push(ghStub);
 
-      const result = await runBounded(
-        process.execPath,
-        [scriptPath('duplicate-work.mjs'), '--ticket', 'RP-9686', '--json'],
-        { cwd: checkout, env: hermeticEnv(markerPath) },
-      );
+        const result = await runBounded(
+          process.execPath,
+          [scriptPath('duplicate-work.mjs'), '--ticket', 'RP-9686', '--json'],
+          { cwd: checkout, env: hermeticEnv(markerPath) },
+        );
 
-      expect(existsSync(markerPath), `git was never invoked with ls-remote: ${result.out}`).toBe(
-        true,
-      );
-      expect(
-        result.signal,
-        `must exit on its own bound, not this test's outer kill (signal ${result.signal}): ${result.out}`,
-      ).toBeNull();
-      expect(result.code, result.out).toBe(3);
-      const parsed = JSON.parse(result.stdout.trim()) as DuplicateWorkResult;
-      expect(parsed.verdict, JSON.stringify(parsed)).toBe('unverifiable');
-      const branchSource = parsed.sources.find((s) => s.name === 'branch');
-      expect(branchSource?.status, JSON.stringify(parsed)).toBe('unavailable');
-      const prSource = parsed.sources.find((s) => s.name === 'pr');
-      expect(prSource?.status, JSON.stringify(parsed)).toBe('read');
-    });
+        expect(existsSync(markerPath), `git was never invoked with ls-remote: ${result.out}`).toBe(
+          true,
+        );
+        expect(
+          result.signal,
+          `must exit on its own bound, not this test's outer kill (signal ${result.signal}): ${result.out}`,
+        ).toBeNull();
+        expect(result.code, result.out).toBe(3);
+        const parsed = JSON.parse(result.stdout.trim()) as DuplicateWorkResult;
+        expect(parsed.verdict, JSON.stringify(parsed)).toBe('unverifiable');
+        const branchSource = parsed.sources.find((s) => s.name === 'branch');
+        expect(branchSource?.status, JSON.stringify(parsed)).toBe('unavailable');
+        const prSource = parsed.sources.find((s) => s.name === 'pr');
+        expect(prSource?.status, JSON.stringify(parsed)).toBe('read');
+      },
+      TEST_TIMEOUT_MS,
+    );
 
-    it('queue/checkout.mjs commonDirOf: a hung "git rev-parse --path-format=absolute --git-common-dir" still forces verdict unverifiable (exit 3) within the bound — same expectation duplicate-work.test.ts\'s own "RP-619 regression" test already pins for an immediate (non-hanging) failure of the same call', async () => {
-      const markerPath = path.join(root, 'git-reached-common-dir.marker');
-      const originalPath = process.env.PATH ?? '';
-      const gitStub = await warmStub(
-        'git',
-        narrowGitHang("args.includes('--git-common-dir')", originalPath),
-      );
-      stubs.push(gitStub);
-      const ghStub = await warmStub('gh', EMPTY_GH_BODY);
-      stubs.push(ghStub);
+    it(
+      'queue/checkout.mjs commonDirOf: a hung "git rev-parse --path-format=absolute --git-common-dir" still forces verdict unverifiable (exit 3) within the bound — same expectation duplicate-work.test.ts\'s own "RP-619 regression" test already pins for an immediate (non-hanging) failure of the same call',
+      async () => {
+        const markerPath = path.join(root, 'git-reached-common-dir.marker');
+        const originalPath = process.env.PATH ?? '';
+        const gitStub = await warmStub(
+          'git',
+          narrowGitHang("args.includes('--git-common-dir')", originalPath),
+        );
+        stubs.push(gitStub);
+        const ghStub = await warmStub('gh', EMPTY_GH_BODY);
+        stubs.push(ghStub);
 
-      const result = await runBounded(
-        process.execPath,
-        [scriptPath('duplicate-work.mjs'), '--ticket', 'RP-9687', '--json'],
-        { cwd: checkout, env: hermeticEnv(markerPath) },
-      );
+        const result = await runBounded(
+          process.execPath,
+          [scriptPath('duplicate-work.mjs'), '--ticket', 'RP-9687', '--json'],
+          { cwd: checkout, env: hermeticEnv(markerPath) },
+        );
 
-      expect(
-        existsSync(markerPath),
-        `git was never invoked with --git-common-dir: ${result.out}`,
-      ).toBe(true);
-      expect(
-        result.signal,
-        `must exit on its own bound, not this test's outer kill (signal ${result.signal}): ${result.out}`,
-      ).toBeNull();
-      expect(result.code, result.out).toBe(3);
-      const parsed = JSON.parse(result.stdout.trim()) as DuplicateWorkResult;
-      expect(parsed.verdict, JSON.stringify(parsed)).toBe('unverifiable');
-    });
+        expect(
+          existsSync(markerPath),
+          `git was never invoked with --git-common-dir: ${result.out}`,
+        ).toBe(true);
+        expect(
+          result.signal,
+          `must exit on its own bound, not this test's outer kill (signal ${result.signal}): ${result.out}`,
+        ).toBeNull();
+        expect(result.code, result.out).toBe(3);
+        const parsed = JSON.parse(result.stdout.trim()) as DuplicateWorkResult;
+        expect(parsed.verdict, JSON.stringify(parsed)).toBe('unverifiable');
+      },
+      TEST_TIMEOUT_MS,
+    );
   });
 });
 
@@ -662,37 +767,41 @@ describe('queue/checkout.mjs mainCheckoutRoot: a hung "git rev-parse --path-form
     return probePath;
   };
 
-  it('returns/throws within the bound rather than hanging, and matches its own closed path for a non-ENOENT, non-"not a git repository" git failure (a thrown Error naming "could not determine the main checkout for")', async () => {
-    const repo = await mkdtemp(path.join(tmpdir(), 'rp684-main-checkout-root-'));
-    const initResult = await git(['init', '-q', '-b', 'master'], repo);
-    expect(initResult.code, initResult.out).toBe(0);
+  it(
+    'returns/throws within the bound rather than hanging, and matches its own closed path for a non-ENOENT, non-"not a git repository" git failure (a thrown Error naming "could not determine the main checkout for")',
+    async () => {
+      const repo = await mkdtemp(path.join(tmpdir(), 'rp684-main-checkout-root-'));
+      const initResult = await git(['init', '-q', '-b', 'master'], repo);
+      expect(initResult.code, initResult.out).toBe(0);
 
-    const markerPath = path.join(repo, 'git-reached.marker');
-    const originalPath = process.env.PATH ?? '';
-    const stub = await warmStub(
-      'git',
-      narrowGitHang("args.includes('--git-common-dir')", originalPath),
-    );
-    stubs.push(stub);
+      const markerPath = path.join(repo, 'git-reached.marker');
+      const originalPath = process.env.PATH ?? '';
+      const stub = await warmStub(
+        'git',
+        narrowGitHang("args.includes('--git-common-dir')", originalPath),
+      );
+      stubs.push(stub);
 
-    const probePath = await writeProbeScript();
-    const result = await runBounded(process.execPath, [probePath, repo], {
-      cwd: repo,
-      env: hermeticEnv(markerPath),
-    });
+      const probePath = await writeProbeScript();
+      const result = await runBounded(process.execPath, [probePath, repo], {
+        cwd: repo,
+        env: hermeticEnv(markerPath),
+      });
 
-    expect(
-      existsSync(markerPath),
-      `git was never invoked with --git-common-dir: ${result.out}`,
-    ).toBe(true);
-    expect(
-      result.signal,
-      `must exit on its own bound, not this test's outer kill (signal ${result.signal}): ${result.out}`,
-    ).toBeNull();
-    const parsed = JSON.parse(result.stdout.trim()) as { ok: boolean; message?: string };
-    expect(parsed.ok, result.out).toBe(false);
-    expect(parsed.message, result.out).toMatch(/could not determine the main checkout for/);
-  });
+      expect(
+        existsSync(markerPath),
+        `git was never invoked with --git-common-dir: ${result.out}`,
+      ).toBe(true);
+      expect(
+        result.signal,
+        `must exit on its own bound, not this test's outer kill (signal ${result.signal}): ${result.out}`,
+      ).toBeNull();
+      const parsed = JSON.parse(result.stdout.trim()) as { ok: boolean; message?: string };
+      expect(parsed.ok, result.out).toBe(false);
+      expect(parsed.message, result.out).toMatch(/could not determine the main checkout for/);
+    },
+    TEST_TIMEOUT_MS,
+  );
 });
 
 // --- Review round 1, item 3: a timed-out receipt check must not read as "no
@@ -709,84 +818,88 @@ describe('queue/checkout.mjs mainCheckoutRoot: a hung "git rev-parse --path-form
 // the receipt) — reused here rather than re-derived, so the only variable
 // this test introduces is the one hung call.
 describe('duplicate-work.mjs: a timed-out "git check-ref-format" receipt check must not be read as "no receipt" (review round 1, item 3)', () => {
-  it("reports unverifiable (exit 3), never clean (exit 0), for a receipted own branch whose origin head moved past the receipt, when the receipt's own check-ref-format call hangs", async () => {
-    const root = await mkdtemp(path.join(tmpdir(), 'rp684-receipt-timeout-'));
-    const origin = path.join(root, 'origin.git');
-    const checkout = path.join(root, 'checkout');
-    const ticket = 'RP-9688';
-    const ownBranch = `runner/${ticket}-owned`;
+  it(
+    "reports unverifiable (exit 3), never clean (exit 0), for a receipted own branch whose origin head moved past the receipt, when the receipt's own check-ref-format call hangs",
+    async () => {
+      const root = await mkdtemp(path.join(tmpdir(), 'rp684-receipt-timeout-'));
+      const origin = path.join(root, 'origin.git');
+      const checkout = path.join(root, 'checkout');
+      const ticket = 'RP-9688';
+      const ownBranch = `runner/${ticket}-owned`;
 
-    await mkdir(origin);
-    const initBare = await git(['init', '--bare', '-q', '-b', 'master'], origin);
-    expect(initBare.code, initBare.out).toBe(0);
-    const clone = await git(['clone', '-q', origin, checkout], root);
-    expect(clone.code, clone.out).toBe(0);
-    await writeFile(path.join(checkout, 'README.md'), 'seed\n');
-    const add1 = await git(['add', '-A'], checkout);
-    expect(add1.code, add1.out).toBe(0);
-    const commit1 = await git(['commit', '-q', '-m', 'seed'], checkout);
-    expect(commit1.code, commit1.out).toBe(0);
-    const push1 = await git(['push', '-q', '-u', 'origin', 'master'], checkout);
-    expect(push1.code, push1.out).toBe(0);
+      await mkdir(origin);
+      const initBare = await git(['init', '--bare', '-q', '-b', 'master'], origin);
+      expect(initBare.code, initBare.out).toBe(0);
+      const clone = await git(['clone', '-q', origin, checkout], root);
+      expect(clone.code, clone.out).toBe(0);
+      await writeFile(path.join(checkout, 'README.md'), 'seed\n');
+      const add1 = await git(['add', '-A'], checkout);
+      expect(add1.code, add1.out).toBe(0);
+      const commit1 = await git(['commit', '-q', '-m', 'seed'], checkout);
+      expect(commit1.code, commit1.out).toBe(0);
+      const push1 = await git(['push', '-q', '-u', 'origin', 'master'], checkout);
+      expect(push1.code, push1.out).toBe(0);
 
-    const ownBranchResult = await git(['checkout', '-q', '-b', ownBranch], checkout);
-    expect(ownBranchResult.code, ownBranchResult.out).toBe(0);
-    await writeFile(path.join(checkout, 'receipt.txt'), 'receipt head\n');
-    const add2 = await git(['add', '-A'], checkout);
-    expect(add2.code, add2.out).toBe(0);
-    const commit2 = await git(['commit', '-q', '-m', 'receipt head'], checkout);
-    expect(commit2.code, commit2.out).toBe(0);
-    const headResult = await git(['rev-parse', 'HEAD'], checkout);
-    expect(headResult.code, headResult.out).toBe(0);
-    const receiptHead = headResult.stdout.trim();
-    const push2 = await git(['push', '-q', '-u', 'origin', ownBranch], checkout);
-    expect(push2.code, push2.out).toBe(0);
+      const ownBranchResult = await git(['checkout', '-q', '-b', ownBranch], checkout);
+      expect(ownBranchResult.code, ownBranchResult.out).toBe(0);
+      await writeFile(path.join(checkout, 'receipt.txt'), 'receipt head\n');
+      const add2 = await git(['add', '-A'], checkout);
+      expect(add2.code, add2.out).toBe(0);
+      const commit2 = await git(['commit', '-q', '-m', 'receipt head'], checkout);
+      expect(commit2.code, commit2.out).toBe(0);
+      const headResult = await git(['rev-parse', 'HEAD'], checkout);
+      expect(headResult.code, headResult.out).toBe(0);
+      const receiptHead = headResult.stdout.trim();
+      const push2 = await git(['push', '-q', '-u', 'origin', ownBranch], checkout);
+      expect(push2.code, push2.out).toBe(0);
 
-    // Origin's head for ownBranch moves PAST the receipted head — the stale
-    // receipt shape the control fixture this borrows from reads as
-    // `duplicate-work` with a real, unstubbed git.
-    await writeFile(path.join(checkout, 'moved.txt'), 'moved head\n');
-    const add3 = await git(['add', '-A'], checkout);
-    expect(add3.code, add3.out).toBe(0);
-    const commit3 = await git(['commit', '-q', '-m', 'moved receipt branch'], checkout);
-    expect(commit3.code, commit3.out).toBe(0);
-    const push3 = await git(['push', '-q'], checkout);
-    expect(push3.code, push3.out).toBe(0);
+      // Origin's head for ownBranch moves PAST the receipted head — the stale
+      // receipt shape the control fixture this borrows from reads as
+      // `duplicate-work` with a real, unstubbed git.
+      await writeFile(path.join(checkout, 'moved.txt'), 'moved head\n');
+      const add3 = await git(['add', '-A'], checkout);
+      expect(add3.code, add3.out).toBe(0);
+      const commit3 = await git(['commit', '-q', '-m', 'moved receipt branch'], checkout);
+      expect(commit3.code, commit3.out).toBe(0);
+      const push3 = await git(['push', '-q'], checkout);
+      expect(push3.code, push3.out).toBe(0);
 
-    await mkdir(path.join(checkout, '.git', 'rig-runner', 'handed-back'), { recursive: true });
-    await writeFile(
-      path.join(checkout, '.git', 'rig-runner', 'handed-back', `${ticket}.json`),
-      JSON.stringify({ branch: ownBranch, headSha: receiptHead }),
-    );
+      await mkdir(path.join(checkout, '.git', 'rig-runner', 'handed-back'), { recursive: true });
+      await writeFile(
+        path.join(checkout, '.git', 'rig-runner', 'handed-back', `${ticket}.json`),
+        JSON.stringify({ branch: ownBranch, headSha: receiptHead }),
+      );
 
-    const markerPath = path.join(root, 'git-reached-check-ref-format.marker');
-    const originalPath = process.env.PATH ?? '';
-    const gitStub = await warmStub(
-      'git',
-      narrowGitHang("args[0] === 'check-ref-format'", originalPath),
-    );
-    stubs.push(gitStub);
-    const ghStub = await warmStub('gh', EMPTY_GH_BODY);
-    stubs.push(ghStub);
+      const markerPath = path.join(root, 'git-reached-check-ref-format.marker');
+      const originalPath = process.env.PATH ?? '';
+      const gitStub = await warmStub(
+        'git',
+        narrowGitHang("args[0] === 'check-ref-format'", originalPath),
+      );
+      stubs.push(gitStub);
+      const ghStub = await warmStub('gh', EMPTY_GH_BODY);
+      stubs.push(ghStub);
 
-    const result = await runBounded(
-      process.execPath,
-      [scriptPath('duplicate-work.mjs'), '--ticket', ticket, '--json'],
-      { cwd: checkout, env: hermeticEnv(markerPath) },
-    );
+      const result = await runBounded(
+        process.execPath,
+        [scriptPath('duplicate-work.mjs'), '--ticket', ticket, '--json'],
+        { cwd: checkout, env: hermeticEnv(markerPath) },
+      );
 
-    expect(
-      existsSync(markerPath),
-      `git was never invoked with check-ref-format: ${result.out}`,
-    ).toBe(true);
-    expect(
-      result.signal,
-      `must exit on its own bound, not this test's outer kill (signal ${result.signal}): ${result.out}`,
-    ).toBeNull();
-    expect(result.code, result.out).toBe(3);
-    const parsed = JSON.parse(result.stdout.trim()) as DuplicateWorkResult;
-    expect(parsed.verdict, JSON.stringify(parsed)).toBe('unverifiable');
-  }, 20_000);
+      expect(
+        existsSync(markerPath),
+        `git was never invoked with check-ref-format: ${result.out}`,
+      ).toBe(true);
+      expect(
+        result.signal,
+        `must exit on its own bound, not this test's outer kill (signal ${result.signal}): ${result.out}`,
+      ).toBeNull();
+      expect(result.code, result.out).toBe(3);
+      const parsed = JSON.parse(result.stdout.trim()) as DuplicateWorkResult;
+      expect(parsed.verdict, JSON.stringify(parsed)).toBe('unverifiable');
+    },
+    TEST_TIMEOUT_MS,
+  );
 });
 
 // --- Review round 1, item 4: a timed-out call is named, with its bound,
@@ -804,179 +917,218 @@ describe('duplicate-work.mjs: a timed-out "git check-ref-format" receipt check m
 const STDERR_DIR_MARKER = 'RP684STDERRDIRMARKER';
 const STDERR_URL_MARKER = 'RP684URLMARKER';
 
-const timeoutLine = (stderr: string): string | undefined =>
-  stderr.split('\n').find((line) => /did not finish within \d+ ms/.test(line));
+// RP-688: a calibrated `OVERRIDE_MS` still bounds every OTHER stubbed git
+// call `duplicate-work.mjs` makes before reaching the one call under
+// test — a `currentBranch` call ahead of the `remoteBranches` one under
+// test here, say — and any one of them can itself print a timeout line.
+// Picking the FIRST line matching `did not finish within … ms` therefore
+// is not necessarily the line FOR THE CALL UNDER TEST; `callPattern` narrows
+// to that one.
+const timeoutLine = (stderr: string, callPattern: RegExp): string | undefined =>
+  stderr
+    .split('\n')
+    .find((line) => /did not finish within \d+ ms/.test(line) && callPattern.test(line));
 
 describe('duplicate-work.mjs: a timed-out git child is named on stderr with its bound, never a path or a URL (review round 1, item 4)', () => {
-  it('currentBranch: names "rev-parse"/"abbrev-ref" and the configured bound, never the checkout directory', async () => {
-    const repo = await mkdtemp(path.join(tmpdir(), `${STDERR_DIR_MARKER}-currentbranch-`));
-    const initResult = await git(['init', '-q', '-b', 'master'], repo);
-    expect(initResult.code, initResult.out).toBe(0);
+  it(
+    'currentBranch: names "rev-parse"/"abbrev-ref" and the configured bound, never the checkout directory',
+    async () => {
+      const repo = await mkdtemp(path.join(tmpdir(), `${STDERR_DIR_MARKER}-currentbranch-`));
+      const initResult = await git(['init', '-q', '-b', 'master'], repo);
+      expect(initResult.code, initResult.out).toBe(0);
 
-    const markerPath = path.join(repo, 'git-reached.marker');
-    const originalPath = process.env.PATH ?? '';
-    const stub = await warmStub(
-      'git',
-      narrowGitHang("args[0] === 'rev-parse' && args.includes('--abbrev-ref')", originalPath),
-    );
-    stubs.push(stub);
+      const markerPath = path.join(repo, 'git-reached.marker');
+      const originalPath = process.env.PATH ?? '';
+      const stub = await warmStub(
+        'git',
+        narrowGitHang("args[0] === 'rev-parse' && args.includes('--abbrev-ref')", originalPath),
+      );
+      stubs.push(stub);
 
-    const result = await runBounded(
-      process.execPath,
-      [scriptPath('duplicate-work.mjs'), '--ticket', 'RP-9689', '--json'],
-      { cwd: repo, env: hermeticEnv(markerPath) },
-    );
+      const result = await runBounded(
+        process.execPath,
+        [scriptPath('duplicate-work.mjs'), '--ticket', 'RP-9689', '--json'],
+        { cwd: repo, env: hermeticEnv(markerPath) },
+      );
 
-    expect(existsSync(markerPath), `git was never invoked with --abbrev-ref: ${result.out}`).toBe(
-      true,
-    );
-    const line = timeoutLine(result.stderr);
-    expect(line, result.out).toBeDefined();
-    expect(line, result.out).toMatch(/rev-parse|abbrev-ref/);
-    expect(line, result.out).toContain(`${OVERRIDE_MS} ms`);
-    expect(result.stderr, result.out).not.toContain(STDERR_DIR_MARKER);
-  });
+      expect(existsSync(markerPath), `git was never invoked with --abbrev-ref: ${result.out}`).toBe(
+        true,
+      );
+      const line = timeoutLine(result.stderr, /rev-parse --abbrev-ref/);
+      expect(line, result.out).toBeDefined();
+      expect(line, result.out).toMatch(/rev-parse|abbrev-ref/);
+      expect(line, result.out).toContain(`${OVERRIDE_MS} ms`);
+      expect(result.stderr, result.out).not.toContain(STDERR_DIR_MARKER);
+    },
+    TEST_TIMEOUT_MS,
+  );
 
-  it('originStatus: names "remote"/"get-url" and the configured bound, never the origin URL or the checkout directory', async () => {
-    const repo = await mkdtemp(path.join(tmpdir(), `${STDERR_DIR_MARKER}-originstatus-`));
-    const initResult = await git(['init', '-q', '-b', 'master'], repo);
-    expect(initResult.code, initResult.out).toBe(0);
-    const remoteResult = await git(
-      ['remote', 'add', 'origin', `bogus://${STDERR_URL_MARKER}.example.invalid/acme/widgets.git`],
-      repo,
-    );
-    expect(remoteResult.code, remoteResult.out).toBe(0);
+  it(
+    'originStatus: names "remote"/"get-url" and the configured bound, never the origin URL or the checkout directory',
+    async () => {
+      const repo = await mkdtemp(path.join(tmpdir(), `${STDERR_DIR_MARKER}-originstatus-`));
+      const initResult = await git(['init', '-q', '-b', 'master'], repo);
+      expect(initResult.code, initResult.out).toBe(0);
+      const remoteResult = await git(
+        [
+          'remote',
+          'add',
+          'origin',
+          `bogus://${STDERR_URL_MARKER}.example.invalid/acme/widgets.git`,
+        ],
+        repo,
+      );
+      expect(remoteResult.code, remoteResult.out).toBe(0);
 
-    const markerPath = path.join(repo, 'git-reached.marker');
-    const originalPath = process.env.PATH ?? '';
-    const gitStub = await warmStub(
-      'git',
-      narrowGitHang(
-        "args[0] === 'remote' && args.includes('get-url') && args.includes('origin')",
-        originalPath,
-      ),
-    );
-    stubs.push(gitStub);
-    const ghStub = await warmStub('gh', EMPTY_GH_BODY);
-    stubs.push(ghStub);
+      const markerPath = path.join(repo, 'git-reached.marker');
+      const originalPath = process.env.PATH ?? '';
+      const gitStub = await warmStub(
+        'git',
+        narrowGitHang(
+          "args[0] === 'remote' && args.includes('get-url') && args.includes('origin')",
+          originalPath,
+        ),
+      );
+      stubs.push(gitStub);
+      const ghStub = await warmStub('gh', EMPTY_GH_BODY);
+      stubs.push(ghStub);
 
-    const result = await runBounded(
-      process.execPath,
-      [scriptPath('duplicate-work.mjs'), '--ticket', 'RP-9690', '--json'],
-      { cwd: repo, env: hermeticEnv(markerPath) },
-    );
+      const result = await runBounded(
+        process.execPath,
+        [scriptPath('duplicate-work.mjs'), '--ticket', 'RP-9690', '--json'],
+        { cwd: repo, env: hermeticEnv(markerPath) },
+      );
 
-    expect(
-      existsSync(markerPath),
-      `git was never invoked with remote get-url origin: ${result.out}`,
-    ).toBe(true);
-    const line = timeoutLine(result.stderr);
-    expect(line, result.out).toBeDefined();
-    expect(line, result.out).toMatch(/remote|get-url/);
-    expect(line, result.out).toContain(`${OVERRIDE_MS} ms`);
-    expect(result.stderr, result.out).not.toContain(STDERR_DIR_MARKER);
-    expect(result.stderr, result.out).not.toContain(STDERR_URL_MARKER);
-  });
+      expect(
+        existsSync(markerPath),
+        `git was never invoked with remote get-url origin: ${result.out}`,
+      ).toBe(true);
+      const line = timeoutLine(result.stderr, /remote get-url/);
+      expect(line, result.out).toBeDefined();
+      expect(line, result.out).toMatch(/remote|get-url/);
+      expect(line, result.out).toContain(`${OVERRIDE_MS} ms`);
+      expect(result.stderr, result.out).not.toContain(STDERR_DIR_MARKER);
+      expect(result.stderr, result.out).not.toContain(STDERR_URL_MARKER);
+    },
+    TEST_TIMEOUT_MS,
+  );
 
-  it('remoteBranches: names "ls-remote" and the configured bound, never the origin URL or the checkout directory', async () => {
-    const repo = await mkdtemp(path.join(tmpdir(), `${STDERR_DIR_MARKER}-remotebranches-`));
-    const initResult = await git(['init', '-q', '-b', 'master'], repo);
-    expect(initResult.code, initResult.out).toBe(0);
-    const remoteResult = await git(
-      ['remote', 'add', 'origin', `bogus://${STDERR_URL_MARKER}.example.invalid/acme/widgets.git`],
-      repo,
-    );
-    expect(remoteResult.code, remoteResult.out).toBe(0);
+  it(
+    'remoteBranches: names "ls-remote" and the configured bound, never the origin URL or the checkout directory',
+    async () => {
+      const repo = await mkdtemp(path.join(tmpdir(), `${STDERR_DIR_MARKER}-remotebranches-`));
+      const initResult = await git(['init', '-q', '-b', 'master'], repo);
+      expect(initResult.code, initResult.out).toBe(0);
+      const remoteResult = await git(
+        [
+          'remote',
+          'add',
+          'origin',
+          `bogus://${STDERR_URL_MARKER}.example.invalid/acme/widgets.git`,
+        ],
+        repo,
+      );
+      expect(remoteResult.code, remoteResult.out).toBe(0);
 
-    const markerPath = path.join(repo, 'git-reached.marker');
-    const originalPath = process.env.PATH ?? '';
-    const gitStub = await warmStub('git', narrowGitHang("args[0] === 'ls-remote'", originalPath));
-    stubs.push(gitStub);
-    const ghStub = await warmStub('gh', EMPTY_GH_BODY);
-    stubs.push(ghStub);
+      const markerPath = path.join(repo, 'git-reached.marker');
+      const originalPath = process.env.PATH ?? '';
+      const gitStub = await warmStub('git', narrowGitHang("args[0] === 'ls-remote'", originalPath));
+      stubs.push(gitStub);
+      const ghStub = await warmStub('gh', EMPTY_GH_BODY);
+      stubs.push(ghStub);
 
-    const result = await runBounded(
-      process.execPath,
-      [scriptPath('duplicate-work.mjs'), '--ticket', 'RP-9691', '--json'],
-      { cwd: repo, env: hermeticEnv(markerPath) },
-    );
+      const result = await runBounded(
+        process.execPath,
+        [scriptPath('duplicate-work.mjs'), '--ticket', 'RP-9691', '--json'],
+        { cwd: repo, env: hermeticEnv(markerPath) },
+      );
 
-    expect(existsSync(markerPath), `git was never invoked with ls-remote: ${result.out}`).toBe(
-      true,
-    );
-    const line = timeoutLine(result.stderr);
-    expect(line, result.out).toBeDefined();
-    expect(line, result.out).toMatch(/ls-remote/);
-    expect(line, result.out).toContain(`${OVERRIDE_MS} ms`);
-    expect(result.stderr, result.out).not.toContain(STDERR_DIR_MARKER);
-    expect(result.stderr, result.out).not.toContain(STDERR_URL_MARKER);
-  });
+      expect(existsSync(markerPath), `git was never invoked with ls-remote: ${result.out}`).toBe(
+        true,
+      );
+      const line = timeoutLine(result.stderr, /ls-remote/);
+      expect(line, result.out).toBeDefined();
+      expect(line, result.out).toMatch(/ls-remote/);
+      expect(line, result.out).toContain(`${OVERRIDE_MS} ms`);
+      expect(result.stderr, result.out).not.toContain(STDERR_DIR_MARKER);
+      expect(result.stderr, result.out).not.toContain(STDERR_URL_MARKER);
+    },
+    TEST_TIMEOUT_MS,
+  );
 
-  it('commonDirOf: names "git-common-dir"/"rev-parse" and the configured bound, never the checkout directory', async () => {
-    const repo = await mkdtemp(path.join(tmpdir(), `${STDERR_DIR_MARKER}-commondirof-`));
-    const initResult = await git(['init', '-q', '-b', 'master'], repo);
-    expect(initResult.code, initResult.out).toBe(0);
+  it(
+    'commonDirOf: names "git-common-dir"/"rev-parse" and the configured bound, never the checkout directory',
+    async () => {
+      const repo = await mkdtemp(path.join(tmpdir(), `${STDERR_DIR_MARKER}-commondirof-`));
+      const initResult = await git(['init', '-q', '-b', 'master'], repo);
+      expect(initResult.code, initResult.out).toBe(0);
 
-    const markerPath = path.join(repo, 'git-reached.marker');
-    const originalPath = process.env.PATH ?? '';
-    const gitStub = await warmStub(
-      'git',
-      narrowGitHang("args.includes('--git-common-dir')", originalPath),
-    );
-    stubs.push(gitStub);
+      const markerPath = path.join(repo, 'git-reached.marker');
+      const originalPath = process.env.PATH ?? '';
+      const gitStub = await warmStub(
+        'git',
+        narrowGitHang("args.includes('--git-common-dir')", originalPath),
+      );
+      stubs.push(gitStub);
 
-    const result = await runBounded(
-      process.execPath,
-      [scriptPath('duplicate-work.mjs'), '--ticket', 'RP-9692', '--json'],
-      { cwd: repo, env: hermeticEnv(markerPath) },
-    );
+      const result = await runBounded(
+        process.execPath,
+        [scriptPath('duplicate-work.mjs'), '--ticket', 'RP-9692', '--json'],
+        { cwd: repo, env: hermeticEnv(markerPath) },
+      );
 
-    expect(
-      existsSync(markerPath),
-      `git was never invoked with --git-common-dir: ${result.out}`,
-    ).toBe(true);
-    const line = timeoutLine(result.stderr);
-    expect(line, result.out).toBeDefined();
-    expect(line, result.out).toMatch(/git-common-dir|rev-parse/);
-    expect(line, result.out).toContain(`${OVERRIDE_MS} ms`);
-    expect(result.stderr, result.out).not.toContain(STDERR_DIR_MARKER);
-  });
+      expect(
+        existsSync(markerPath),
+        `git was never invoked with --git-common-dir: ${result.out}`,
+      ).toBe(true);
+      const line = timeoutLine(result.stderr, /rev-parse --git-common-dir/);
+      expect(line, result.out).toBeDefined();
+      expect(line, result.out).toMatch(/git-common-dir|rev-parse/);
+      expect(line, result.out).toContain(`${OVERRIDE_MS} ms`);
+      expect(result.stderr, result.out).not.toContain(STDERR_DIR_MARKER);
+    },
+    TEST_TIMEOUT_MS,
+  );
 
-  it('receipt check: names "check-ref-format" and the configured bound, never the checkout directory', async () => {
-    const repo = await mkdtemp(path.join(tmpdir(), `${STDERR_DIR_MARKER}-checkrefformat-`));
-    const initResult = await git(['init', '-q', '-b', 'master'], repo);
-    expect(initResult.code, initResult.out).toBe(0);
-    const ticket = 'RP-9693';
-    await mkdir(path.join(repo, '.git', 'rig-runner', 'handed-back'), { recursive: true });
-    await writeFile(
-      path.join(repo, '.git', 'rig-runner', 'handed-back', `${ticket}.json`),
-      JSON.stringify({ branch: `runner/${ticket}-owned`, headSha: '0'.repeat(40) }),
-    );
+  it(
+    'receipt check: names "check-ref-format" and the configured bound, never the checkout directory',
+    async () => {
+      const repo = await mkdtemp(path.join(tmpdir(), `${STDERR_DIR_MARKER}-checkrefformat-`));
+      const initResult = await git(['init', '-q', '-b', 'master'], repo);
+      expect(initResult.code, initResult.out).toBe(0);
+      const ticket = 'RP-9693';
+      await mkdir(path.join(repo, '.git', 'rig-runner', 'handed-back'), { recursive: true });
+      await writeFile(
+        path.join(repo, '.git', 'rig-runner', 'handed-back', `${ticket}.json`),
+        JSON.stringify({ branch: `runner/${ticket}-owned`, headSha: '0'.repeat(40) }),
+      );
 
-    const markerPath = path.join(repo, 'git-reached.marker');
-    const originalPath = process.env.PATH ?? '';
-    const gitStub = await warmStub(
-      'git',
-      narrowGitHang("args[0] === 'check-ref-format'", originalPath),
-    );
-    stubs.push(gitStub);
+      const markerPath = path.join(repo, 'git-reached.marker');
+      const originalPath = process.env.PATH ?? '';
+      const gitStub = await warmStub(
+        'git',
+        narrowGitHang("args[0] === 'check-ref-format'", originalPath),
+      );
+      stubs.push(gitStub);
 
-    const result = await runBounded(
-      process.execPath,
-      [scriptPath('duplicate-work.mjs'), '--ticket', ticket, '--json'],
-      { cwd: repo, env: hermeticEnv(markerPath) },
-    );
+      const result = await runBounded(
+        process.execPath,
+        [scriptPath('duplicate-work.mjs'), '--ticket', ticket, '--json'],
+        { cwd: repo, env: hermeticEnv(markerPath) },
+      );
 
-    expect(
-      existsSync(markerPath),
-      `git was never invoked with check-ref-format: ${result.out}`,
-    ).toBe(true);
-    const line = timeoutLine(result.stderr);
-    expect(line, result.out).toBeDefined();
-    expect(line, result.out).toMatch(/check-ref-format/);
-    expect(line, result.out).toContain(`${OVERRIDE_MS} ms`);
-    expect(result.stderr, result.out).not.toContain(STDERR_DIR_MARKER);
-  }, 20_000);
+      expect(
+        existsSync(markerPath),
+        `git was never invoked with check-ref-format: ${result.out}`,
+      ).toBe(true);
+      const line = timeoutLine(result.stderr, /check-ref-format/);
+      expect(line, result.out).toBeDefined();
+      expect(line, result.out).toMatch(/check-ref-format/);
+      expect(line, result.out).toContain(`${OVERRIDE_MS} ms`);
+      expect(result.stderr, result.out).not.toContain(STDERR_DIR_MARKER);
+    },
+    TEST_TIMEOUT_MS,
+  );
 });
 
 // --- Review round 2 (code/security/prose reviewers), item 2 ----------------

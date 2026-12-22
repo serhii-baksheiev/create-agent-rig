@@ -76,6 +76,23 @@ is accepted or frozen. Entries are added here as their changes merge.
   RULEBOOK_PREFIXES entry is covered by exactly one representative test
   path", absent in a generated rig).
 
+- **Windows CI: a second ground for the one rerun.** A Windows job may be
+  re-requested once when every failing test is in a file the candidate does
+  not change, the same job passed on the default branch, and each failure
+  is diagnosed on the item; the two grounds share one rerun per head and
+  job. A session procedure with no mechanism behind it
+  (`docs/decisions/windows-ci-convergence.md`, "Failures outside the
+  change").
+- **RP-690 — file identity is compared as 64-bit integers.** The
+  replaced-file checks in `lib/item-records.mjs`, `run-state.mjs`,
+  `evidence-attach.mjs`, `lib/claim-records.mjs` and `check-run.mjs`
+  compared `ino`/`dev` as JavaScript Numbers, so two distinct file ids
+  above 2^53 could compare equal. They now read them as BigInt, and
+  `assertRepositoryDirectory` is exported from `lib/claim-records.mjs`
+  — `test/template/file-identity-bigint.test.ts` and the 64-bit-collapse
+  tests in `item-records.test.ts`, `evidence-attach.test.ts` and
+  `check-run-graceful.test.ts`.
+
 ## 1.8.0
 
 **1.8.0 — "Runner Preview & Stabilization" — is additive on the 1.7 line.**

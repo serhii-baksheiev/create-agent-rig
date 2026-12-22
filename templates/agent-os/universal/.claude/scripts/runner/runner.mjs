@@ -24,6 +24,7 @@ import {
   readFileSync,
   readdirSync,
   realpathSync,
+  rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
@@ -47,7 +48,8 @@ import { attributeDefaultMove } from './attribution.mjs';
 import {
   argvDigest,
   buildClaudeArgv,
-  buildPrompt, exceedsCeiling,
+  buildPrompt,
+  exceedsCeiling,
   minimalChildEnv,
   readClaudeToken,
   readCredentialFile,
@@ -59,6 +61,7 @@ import { outcomeOf } from './observer.mjs';
 import { compileScope } from './scope.mjs';
 import { release } from './attempts.mjs';
 import { RULEBOOK_PREFIXES, clearUnattended, readUnattended, writeUnattended } from '../unattended-flag.mjs';
+import { sweepVariants } from '../lib/secrets.mjs';
 import { stopClassOf } from './stop-class.mjs';
 import { verifyAttemptDiff } from './verify.mjs';
 
@@ -413,26 +416,44 @@ export const runAttempt = async (ctx, ports) => {
     return { ...outcome, stop: true };
   }
 
+  // A throw from registering or waiting on the check-run child still runs
+  // the attempt-records sweep once; the same error is then rethrown.
+  const sweepOnceThenRethrow = async (error) => {
+    if (typeof ports.sweepAttemptRecords === 'function') {
+      try {
+        await ports.sweepAttemptRecords();
+      } catch {
+        // the original error above still wins
+      }
+    }
+    throw error;
+  };
+
   let spawned;
-  const armed = await runUnattendedAttempt(ctx, {
-    attempts: ports.attempts,
-    unattended: ports.unattended,
-    run: async () => {
-      await ports.attempts.recordEffectStarted({
-        commonDir: ctx.commonDir,
-        item: ctx.item,
-        effectStarted: { token: ctx.token, ...ports.effectStarted },
-      });
-      spawned = await ports.child.run('check-run', [], { env: ports.env ?? process.env });
-      await ports.attempts.register({
-        commonDir: ctx.commonDir,
-        item: ctx.item,
-        token: ctx.token,
-        checkRunPid: spawned.pid,
-        startTime: ports.now(),
-      });
-    },
-  });
+  let armed;
+  try {
+    armed = await runUnattendedAttempt(ctx, {
+      attempts: ports.attempts,
+      unattended: ports.unattended,
+      run: async () => {
+        await ports.attempts.recordEffectStarted({
+          commonDir: ctx.commonDir,
+          item: ctx.item,
+          effectStarted: { token: ctx.token, ...ports.effectStarted },
+        });
+        spawned = await ports.child.run('check-run', [], { env: ports.env ?? process.env });
+        await ports.attempts.register({
+          commonDir: ctx.commonDir,
+          item: ctx.item,
+          token: ctx.token,
+          checkRunPid: spawned.pid,
+          startTime: ports.now(),
+        });
+      },
+    });
+  } catch (error) {
+    await sweepOnceThenRethrow(error);
+  }
   if (armed.verdict !== 'armed') {
     const outcome = { outcome: 'hold', reason: armed.reason ?? 'unattended-flag-not-owned' };
     await retainTerminal(outcome);
@@ -447,13 +468,44 @@ export const runAttempt = async (ctx, ports) => {
   process.once('SIGINT', interrupt);
   let checkResult;
   try {
-    checkResult = await ports.child.wait(spawned);
-  } finally {
-    process.removeListener('SIGINT', interrupt);
+    try {
+      checkResult = await ports.child.wait(spawned);
+    } finally {
+      process.removeListener('SIGINT', interrupt);
+    }
+  } catch (error) {
+    await sweepOnceThenRethrow(error);
   }
   const stopClass = stopClassOf(checkResult, { interrupted });
+
+  // The attempt directory is searched for the configured credential
+  // before any terminal reason is decided.
+  let recordsSweep;
+  let recordsReason = null;
+  if (typeof ports.sweepAttemptRecords === 'function') {
+    recordsSweep = await ports.sweepAttemptRecords();
+    recordsReason =
+      recordsSweep?.outcome === 'hit'
+        ? 'credential-in-attempt-records'
+        : recordsSweep?.outcome === 'unreadable'
+          ? 'attempt-records-unreadable'
+          : recordsSweep?.outcome === 'bound'
+            ? 'attempt-records-bound'
+            : null;
+  }
+  const recordsOutcomeFields =
+    recordsReason === 'credential-in-attempt-records' ? { recordsRemoved: recordsSweep.recordsRemoved } : {};
+
   if (!interrupted && checkResult === null && (await ports.child.detachedLiveness?.(spawned)) === 'unknown') {
-    const outcome = { outcome: 'hold', reason: 'detached-liveness-unknown', stopClass: stopClass.class };
+    const outcome = recordsReason
+      ? {
+          outcome: 'hold',
+          reason: recordsReason,
+          stopClass: stopClass.class,
+          detachedLiveness: 'unknown',
+          ...recordsOutcomeFields,
+        }
+      : { outcome: 'hold', reason: 'detached-liveness-unknown', stopClass: stopClass.class };
     await retainTerminal(outcome);
     return { ...outcome, stop: true };
   }
@@ -507,12 +559,18 @@ export const runAttempt = async (ctx, ports) => {
     }
   }
 
+  if (recordsReason) {
+    terminalOutcome = { outcome: 'hold', reason: recordsReason, stopClass: stopClass.class, ...recordsOutcomeFields };
+  }
+
   // RP-619 P4 (owner ruling c25930 (a); rationale: `snapshotRunnerScripts`'s
   // own header comment, below `handBackNativeAttempt`). Re-checking HERE,
   // before `ports.checks.runOutsideChecks()` spawns anything AND before any
   // early hold below is returned, means a mismatch holds the attempt as
   // `runner-scripts-changed` — superseding whatever reason an early hold
-  // would otherwise carry — and runs not even ONE configured DoD check
+  // would otherwise carry, except a credential already found in the
+  // attempt's own records above, which stays `credential-in-attempt-records`
+  // — and runs not even ONE configured DoD check
   // (`test/template/runner-cli.test.ts`, absent in a generated rig, ›
   // "holds runner-scripts-changed and spawns no DoD check when the session
   // edits the main checkout's check-run.mjs", › "holds runner-scripts-changed
@@ -524,7 +582,12 @@ export const runAttempt = async (ctx, ports) => {
   // changes only files inside its own attempt worktree", pins that an
   // ordinary worktree-only change never trips this.
   if (typeof ports.verifyScripts === 'function' && (await ports.verifyScripts())?.ok !== true) {
-    const outcome = { outcome: 'hold', reason: 'runner-scripts-changed' };
+    const outcome =
+      recordsReason === 'credential-in-attempt-records'
+        ? { outcome: 'hold', reason: recordsReason, runnerScriptsChanged: true, ...recordsOutcomeFields }
+        : recordsReason
+          ? { outcome: 'hold', reason: 'runner-scripts-changed', attemptRecords: recordsSweep.outcome }
+          : { outcome: 'hold', reason: 'runner-scripts-changed' };
     await retainTerminal(outcome);
     return { ...outcome, stop: true };
   }
@@ -564,6 +627,9 @@ export const runAttempt = async (ctx, ports) => {
     return {
       outcome: terminalOutcome.outcome,
       reason: terminalOutcome.reason,
+      // `recordsOutcomeFields` is only ever non-empty for this one reason,
+      // so no other terminal outcome's returned shape gains a field here.
+      ...(terminalOutcome.reason === 'credential-in-attempt-records' ? recordsOutcomeFields : {}),
       stop:
         terminalJournaled === false ||
         interrupted ||
@@ -582,7 +648,11 @@ export const runAttempt = async (ctx, ports) => {
   // routed through `outcomeOf`, whose own hold vocabulary is a different,
   // closed set — and `stop` is `true` only for `secret-in-diff` and
   // `diff-unverifiable`; every other refusal (`item-scope-missing`,
-  // `diff-out-of-scope`) lets the next queue item be attempted.
+  // `diff-out-of-scope`) lets the next queue item be attempted. The attempt
+  // directory's own credential sweep (`credential-in-attempt-records`,
+  // `attempt-records-unreadable`, `attempt-records-bound`) is a separate,
+  // earlier seam — `ports.sweepAttemptRecords`, above — and never reaches
+  // this refusal list at all.
   let verifiedHead = null;
   if (typeof ports.verifyAttemptDiff === 'function') {
     const verification = await ports.verifyAttemptDiff();
@@ -729,7 +799,13 @@ export const reconcileRunner = async (
 
   for (const record of attempts.listRecords({ commonDir })) {
     if (record.terminal) {
-      if (record.terminal.outcome?.reason === 'detached-liveness-unknown') return { stop: true };
+      // A sweep finding can replace the reason; `detachedLiveness` then
+      // carries the unresolved liveness.
+      if (
+        record.terminal.outcome?.reason === 'detached-liveness-unknown' ||
+        record.terminal.outcome?.detachedLiveness === 'unknown'
+      )
+        return { stop: true };
       if (record.terminal.outcome?.stopClass === 'found-reaped') {
         retainedTerminal = true;
         continue;
@@ -832,7 +908,7 @@ const gitResult = (args, cwd) => {
         cwd,
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'pipe'],
-        // RP-619 r4 S2 round 2: the same minimal allowlist S1 gives a DoD
+        // RP-619 r4 S2: the same minimal allowlist S1 gives a DoD
         // check (reused, not re-spelled), never the runner's full ambient
         // `process.env` — `withoutGitLocation` still strips `GIT_DIR` et al.
         // on top, though the allowlist never carries one of those names.
@@ -1243,6 +1319,113 @@ const scriptsUnchanged = (root, baseline) => {
   }
 };
 
+// RP-683 — a session that writes a configured credential into a file inside
+// its own attempt directory, never committed or pushed, reaches no sweep at
+// all unless the attempt directory itself is searched. Bounded (entry count,
+// bytes per file) and never follows a symlink: `.claude/rules/invariants.md`'s
+// "a guard that fails open must do provably bounded work" — every directory
+// entry (file or directory) counts against the entry bound, so many empty
+// directories cross it exactly as many files would. Three distinct, mutually
+// exclusive outcomes, never collapsed into one: `hit` (a credential value
+// found; removal of every matched file is attempted before this returns,
+// and the outcome carries `recordsRemoved: true` only when every one of
+// them succeeded), `unreadable` (an entry
+// could not be listed, stat'ed or read — nothing is removed, since nothing
+// was confirmed clean or matched), and `bound` (the entry-count or
+// per-file-byte limit was crossed — nothing is removed; an oversized or
+// over-counted tree is held, never silently trimmed).
+const MAX_ATTEMPT_RECORDS_ENTRIES = 2000;
+const MAX_ATTEMPT_RECORDS_FILE_BYTES = 10 * 1024 * 1024;
+
+const sweepAttemptDirectoryForSecrets = ({ attemptDir, tokenValues }) => {
+  const variants = sweepVariants(tokenValues);
+  if (variants.length === 0) return { outcome: 'clean' };
+
+  const matches = [];
+  let entryCount = 0;
+  let outcome = null;
+
+  const walk = (dir) => {
+    if (outcome) return;
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      outcome = 'unreadable';
+      return;
+    }
+    for (const entry of entries) {
+      if (outcome) return;
+      // Never followed, in either direction — a symlinked entry is simply
+      // excluded from this sweep, never read, recursed through, or counted.
+      if (entry.isSymbolicLink()) continue;
+      entryCount += 1;
+      if (entryCount > MAX_ATTEMPT_RECORDS_ENTRIES) {
+        outcome = 'bound';
+        return;
+      }
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      let size;
+      try {
+        size = statSync(full).size;
+      } catch {
+        outcome = 'unreadable';
+        return;
+      }
+      if (size > MAX_ATTEMPT_RECORDS_FILE_BYTES) {
+        outcome = 'bound';
+        return;
+      }
+      let text;
+      try {
+        text = readFileSync(full, 'utf8');
+      } catch {
+        outcome = 'unreadable';
+        return;
+      }
+      if (variants.some((variant) => text.includes(variant))) matches.push(full);
+    }
+  };
+  walk(attemptDir);
+
+  if (outcome) return { outcome };
+  if (matches.length === 0) return { outcome: 'clean' };
+
+  let recordsRemoved = true;
+  for (const file of matches) {
+    try {
+      rmSync(file, { force: true });
+    } catch {
+      // the hold below still stands either way — `recordsRemoved: false`
+      // carries the failed removal to the terminal record instead.
+      recordsRemoved = false;
+    }
+  }
+  return { outcome: 'hit', recordsRemoved };
+};
+
+// Message overrides naming `opencodeKeyFile`, never `claudeTokenFile` —
+// `config.mjs` never lets this setting coexist with `claudeTokenFile`.
+// Shared by the read below and the mid-attempt rotation re-read
+// (`verifyAttemptDiffPort`'s own `rotatedOpencodeKey`), one message set
+// rather than two copies. RP-683: `minLength: 16` refuses a
+// trivially short value at attempt start, before `opencode` is ever
+// invoked — `readCredentialFile` otherwise accepts any single non-empty
+// line, however short.
+const OPENCODE_KEY_FILE_MESSAGES = {
+  notRegularMessage: 'opencodeKeyFile must be a regular file, not a symlink',
+  modeMessage: 'opencodeKeyFile must be readable by its owner only (mode 0600 or stricter)',
+  sizeMessage: 'opencodeKeyFile exceeds its size bound',
+  invalidLineMessage: 'opencodeKeyFile must contain exactly one non-empty line',
+  minLength: 16,
+  shortMessage: 'opencodeKeyFile must be at least 16 characters',
+};
+
 const runCliAttempt = async ({
   root,
   configPath,
@@ -1258,7 +1441,9 @@ const runCliAttempt = async ({
     typeof config.claudeTokenFile === 'string' ? await readClaudeToken(config.claudeTokenFile) : undefined;
   // Joins the pushed-diff credential search; the dispatcher reads the file itself.
   const opencodeKey =
-    typeof config.opencodeKeyFile === 'string' ? await readCredentialFile(config.opencodeKeyFile) : undefined;
+    typeof config.opencodeKeyFile === 'string'
+      ? await readCredentialFile(config.opencodeKeyFile, OPENCODE_KEY_FILE_MESSAGES)
+      : undefined;
   const commonDir = commonDirOf(root);
   attemptRecordPathOf(commonDir, ticket.id);
   const token = randomUUID();
@@ -1521,6 +1706,27 @@ const runCliAttempt = async ({
   // check runs (`runAttempt`'s own `ports.verifyAttemptDiff` seam, above).
   // `scopeKey`/`itemConfig` are the same lookup `ctx.allow` above already made.
   const verifyAttemptDiffPort = async () => {
+    // RP-683 — immediately before the pushed-diff sweep below,
+    // re-read `opencodeKeyFile`: a rotation that happened strictly after
+    // this process's own earlier read (above, before the session) is
+    // otherwise a value the sweep has never heard of. A re-read that fails
+    // the file's own rules never fails the attempt for that alone — only
+    // the value already read at the start keeps being swept. The attempt
+    // directory itself is already swept generically, in `runAttempt`
+    // (`ports.sweepAttemptRecords`, below), using the un-rotated value,
+    // before this port is reached.
+    let rotatedOpencodeKey;
+    if (typeof config.opencodeKeyFile === 'string') {
+      try {
+        rotatedOpencodeKey = await readCredentialFile(config.opencodeKeyFile, OPENCODE_KEY_FILE_MESSAGES);
+      } catch {
+        // keep sweeping the value already read at the start only.
+      }
+    }
+    const tokenValues = [claudeToken, opencodeKey, rotatedOpencodeKey].filter(
+      (value) => typeof value === 'string',
+    );
+
     if (!itemConfig) return { refused: 'item-scope-missing', stop: false };
 
     const compiled = compileScope(itemConfig.scope);
@@ -1556,7 +1762,7 @@ const runCliAttempt = async ({
       base: ctx.baseSha,
       head: expectedHead,
       scope: compiled.scope,
-      tokenValues: [claudeToken, opencodeKey].filter((value) => typeof value === 'string'),
+      tokenValues,
       // RP-685: the selected item's own allow list, or none at all —
       // `verifyAttemptDiff` itself refuses any rulebook path when this is
       // empty, never defaulting one open.
@@ -1589,6 +1795,18 @@ const runCliAttempt = async ({
     // the block above `runCliAttempt` for the full rationale and the tests
     // it drives.
     verifyScripts: () => ({ ok: scriptsUnchanged(root, scriptsSnapshot) }),
+    // RP-683 — the attempt directory itself, swept from `runAttempt` before
+    // any terminal reason is decided:
+    // a credential left in a file there, never committed or pushed, is a
+    // leak no diff-only sweep can see. Uses the un-rotated `claudeToken`/
+    // `opencodeKey` read at attempt start — a rotation strictly after this
+    // process's own read is still caught by the pushed-diff sweep's own
+    // re-read (`verifyAttemptDiffPort`'s `rotatedOpencodeKey`, above).
+    sweepAttemptRecords: () =>
+      sweepAttemptDirectoryForSecrets({
+        attemptDir,
+        tokenValues: [claudeToken, opencodeKey].filter((value) => typeof value === 'string'),
+      }),
     verifyAttemptDiff: verifyAttemptDiffPort,
     readDigest: () => JSON.parse(readFileSync(join(attemptDir, 'session-digest.json'), 'utf8')),
     effectStarted,

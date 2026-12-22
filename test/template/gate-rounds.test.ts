@@ -59,6 +59,13 @@ const { createStageDiagnostics } = await import(
   pathToFileURL(path.join(repoRoot, 'test/template/lib/stage-diagnostics.mjs')).href
 );
 
+/** The opposite of `onlyOnWindows()` — see check-run.test.ts's own copy of this helper for why it stays local rather than moving to env.ts. */
+const onlyOnPosix = (): { ok: boolean; reason: string } => ({
+  ok: process.platform !== 'win32',
+  reason:
+    'RP-682 comment 26298, mechanism 2: Windows can reuse a just-freed PID inside this window; the mocked-probe case covers recovery there instead',
+});
+
 /** A counts file in its own directory, so nothing here can touch the checkout. */
 const roundsFile = async (contents?: unknown): Promise<string> => {
   const dir = await mkdtemp(path.join(tmpdir(), 'gate-rounds-'));
@@ -1198,15 +1205,47 @@ describe('the counter is shared with every worktree, and on Windows a reader can
       });
 
       // Removing only the marker restores the ordinary dead-owner recovery.
-      await rm(reclaimMarker);
-      expect(
-        recordEvidenceGateRound({
-          branch,
-          roundsPath,
-          evidenceIdentity: 'recovered-writer',
-          max: 2,
-        }),
-      ).toEqual({ rounds: 2, recorded: true });
+      // RP-688 (RP-682 comment 26298, mechanism 2): the real OS fact "this PID
+      // is dead" is not provable here — the kernel can hand the killed writer's
+      // PID to an unrelated process before this probe runs, which would make
+      // `ownerIsConfirmedDead` answer `false` for a reason that has nothing to
+      // do with the recovery code under test. So the probe's answer is
+      // injected through the same seam the probe-error tests below use
+      // (`process.kill` itself): "dead" for this exact pid, passed through
+      // for every other pid or signal. This is what makes the test assert the
+      // recovery mechanism rather than the kernel's PID allocator.
+      const realKill = process.kill.bind(process);
+      const diedPid = child.pid;
+      // Evidence, not assertion: what the real OS says about this exact pid
+      // right now, kept for every platform's run (RP-688).
+      try {
+        realKill(diedPid as number, 0);
+        console.info('killed-writer real probe: no error');
+      } catch (probeError) {
+        const code = (probeError as NodeJS.ErrnoException)?.code ?? 'no error';
+        console.info(`killed-writer real probe: ${code}`);
+      }
+      process.kill = ((pid: number, signal?: string | number) => {
+        if (pid === diedPid && signal === 0) {
+          throw Object.assign(new Error('ESRCH: no such process (injected, RP-688)'), {
+            code: 'ESRCH',
+          });
+        }
+        return realKill(pid, signal);
+      }) as typeof process.kill;
+      try {
+        await rm(reclaimMarker);
+        expect(
+          recordEvidenceGateRound({
+            branch,
+            roundsPath,
+            evidenceIdentity: 'recovered-writer',
+            max: 2,
+          }),
+        ).toEqual({ rounds: 2, recorded: true });
+      } finally {
+        process.kill = realKill;
+      }
       expect(gateRoundsFor({ branch, roundsPath })).toBe(2);
       expect(
         gateRoundEvidenceRecorded({ branch, roundsPath, evidenceIdentity: 'seed-receipt' }),
@@ -1227,6 +1266,126 @@ describe('the counter is shared with every worktree, and on Windows a reader can
         }),
       ).toEqual({ rounds: 3, spent: 2, recorded: false, exhausted: true });
       expect(existsSync(lockPath)).toBe(false);
+    } finally {
+      if (criticalSectionAcquired && child?.exitCode === null) child.kill('SIGKILL');
+      await removeFixture(root);
+    }
+  });
+
+  // RP-688: the test above injects the liveness probe's answer so recovery is
+  // independent of the kernel's PID allocator. This one keeps a single,
+  // unmocked real-process case of the same recovery, on platforms where PID
+  // reuse inside this short a window is not the known failure mode (the
+  // Windows case is RP-682 comment 26298, mechanism 2) — so "the probe can
+  // really observe a dead PID and recover" still has one true end-to-end
+  // witness, not only the injected one.
+  it('recovers a killed writer lock using the real OS liveness probe, on a platform where PID reuse here is not the known failure mode', async (ctx) => {
+    skipUnless(ctx, onlyOnPosix().ok, onlyOnPosix().reason);
+    const root = await mkdtemp(path.join(tmpdir(), 'rp688-real-probe-recovery-'));
+    const roundsPath = path.join(root, 'gate-rounds.json');
+    const lockPath = `${roundsPath}.lock`;
+    const markerPath = path.join(root, 'writer-held');
+    const preloadPath = path.join(root, 'pause-after-counter-lock.cjs');
+    const branch = 'fix/rp-688-real-probe';
+    const seedReceipt = '\u0000rig:gate-round-evidence:["fix/rp-688-real-probe","seed-receipt"]';
+    const seeded = { [branch]: 1, [seedReceipt]: 1 };
+    let child: ChildProcess | undefined;
+    let criticalSectionAcquired = false;
+
+    try {
+      await writeFile(roundsPath, JSON.stringify(seeded));
+      await writeFile(
+        preloadPath,
+        [
+          "const fs = require('node:fs');",
+          "const { syncBuiltinESMExports } = require('node:module');",
+          'const closeSync = fs.closeSync;',
+          'let paused = false;',
+          'fs.closeSync = (descriptor) => {',
+          '  const result = closeSync(descriptor);',
+          '  const owner = fs.existsSync(process.env.RP688_LOCK_PATH)',
+          "    ? fs.readFileSync(process.env.RP688_LOCK_PATH, 'utf8')",
+          "    : '';",
+          '  if (!paused && /^(0|[1-9]\\d*):[\\da-f]{16}$/.test(owner)) {',
+          '    paused = true;',
+          "    fs.writeFileSync(process.env.RP688_LOCK_MARKER, 'owned\\n');",
+          '    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5_000);',
+          '  }',
+          '  return result;',
+          '};',
+          'syncBuiltinESMExports();',
+          '',
+        ].join('\n'),
+      );
+      const moduleUrl = pathToFileURL(path.join(queueDir, 'gate-rounds.mjs')).href;
+      child = spawn(
+        process.execPath,
+        [
+          '--input-type=module',
+          '--eval',
+          `import { recordEvidenceGateRound } from ${JSON.stringify(moduleUrl)}; recordEvidenceGateRound({ branch: ${JSON.stringify(branch)}, roundsPath: process.env.RP688_COUNTER_PATH, evidenceIdentity: 'crashed-writer', max: 2 });`,
+        ],
+        {
+          env: {
+            ...process.env,
+            NODE_OPTIONS: `--require=${preloadPath}`,
+            RP688_COUNTER_PATH: roundsPath,
+            RP688_LOCK_PATH: lockPath,
+            RP688_LOCK_MARKER: markerPath,
+          },
+          stdio: 'ignore',
+        },
+      );
+
+      const markerDeadline = Date.now() + 5_000;
+      while (
+        !existsSync(markerPath) &&
+        child.exitCode === null &&
+        child.signalCode === null &&
+        Date.now() < markerDeadline
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      expect(
+        existsSync(markerPath),
+        child.exitCode !== null || child.signalCode !== null
+          ? 'the writer exited without recording a canonical counter-lock owner'
+          : 'timed out waiting for the writer to record a canonical counter-lock owner',
+      ).toBe(true);
+      criticalSectionAcquired = true;
+
+      const childExited = new Promise<void>((resolve, reject) => {
+        child!.once('close', () => resolve());
+        child!.once('error', reject);
+      });
+      expect(child.kill('SIGKILL')).toBe(true);
+      await Promise.race([
+        childExited,
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('killed writer did not exit within 5 seconds')), 5_000),
+        ),
+      ]);
+
+      const { gateRoundEvidenceRecorded, gateRoundsFor, recordEvidenceGateRound } =
+        await load('gate-rounds.mjs');
+
+      // No injected probe here: this call stakes its result on the real OS
+      // confirming this real child's exact PID is gone.
+      expect(
+        recordEvidenceGateRound({
+          branch,
+          roundsPath,
+          evidenceIdentity: 'recovered-writer',
+          max: 2,
+        }),
+      ).toEqual({ rounds: 2, recorded: true });
+      expect(gateRoundsFor({ branch, roundsPath })).toBe(2);
+      expect(
+        gateRoundEvidenceRecorded({ branch, roundsPath, evidenceIdentity: 'seed-receipt' }),
+      ).toBe(true);
+      expect(
+        gateRoundEvidenceRecorded({ branch, roundsPath, evidenceIdentity: 'recovered-writer' }),
+      ).toBe(true);
     } finally {
       if (criticalSectionAcquired && child?.exitCode === null) child.kill('SIGKILL');
       await removeFixture(root);
@@ -1406,6 +1565,928 @@ describe('the counter is shared with every worktree, and on Windows a reader can
       );
       expect(await readFile(roundsPath, 'utf8')).toBe(JSON.stringify({ [branch]: 1 }));
       expect(await readFile(lockPath, 'utf8')).toBe(owner);
+    } finally {
+      await removeFixture(root);
+    }
+  });
+
+  // RP-688 (RP-682 comment 26298, mechanism 2): the refusal above is one generic
+  // sentence regardless of why reclaim did not happen. These pin a stable,
+  // short word per refusing branch in the thrown message, so the branch that
+  // actually fired is named rather than inferred.
+  it.each([
+    ['malformed', 'unattributable-owner', /\bmalformed\b/i],
+    ['live', `${process.pid}:${'cafe'.repeat(4)}`, /\blive\b/i],
+  ] as const)(
+    'names the %s branch in the refusal, not just that the lock remained held',
+    async (label, owner, branchWord) => {
+      const root = await mkdtemp(path.join(tmpdir(), 'rp688-branch-word-'));
+      const roundsPath = path.join(root, 'gate-rounds.json');
+      const lockPath = `${roundsPath}.lock`;
+      const branch = `fix/rp-688-branch-word-${label}`;
+
+      try {
+        const { recordEvidenceGateRound } = await load('gate-rounds.mjs');
+        await writeFile(roundsPath, JSON.stringify({ [branch]: 1 }));
+        await writeFile(lockPath, owner);
+        let thrown: unknown;
+        try {
+          recordEvidenceGateRound({
+            branch,
+            roundsPath,
+            evidenceIdentity: `must-not-count-${label}`,
+            max: 2,
+          });
+        } catch (error) {
+          thrown = error;
+        }
+        const message = String((thrown as Error | undefined)?.message);
+        expect(thrown, label).toBeInstanceOf(Error);
+        expect(message, label).toMatch(branchWord);
+      } finally {
+        await removeFixture(root);
+      }
+    },
+  );
+
+  it('names the live branch as returning without an error code, not an errno', async () => {
+    // The prefix deliberately avoids the words this test checks for (so the
+    // lock path embedded in the message cannot satisfy the assertion by itself).
+    const root = await mkdtemp(path.join(tmpdir(), 'rp688-no-errno-fixture-'));
+    const roundsPath = path.join(root, 'gate-rounds.json');
+    const lockPath = `${roundsPath}.lock`;
+    const branch = 'fix/rp-688-live-no-code';
+
+    try {
+      const { recordEvidenceGateRound } = await load('gate-rounds.mjs');
+      await writeFile(roundsPath, JSON.stringify({ [branch]: 1 }));
+      await writeFile(lockPath, `${process.pid}:${'cafe'.repeat(4)}`);
+      let thrown: unknown;
+      try {
+        recordEvidenceGateRound({
+          branch,
+          roundsPath,
+          evidenceIdentity: 'must-not-count-live-no-code',
+          max: 2,
+        });
+      } catch (error) {
+        thrown = error;
+      }
+      const message = String((thrown as Error | undefined)?.message);
+      // Scoped to the parenthesised reason, not the whole message: the message
+      // also carries the lock's own path, and a mkdtemp suffix there could
+      // otherwise collide with the errno check below by accident.
+      const reasonMatch = message.match(/absent \(([^)]*)\)/);
+      expect(reasonMatch, message).not.toBeNull();
+      const reason = reasonMatch![1];
+      // "returned without error" is the owner's own phrasing for the alive case;
+      // no errno (EPERM, ESRCH, ...) belongs in this reason, because the probe
+      // never threw one.
+      expect(reason).toMatch(/without error|no error/i);
+      expect(reason).not.toMatch(/\bE[A-Z]{2,}\b/);
+    } finally {
+      await removeFixture(root);
+    }
+  });
+
+  it('names the probe-error branch and the exact kill error code, not a hardcoded one', async () => {
+    // The prefix deliberately avoids "probe"/"error" (so the lock path embedded
+    // in the message cannot satisfy the branch-word assertion by itself).
+    const root = await mkdtemp(path.join(tmpdir(), 'rp688-denied-liveness-check-'));
+    const roundsPath = path.join(root, 'gate-rounds.json');
+    const lockPath = `${roundsPath}.lock`;
+    const preloadPath = path.join(root, 'deny-counter-owner-probe.cjs');
+    const branch = 'fix/rp-688-probe-error-code';
+    const owner = `${process.pid}:${'bead'.repeat(4)}`;
+    const moduleUrl = pathToFileURL(path.join(queueDir, 'gate-rounds.mjs')).href;
+    // Deliberately NOT the EPERM already exercised elsewhere in this file: if the
+    // message hardcoded that one code, this would catch it.
+    const injectedCode = 'EACCES';
+
+    try {
+      await writeFile(roundsPath, JSON.stringify({ [branch]: 1 }));
+      await writeFile(lockPath, owner);
+      await writeFile(
+        preloadPath,
+        [
+          'const kill = process.kill;',
+          'process.kill = (pid, signal) => {',
+          '  if (String(pid) === process.env.RP688_PROBE_PID && signal === 0) {',
+          `    throw Object.assign(new Error('injected liveness probe denial'), { code: ${JSON.stringify(injectedCode)} });`,
+          '  }',
+          '  return kill(pid, signal);',
+          '};',
+          '',
+        ].join('\n'),
+      );
+      const result = await new Promise<{ code: number; stdout: string; stderr: string }>(
+        (resolve) => {
+          execFile(
+            process.execPath,
+            [
+              '--input-type=module',
+              '--eval',
+              `import { recordEvidenceGateRound } from ${JSON.stringify(moduleUrl)}; try { recordEvidenceGateRound({ branch: process.env.RP688_BRANCH, roundsPath: process.env.RP688_COUNTER_PATH, evidenceIdentity: 'must-not-count-probe-error-code', max: 2 }); } catch (error) { process.stderr.write(String(error.message)); process.exitCode = 1; }`,
+            ],
+            {
+              env: {
+                ...process.env,
+                NODE_OPTIONS: `--require=${preloadPath}`,
+                RP688_BRANCH: branch,
+                RP688_COUNTER_PATH: roundsPath,
+                RP688_PROBE_PID: String(process.pid),
+              },
+            },
+            (error, stdout, stderr) =>
+              resolve({
+                code: error && typeof error.code === 'number' ? error.code : 0,
+                stdout: String(stdout),
+                stderr: String(stderr),
+              }),
+          );
+        },
+      );
+      expect(result.code).not.toBe(0);
+      expect(result.stderr).toMatch(/\bprobe-error\b/i);
+      expect(result.stderr).toContain(injectedCode);
+      expect(result.stderr).not.toContain('EPERM');
+    } finally {
+      await removeFixture(root);
+    }
+  });
+
+  it('names the marker branch when a stranded reclaim marker refuses, even over an owner that reads live', async () => {
+    // The prefix deliberately avoids "marker" (so the lock path embedded in
+    // the message cannot satisfy the branch-word assertion by itself).
+    const root = await mkdtemp(path.join(tmpdir(), 'rp688-stranded-fixture-'));
+    const roundsPath = path.join(root, 'gate-rounds.json');
+    const lockPath = `${roundsPath}.lock`;
+    const branch = 'fix/rp-688-marker-branch';
+    // A well-formed, live-reading owner: if the marker check did not run first,
+    // the refusal would (wrongly) name `live` instead of `marker`.
+    const owner = `${process.pid}:${'cafe'.repeat(4)}`;
+
+    try {
+      const { recordEvidenceGateRound } = await load('gate-rounds.mjs');
+      await writeFile(roundsPath, JSON.stringify({ [branch]: 1 }));
+      await writeFile(lockPath, owner);
+      await writeFile(`${lockPath}.reclaim`, 'stranded test marker\n');
+      let thrown: unknown;
+      try {
+        recordEvidenceGateRound({
+          branch,
+          roundsPath,
+          evidenceIdentity: 'must-not-count-marker-branch',
+          max: 2,
+        });
+      } catch (error) {
+        thrown = error;
+      }
+      const message = String((thrown as Error | undefined)?.message);
+      expect(thrown).toBeInstanceOf(Error);
+      expect(message).toMatch(/\bmarker\b/i);
+      expect(message).not.toMatch(/\blive\b/i);
+    } finally {
+      await removeFixture(root);
+    }
+  });
+
+  // RP-688 (RP-682 comment 26298, mechanism 2): opening the reclaim marker can
+  // fail for a reason other than EEXIST (no stranded marker on disk at all).
+  // This pins a distinct branch word and the real code, not the EEXIST message.
+  it.each(['EPERM', 'EACCES'] as const)(
+    'names the marker-error branch and the %s code, not the marker-already-exists message, when opening the reclaim marker fails for a reason other than EEXIST',
+    async (injectedCode) => {
+      // The prefix deliberately avoids "marker-error" and "already exists" (so
+      // the lock path embedded in the message cannot satisfy either assertion
+      // by itself).
+      const root = await mkdtemp(path.join(tmpdir(), 'rp688-reclaim-open-fault-'));
+      const roundsPath = path.join(root, 'gate-rounds.json');
+      const lockPath = `${roundsPath}.lock`;
+      const markerPath = `${lockPath}.reclaim`;
+      const preloadPath = path.join(root, 'deny-reclaim-marker-open.cjs');
+      const branch = `fix/rp-688-marker-error-${injectedCode}`;
+      const owner = `${process.pid}:${'feed'.repeat(4)}`;
+      const moduleUrl = pathToFileURL(path.join(queueDir, 'gate-rounds.mjs')).href;
+
+      try {
+        await writeFile(roundsPath, JSON.stringify({ [branch]: 1 }));
+        await writeFile(lockPath, owner);
+        await writeFile(
+          preloadPath,
+          [
+            "const fs = require('node:fs');",
+            "const { syncBuiltinESMExports } = require('node:module');",
+            'const openSync = fs.openSync;',
+            'fs.openSync = (target, flags, mode) => {',
+            '  if (target === process.env.RP688_MARKER_PATH) {',
+            `    throw Object.assign(new Error('injected reclaim marker open failure'), { code: ${JSON.stringify(injectedCode)} });`,
+            '  }',
+            '  return openSync(target, flags, mode);',
+            '};',
+            'syncBuiltinESMExports();',
+            '',
+          ].join('\n'),
+        );
+        const result = await new Promise<{ code: number; stdout: string; stderr: string }>(
+          (resolve) => {
+            execFile(
+              process.execPath,
+              [
+                '--input-type=module',
+                '--eval',
+                `import { recordEvidenceGateRound } from ${JSON.stringify(moduleUrl)}; try { recordEvidenceGateRound({ branch: process.env.RP688_BRANCH, roundsPath: process.env.RP688_COUNTER_PATH, evidenceIdentity: 'must-not-count-marker-error', max: 2 }); } catch (error) { process.stderr.write(String(error.message)); process.exitCode = 1; }`,
+              ],
+              {
+                env: {
+                  ...process.env,
+                  NODE_OPTIONS: `--require=${preloadPath}`,
+                  RP688_BRANCH: branch,
+                  RP688_COUNTER_PATH: roundsPath,
+                  RP688_MARKER_PATH: markerPath,
+                },
+              },
+              (error, stdout, stderr) =>
+                resolve({
+                  code: error && typeof error.code === 'number' ? error.code : 0,
+                  stdout: String(stdout),
+                  stderr: String(stderr),
+                }),
+            );
+          },
+        );
+        expect(result.code).not.toBe(0);
+        expect(result.stderr).not.toMatch(/already exists/i);
+        expect(result.stderr).toMatch(/\bmarker-error\b/i);
+        const reasonMatch = result.stderr.match(/absent \(([^)]*)\)/);
+        expect(reasonMatch, result.stderr).not.toBeNull();
+        expect(reasonMatch![1]).toContain(injectedCode);
+        expect(existsSync(markerPath)).toBe(false);
+      } finally {
+        await removeFixture(root);
+      }
+    },
+  );
+
+  // RP-688 (RP-682 comment 26298, mechanism 2): a dead first probe can still
+  // leave nothing reclaimed on recheck — the owner reads alive the second
+  // time, the owner string changed between the two reads, or re-reading it
+  // fails. These three pin the `recheck` branch word plus what the recheck
+  // itself saw.
+  it('names the recheck branch and what the second liveness probe saw, when the owner reads alive only on recheck', async () => {
+    // The prefix deliberately avoids "recheck" and "live" (so the lock path
+    // embedded in the message cannot satisfy either assertion by itself).
+    const root = await mkdtemp(path.join(tmpdir(), 'rp688-dual-probe-fixture-'));
+    const roundsPath = path.join(root, 'gate-rounds.json');
+    const lockPath = `${roundsPath}.lock`;
+    const preloadPath = path.join(root, 'flip-counter-owner-probe.cjs');
+    const branch = 'fix/rp-688-recheck-live';
+    const owner = `${process.pid}:${'face'.repeat(4)}`;
+    const moduleUrl = pathToFileURL(path.join(queueDir, 'gate-rounds.mjs')).href;
+
+    try {
+      await writeFile(roundsPath, JSON.stringify({ [branch]: 1 }));
+      await writeFile(lockPath, owner);
+      await writeFile(
+        preloadPath,
+        [
+          'const kill = process.kill;',
+          'let calls = 0;',
+          'process.kill = (pid, signal) => {',
+          '  if (String(pid) === process.env.RP688_PROBE_PID && signal === 0) {',
+          '    calls += 1;',
+          "    if (calls === 1) throw Object.assign(new Error('ESRCH injected'), { code: 'ESRCH' });",
+          '    return true;',
+          '  }',
+          '  return kill(pid, signal);',
+          '};',
+          '',
+        ].join('\n'),
+      );
+      const result = await new Promise<{ code: number; stdout: string; stderr: string }>(
+        (resolve) => {
+          execFile(
+            process.execPath,
+            [
+              '--input-type=module',
+              '--eval',
+              `import { recordEvidenceGateRound } from ${JSON.stringify(moduleUrl)}; try { recordEvidenceGateRound({ branch: process.env.RP688_BRANCH, roundsPath: process.env.RP688_COUNTER_PATH, evidenceIdentity: 'must-not-count-recheck-live', max: 2 }); } catch (error) { process.stderr.write(String(error.message)); process.exitCode = 1; }`,
+            ],
+            {
+              env: {
+                ...process.env,
+                NODE_OPTIONS: `--require=${preloadPath}`,
+                RP688_BRANCH: branch,
+                RP688_COUNTER_PATH: roundsPath,
+                RP688_PROBE_PID: String(process.pid),
+              },
+            },
+            (error, stdout, stderr) =>
+              resolve({
+                code: error && typeof error.code === 'number' ? error.code : 0,
+                stdout: String(stdout),
+                stderr: String(stderr),
+              }),
+          );
+        },
+      );
+      expect(result.code).not.toBe(0);
+      expect(result.stderr).toMatch(/\brecheck\b/i);
+      expect(result.stderr).toMatch(/\blive\b/i);
+    } finally {
+      await removeFixture(root);
+    }
+  });
+
+  it('names the recheck branch and that the owner changed, when the lock owner differs between the two reads', async () => {
+    // The prefix deliberately avoids "recheck" and "changed" (so the lock path
+    // embedded in the message cannot satisfy either assertion by itself).
+    const root = await mkdtemp(path.join(tmpdir(), 'rp688-dual-read-fixture-'));
+    const roundsPath = path.join(root, 'gate-rounds.json');
+    const lockPath = `${roundsPath}.lock`;
+    const preloadPath = path.join(root, 'flip-counter-owner-read.cjs');
+    const branch = 'fix/rp-688-recheck-changed';
+    const ownerA = `${process.pid}:${'face'.repeat(4)}`;
+    const ownerB = `${process.pid}:${'dead'.repeat(4)}`;
+    const moduleUrl = pathToFileURL(path.join(queueDir, 'gate-rounds.mjs')).href;
+
+    try {
+      await writeFile(roundsPath, JSON.stringify({ [branch]: 1 }));
+      await writeFile(lockPath, ownerA);
+      await writeFile(
+        preloadPath,
+        [
+          "const fs = require('node:fs');",
+          "const { syncBuiltinESMExports } = require('node:module');",
+          'const kill = process.kill;',
+          'process.kill = (pid, signal) => {',
+          '  if (String(pid) === process.env.RP688_PROBE_PID && signal === 0) {',
+          "    throw Object.assign(new Error('ESRCH injected'), { code: 'ESRCH' });",
+          '  }',
+          '  return kill(pid, signal);',
+          '};',
+          'const readFileSync = fs.readFileSync;',
+          'let lockReads = 0;',
+          'fs.readFileSync = (target, options) => {',
+          '  if (target === process.env.RP688_LOCK_PATH) {',
+          '    lockReads += 1;',
+          '    return lockReads === 1 ? process.env.RP688_OWNER_A : process.env.RP688_OWNER_B;',
+          '  }',
+          '  return readFileSync(target, options);',
+          '};',
+          'syncBuiltinESMExports();',
+          '',
+        ].join('\n'),
+      );
+      const result = await new Promise<{ code: number; stdout: string; stderr: string }>(
+        (resolve) => {
+          execFile(
+            process.execPath,
+            [
+              '--input-type=module',
+              '--eval',
+              `import { recordEvidenceGateRound } from ${JSON.stringify(moduleUrl)}; try { recordEvidenceGateRound({ branch: process.env.RP688_BRANCH, roundsPath: process.env.RP688_COUNTER_PATH, evidenceIdentity: 'must-not-count-recheck-changed', max: 2 }); } catch (error) { process.stderr.write(String(error.message)); process.exitCode = 1; }`,
+            ],
+            {
+              env: {
+                ...process.env,
+                NODE_OPTIONS: `--require=${preloadPath}`,
+                RP688_BRANCH: branch,
+                RP688_COUNTER_PATH: roundsPath,
+                RP688_LOCK_PATH: lockPath,
+                RP688_OWNER_A: ownerA,
+                RP688_OWNER_B: ownerB,
+                RP688_PROBE_PID: String(process.pid),
+              },
+            },
+            (error, stdout, stderr) =>
+              resolve({
+                code: error && typeof error.code === 'number' ? error.code : 0,
+                stdout: String(stdout),
+                stderr: String(stderr),
+              }),
+          );
+        },
+      );
+      expect(result.code).not.toBe(0);
+      expect(result.stderr).toMatch(/\brecheck\b/i);
+      expect(result.stderr).toMatch(/\bchanged\b/i);
+    } finally {
+      await removeFixture(root);
+    }
+  });
+
+  // Reachable only by injection — nothing in this fixture makes the second
+  // read fail on its own — so it gets the same coverage as the other two
+  // recheck branches.
+  it('names the recheck branch and the read error code, when re-reading the lock owner on recheck fails', async () => {
+    // The prefix deliberately avoids "recheck" (so the lock path embedded in
+    // the message cannot satisfy the branch-word assertion by itself).
+    const root = await mkdtemp(path.join(tmpdir(), 'rp688-reread-fault-fixture-'));
+    const roundsPath = path.join(root, 'gate-rounds.json');
+    const lockPath = `${roundsPath}.lock`;
+    const preloadPath = path.join(root, 'fail-counter-owner-reread.cjs');
+    const branch = 'fix/rp-688-recheck-read-error';
+    const owner = `${process.pid}:${'face'.repeat(4)}`;
+    const moduleUrl = pathToFileURL(path.join(queueDir, 'gate-rounds.mjs')).href;
+    // Deliberately not EPERM/EACCES already used elsewhere in this file, so
+    // this assertion cannot pass on a hardcoded code either.
+    const injectedCode = 'EIO';
+
+    try {
+      await writeFile(roundsPath, JSON.stringify({ [branch]: 1 }));
+      await writeFile(lockPath, owner);
+      await writeFile(
+        preloadPath,
+        [
+          "const fs = require('node:fs');",
+          "const { syncBuiltinESMExports } = require('node:module');",
+          'const kill = process.kill;',
+          'process.kill = (pid, signal) => {',
+          '  if (String(pid) === process.env.RP688_PROBE_PID && signal === 0) {',
+          "    throw Object.assign(new Error('ESRCH injected'), { code: 'ESRCH' });",
+          '  }',
+          '  return kill(pid, signal);',
+          '};',
+          'const readFileSync = fs.readFileSync;',
+          'let lockReads = 0;',
+          'fs.readFileSync = (target, options) => {',
+          '  if (target === process.env.RP688_LOCK_PATH) {',
+          '    lockReads += 1;',
+          '    if (lockReads === 1) return readFileSync(target, options);',
+          `    throw Object.assign(new Error('injected lock reread failure'), { code: ${JSON.stringify(injectedCode)} });`,
+          '  }',
+          '  return readFileSync(target, options);',
+          '};',
+          'syncBuiltinESMExports();',
+          '',
+        ].join('\n'),
+      );
+      const result = await new Promise<{ code: number; stdout: string; stderr: string }>(
+        (resolve) => {
+          execFile(
+            process.execPath,
+            [
+              '--input-type=module',
+              '--eval',
+              `import { recordEvidenceGateRound } from ${JSON.stringify(moduleUrl)}; try { recordEvidenceGateRound({ branch: process.env.RP688_BRANCH, roundsPath: process.env.RP688_COUNTER_PATH, evidenceIdentity: 'must-not-count-recheck-read-error', max: 2 }); } catch (error) { process.stderr.write(String(error.message)); process.exitCode = 1; }`,
+            ],
+            {
+              env: {
+                ...process.env,
+                NODE_OPTIONS: `--require=${preloadPath}`,
+                RP688_BRANCH: branch,
+                RP688_COUNTER_PATH: roundsPath,
+                RP688_LOCK_PATH: lockPath,
+                RP688_PROBE_PID: String(process.pid),
+              },
+            },
+            (error, stdout, stderr) =>
+              resolve({
+                code: error && typeof error.code === 'number' ? error.code : 0,
+                stdout: String(stdout),
+                stderr: String(stderr),
+              }),
+          );
+        },
+      );
+      expect(result.code).not.toBe(0);
+      expect(result.stderr).toMatch(/\brecheck\b/i);
+      const reasonMatch = result.stderr.match(/absent \(([^)]*)\)/);
+      expect(reasonMatch, result.stderr).not.toBeNull();
+      expect(reasonMatch![1]).toContain(injectedCode);
+    } finally {
+      await removeFixture(root);
+    }
+  });
+
+  it('records the round when the lock vanishes between the EEXIST open and the first owner read', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'rp688-vanished-lock-fixture-'));
+    const roundsPath = path.join(root, 'gate-rounds.json');
+    const lockPath = `${roundsPath}.lock`;
+    const preloadPath = path.join(root, 'vanish-before-first-read.cjs');
+    const branch = 'fix/rp-688-first-read-vanishes';
+    const owner = `${process.pid}:${'feed'.repeat(4)}`;
+    const moduleUrl = pathToFileURL(path.join(queueDir, 'gate-rounds.mjs')).href;
+
+    try {
+      await writeFile(roundsPath, JSON.stringify({ [branch]: 1 }));
+      await writeFile(lockPath, owner);
+      await writeFile(
+        preloadPath,
+        [
+          "const fs = require('node:fs');",
+          "const { syncBuiltinESMExports } = require('node:module');",
+          'const readFileSync = fs.readFileSync;',
+          'let calls = 0;',
+          'fs.readFileSync = (target, options) => {',
+          '  if (target === process.env.RP688_LOCK_PATH) {',
+          '    calls += 1;',
+          '    if (calls === 1) fs.rmSync(target, { force: true });',
+          '  }',
+          '  return readFileSync(target, options);',
+          '};',
+          'syncBuiltinESMExports();',
+          '',
+        ].join('\n'),
+      );
+      const result = await new Promise<{ code: number; stdout: string; stderr: string }>(
+        (resolve) => {
+          execFile(
+            process.execPath,
+            [
+              '--input-type=module',
+              '--eval',
+              `import { recordEvidenceGateRound } from ${JSON.stringify(moduleUrl)}; try { process.stdout.write(JSON.stringify(recordEvidenceGateRound({ branch: process.env.RP688_BRANCH, roundsPath: process.env.RP688_COUNTER_PATH, evidenceIdentity: 'first-read-vanished', max: 2 }))); } catch (error) { process.stderr.write(String(error.message)); process.exitCode = 1; }`,
+            ],
+            {
+              env: {
+                ...process.env,
+                NODE_OPTIONS: `--require=${preloadPath}`,
+                RP688_BRANCH: branch,
+                RP688_COUNTER_PATH: roundsPath,
+                RP688_LOCK_PATH: lockPath,
+              },
+            },
+            (error, stdout, stderr) =>
+              resolve({
+                code: error && typeof error.code === 'number' ? error.code : 0,
+                stdout: String(stdout),
+                stderr: String(stderr),
+              }),
+          );
+        },
+      );
+      expect(result.stderr).toBe('');
+      expect(result.code).toBe(0);
+      expect(JSON.parse(result.stdout)).toEqual({ rounds: 2, recorded: true });
+    } finally {
+      await removeFixture(root);
+    }
+  });
+
+  it('records the round when the lock vanishes between the first dead-owner probe and the recheck re-read', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'rp688-second-owner-read-gone-'));
+    const roundsPath = path.join(root, 'gate-rounds.json');
+    const lockPath = `${roundsPath}.lock`;
+    const preloadPath = path.join(root, 'vanish-before-recheck-read.cjs');
+    const branch = 'fix/rp-688-recheck-read-vanishes';
+    const owner = `${process.pid}:${'dead'.repeat(4)}`;
+    const moduleUrl = pathToFileURL(path.join(queueDir, 'gate-rounds.mjs')).href;
+
+    try {
+      await writeFile(roundsPath, JSON.stringify({ [branch]: 1 }));
+      await writeFile(lockPath, owner);
+      await writeFile(
+        preloadPath,
+        [
+          "const fs = require('node:fs');",
+          "const { syncBuiltinESMExports } = require('node:module');",
+          'const kill = process.kill;',
+          'process.kill = (pid, signal) => {',
+          '  if (String(pid) === process.env.RP688_PROBE_PID && signal === 0) {',
+          "    throw Object.assign(new Error('ESRCH injected'), { code: 'ESRCH' });",
+          '  }',
+          '  return kill(pid, signal);',
+          '};',
+          'const readFileSync = fs.readFileSync;',
+          'let calls = 0;',
+          'fs.readFileSync = (target, options) => {',
+          '  if (target === process.env.RP688_LOCK_PATH) {',
+          '    calls += 1;',
+          '    if (calls === 2) fs.rmSync(target, { force: true });',
+          '  }',
+          '  return readFileSync(target, options);',
+          '};',
+          'syncBuiltinESMExports();',
+          '',
+        ].join('\n'),
+      );
+      const result = await new Promise<{ code: number; stdout: string; stderr: string }>(
+        (resolve) => {
+          execFile(
+            process.execPath,
+            [
+              '--input-type=module',
+              '--eval',
+              `import { recordEvidenceGateRound } from ${JSON.stringify(moduleUrl)}; try { process.stdout.write(JSON.stringify(recordEvidenceGateRound({ branch: process.env.RP688_BRANCH, roundsPath: process.env.RP688_COUNTER_PATH, evidenceIdentity: 'second-read-vanished', max: 2 }))); } catch (error) { process.stderr.write(String(error.message)); process.exitCode = 1; }`,
+            ],
+            {
+              env: {
+                ...process.env,
+                NODE_OPTIONS: `--require=${preloadPath}`,
+                RP688_BRANCH: branch,
+                RP688_COUNTER_PATH: roundsPath,
+                RP688_LOCK_PATH: lockPath,
+                RP688_PROBE_PID: String(process.pid),
+              },
+            },
+            (error, stdout, stderr) =>
+              resolve({
+                code: error && typeof error.code === 'number' ? error.code : 0,
+                stdout: String(stdout),
+                stderr: String(stderr),
+              }),
+          );
+        },
+      );
+      expect(result.stderr).toBe('');
+      expect(result.code).toBe(0);
+      expect(JSON.parse(result.stdout)).toEqual({ rounds: 2, recorded: true });
+    } finally {
+      await removeFixture(root);
+    }
+  });
+
+  it.each(['EBUSY', 'ENOTDIR'] as const)(
+    'names the read-error branch and the %s code when the first owner read fails for a reason other than the lock being gone',
+    async (injectedCode) => {
+      // The prefix deliberately avoids "read-error" and the injected codes
+      // (so the lock path embedded in the message cannot satisfy either
+      // assertion by itself).
+      const root = await mkdtemp(path.join(tmpdir(), 'rp688-owner-lookup-fault-'));
+      const roundsPath = path.join(root, 'gate-rounds.json');
+      const lockPath = `${roundsPath}.lock`;
+      const preloadPath = path.join(root, 'deny-first-counter-owner-read.cjs');
+      const branch = `fix/rp-688-read-error-${injectedCode}`;
+      const owner = `${process.pid}:${'feed'.repeat(4)}`;
+      const moduleUrl = pathToFileURL(path.join(queueDir, 'gate-rounds.mjs')).href;
+
+      try {
+        await writeFile(roundsPath, JSON.stringify({ [branch]: 1 }));
+        await writeFile(lockPath, owner);
+        await writeFile(
+          preloadPath,
+          [
+            "const fs = require('node:fs');",
+            "const { syncBuiltinESMExports } = require('node:module');",
+            'const readFileSync = fs.readFileSync;',
+            'fs.readFileSync = (target, options) => {',
+            '  if (target === process.env.RP688_LOCK_PATH) {',
+            `    throw Object.assign(new Error('injected first owner read failure'), { code: ${JSON.stringify(injectedCode)} });`,
+            '  }',
+            '  return readFileSync(target, options);',
+            '};',
+            'syncBuiltinESMExports();',
+            '',
+          ].join('\n'),
+        );
+        const result = await new Promise<{ code: number; stdout: string; stderr: string }>(
+          (resolve) => {
+            execFile(
+              process.execPath,
+              [
+                '--input-type=module',
+                '--eval',
+                `import { recordEvidenceGateRound } from ${JSON.stringify(moduleUrl)}; try { recordEvidenceGateRound({ branch: process.env.RP688_BRANCH, roundsPath: process.env.RP688_COUNTER_PATH, evidenceIdentity: 'must-not-count-read-error', max: 2 }); } catch (error) { process.stderr.write(String(error.message)); process.exitCode = 1; }`,
+              ],
+              {
+                env: {
+                  ...process.env,
+                  NODE_OPTIONS: `--require=${preloadPath}`,
+                  RP688_BRANCH: branch,
+                  RP688_COUNTER_PATH: roundsPath,
+                  RP688_LOCK_PATH: lockPath,
+                },
+              },
+              (error, stdout, stderr) =>
+                resolve({
+                  code: error && typeof error.code === 'number' ? error.code : 0,
+                  stdout: String(stdout),
+                  stderr: String(stderr),
+                }),
+            );
+          },
+        );
+        expect(result.code).not.toBe(0);
+        expect(result.stderr).toMatch(/\bread-error\b/i);
+        const reasonMatch = result.stderr.match(/absent \(([^)]*)\)/);
+        expect(reasonMatch, result.stderr).not.toBeNull();
+        expect(reasonMatch![1]).toContain(injectedCode);
+        expect(existsSync(lockPath)).toBe(true);
+      } finally {
+        await removeFixture(root);
+      }
+    },
+  );
+
+  it.each(['EPERM', 'ENOTEMPTY'] as const)(
+    'names the remove-error branch and the %s code when removing a confirmed-dead lock owner fails',
+    async (injectedCode) => {
+      // The prefix deliberately avoids "remove-error" and the injected codes
+      // (so the lock path embedded in the message cannot satisfy either
+      // assertion by itself).
+      const root = await mkdtemp(path.join(tmpdir(), 'rp688-dead-owner-cleanup-fault-'));
+      const roundsPath = path.join(root, 'gate-rounds.json');
+      const lockPath = `${roundsPath}.lock`;
+      const preloadPath = path.join(root, 'deny-dead-lock-removal.cjs');
+      const branch = `fix/rp-688-remove-error-${injectedCode}`;
+      const owner = `${process.pid}:${'face'.repeat(4)}`;
+      const moduleUrl = pathToFileURL(path.join(queueDir, 'gate-rounds.mjs')).href;
+
+      try {
+        await writeFile(roundsPath, JSON.stringify({ [branch]: 1 }));
+        await writeFile(lockPath, owner);
+        await writeFile(
+          preloadPath,
+          [
+            "const fs = require('node:fs');",
+            "const { syncBuiltinESMExports } = require('node:module');",
+            'const kill = process.kill;',
+            'process.kill = (pid, signal) => {',
+            '  if (String(pid) === process.env.RP688_PROBE_PID && signal === 0) {',
+            "    throw Object.assign(new Error('ESRCH injected'), { code: 'ESRCH' });",
+            '  }',
+            '  return kill(pid, signal);',
+            '};',
+            'const rmSync = fs.rmSync;',
+            'fs.rmSync = (target, options) => {',
+            '  if (target === process.env.RP688_LOCK_PATH) {',
+            `    throw Object.assign(new Error('injected dead-lock removal failure'), { code: ${JSON.stringify(injectedCode)} });`,
+            '  }',
+            '  return rmSync(target, options);',
+            '};',
+            'syncBuiltinESMExports();',
+            '',
+          ].join('\n'),
+        );
+        const result = await new Promise<{ code: number; stdout: string; stderr: string }>(
+          (resolve) => {
+            execFile(
+              process.execPath,
+              [
+                '--input-type=module',
+                '--eval',
+                `import { recordEvidenceGateRound } from ${JSON.stringify(moduleUrl)}; try { recordEvidenceGateRound({ branch: process.env.RP688_BRANCH, roundsPath: process.env.RP688_COUNTER_PATH, evidenceIdentity: 'must-not-count-remove-error', max: 2 }); } catch (error) { process.stderr.write(String(error.message)); process.exitCode = 1; }`,
+              ],
+              {
+                env: {
+                  ...process.env,
+                  NODE_OPTIONS: `--require=${preloadPath}`,
+                  RP688_BRANCH: branch,
+                  RP688_COUNTER_PATH: roundsPath,
+                  RP688_LOCK_PATH: lockPath,
+                  RP688_PROBE_PID: String(process.pid),
+                },
+              },
+              (error, stdout, stderr) =>
+                resolve({
+                  code: error && typeof error.code === 'number' ? error.code : 0,
+                  stdout: String(stdout),
+                  stderr: String(stderr),
+                }),
+            );
+          },
+        );
+        expect(result.code).not.toBe(0);
+        expect(result.stderr).toMatch(/\bremove-error\b/i);
+        const reasonMatch = result.stderr.match(/absent \(([^)]*)\)/);
+        expect(reasonMatch, result.stderr).not.toBeNull();
+        expect(reasonMatch![1]).toContain(injectedCode);
+        expect(existsSync(lockPath)).toBe(true);
+      } finally {
+        await removeFixture(root);
+      }
+    },
+  );
+
+  it('reclaims a confirmed-dead owner and still succeeds when removing the reclaim marker itself fails, leaving it stranded', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'rp688-stranded-janitor-fixture-'));
+    const roundsPath = path.join(root, 'gate-rounds.json');
+    const lockPath = `${roundsPath}.lock`;
+    const markerPath = `${lockPath}.reclaim`;
+    const preloadPath = path.join(root, 'deny-reclaim-marker-removal.cjs');
+    const branch = 'fix/rp-688-marker-removal-fails';
+    const owner = `${process.pid}:${'beef'.repeat(4)}`;
+    const moduleUrl = pathToFileURL(path.join(queueDir, 'gate-rounds.mjs')).href;
+
+    try {
+      await writeFile(roundsPath, JSON.stringify({ [branch]: 1 }));
+      await writeFile(lockPath, owner);
+      await writeFile(
+        preloadPath,
+        [
+          "const fs = require('node:fs');",
+          "const { syncBuiltinESMExports } = require('node:module');",
+          'const kill = process.kill;',
+          'process.kill = (pid, signal) => {',
+          '  if (String(pid) === process.env.RP688_PROBE_PID && signal === 0) {',
+          "    throw Object.assign(new Error('ESRCH injected'), { code: 'ESRCH' });",
+          '  }',
+          '  return kill(pid, signal);',
+          '};',
+          'const rmSync = fs.rmSync;',
+          'fs.rmSync = (target, options) => {',
+          '  if (target === process.env.RP688_MARKER_PATH) {',
+          "    throw Object.assign(new Error('injected reclaim marker removal failure'), { code: 'EACCES' });",
+          '  }',
+          '  return rmSync(target, options);',
+          '};',
+          'syncBuiltinESMExports();',
+          '',
+        ].join('\n'),
+      );
+      const result = await new Promise<{ code: number; stdout: string; stderr: string }>(
+        (resolve) => {
+          execFile(
+            process.execPath,
+            [
+              '--input-type=module',
+              '--eval',
+              `import { recordEvidenceGateRound } from ${JSON.stringify(moduleUrl)}; try { process.stdout.write(JSON.stringify(recordEvidenceGateRound({ branch: process.env.RP688_BRANCH, roundsPath: process.env.RP688_COUNTER_PATH, evidenceIdentity: 'reclaimed-past-stranded-marker', max: 2 }))); } catch (error) { process.stderr.write(String(error.message)); process.exitCode = 1; }`,
+            ],
+            {
+              env: {
+                ...process.env,
+                NODE_OPTIONS: `--require=${preloadPath}`,
+                RP688_BRANCH: branch,
+                RP688_COUNTER_PATH: roundsPath,
+                RP688_MARKER_PATH: markerPath,
+                RP688_PROBE_PID: String(process.pid),
+              },
+            },
+            (error, stdout, stderr) =>
+              resolve({
+                code: error && typeof error.code === 'number' ? error.code : 0,
+                stdout: String(stdout),
+                stderr: String(stderr),
+              }),
+          );
+        },
+      );
+      expect(result.stderr).toBe('');
+      expect(result.code).toBe(0);
+      expect(JSON.parse(result.stdout)).toEqual({ rounds: 2, recorded: true });
+      expect(existsSync(lockPath)).toBe(false);
+      expect(existsSync(markerPath)).toBe(true);
+    } finally {
+      await removeFixture(root);
+    }
+  });
+
+  it('names the recheck branch and a probe-error from the second liveness probe, when it fails differently than the first', async () => {
+    // The prefix deliberately avoids "recheck" and "probe-error" (so the lock
+    // path embedded in the message cannot satisfy either assertion by itself).
+    const root = await mkdtemp(path.join(tmpdir(), 'rp688-second-opinion-fixture-'));
+    const roundsPath = path.join(root, 'gate-rounds.json');
+    const lockPath = `${roundsPath}.lock`;
+    const preloadPath = path.join(root, 'fail-second-counter-owner-probe.cjs');
+    const branch = 'fix/rp-688-recheck-second-probe-error';
+    const owner = `${process.pid}:${'face'.repeat(4)}`;
+    const moduleUrl = pathToFileURL(path.join(queueDir, 'gate-rounds.mjs')).href;
+
+    try {
+      await writeFile(roundsPath, JSON.stringify({ [branch]: 1 }));
+      await writeFile(lockPath, owner);
+      await writeFile(
+        preloadPath,
+        [
+          'const kill = process.kill;',
+          'let calls = 0;',
+          'process.kill = (pid, signal) => {',
+          '  if (String(pid) === process.env.RP688_PROBE_PID && signal === 0) {',
+          '    calls += 1;',
+          "    if (calls === 1) throw Object.assign(new Error('ESRCH injected'), { code: 'ESRCH' });",
+          "    throw Object.assign(new Error('ENXIO injected'), { code: 'ENXIO' });",
+          '  }',
+          '  return kill(pid, signal);',
+          '};',
+          '',
+        ].join('\n'),
+      );
+      const result = await new Promise<{ code: number; stdout: string; stderr: string }>(
+        (resolve) => {
+          execFile(
+            process.execPath,
+            [
+              '--input-type=module',
+              '--eval',
+              `import { recordEvidenceGateRound } from ${JSON.stringify(moduleUrl)}; try { recordEvidenceGateRound({ branch: process.env.RP688_BRANCH, roundsPath: process.env.RP688_COUNTER_PATH, evidenceIdentity: 'must-not-count-recheck-second-probe-error', max: 2 }); } catch (error) { process.stderr.write(String(error.message)); process.exitCode = 1; }`,
+            ],
+            {
+              env: {
+                ...process.env,
+                NODE_OPTIONS: `--require=${preloadPath}`,
+                RP688_BRANCH: branch,
+                RP688_COUNTER_PATH: roundsPath,
+                RP688_PROBE_PID: String(process.pid),
+              },
+            },
+            (error, stdout, stderr) =>
+              resolve({
+                code: error && typeof error.code === 'number' ? error.code : 0,
+                stdout: String(stdout),
+                stderr: String(stderr),
+              }),
+          );
+        },
+      );
+      expect(result.code).not.toBe(0);
+      expect(result.stderr).toMatch(/\brecheck\b/i);
+      expect(result.stderr).toMatch(/\bprobe-error\b/i);
+      const reasonMatch = result.stderr.match(/absent \(([^)]*)\)/);
+      expect(reasonMatch, result.stderr).not.toBeNull();
+      expect(reasonMatch![1]).toContain('ENXIO');
     } finally {
       await removeFixture(root);
     }
@@ -1825,27 +2906,20 @@ describe('the counter is shared with every worktree, and on Windows a reader can
     }
   });
 
-  // Measured on the Windows host (RP-120): eight racing callers lost one caller to
-  // `EPERM: operation not permitted, rename` in four rounds of thirty, each time
-  // leaving its temp file behind. A rename over a file another process holds open
-  // is refused there — deterministically, for as long as the handle is open — so
-  // the loser of the race did not lose an increment, it crashed, and the CLI
-  // reported "could not run" for a condition nothing named. On Linux the rename
-  // succeeds regardless, so the first case proves the retry only on Windows and
-  // passes for free elsewhere; the second exists only where the refusal does.
-  // Settles either way: a child that exits before it reports `held` rejects
-  // with its exit code instead of leaving the case to the vitest timeout.
-  const holdOpen = (file: string, ms: number): Promise<ChildProcess> =>
+  // RP-120 (Windows): a rename over an open file is refused until the handle
+  // closes, so these tests hold the file genuinely. `ms` self-releases from the
+  // child's own start; no `ms` holds until the parent ends stdin (resumed below).
+  const holdOpen = (file: string, ms?: number): Promise<ChildProcess> =>
     new Promise((resolve, reject) => {
       const child = spawn(
         process.execPath,
         [
           '-e',
-          "const fs = require('node:fs'); const fd = fs.openSync(process.argv[1], 'r'); process.stdout.write('held'); setTimeout(() => fs.closeSync(fd), Number(process.argv[2]));",
+          "const fs = require('node:fs'); const fd = fs.openSync(process.argv[1], 'r'); process.stdout.write('held'); const release = () => { try { fs.closeSync(fd); } catch { /* already closed */ } process.exit(0); }; if (process.argv[2]) setTimeout(release, Number(process.argv[2])); else { process.stdin.resume(); process.stdin.once('end', release); process.stdin.once('close', release); }",
           file,
-          String(ms),
+          ms === undefined ? '' : String(ms),
         ],
-        { stdio: ['ignore', 'pipe', 'inherit'] },
+        { stdio: [ms === undefined ? 'pipe' : 'ignore', 'pipe', 'inherit'] },
       );
       let held = false;
       child.stdout!.once('data', () => {
@@ -1857,6 +2931,22 @@ describe('the counter is shared with every worktree, and on Windows a reader can
       });
       child.once('error', reject);
     });
+
+  // Runs on every platform: proves holdOpen's own no-`ms` contract directly, since the Windows-only test above is skipped elsewhere.
+  it('with no ms, stays alive past a wait and exits only once the parent ends its stdin', async () => {
+    const roundsPath = await roundsFile({ 'fix/a': 1 });
+    const holder = await holdOpen(roundsPath);
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      expect(holder.exitCode).toBeNull();
+      const exited = new Promise((resolve) => holder.once('exit', resolve));
+      holder.stdin!.end();
+      await exited;
+      expect(holder.exitCode).toBe(0);
+    } finally {
+      if (holder.exitCode === null) holder.kill();
+    }
+  });
 
   it('retries the rename while another process holds the counter open, and still counts the round', async () => {
     const { recordGateRound, gateRoundsFor, RENAME_BUDGET_MS } = await load('gate-rounds.mjs');
@@ -1878,9 +2968,13 @@ describe('the counter is shared with every worktree, and on Windows a reader can
 
   it('gives up past its budget, removes its temp file, keeps the old count, and names the code and the file', async (ctx) => {
     skipUnless(ctx, onlyOnWindows().ok, onlyOnWindows().reason);
-    const { recordGateRound, gateRoundsFor, RENAME_BUDGET_MS } = await load('gate-rounds.mjs');
+    const { recordGateRound, gateRoundsFor } = await load('gate-rounds.mjs');
     const roundsPath = await roundsFile({ 'fix/a': 1 });
-    const holder = await holdOpen(roundsPath, RENAME_BUDGET_MS * 3);
+    // No `ms`: the holder releases only once this `finally` ends its stdin —
+    // never on its own timer — so it is still holding the file for every
+    // attempt `recordGateRound` makes, however long this slow host takes to
+    // reach that call.
+    const holder = await holdOpen(roundsPath);
     try {
       let thrown: unknown;
       try {
@@ -1894,6 +2988,7 @@ describe('the counter is shared with every worktree, and on Windows a reader can
       expect(await readdir(path.dirname(roundsPath))).toEqual(['gate-rounds.json']);
       expect(gateRoundsFor({ roundsPath, branch: 'fix/a' })).toBe(1);
     } finally {
+      holder.stdin?.end();
       holder.kill();
     }
   });

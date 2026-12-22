@@ -398,19 +398,27 @@ const parseClaudeToken = (text, { invalid, control }) => {
  * refusal text; `readClaudeToken` keeps the original `claudeTokenFile`
  * wording by leaving them at their defaults.
  *
+ * `minLength` (default 0, no floor) refuses a value shorter than that many
+ * characters, named by `shortMessage` — RP-683 round 2: `opencodeKeyFile`
+ * sets this to 16, so a trivially short value is refused at attempt start,
+ * before `opencode` is ever invoked, rather than accepted by every other
+ * rule here and only ever caught (or not) by a later sweep.
+ *
  * @param {string} filePath
- * @param {{ maxBytes?: number, notRegularMessage?: string, modeMessage?: string, sizeMessage?: string, invalidLineMessage?: string, controlMessage?: string }} [options]
+ * @param {{ maxBytes?: number, minLength?: number, notRegularMessage?: string, modeMessage?: string, sizeMessage?: string, invalidLineMessage?: string, controlMessage?: string, shortMessage?: string }} [options]
  * @returns {Promise<string>}
  */
 export const readCredentialFile = async (
   filePath,
   {
     maxBytes = MAX_CLAUDE_TOKEN_FILE_BYTES,
+    minLength = 0,
     notRegularMessage = 'claudeTokenFile must be a regular file, not a symlink',
     modeMessage = 'claudeTokenFile must be readable by its owner only (mode 0600 or stricter)',
     sizeMessage = 'claudeTokenFile exceeds its size bound',
     invalidLineMessage = 'claudeTokenFile must contain exactly one non-empty line',
     controlMessage = 'refusing a credential file containing a disallowed control byte',
+    shortMessage = `claudeTokenFile must be at least ${minLength} characters`,
   } = {},
 ) => {
   const fileStat = await lstat(filePath);
@@ -432,7 +440,9 @@ export const readCredentialFile = async (
   } finally {
     await handle.close();
   }
-  return parseClaudeToken(text, { invalid: invalidLineMessage, control: controlMessage });
+  const token = parseClaudeToken(text, { invalid: invalidLineMessage, control: controlMessage });
+  if (token.length < minLength) throw new Error(shortMessage);
+  return token;
 };
 
 /**

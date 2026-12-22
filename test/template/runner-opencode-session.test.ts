@@ -715,7 +715,13 @@ describe('RP-683 — an opencodeKey reaches every before-start exec call and the
   // repository's own credential scanner.
   const keyValue = ['fixture', 'opencode', 'key', 'value'].join('-');
 
-  it('every before-start exec call and the spawned run carry OPENCODE_API_KEY when opencodeKey is configured', async () => {
+  // RP-683 review: `--version` is a before-start capability probe, never a
+  // call that needs an identity — narrowed from the prior assertion (every
+  // before-start call, with no exception) to this one: the three before-start
+  // calls that answer from the configured account (`auth list`, `models`,
+  // `debug config`) and the spawned run still carry OPENCODE_API_KEY; the
+  // `--version` call never does.
+  it('the three identity-bearing before-start exec calls and the spawned run carry OPENCODE_API_KEY when opencodeKey is configured; --version never does', async () => {
     const { runOpencodeExec } = await load();
     const fixture = await buildFixture();
     const execCalls: Array<{ argv: string[]; env?: Record<string, string> }> = [];
@@ -734,10 +740,21 @@ describe('RP-683 — an opencodeKey reaches every before-start exec call and the
     const result = await runOpencodeExec({ ...baseOptions(fixture, ports), opencodeKey: keyValue });
 
     expect(result.ok).toBe(true);
-    expect(execCalls.length).toBeGreaterThanOrEqual(4);
-    for (const call of execCalls) {
-      expect(call.env?.OPENCODE_API_KEY, JSON.stringify(call.argv)).toBe(keyValue);
-    }
+    // The exact set of before-start argv, in order — a literal expected
+    // list, never production's own `argv.includes('--version')` predicate
+    // (`invariants.md`'s independent-oracle invariant: a test that asks
+    // production's own logic which calls are which cannot catch production
+    // routing an extra or a missing call through the very same predicate).
+    expect(execCalls.map((call) => call.argv)).toEqual([
+      ['opencode', '--version', '--standalone'],
+      ['opencode', 'auth', 'list', '--standalone'],
+      ['opencode', 'models', '--standalone'],
+      ['opencode', 'debug', 'config', '--standalone'],
+    ]);
+    expect(execCalls[0]?.env?.OPENCODE_API_KEY, '--version').toBeUndefined();
+    expect(execCalls[1]?.env?.OPENCODE_API_KEY, 'auth list').toBe(keyValue);
+    expect(execCalls[2]?.env?.OPENCODE_API_KEY, 'models').toBe(keyValue);
+    expect(execCalls[3]?.env?.OPENCODE_API_KEY, 'debug config').toBe(keyValue);
     expect(spawnEnv?.OPENCODE_API_KEY).toBe(keyValue);
   });
 

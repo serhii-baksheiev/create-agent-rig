@@ -1068,7 +1068,14 @@ export async function runOpencodeExec({
     // spawned run keeps RIG_RUN_DIR".
     const beforeStartEnv = { ...sessionEnv };
     delete beforeStartEnv.RIG_RUN_DIR;
-    const execInSession = (argv) => ports.exec(argv, { cwd: worktree, env: beforeStartEnv });
+    // RP-683: `--version` is a before-start capability probe,
+    // never a call that needs an identity — owner decision of 2026-12-21.
+    // The three other before-start calls (`auth list`, `models`,
+    // `debug config`) answer from the configured account and keep the key.
+    const beforeStartEnvNoKey = { ...beforeStartEnv };
+    delete beforeStartEnvNoKey.OPENCODE_API_KEY;
+    const execInSession = (argv) =>
+      ports.exec(argv, { cwd: worktree, env: argv.includes('--version') ? beforeStartEnvNoKey : beforeStartEnv });
 
     // A before-start check's own port (exec/exists/git) throwing — rather
     // than answering with its own failing status — holds with a named
@@ -1569,7 +1576,9 @@ export async function runOpencodeExec({
 // ---------------------------------------------------------------------------
 // exec CLI entry (Decision 8) — the same argv shape as `claude-dispatch.mjs
 // exec`: `--attempt-dir <dir> --config <path> --prompt-file <path>`, no
-// `--token-stdin` (OpenCode reads no credential). Exit 0 on success, 3 on a
+// `--token-stdin` (any opencodeKeyFile credential reaches this process
+// through `config.opencodeKeyFile`, read below, never stdin). Exit 0 on
+// success, 3 on a
 // hold (the reason on stderr), 2 on bad argv/config.
 // ---------------------------------------------------------------------------
 
