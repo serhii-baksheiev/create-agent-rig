@@ -451,20 +451,9 @@ describe('RP-684 round 1: currentBranch, originStatus, remoteBranches (duplicate
       TEST_TIMEOUT_MS,
     );
 
-    // Review round 3, sibling A of review round 2 item 2's fix (below):
-    // `originStatus`'s own `noOrigin` reads ONLY `error.status ===
-    // NO_ORIGIN_EXIT_CODE`, with no `error.code` check — so a child that
-    // exits 2 (git's own "No such remote 'origin'") while a DETACHED
-    // grandchild still holds the inherited stderr pipe open past the bound
-    // reports `{ code: 'ETIMEDOUT', status: 2 }` (measured directly), and
-    // this reads exactly like the real "no origin" answer: both sources fold
-    // to `not-applicable` and the verdict is `clean`, never the `unverifiable`
-    // every OTHER unresolved git/node failure gets. Same exit-first +
-    // detached-grandchild technique as the "a check-ref-format child that
-    // exits 128 immediately..." test below, adapted to this call's own exit
-    // code; same expectation as this describe's own originStatus hang test
-    // above, which this re-asserts for a DIFFERENT shape of git-child
-    // failure.
+    // Exit 2 with the stderr pipe held past the bound: node reports
+    // `{ code: 'ETIMEDOUT', status: 2 }` (measured), which is not git's
+    // "no origin" answer.
     it(
       'originStatus: "git remote get-url origin" exiting 2 while a detached grandchild holds the inherited stderr pipe past the bound is never read as noOrigin — branch unavailable, verdict unverifiable, never the "no origin" clean verdict',
       async (ctx) => {
@@ -1637,40 +1626,11 @@ describe('isGitChildTimeout: what node actually reports, measured directly (revi
   );
 });
 
-// --- Review round 3: siblings B and C of review round 2 item 2's fix ------
-//
-// `commonDirOf` and `mainCheckoutRoot` (queue/checkout.mjs) carry the same
-// defect class `readHandedBackReceipt`'s own classifier (review round 2,
-// item 2, above) was fixed for: each catch reads ONLY the child's stderr
-// text (`/not a git repository|not a work tree/i`), with no check of
-// `error.status`/`error.code`, so a child this suite's own
-// `GIT_CHILD_TIMEOUT_MS` bound kills — after it has already written git's
-// own fatal line to stderr, then hung — reads exactly like a real "no git
-// repository above here" answer and FALLS BACK to `cwd`/`startDir` instead
-// of throwing. The fixture is the simplest deterministic shape for this:
-// write the line, then never exit — no detached descendant needed, since
-// neither function distinguishes a timeout from an ordinary kill the way
-// `readHandedBackReceipt`'s own maxBuffer-overflow case did.
-//
-// No override is set here: queue/checkout.mjs imports GIT_CHILD_TIMEOUT_MS
-// from git-env.mjs through a plain (un-cache-busted) specifier, and that
-// module is already resident in this file's own module registry by the time
-// this describe runs — the readHandedBackReceipt describe above is the
-// first in-process import of queue/checkout.mjs in this file, and node's
-// ESM cache resolves every later "fresh" (query-busted) import's own
-// internal `../git-env.mjs` import to that SAME already-loaded module
-// regardless of the query string on checkout.mjs's own URL. Measured
-// directly: importing checkout.mjs fresh under one
-// `RIG_GIT_CHILD_TIMEOUT_MS`, then fresh again under a different one, both
-// report the value read at the FIRST import — so overriding it here would be
-// inert. These two tests instead run under the production default
-// (10_000 ms), the same bound the sibling "a timed-out check-ref-format
-// throws" test (above) already runs under, with the same generous
-// 20_000 ms test timeout.
-//
-// Independent oracle: the stub's stderr text and the fact that it never
-// exits are both fixed values this test chose directly, never anything
-// `commonDirOf`/`mainCheckoutRoot` compute.
+// `commonDirOf` and `mainCheckoutRoot`: git's "not a git repository" text
+// from a child that node then kills at the bound is raised, not read as the
+// fallback. Both run under the default 10_000 ms bound: git-env.mjs is
+// already cached by the earlier in-process import of checkout.mjs, so a
+// later RIG_GIT_CHILD_TIMEOUT_MS override is not read (measured).
 type CommonDirOfFn = (cwd: string) => string;
 type MainCheckoutRootFn = (startDir: string) => string;
 

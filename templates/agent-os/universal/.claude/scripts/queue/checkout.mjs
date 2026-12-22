@@ -104,11 +104,8 @@ export const mainCheckoutRoot = (startDir) => {
   } catch (error) {
     if (error?.code === 'ENOENT') return startDir; // git is not installed
     const stderr = String(error?.stderr ?? '');
-    // `error?.code === undefined` — an ordinary exit — guards the fallback the
-    // same way it guards `commonDirOf`'s, just below: a node failure (a
-    // timeout, a maxBuffer overrun) can leave this exact stderr text sitting
-    // in an inherited pipe from an UNRELATED earlier attempt, and that is
-    // node's own failure, never git's "not a git repository" answer.
+    // The text fallback applies to an ordinary git exit only (no
+    // `error.code`); a failure node itself reports is raised.
     if (error?.code === undefined && /not a git repository|not a work tree/i.test(stderr)) {
       return startDir;
     }
@@ -170,11 +167,8 @@ export const commonDirOf = (cwd) => {
   } catch (error) {
     if (error?.code === 'ENOENT') return cwd; // git is not installed
     const stderr = String(error?.stderr ?? '');
-    // `error?.code === undefined` — an ordinary exit — before trusting this
-    // stderr text: a node failure (a timeout, a maxBuffer overrun) reports
-    // `error.code`, and can leave git's exact "not a git repository" text
-    // sitting in an inherited pipe from an unrelated earlier attempt. That is
-    // node's own failure, never git's answer, and must not fall back to cwd.
+    // The text fallback applies to an ordinary git exit only (no
+    // `error.code`); a failure node itself reports is raised.
     if (error?.code === undefined && /not a git repository|not a work tree/i.test(stderr)) {
       return cwd;
     }

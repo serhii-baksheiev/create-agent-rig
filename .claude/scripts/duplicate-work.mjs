@@ -510,7 +510,9 @@ const openPrs = (ticket, cwd, origin) => {
     };
   } catch (error) {
     const stderr = typeof error?.stderr === 'string' ? error.stderr : '';
-    const notAGitHubRemote = GH_NOT_A_GITHUB_REMOTE.some((pattern) => pattern.test(stderr));
+    // Only an ordinary gh exit (no `error.code`) is gh's own answer.
+    const notAGitHubRemote =
+      error?.code === undefined && GH_NOT_A_GITHUB_REMOTE.some((pattern) => pattern.test(stderr));
     // Page 1 only — see the module header's Limits section.
     return { status: notAGitHubRemote && page === 1 ? 'not-applicable' : 'unavailable', items: [] };
   }
