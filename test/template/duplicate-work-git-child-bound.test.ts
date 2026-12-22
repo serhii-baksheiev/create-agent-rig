@@ -450,6 +450,76 @@ describe('RP-684 round 1: currentBranch, originStatus, remoteBranches (duplicate
       },
       TEST_TIMEOUT_MS,
     );
+
+    // Review round 3, sibling A of review round 2 item 2's fix (below):
+    // `originStatus`'s own `noOrigin` reads ONLY `error.status ===
+    // NO_ORIGIN_EXIT_CODE`, with no `error.code` check — so a child that
+    // exits 2 (git's own "No such remote 'origin'") while a DETACHED
+    // grandchild still holds the inherited stderr pipe open past the bound
+    // reports `{ code: 'ETIMEDOUT', status: 2 }` (measured directly), and
+    // this reads exactly like the real "no origin" answer: both sources fold
+    // to `not-applicable` and the verdict is `clean`, never the `unverifiable`
+    // every OTHER unresolved git/node failure gets. Same exit-first +
+    // detached-grandchild technique as the "a check-ref-format child that
+    // exits 128 immediately..." test below, adapted to this call's own exit
+    // code; same expectation as this describe's own originStatus hang test
+    // above, which this re-asserts for a DIFFERENT shape of git-child
+    // failure.
+    it(
+      'originStatus: "git remote get-url origin" exiting 2 while a detached grandchild holds the inherited stderr pipe past the bound is never read as noOrigin — branch unavailable, verdict unverifiable, never the "no origin" clean verdict',
+      async (ctx) => {
+        skipUnless(
+          ctx,
+          process.platform !== 'win32',
+          "a detached grandchild holding its exited parent's inherited stderr pipe open is unverified on Windows in this suite",
+        );
+
+        const markerPath = path.join(root, 'git-reached-origin-exitfirst.marker');
+        const originalPath = process.env.PATH ?? '';
+        const grandchildCode = `Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ${STUB_HANG_MS}); process.exit(0);`;
+        const gitStub = await warmStub(
+          'git',
+          `
+            ${stubDelayPrelude}
+            if (args[0] === 'remote' && args.includes('get-url') && args.includes('origin')) {
+              require('node:fs').writeFileSync(process.env.RP684_GIT_MARKER, 'reached\\n');
+              const { spawn } = require('node:child_process');
+              spawn(process.execPath, ['-e', ${JSON.stringify(grandchildCode)}], {
+                stdio: ['ignore', 'ignore', 'inherit'],
+                detached: true,
+                env: { ...process.env, NODE_OPTIONS: '', __STUB_COMMAND: '' },
+              }).unref();
+              return { exitCode: 2 };
+            }
+            ${gitPassThroughCore(originalPath)}
+          `,
+        );
+        stubs.push(gitStub);
+        const ghStub = await warmStub('gh', EMPTY_GH_BODY);
+        stubs.push(ghStub);
+
+        const result = await runBounded(
+          process.execPath,
+          [scriptPath('duplicate-work.mjs'), '--ticket', 'RP-9694', '--json'],
+          { cwd: checkout, env: hermeticEnv(markerPath) },
+        );
+
+        expect(
+          existsSync(markerPath),
+          `git was never invoked with remote get-url origin: ${result.out}`,
+        ).toBe(true);
+        expect(
+          result.signal,
+          `must exit on its own bound, not this test's outer kill (signal ${result.signal}): ${result.out}`,
+        ).toBeNull();
+        expect(result.code, result.out).toBe(3);
+        const parsed = JSON.parse(result.stdout.trim()) as DuplicateWorkResult;
+        expect(parsed.verdict, JSON.stringify(parsed)).toBe('unverifiable');
+        const branchSource = parsed.sources.find((s) => s.name === 'branch');
+        expect(branchSource?.status, JSON.stringify(parsed)).toBe('unavailable');
+      },
+      TEST_TIMEOUT_MS,
+    );
   });
 });
 
@@ -1134,10 +1204,11 @@ describe('duplicate-work.mjs: a timed-out git child is named on stderr with its 
 
 // --- Review round 2 (code/security/prose reviewers), item 2 ----------------
 //
-// `readHandedBackReceipt`'s own confirmation reads ONLY `error.status === 128`
-// together with git's own exact "is not a valid branch name" text as "no
-// receipt" — not every numeric exit status its `check-ref-format` call could
-// come back with. Measured directly on this machine (git 2.54.0):
+// `readHandedBackReceipt`'s own confirmation reads "no receipt" only for an
+// ORDINARY exit (no `error.code`) at status 128 carrying git's own exact "is
+// not a valid branch name" text — not every numeric exit status its
+// `check-ref-format` call could come back with. Measured directly on this
+// machine (git 2.54.0):
 //
 //   $ git check-ref-format --branch 'bad..name'; echo $?
 //   fatal: 'bad..name' is not a valid branch name
@@ -1235,19 +1306,20 @@ describe('queue/checkout.mjs readHandedBackReceipt: only git\'s own invalid-bran
     expect(readHandedBackReceipt({ commonDir, item })).toBeNull();
   });
 
-  // The other half of the same conjunction: the EXACT invalid-branch-name
-  // text alone is not enough either. Only `error.status === 128` together
-  // with that text reads as "no receipt" — the same text at any OTHER exit
-  // status still throws. Each case below writes git's own exact wording
-  // (the one string the "exit 128" pin above also uses) and varies only the
-  // exit code, so the single variable each test introduces is that status.
+  // Another part of the same three-part rule: the EXACT invalid-branch-name
+  // text alone is not enough either. Only an ORDINARY exit (no `error.code`)
+  // at status 128 together with that text reads as "no receipt" — the same
+  // text at any OTHER exit status still throws. Each case below writes git's
+  // own exact wording (the one string the "exit 128" pin above also uses)
+  // and varies only the exit code, so the single variable each test
+  // introduces is that status.
   const statusMismatchWithExactTextCases: Array<{ name: string; status: number }> = [
     { name: 'exit 1', status: 1 },
     { name: 'exit 129', status: 129 },
   ];
 
   for (const testCase of statusMismatchWithExactTextCases) {
-    it(`${testCase.name} with the EXACT "is not a valid branch name" text still throws — the text alone is not enough; only status 128 together with it reads as "no receipt"`, async () => {
+    it(`${testCase.name} with the EXACT "is not a valid branch name" text still throws — the text alone is not enough; only an ordinary exit (no error.code) at status 128 together with it reads as "no receipt"`, async () => {
       const commonDir = await mkdtemp(
         path.join(tmpdir(), 'rp684-receipt-classify-status-mismatch-'),
       );
@@ -1563,4 +1635,82 @@ describe('isGitChildTimeout: what node actually reports, measured directly (revi
       expect(isGitChildTimeout(caught)).toBe(false);
     },
   );
+});
+
+// --- Review round 3: siblings B and C of review round 2 item 2's fix ------
+//
+// `commonDirOf` and `mainCheckoutRoot` (queue/checkout.mjs) carry the same
+// defect class `readHandedBackReceipt`'s own classifier (review round 2,
+// item 2, above) was fixed for: each catch reads ONLY the child's stderr
+// text (`/not a git repository|not a work tree/i`), with no check of
+// `error.status`/`error.code`, so a child this suite's own
+// `GIT_CHILD_TIMEOUT_MS` bound kills — after it has already written git's
+// own fatal line to stderr, then hung — reads exactly like a real "no git
+// repository above here" answer and FALLS BACK to `cwd`/`startDir` instead
+// of throwing. The fixture is the simplest deterministic shape for this:
+// write the line, then never exit — no detached descendant needed, since
+// neither function distinguishes a timeout from an ordinary kill the way
+// `readHandedBackReceipt`'s own maxBuffer-overflow case did.
+//
+// No override is set here: queue/checkout.mjs imports GIT_CHILD_TIMEOUT_MS
+// from git-env.mjs through a plain (un-cache-busted) specifier, and that
+// module is already resident in this file's own module registry by the time
+// this describe runs — the readHandedBackReceipt describe above is the
+// first in-process import of queue/checkout.mjs in this file, and node's
+// ESM cache resolves every later "fresh" (query-busted) import's own
+// internal `../git-env.mjs` import to that SAME already-loaded module
+// regardless of the query string on checkout.mjs's own URL. Measured
+// directly: importing checkout.mjs fresh under one
+// `RIG_GIT_CHILD_TIMEOUT_MS`, then fresh again under a different one, both
+// report the value read at the FIRST import — so overriding it here would be
+// inert. These two tests instead run under the production default
+// (10_000 ms), the same bound the sibling "a timed-out check-ref-format
+// throws" test (above) already runs under, with the same generous
+// 20_000 ms test timeout.
+//
+// Independent oracle: the stub's stderr text and the fact that it never
+// exits are both fixed values this test chose directly, never anything
+// `commonDirOf`/`mainCheckoutRoot` compute.
+type CommonDirOfFn = (cwd: string) => string;
+type MainCheckoutRootFn = (startDir: string) => string;
+
+const freshCommonDirOfAndMainCheckoutRoot = async (): Promise<{
+  commonDirOf: CommonDirOfFn;
+  mainCheckoutRoot: MainCheckoutRootFn;
+}> =>
+  (await import(`${checkoutUrlForReceipts}?rp684review3=${Math.random()}`)) as {
+    commonDirOf: CommonDirOfFn;
+    mainCheckoutRoot: MainCheckoutRootFn;
+  };
+
+const NOT_A_GIT_REPO_LINE =
+  'fatal: not a git repository (or any of the parent directories): .git\n';
+
+/** Writes git's own exact "not a git repository" line, then hangs until this
+ *  suite's own bound kills it. Unconditional (every argv matches) because
+ *  each function under test makes exactly one git call — no pass-through
+ *  branch is needed, unlike the narrow hang fixtures above that run the full
+ *  CLI. */
+const writeNotAGitRepoLineThenHang = (): string => `
+  process.stderr.write(${JSON.stringify(NOT_A_GIT_REPO_LINE)});
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15000);
+  return {};
+`;
+
+describe('queue/checkout.mjs commonDirOf and mainCheckoutRoot: a timed-out child must not be read as git\'s own "not a git repository" answer', () => {
+  it('commonDirOf throws, never silently falls back to cwd, when the child writes the exact "not a git repository" line and then hangs past the bound', async () => {
+    const cwd = await mkdtemp(path.join(tmpdir(), 'rp684-commondirof-timeout-'));
+    const stub = await stubCommand('git', writeNotAGitRepoLineThenHang());
+    stubs.push(stub);
+    const { commonDirOf } = await freshCommonDirOfAndMainCheckoutRoot();
+    expect(() => commonDirOf(cwd)).toThrow();
+  }, 20_000);
+
+  it('mainCheckoutRoot throws, never silently falls back to startDir, when the child writes the exact "not a git repository" line and then hangs past the bound', async () => {
+    const startDir = await mkdtemp(path.join(tmpdir(), 'rp684-maincheckoutroot-timeout-'));
+    const stub = await stubCommand('git', writeNotAGitRepoLineThenHang());
+    stubs.push(stub);
+    const { mainCheckoutRoot } = await freshCommonDirOfAndMainCheckoutRoot();
+    expect(() => mainCheckoutRoot(startDir)).toThrow();
+  }, 20_000);
 });

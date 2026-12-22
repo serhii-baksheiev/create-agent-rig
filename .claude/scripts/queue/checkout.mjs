@@ -104,7 +104,14 @@ export const mainCheckoutRoot = (startDir) => {
   } catch (error) {
     if (error?.code === 'ENOENT') return startDir; // git is not installed
     const stderr = String(error?.stderr ?? '');
-    if (/not a git repository|not a work tree/i.test(stderr)) return startDir;
+    // `error?.code === undefined` — an ordinary exit — guards the fallback the
+    // same way it guards `commonDirOf`'s, just below: a node failure (a
+    // timeout, a maxBuffer overrun) can leave this exact stderr text sitting
+    // in an inherited pipe from an UNRELATED earlier attempt, and that is
+    // node's own failure, never git's "not a git repository" answer.
+    if (error?.code === undefined && /not a git repository|not a work tree/i.test(stderr)) {
+      return startDir;
+    }
     throw new Error(
       `could not determine the main checkout for ${startDir}: ${stderr.trim() || error?.message}`,
       { cause: error },
@@ -163,7 +170,14 @@ export const commonDirOf = (cwd) => {
   } catch (error) {
     if (error?.code === 'ENOENT') return cwd; // git is not installed
     const stderr = String(error?.stderr ?? '');
-    if (/not a git repository|not a work tree/i.test(stderr)) return cwd;
+    // `error?.code === undefined` — an ordinary exit — before trusting this
+    // stderr text: a node failure (a timeout, a maxBuffer overrun) reports
+    // `error.code`, and can leave git's exact "not a git repository" text
+    // sitting in an inherited pipe from an unrelated earlier attempt. That is
+    // node's own failure, never git's answer, and must not fall back to cwd.
+    if (error?.code === undefined && /not a git repository|not a work tree/i.test(stderr)) {
+      return cwd;
+    }
     throw new Error(
       `could not determine the git common directory for ${cwd}: ${stderr.trim() || error?.message}`,
       { cause: error },
@@ -342,14 +356,15 @@ export const readHandedBackReceipt = ({ commonDir, item }) => {
   // itself reports, never by "did git merely exit nonzero" (review round 2,
   // item 2 — that used to read EVERY numeric exit status as "invalid branch
   // name", which also swallowed a plain exit 1/2 and an unrelated exit 128):
-  // only `error.status === 128` together with git's own exact "is not a
-  // valid branch name" text (captured below, under a forced `LC_ALL=C` so the
-  // match cannot miss under another locale) is read as `null`. A 128 with no
-  // stderr at all is not that answer and is re-thrown like any other.
+  // only an ordinary exit (no `error.code`) with BOTH `error.status === 128`
+  // AND git's own exact "is not a valid branch name" text (captured below,
+  // under a forced `LC_ALL=C` so the match cannot miss under another locale)
+  // is read as `null`. A 128 with no stderr at all is not that answer and is
+  // re-thrown like any other.
   // Every other outcome — any other status, a signal, a spawn error, a
-  // timeout, a 128 with OTHER, non-matching text, or a 128 that ALSO carries
-  // `error.code` (node's own failure, e.g. a maxBuffer overrun, rather than
-  // an ordinary exit) — is re-thrown rather than swallowed. This function has
+  // timeout, a 128 with OTHER, non-matching text, or a 128 that also carries
+  // `error.code` (node's own failure — a maxBuffer overrun or a timeout after
+  // the exit) — is re-thrown rather than swallowed. This function has
   // two callers: the CLI in
   // `duplicate-work.mjs` already forces `unverifiable` on any throw here —
   // see that file's Limits section — and `writeHandedBackReceipt`, above in
