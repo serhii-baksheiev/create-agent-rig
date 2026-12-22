@@ -506,3 +506,26 @@ export const findSecretValues = (text, options = {}) => {
   }
   return findings;
 };
+
+/**
+ * Every literal form a swept secret value is checked against: itself, plus
+ * its base64, hex and reversed forms. Lives here, not in a runner file,
+ * because `runner/verify.mjs` (the diff sweep) and `runner/runner.mjs` (the
+ * attempt-directory sweep, RP-683) both need it, `verify.mjs`
+ * is the documented operator-replaceable verifier seam, and an operator's
+ * replacement is not obliged to re-export it — see
+ * `test/template/runner-cli.test.ts` › "a diff-unverifiable verifier refusal
+ * holds before outside checks and stops before another attempt is
+ * dispatched", whose fake `verify.mjs` exports only `verifyAttemptDiff`.
+ */
+export function sweepVariants(tokenValues) {
+  const variants = [];
+  for (const raw of Array.isArray(tokenValues) ? tokenValues : []) {
+    if (typeof raw !== 'string' || raw === '') continue;
+    variants.push(raw);
+    variants.push(Buffer.from(raw, 'utf8').toString('base64'));
+    variants.push(Buffer.from(raw, 'utf8').toString('hex'));
+    variants.push(raw.split('').reverse().join(''));
+  }
+  return variants;
+}

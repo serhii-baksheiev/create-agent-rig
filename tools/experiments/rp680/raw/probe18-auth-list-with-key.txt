@@ -1,0 +1,2 @@
+OpenCode Go  OPENCODE_API_KEY            environment
+OpenCode     OPENCODE_API_KEY            environment

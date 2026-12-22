@@ -61,6 +61,12 @@ import { removeFixture } from '../helpers/remove-fixture.js';
  *
  *   usageOfOpencode(events: unknown[]) -> { source: 'steps' | 'none', ... }
  *   exceedsOpencodeCeiling(usage, config) -> { exceeded: boolean, reason: string | null }
+ *
+ *   buildOpencodePrompt(item: string, branch: string) -> string
+ *     (RP-683: `buildPrompt(item, branch)` — imported from
+ *     `claude-dispatch.mjs`, never re-declared — followed by a sentence
+ *     naming every `OPENCODE_CLOSED_TOOLS` entry and saying a call to any
+ *     other tool ends the attempt)
  */
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -68,6 +74,11 @@ const universal = path.join(repoRoot, 'templates', 'agent-os', 'universal');
 const runnerDir = path.join(universal, '.claude', 'scripts', 'runner');
 const dispatchModuleUrl = pathToFileURL(path.join(runnerDir, 'opencode-dispatch.mjs')).href;
 const load = () => import(dispatchModuleUrl);
+// RP-683: the independent oracle for "the Claude-harness prompt is
+// unchanged" — the same `buildPrompt` `claude-dispatch.mjs` already exports,
+// imported from ITS OWN module rather than re-declared here.
+const claudeDispatchModuleUrl = pathToFileURL(path.join(runnerDir, 'claude-dispatch.mjs')).href;
+const loadClaudeDispatch = () => import(claudeDispatchModuleUrl);
 
 const tempRoots: string[] = [];
 afterEach(async () => {
@@ -800,6 +811,58 @@ describe('RP-680 — the stream byte caps are exported, at the new, widened valu
     expect(dispatch.MAX_OPENCODE_STREAM_TOTAL_BYTES).toBe(256 * 1024 * 1024);
   });
 });
+
+describe('RP-683 — buildOpencodePrompt tells an OpenCode session exactly which tools exist', () => {
+  // Measured in a real runner attempt (see this change's own task brief): a
+  // session under harness: "opencode" not told which tools exist calls
+  // `glob`/`skill`, which `rig-guard` refuses and which then holds the
+  // attempt. Told which tools exist, the same model completes.
+  it('starts with the unchanged buildPrompt text, then names every OPENCODE_CLOSED_TOOLS entry and says a call to any other tool ends the attempt', async () => {
+    const { buildOpencodePrompt, OPENCODE_CLOSED_TOOLS } = await load();
+    const { buildPrompt } = await loadClaudeDispatch();
+
+    const item = 'do the opencode thing';
+    const branch = 'runner/rp-683-example';
+    const base = buildPrompt(item, branch);
+
+    const prompt = buildOpencodePrompt(item, branch);
+
+    expect(prompt.startsWith(base)).toBe(true);
+    const appended = prompt.slice(base.length);
+    for (const tool of OPENCODE_CLOSED_TOOLS) {
+      expect(appended).toContain(tool);
+    }
+    expect(appended).toMatch(/a call to any other tool[^.]*ends? the attempt/i);
+  });
+
+  // Correspondence (`invariants.md`, "one mechanism, one implementation"):
+  // the sentence is required to literally contain
+  // `OPENCODE_CLOSED_TOOLS.join(', ')` — the production list's own joined
+  // text, read from the module, never retyped. A hard-coded sentence
+  // listing today's five names in this exact order and separator passes
+  // this check only by coincidence; the moment `OPENCODE_CLOSED_TOOLS`
+  // gains, loses, or reorders an entry, `.join(', ')` produces a different
+  // string that a hard-coded sentence cannot contain. Confirmed directly:
+  // with `current = ['read','shell','write','edit','subagent']` and
+  // `mutated = [...current, 'glob']`, the plausible hard-coded sentence
+  // `'Only read, shell, write, edit, subagent tool calls are available; a
+  // call to any other tool ends the attempt.'` contains `current.join(', ')`
+  // but not `mutated.join(', ')` — so this assertion goes red the moment the
+  // list changes, without needing a second, mutated copy of the module here.
+  it("the tool-name sentence is built from OPENCODE_CLOSED_TOOLS.join(', '), not a retyped list", async () => {
+    const { buildOpencodePrompt, OPENCODE_CLOSED_TOOLS } = await load();
+
+    const prompt = buildOpencodePrompt('do the opencode thing', 'runner/rp-683-example');
+
+    expect(prompt).toContain(OPENCODE_CLOSED_TOOLS.join(', '));
+  });
+});
+
+// The claude-harness runner-prompt.txt byte-equality check (RP-683's second
+// requirement) is an e2e-level test, through the real `runner.mjs` CLI:
+// `test/template/runner-opencode-runner.test.ts` › "RP-683 — the
+// Claude-harness prompt in runner-prompt.txt stays exactly buildPrompt(item,
+// branch)" — `buildPrompt` alone has no call site to regress here.
 
 // Keep a reference to writeFile so the import is not flagged unused if a
 // future edit trims a fixture that used it directly.

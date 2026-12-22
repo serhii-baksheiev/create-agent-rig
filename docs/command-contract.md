@@ -2516,18 +2516,95 @@ provider ownership`); the only delivery path this contract covers is a
   `runner.json`'s optional `harness` key (RP-680) selects `"claude"` (the
   default) or `"opencode"`; an unrecognised value is `invalid-harness`.
   `harness: "opencode"` requires `opencodeModel`, an `opencode/<model>`
-  string restricted to `[A-Za-z0-9._/-]` whose model name never contains
+  string, or `opencode-go/<model>` when `opencodeKeyFile` is set, restricted to `[A-Za-z0-9._/-]` whose model name never contains
   `claude` in any letter case — `invalid-opencode-model` otherwise, under
   either harness (present and invalid under `"opencode"`, or present at all
   under `"claude"`) — and refuses `claudeTokenFile` with
-  `invalid-claude-token-file`, since no credential ever reaches an OpenCode
-  session.
+  `invalid-claude-token-file`.
+  `opencodeKeyFile` (RP-683), valid only under `harness: "opencode"`, is an
+  absolute-path string — `invalid-opencode-key-file` otherwise, for either
+  the path's own shape or the wrong harness
+  (`test/template/runner-opencode-config.test.ts` › "refuses a relative,
+  empty, or non-string opencodeKeyFile"). The file itself is read at attempt
+  start under the `claudeTokenFile` content rules (regular file, owner-only
+  mode, size bound, exactly one non-empty line, at least 16 characters); a
+  file that breaks one of those — including the length floor — is refused
+  by a message naming `opencodeKeyFile`, never `claudeTokenFile` and never
+  the single `invalid-opencode-key-file` word —
+  `test/template/runner-opencode-key-diff.test.ts` › "a mode-0644
+  opencodeKeyFile is refused naming opencodeKeyFile, never claudeTokenFile,
+  and never invokes opencode" and › "an opencodeKeyFile shorter than 16
+  characters is refused naming opencodeKeyFile, never claudeTokenFile, and
+  never invokes opencode". The dispatcher passes the value to the
+  session as `OPENCODE_API_KEY`.
   `maxBudgetUsd` together with `harness: "opencode"` is refused
   `opencode-budget-unsupported`: the measured session there reported a cost of 0 (`runner-opencode-config.test.ts` › "a maxBudgetUsd alongside the
   opencode harness is refused, though the value itself is valid").
   A dispatcher hold ends the attempt with terminal reason `opencode-hold`
   and a `dispatcherReason` field: the dispatcher's last output line when
   that line is one `opencode-`-prefixed reason word, else `null`.
+  A value left in a file inside the attempt directory, never committed or
+  pushed, is searched once the session child has ended, before any
+  terminal reason is decided, overriding whatever reason the session's
+  own exit otherwise carries (including `opencode-hold`) —
+  `test/template/runner-attempt-records-order.test.ts` › "a hit from the
+  sweep is the reported hold reason", › "an unreadable sweep is the
+  reported hold reason", › "a bound sweep is the reported hold reason",
+  and › "control: a clean sweep leaves the hold reason as
+  detached-liveness-unknown". Limit: when the runner cannot confirm the
+  check-run child itself has ended, the session may still be writing, so
+  a write made after that point is never searched. A throw while waiting
+  for the child, or from registering it, still runs the search exactly
+  once before the same error is rethrown — same file › "a wait() rejection is
+  preceded by exactly one sweep call, and runAttempt rejects with the
+  same error" and › "an attempts.register() rejection after the check-run child spawns is preceded by exactly one sweep call, and runAttempt rejects with the same error", and through the real runner CLI,
+  `test/template/runner-opencode-key-attempt-records.test.ts` › "a
+  malformed line the session appended to its own journal ends the runner
+  nonzero with the leaked file removed". A hit holds `credential-in-attempt-records`
+  — `test/template/runner-opencode-key-attempt-records.test.ts` › "a fake
+  opencode run that writes the configured key into a file under
+  $RIG_RUN_DIR holds, never completes" and › "a fake opencode run that
+  leaks the key and then exits 1 holds credential-in-attempt-records,
+  never opencode-hold, and the file is gone"; the same reason covers a
+  leaked Claude token under `harness: "claude"` —
+  `test/template/runner-claude-key-attempt-records.test.ts` › "a fake
+  claude binary that leaks the token into $RIG_RUN_DIR and exits 1 holds
+  credential-in-attempt-records, never session-init-missing, and the file
+  is gone". The terminal record also carries a `recordsRemoved` boolean:
+  `true` when every matched file was removed, `false` when a removal
+  failed — `test/template/runner-opencode-key-attempt-records.test.ts` ›
+  "a matched file whose parent directory is made read-only after it was
+  written is not removed, still holds credential-in-attempt-records, and
+  the terminal carries recordsRemoved: false". A hit found in the same
+  detached-liveness branch that cannot confirm the check-run child ended
+  adds `detachedLiveness: 'unknown'` to whichever of these reasons it
+  carries, instead of the plain `detached-liveness-unknown` reason —
+  `test/template/runner-attempt-records-order.test.ts` › "a hit from the
+  sweep is the reported hold reason". An entry that cannot be listed,
+  stat'ed or read holds `attempt-records-unreadable` —
+  `test/template/runner-opencode-key-attempt-records.test.ts` › "an
+  unrelated record file made unreadable (mode 000) holds
+  attempt-records-unreadable, never completed, and nothing is removed".
+  Crossing the per-file-byte bound or the entry-count bound (every file
+  and directory counts) holds `attempt-records-bound` —
+  `test/template/runner-opencode-key-attempt-records.test.ts` › "a single
+  file over the size bound, holding no key, holds attempt-records-bound
+  and is never deleted" and › "crossing the entry-count bound with many
+  empty directories holds attempt-records-bound". A `verifyScripts`
+  mismatch found alongside either of those last two reasons keeps the
+  reason as `runner-scripts-changed` and adds `attemptRecords: 'unreadable'
+| 'bound'` naming which one the sweep found —
+  `test/template/runner-attempt-records-order.test.ts` › "pinning: an
+  unreadable attempt directory leaves the scripts-changed hold in place,
+  naming the records outcome it found" and › "pinning: an over-bound
+  attempt directory leaves the scripts-changed hold in place, naming the
+  records outcome it found". A `verifyScripts` mismatch found alongside a
+  credential hit keeps `credential-in-attempt-records` and adds
+  `runnerScriptsChanged: true` instead of replacing it, ending the
+  attempt the same retain-only way a plain `runner-scripts-changed` hold
+  does — same file › "a credential hit still runs the scripts check, and
+  a mismatch is recorded beside the credential reason rather than
+  replacing it".
 
   **`items[<key>].allow` (RP-685) — a per-item rulebook allow-list.** An
   item may name the exact rulebook documents its session may edit: each
@@ -2556,7 +2633,13 @@ provider ownership`); the only delivery path this contract covers is a
   holds the attempt `runner-scripts-changed` and stops the run, the baseline
   taken once at CLI start over every `RULEBOOK_PREFIXES` path —
   `test/template/runner-cli.test.ts` › "holds runner-scripts-changed when
-  the session edits the main checkout's .claude/rules/workflow.md". The
+  the session edits the main checkout's .claude/rules/workflow.md". When
+  the same attempt also left the credential in its own records, the
+  reason stays `credential-in-attempt-records` with `runnerScriptsChanged:
+true` added rather than replaced —
+  `test/template/runner-attempt-records-order.test.ts` › "a credential hit
+  still runs the scripts check, and a mismatch is recorded beside the
+  credential reason rather than replacing it". The
   runner does not judge what an allow-listed file says after the edit; that
   stays the reviewer gate's, and the change still needs `human-review`.
   Rationale: `docs/decisions/runner-layer.md`, "Decision 2 amendment

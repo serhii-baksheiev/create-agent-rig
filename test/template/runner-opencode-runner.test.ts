@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { chmod, cp, mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { chmod, cp, mkdir, mkdtemp, readdir, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -141,7 +141,18 @@ const waitForAttemptTerminal = async (
   const { readRun } = await import(runJournalUrl);
   const runDir = path.join(root, '.claude', 'runs', 'cli');
   const child = spawn(process.execPath, ['.claude/scripts/runner/runner.mjs'], { cwd: root, env });
-  await new Promise<void>((resolve) => child.once('exit', () => resolve()));
+  const STDERR_TAIL_LIMIT = 2000;
+  let stderrTail = '';
+  child.stderr?.on('data', (chunk: Buffer) => {
+    stderrTail = (stderrTail + chunk.toString('utf8')).slice(-STDERR_TAIL_LIMIT);
+  });
+  let exitCode: number | null = null;
+  await new Promise<void>((resolve) =>
+    child.once('exit', (code) => {
+      exitCode = code;
+      resolve();
+    }),
+  );
   const deadline = Date.now() + timeoutMs;
   let found: Record<string, unknown> | undefined;
   while (!found && Date.now() < deadline) {
@@ -154,7 +165,11 @@ const waitForAttemptTerminal = async (
     }
     if (!found) await new Promise((resolve) => setTimeout(resolve, 15));
   }
-  if (!found) throw new Error('attempt-terminal was never recorded within the bound');
+  if (!found) {
+    throw new Error(
+      `attempt-terminal was never recorded within the bound (child exit code: ${exitCode}, stderr tail: ${stderrTail})`,
+    );
+  }
   return found;
 };
 
@@ -307,14 +322,15 @@ describe('RP-680 — a dispatcher reason outside the opencode- prefix pattern is
   // import. Guarded the same way the real file's own CLI entry is: only when
   // this file is run directly (`node opencode-dispatch.mjs exec ...`), never
   // on import.
-  const writeFakeDispatcher = (root: string, lastLine: string): Promise<void> =>
+  const writeFakeDispatcher = (root: string, stderrText: string): Promise<void> =>
     writeFile(
       path.join(root, '.claude', 'scripts', 'runner', 'opencode-dispatch.mjs'),
       "import { pathToFileURL } from 'node:url';\n" +
         'export const buildOpencodeArgv = () => [];\n' +
         'export const exceedsOpencodeCeiling = () => ({ exceeded: false, reason: null });\n' +
+        'export const buildOpencodePrompt = (item) => item;\n' +
         'if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {\n' +
-        `  process.stderr.write(${JSON.stringify(`${lastLine}\n`)});\n` +
+        `  process.stderr.write(${JSON.stringify(stderrText)});\n` +
         '  process.exit(3);\n' +
         '}\n',
       'utf8',
@@ -330,7 +346,7 @@ describe('RP-680 — a dispatcher reason outside the opencode- prefix pattern is
     });
     const gh = await stubCommand('gh', NOT_GITHUB_HOST);
     const hex = `a${randomBytes(20).toString('hex').slice(1)}`;
-    await writeFakeDispatcher(rig.root, hex);
+    await writeFakeDispatcher(rig.root, `${hex}\n`);
 
     let terminal: Record<string, unknown>;
     try {
@@ -352,7 +368,7 @@ describe('RP-680 — a dispatcher reason outside the opencode- prefix pattern is
       opencodeModel: 'opencode/test-model',
     });
     const gh = await stubCommand('gh', NOT_GITHUB_HOST);
-    await writeFakeDispatcher(rig.root, 'opencode-spawn-port-failed: boom');
+    await writeFakeDispatcher(rig.root, 'opencode-spawn-port-failed: boom\n');
 
     let terminal: Record<string, unknown>;
     try {
@@ -374,18 +390,9 @@ describe('RP-680 — a dispatcher reason outside the opencode- prefix pattern is
       opencodeModel: 'opencode/test-model',
     });
     const gh = await stubCommand('gh', NOT_GITHUB_HOST);
-    await writeFile(
-      path.join(rig.root, '.claude', 'scripts', 'runner', 'opencode-dispatch.mjs'),
-      "import { pathToFileURL } from 'node:url';\n" +
-        'export const buildOpencodeArgv = () => [];\n' +
-        'export const exceedsOpencodeCeiling = () => ({ exceeded: false, reason: null });\n' +
-        'if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {\n' +
-        `  process.stderr.write(${JSON.stringify(
-          'opencode-first-line\nsome other text line\nopencode-last-line\n\n',
-        )});\n` +
-        '  process.exit(3);\n' +
-        '}\n',
-      'utf8',
+    await writeFakeDispatcher(
+      rig.root,
+      'opencode-first-line\nsome other text line\nopencode-last-line\n\n',
     );
 
     let terminal: Record<string, unknown>;
@@ -417,7 +424,7 @@ describe('RP-680 — a dispatcher reason outside the opencode- prefix pattern is
         opencodeModel: 'opencode/test-model',
       });
       const gh = await stubCommand('gh', NOT_GITHUB_HOST);
-      await writeFakeDispatcher(rig.root, lastLine);
+      await writeFakeDispatcher(rig.root, `${lastLine}\n`);
 
       let terminal: Record<string, unknown>;
       try {
@@ -430,4 +437,114 @@ describe('RP-680 — a dispatcher reason outside the opencode- prefix pattern is
       expect(terminal.dispatcherReason).toBeNull();
     },
   );
+});
+
+// Measured in a real runner attempt: a session under harness: "opencode"
+// not told which tools exist calls `glob`/`skill`, which `rig-guard`
+// refuses and which then holds the attempt. Told in its prompt that only
+// `OPENCODE_CLOSED_TOOLS` exist, the same model completes — so the runner's
+// own `runner-prompt.txt` for an OpenCode attempt must carry that sentence.
+// The attempt here holds on the dispatcher's very first exec call (a fake
+// `opencode` exiting 1) — irrelevant to this test, since
+// `runner.mjs` writes `runner-prompt.txt` before ever reaching the
+// dispatcher, the same way the harness-recording tests above read
+// `effectStarted` off a dispatcher that never gets past its own first call.
+describe('RP-683 — runner-prompt.txt for an OpenCode attempt names every allowed tool', () => {
+  it('contains every OPENCODE_CLOSED_TOOLS name', async (ctx) => {
+    if (process.platform !== 'darwin') {
+      ctx.skip('runner gate is macOS-only');
+      return;
+    }
+    const opencodeDispatchUrl = pathToFileURL(
+      path.join(universal, '.claude', 'scripts', 'runner', 'opencode-dispatch.mjs'),
+    ).href;
+    const { OPENCODE_CLOSED_TOOLS } = (await import(opencodeDispatchUrl)) as {
+      OPENCODE_CLOSED_TOOLS: string[];
+    };
+
+    const rig = await fixture({
+      permissionMode: 'auto',
+      maxTurns: 1,
+      harness: 'opencode',
+      opencodeModel: 'opencode/test-model',
+    });
+    const gh = await stubCommand('gh', NOT_GITHUB_HOST);
+    const fakeBin = path.join(rig.root, 'fake-bin-for-opencode-prompt-test');
+    await mkdir(fakeBin);
+    await writeFile(
+      path.join(fakeBin, 'opencode'),
+      `#!${process.execPath}\nprocess.exit(1);\n`,
+      'utf8',
+    );
+    await chmod(path.join(fakeBin, 'opencode'), 0o755);
+    const env = {
+      ...rig.env,
+      ...gh.env,
+      PATH: `${fakeBin}${path.delimiter}${gh.env['PATH'] ?? rig.env.PATH ?? process.env.PATH ?? ''}`,
+    };
+
+    let harness: unknown;
+    try {
+      harness = await effectStartedHarness(rig.root, env);
+    } finally {
+      gh.restore();
+    }
+    expect(harness).toBe('opencode');
+
+    const attemptsDir = path.join(rig.root, '.claude', 'runs', 'cli', 'attempts');
+    const tokens = await readdir(attemptsDir);
+    expect(tokens).toHaveLength(1);
+    const promptText = await readFile(
+      path.join(attemptsDir, tokens[0] ?? '', 'runner-prompt.txt'),
+      'utf8',
+    );
+
+    expect(promptText).toContain(TITLE);
+    for (const tool of OPENCODE_CLOSED_TOOLS) {
+      expect(promptText).toContain(tool);
+    }
+  });
+});
+
+describe('RP-683 — the Claude-harness prompt in runner-prompt.txt stays exactly buildPrompt(item, branch)', () => {
+  it('runner-prompt.txt for a claude-harness attempt equals buildPrompt(TITLE, branch), byte-for-byte', async (ctx) => {
+    if (process.platform !== 'darwin') {
+      ctx.skip('runner gate is macOS-only');
+      return;
+    }
+    const claudeDispatchUrl = pathToFileURL(
+      path.join(universal, '.claude', 'scripts', 'runner', 'claude-dispatch.mjs'),
+    ).href;
+    const { buildPrompt } = (await import(claudeDispatchUrl)) as {
+      buildPrompt: (item: string, branch: string) => string;
+    };
+
+    const rig = await fixture({ permissionMode: 'auto', maxTurns: 1 });
+    const gh = await stubCommand('gh', NOT_GITHUB_HOST);
+
+    let harness: unknown;
+    try {
+      harness = await effectStartedHarness(rig.root, { ...rig.env, ...gh.env });
+    } finally {
+      gh.restore();
+    }
+    expect(harness).toBe('claude');
+
+    const attemptsDir = path.join(rig.root, '.claude', 'runs', 'cli', 'attempts');
+    const tokens = await readdir(attemptsDir);
+    expect(tokens).toHaveLength(1);
+    const promptText = await readFile(
+      path.join(attemptsDir, tokens[0] ?? '', 'runner-prompt.txt'),
+      'utf8',
+    );
+
+    // The branch name carries a random token prefix (`runner.mjs`'s own
+    // `randomUUID().slice(0, 8)`) this test cannot predict — read back out
+    // of the prompt text itself, then reassembled through the SAME
+    // `buildPrompt` production uses, so the byte-for-byte comparison below
+    // is independent of the branch name's own randomness.
+    const branchMatch = promptText.match(/owned current branch (\S+)\./);
+    expect(branchMatch).not.toBeNull();
+    expect(promptText).toBe(buildPrompt(TITLE, branchMatch?.[1] ?? ''));
+  });
 });

@@ -710,6 +710,79 @@ describe('RP-680 — before-start exec calls carry the session env (minus RIG_RU
   });
 });
 
+describe('RP-683 — an opencodeKey reaches every before-start exec call and the spawned run as OPENCODE_API_KEY; nothing does without one', () => {
+  // Assembled at runtime, never a literal name/value pair, per this
+  // repository's own credential scanner.
+  const keyValue = ['fixture', 'opencode', 'key', 'value'].join('-');
+
+  // RP-683 review: `--version` is a before-start capability probe, never a
+  // call that needs an identity — narrowed from the prior assertion (every
+  // before-start call, with no exception) to this one: the three before-start
+  // calls that answer from the configured account (`auth list`, `models`,
+  // `debug config`) and the spawned run still carry OPENCODE_API_KEY; the
+  // `--version` call never does.
+  it('the three identity-bearing before-start exec calls and the spawned run carry OPENCODE_API_KEY when opencodeKey is configured; --version never does', async () => {
+    const { runOpencodeExec } = await load();
+    const fixture = await buildFixture();
+    const execCalls: Array<{ argv: string[]; env?: Record<string, string> }> = [];
+    let spawnEnv: Record<string, string> | undefined;
+    const ports = basePorts(fixture, (_argv, options) => {
+      spawnEnv = (options as { env?: Record<string, string> } | undefined)?.env;
+      fixture.writeAttestationSync([loadRecordFor(fixture)]);
+      return startFixtureChild([stepFinish()], { exitCode: 0 }, options);
+    });
+    const innerExec = ports.exec;
+    ports.exec = (argv: string[], options?: { env?: Record<string, string> }) => {
+      execCalls.push({ argv, env: options?.env });
+      return innerExec(argv);
+    };
+
+    const result = await runOpencodeExec({ ...baseOptions(fixture, ports), opencodeKey: keyValue });
+
+    expect(result.ok).toBe(true);
+    // The exact set of before-start argv, in order — a literal expected
+    // list, never production's own `argv.includes('--version')` predicate
+    // (`invariants.md`'s independent-oracle invariant: a test that asks
+    // production's own logic which calls are which cannot catch production
+    // routing an extra or a missing call through the very same predicate).
+    expect(execCalls.map((call) => call.argv)).toEqual([
+      ['opencode', '--version', '--standalone'],
+      ['opencode', 'auth', 'list', '--standalone'],
+      ['opencode', 'models', '--standalone'],
+      ['opencode', 'debug', 'config', '--standalone'],
+    ]);
+    expect(execCalls[0]?.env?.OPENCODE_API_KEY, '--version').toBeUndefined();
+    expect(execCalls[1]?.env?.OPENCODE_API_KEY, 'auth list').toBe(keyValue);
+    expect(execCalls[2]?.env?.OPENCODE_API_KEY, 'models').toBe(keyValue);
+    expect(execCalls[3]?.env?.OPENCODE_API_KEY, 'debug config').toBe(keyValue);
+    expect(spawnEnv?.OPENCODE_API_KEY).toBe(keyValue);
+  });
+
+  it('REGRESSION CONTROL — no variable whose name starts OPENCODE_ reaches any child when opencodeKey is absent', async () => {
+    const { runOpencodeExec } = await load();
+    const fixture = await buildFixture();
+    const execCalls: Array<{ argv: string[]; env?: Record<string, string> }> = [];
+    let spawnEnv: Record<string, string> | undefined;
+    const ports = basePorts(fixture, (_argv, options) => {
+      spawnEnv = (options as { env?: Record<string, string> } | undefined)?.env;
+      fixture.writeAttestationSync([loadRecordFor(fixture)]);
+      return startFixtureChild([stepFinish()], { exitCode: 0 }, options);
+    });
+    const innerExec = ports.exec;
+    ports.exec = (argv: string[], options?: { env?: Record<string, string> }) => {
+      execCalls.push({ argv, env: options?.env });
+      return innerExec(argv);
+    };
+
+    const result = await runOpencodeExec(baseOptions(fixture, ports));
+
+    expect(result.ok).toBe(true);
+    for (const env of [...execCalls.map((call) => call.env), spawnEnv]) {
+      expect(Object.keys(env ?? {}).some((name) => name.startsWith('OPENCODE_'))).toBe(false);
+    }
+  });
+});
+
 describe('RP-680 — a pre-existing attestation or acceptance file holds before any spawn', () => {
   it('a load record already on disk before runOpencodeExec is ever called holds, and the child is never spawned', async () => {
     const { runOpencodeExec } = await load();

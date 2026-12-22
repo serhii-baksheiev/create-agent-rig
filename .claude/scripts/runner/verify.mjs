@@ -139,7 +139,7 @@
  */
 import { execFileSync } from 'node:child_process';
 import { withoutGitLocation } from '../git-env.mjs';
-import { findSecretValues } from '../lib/secrets.mjs';
+import { findSecretValues, sweepVariants } from '../lib/secrets.mjs';
 import { isRulebookPath } from '../unattended-flag.mjs';
 import { pathInScope } from './scope.mjs';
 
@@ -178,19 +178,6 @@ function parseRawDiffZ(output) {
  * separate `typeof` test.
  */
 const isInvalidPositiveInteger = (value) => !(Number.isInteger(value) && value >= 1);
-
-/** Every literal form a swept secret value is checked against. */
-function sweepVariants(tokenValues) {
-  const variants = [];
-  for (const raw of Array.isArray(tokenValues) ? tokenValues : []) {
-    if (typeof raw !== 'string' || raw === '') continue;
-    variants.push(raw);
-    variants.push(Buffer.from(raw, 'utf8').toString('base64'));
-    variants.push(Buffer.from(raw, 'utf8').toString('hex'));
-    variants.push(raw.split('').reverse().join(''));
-  }
-  return variants;
-}
 
 /**
  * @param {{ gitDir: string, base: string, head: string, scope: unknown,
