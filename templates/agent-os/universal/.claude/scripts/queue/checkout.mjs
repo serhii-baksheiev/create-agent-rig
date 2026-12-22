@@ -347,8 +347,10 @@ export const readHandedBackReceipt = ({ commonDir, item }) => {
   // match cannot miss under another locale) is read as `null`. A 128 with no
   // stderr at all is not that answer and is re-thrown like any other.
   // Every other outcome — any other status, a signal, a spawn error, a
-  // timeout, a 128 with OTHER, non-matching text — is re-thrown rather than
-  // swallowed. This function has two callers: the CLI in
+  // timeout, a 128 with OTHER, non-matching text, or a 128 that ALSO carries
+  // `error.code` (node's own failure, e.g. a maxBuffer overrun, rather than
+  // an ordinary exit) — is re-thrown rather than swallowed. This function has
+  // two callers: the CLI in
   // `duplicate-work.mjs` already forces `unverifiable` on any throw here —
   // see that file's Limits section — and `writeHandedBackReceipt`, above in
   // this same file, treats a throw here as a refusal to write rather than
@@ -371,7 +373,7 @@ export const readHandedBackReceipt = ({ commonDir, item }) => {
   } catch (error) {
     const stderr = typeof error?.stderr === 'string' ? error.stderr.trim() : '';
     const matchesInvalidBranchName = invalidBranchNameStderr(receipt.branch).test(stderr);
-    if (error?.status === 128 && matchesInvalidBranchName) return null;
+    if (error?.status === 128 && error?.code === undefined && matchesInvalidBranchName) return null;
     throw error;
   }
   return receipt;

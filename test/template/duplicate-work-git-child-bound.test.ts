@@ -58,6 +58,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { skipUnless } from '../helpers/env.js';
 import { removeFixture } from '../helpers/remove-fixture.js';
 import { stubCommand, type StubHandle } from '../helpers/stub-command.js';
 
@@ -1183,6 +1184,16 @@ describe('queue/checkout.mjs readHandedBackReceipt: only git\'s own invalid-bran
   const item = 'RP-9700';
   const branch = `runner/${item}-owned`;
 
+  // A detached grandchild continuing to hold a pipe handle its already-exited
+  // direct parent inherited is unverified on Windows in this suite — RP-680's
+  // own analogous fixture (`runner-opencode-session.test.ts`) stays
+  // POSIX-only too.
+  const detachedGrandchildPipeHoldAvailable = (): { ok: boolean; reason: string } => ({
+    ok: process.platform !== 'win32',
+    reason:
+      "a detached grandchild holding its exited direct parent's inherited stderr pipe open is unverified on Windows in this suite",
+  });
+
   const redCases: Array<{ name: string; body: string }> = [
     { name: 'exit 1 with no stderr at all', body: 'return { exitCode: 1 };' },
     {
@@ -1254,12 +1265,12 @@ describe('queue/checkout.mjs readHandedBackReceipt: only git\'s own invalid-bran
   // Exceeding the capture buffer must not turn into a silent match: the
   // EXACT invalid-branch-name line, followed by far more stderr than
   // `CHECK_REF_FORMAT_STDERR_MAX_BUFFER` holds, still throws at exit 128 —
-  // because node reports a maxBuffer overflow as a killed child (measured
-  // directly: `error.status` is `null`, not `128`, for this exact shape),
-  // never as the ordinary exit-128 answer the pin above reads as "no
-  // receipt". A classifier that matched on text alone, without the status
-  // check, would read the TRUNCATED stderr — which still trims to exactly
-  // the one line once the trailing filler is stripped — as a match.
+  // because node reports a maxBuffer overflow as a killed child here
+  // (measured directly: `error.status` is `null`, not `128`, when the child
+  // is still alive at the moment the overflow is detected). A classifier
+  // that matched on text alone, without the status check, would read the
+  // TRUNCATED stderr — which still trims to exactly the one line once the
+  // trailing filler is stripped — as a match.
   it('exit 128 with the exact text followed by stderr far larger than the capture buffer still throws, never reads as "no receipt"', async () => {
     const commonDir = await mkdtemp(path.join(tmpdir(), 'rp684-receipt-classify-overflow-'));
     await writeValidSchemaReceipt(commonDir, item, branch);
@@ -1271,6 +1282,46 @@ describe('queue/checkout.mjs readHandedBackReceipt: only git\'s own invalid-bran
     stubs.push(stub);
     expect(() => readHandedBackReceipt({ commonDir, item })).toThrow();
   });
+
+  // The ordering the diagnosis actually found: when the check-ref-format
+  // child itself exits 128 BEFORE the maxBuffer overflow is detected — here,
+  // because a detached grandchild, not the child, is still holding the
+  // inherited stderr pipe open — node preserves the real exit status (128)
+  // on the thrown error instead of reporting a killed (`status: null`)
+  // child. The captured text still trims to the exact invalid-branch-name
+  // line, so a check that reads `error.status === 128` together with that
+  // text, without also reading `error.code`, cannot tell this apart from the
+  // ordinary "no receipt" answer the pin earlier in this describe reads as
+  // `null`.
+  it('a check-ref-format child that exits 128 immediately, while a detached grandchild holding its inherited stderr writes the exact invalid-branch-name text afterwards, still throws — the exit-first ordering must not read as "no receipt"', async (ctx) => {
+    const availability = detachedGrandchildPipeHoldAvailable();
+    skipUnless(ctx, availability.ok, availability.reason);
+    const commonDir = await mkdtemp(path.join(tmpdir(), 'rp684-receipt-classify-exit-first-'));
+    await writeValidSchemaReceipt(commonDir, item, branch);
+    const readHandedBackReceipt = await freshReadHandedBackReceipt();
+    const line = `fatal: '${branch}' is not a valid branch name\n`;
+    const grandchildCode =
+      'Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200); ' +
+      `process.stderr.write(${JSON.stringify(line)}); ` +
+      "process.stderr.write(' '.repeat(100 * 1024)); " +
+      'process.exit(0);';
+    const stub = await warmStub(
+      'git',
+      // NODE_OPTIONS/__STUB_COMMAND are cleared for the grandchild: left
+      // inherited, the preload this stub itself runs under would re-fire
+      // inside the grandchild's own node and exit it before its eval code
+      // ever ran.
+      `const { spawn } = require('node:child_process');
+         spawn(process.execPath, ['-e', ${JSON.stringify(grandchildCode)}], {
+           stdio: ['ignore', 'ignore', 'inherit'],
+           detached: true,
+           env: { ...process.env, NODE_OPTIONS: '', __STUB_COMMAND: '' },
+         }).unref();
+         return { exitCode: 128 };`,
+    );
+    stubs.push(stub);
+    expect(() => readHandedBackReceipt({ commonDir, item })).toThrow();
+  }, 20_000);
 
   // The capture itself is bounded, not merely the classification above it: a
   // child that writes several MEGABYTES of stderr before hanging must still
