@@ -85,8 +85,12 @@ const isAttemptRecordShape = (value) =>
  * `test/template/runner-attempts.test.ts` (absent in a generated rig) › "a
  * null record reconciles to hold without throwing a TypeError, and a
  * token-less recordEffectStarted is refused rather than silently written").
+ *
+ * Exported for `revalidate.mjs`'s `--runner-attempt` mode, which needs the
+ * same absent/unreadable/ok distinction on a single record without going
+ * through `listRecords`' throw-on-unreadable sweep.
  */
-const readRecord = (commonDir, item) => {
+export const readRecord = (commonDir, item) => {
   assertAttemptDirectoriesAreSafe(commonDir);
   let raw;
   try {
@@ -145,14 +149,35 @@ const writeRecordSync = (commonDir, item, data) => {
  * `O_EXCL` on the record's own path is what serialises them; see
  * `test/template/runner-attempts.test.ts` › "RP-618 acceptance 3".
  */
-export const acquire = ({ commonDir, item, token, baseSha, branch, worktree, now }) => {
+export const acquire = ({
+  commonDir,
+  item,
+  token,
+  baseSha,
+  branch,
+  worktree,
+  now,
+  scopeBaseline,
+  scopeBaselineError,
+}) => {
   // Validated — and therefore thrown on an invalid id — before anything on
   // disk is touched: `attemptRecordPathOf` is the one builder every store
   // operation in this file goes through (RP-618 controller decision D3).
   const path = attemptRecordPathOf(commonDir, item);
   assertAttemptDirectoriesAreSafe(commonDir);
   mkdirSync(dirname(path), { recursive: true });
-  const record = { item, token, baseSha, branch, worktree, acquiredAt: now };
+  // Both additive: omitted entirely when the caller does not pass one, so a
+  // pre-existing record's shape — and every reader of it — stays as it was.
+  const record = {
+    item,
+    token,
+    baseSha,
+    branch,
+    worktree,
+    acquiredAt: now,
+    ...(scopeBaseline !== undefined ? { scopeBaseline } : {}),
+    ...(scopeBaselineError !== undefined ? { scopeBaselineError } : {}),
+  };
   let fd;
   try {
     fd = openSync(path, 'wx');

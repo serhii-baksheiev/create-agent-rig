@@ -14,6 +14,7 @@ import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { withoutGitLocation } from '../git-env.mjs';
 
 export const CLAIM_SCHEMA_VERSION = 1;
+export const SCOPE_FINGERPRINT_ALGORITHM = 'sha256';
 export const RESULTS = Object.freeze([
   'BASELINE_CREATED',
   'CURRENT',
@@ -397,7 +398,7 @@ const fingerprintsOf = ({
   };
   return {
     scope: {
-      algorithm: 'sha256',
+      algorithm: SCOPE_FINGERPRINT_ALGORITHM,
       value: digest(scopeInput),
       targetSha,
     },
@@ -413,6 +414,32 @@ const fingerprintIdentity = (fingerprints) => ({
   scope: fingerprints.scope.value,
   commentary: fingerprints.commentary.value,
 });
+
+/**
+ * The scope fingerprint of an OPEN item, reusing `fingerprintsOf` rather
+ * than a second scope computation. Forces the workflow comparison to "this
+ * ticket is open" (`point: 'SELECT'`, `claimedState: 'open'`, no workflow
+ * claim), so a later call against the same ticket id in a different state
+ * (started, closed) yields a different fingerprint. `targetSha` is dropped
+ * from the returned shape — it names a branch position, and this baseline is
+ * a tracker-only snapshot with no branch to compare it against.
+ *
+ * Throws `no-detection-contract: …` when `.rig/revalidation.json` is
+ * missing or invalid.
+ */
+export const openScopeFingerprintOf = ({ projectRoot, ticket }) => {
+  const contract = readRevalidationContract(projectRoot);
+  const pairedFacts = pairedFingerprintsOf(projectRoot, contract.pairedFacts);
+  const { scope } = fingerprintsOf({
+    ticket,
+    point: 'SELECT',
+    claimedState: 'open',
+    workflowClaim: null,
+    targetSha: null,
+    pairedFacts,
+  });
+  return { scope: { algorithm: scope.algorithm, value: scope.value } };
+};
 
 /** Add an existing checkpoint's non-fingerprint drift without creating another engine. */
 export const withAdditionalDrift = (detection, sources = []) => {
@@ -691,7 +718,7 @@ const readClaim = (projectRoot, path) => {
     Array.isArray(parsed) ||
     parsed.schemaVersion !== CLAIM_SCHEMA_VERSION ||
     typeof parsed.ticket !== 'string' ||
-    parsed.fingerprints?.scope?.algorithm !== 'sha256' ||
+    parsed.fingerprints?.scope?.algorithm !== SCOPE_FINGERPRINT_ALGORITHM ||
     !SHA256.test(parsed.fingerprints?.scope?.value ?? '') ||
     (parsed.fingerprints.scope.targetSha !== null &&
       !GIT_OBJECT_ID.test(parsed.fingerprints.scope.targetSha ?? '')) ||
