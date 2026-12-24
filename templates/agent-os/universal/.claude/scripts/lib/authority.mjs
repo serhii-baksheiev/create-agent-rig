@@ -77,6 +77,15 @@ export const NON_DELEGABLE_BOUNDARIES = Object.freeze([
     'A fact outside the repository the controller cannot change — quota, outage, missing access or credential.',
   ),
   decision('publication', 'Irreversible external publication — a package registry, a release, a tag.'),
+  decision('own-authority-expansion', 'Expansion of an agent’s own authority.'),
+  decision(
+    'hard-resource-ceiling',
+    'Bypassing or changing a configured hard resource ceiling — a cap, a limit, a timeout bound, a rerun rule.',
+  ),
+  decision(
+    'trust-boundary-expansion',
+    'Expansion of a credential or execution trust boundary — permission mode, hook trust, sandbox settings.',
+  ),
 ]);
 
 /** Exactly `undefined`/`null` default to `owner`; `owner`/`delegated` read as themselves; anything else is `unknown`. */

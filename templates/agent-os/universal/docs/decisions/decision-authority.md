@@ -54,6 +54,19 @@ re-lists its decision or boundary ids — pinned in the same file › "does not
 re-list any decision or boundary id — it points at the module instead of
 duplicating it".
 
+## What an owner decision changes
+
+An owner may change approved scope, policy or the threat model going forward.
+The change is recorded, and review then reads the work against the new
+statement.
+
+An owner decision does not turn a failing required check into a passing one or
+unreadable evidence into readable evidence: a boundary answers false under the
+owner's authority too — the generator's `test/template/authority.test.ts`
+(absent in a generated rig) › "is false for every non-delegable id under every
+authority, including "delegated"". A failing gate has three exits: fix the
+cause, change the check through a reviewed change, or stop.
+
 ## Stop classes
 
 The opt-in workflow layer sorts each stop it catalogues into a decision the

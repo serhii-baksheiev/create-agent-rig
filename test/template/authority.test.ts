@@ -93,6 +93,9 @@ const EXPECTED_NON_DELEGABLE_IDS = [
   'credential-protection',
   'hard-external-boundary',
   'publication',
+  'own-authority-expansion',
+  'hard-resource-ceiling',
+  'trust-boundary-expansion',
 ];
 
 const KEBAB_CASE = /^[a-z]+(-[a-z]+)*$/;
@@ -233,6 +236,11 @@ describe('mayResolve (RP-339)', () => {
     for (const id of EXPECTED_DELEGABLE_IDS) {
       expect(mayResolve(id, 'delegated'), id).toBe(true);
     }
+  });
+
+  it('"extra-gate-round" stays delegable under "delegated" — it is bounded by options.maxDelegatedRounds, not a ceiling bypass', async () => {
+    const { mayResolve } = await load();
+    expect(mayResolve('extra-gate-round', 'delegated')).toBe(true);
   });
 
   it('is false for every delegable id under owner, unknown, undefined, or any other string', async () => {
