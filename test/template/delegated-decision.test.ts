@@ -272,14 +272,8 @@ describe('delegated-decision.mjs record — refusals write nothing and journal n
     },
   );
 
-  // RP-671: own-authority-expansion, hard-resource-ceiling and
-  // trust-boundary-expansion join the NON_DELEGABLE_BOUNDARIES list. Unlike
-  // the plain exit-code-1 check above, this asserts the SPECIFIC boundary
-  // refusal message `record` only prints once `mayResolve` recognises the id
-  // as non-delegable rather than throwing "not a decision this contract
-  // names" for an id neither list yet knows — so this is red until
-  // authority.mjs's NON_DELEGABLE_BOUNDARIES actually names these ids, the
-  // same way it already refuses the existing seven.
+  // An unknown id is refused too, with another message: only the boundary
+  // message shows the contract names these.
   const NEW_NON_DELEGABLE = [
     'own-authority-expansion',
     'hard-resource-ceiling',

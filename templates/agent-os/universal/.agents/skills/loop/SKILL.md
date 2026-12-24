@@ -927,7 +927,7 @@ authority this run recorded in §1. Name the stop by its id:
 | a reviewer returned a blocking verdict | `blocking-verdict` |
 | the gate-round cap is exhausted | `gate-round-cap` |
 | the check-premises skill returned `PREMISE FALSE` on the item | `premise-false` |
-| a change that is Tier 2 only because it reaches a declared elevated path is ready to merge — none of the Tier-2 change kinds, gates SHIP, required checks green on its head | `elevated-path-scope` |
+| a change that is Tier 2 only because it reaches a declared elevated path is ready to merge — it is none of the Tier-2 change kinds and crosses none of the non-delegable boundaries in `.claude/scripts/lib/authority.mjs`, gates SHIP, required checks green on its head | `elevated-path-scope` |
 | the work needs a Tier-2 change kind nobody planned (`autonomy.md`, "Surprise scope") | `surprise-scope` |
 | two rules collide (`autonomy.md`, "Invariant conflict") | `invariant-conflict` |
 | an owner or external dependency this session cannot resolve | `external-blocker` |
