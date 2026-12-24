@@ -1010,6 +1010,7 @@ function readOpencodeAttestationRecords(attemptDir) {
  *   deadlineMs?: number,
  *   maxStreamTotalBytes?: number,
  *   opencodeKey?: string,
+ *   signal?: { terminated: boolean, stop: (() => void) | null },
  *   ports: {
  *     host: { platform: string, arch: string },
  *     exec: (argv: string[]) => { status: number, stdout: string },
@@ -1038,6 +1039,8 @@ export async function runOpencodeExec({
   deadlineMs,
   maxStreamTotalBytes = MAX_OPENCODE_STREAM_TOTAL_BYTES,
   opencodeKey,
+  // Mutated by the CLI's SIGTERM handler.
+  signal = { terminated: false, stop: null },
   ports,
 }) {
   // RP-683: a non-empty `opencodeKey` is merged into the session environment
@@ -1074,11 +1077,16 @@ export async function runOpencodeExec({
 
   try {
     // `tmpdir()` reads TMPDIR as given, so it may point into either tree.
-    if (isRealPathInside(homeRoot, checkoutDir)) {
-      return { ok: false, reason: 'opencode-session-home-inside-checkout' };
-    }
-    if (isRealPathInside(homeRoot, worktree)) {
-      return { ok: false, reason: 'opencode-session-home-inside-worktree' };
+    // `isRealPathInside` throws on a path that has vanished.
+    try {
+      if (isRealPathInside(homeRoot, checkoutDir)) {
+        return { ok: false, reason: 'opencode-session-home-inside-checkout' };
+      }
+      if (isRealPathInside(homeRoot, worktree)) {
+        return { ok: false, reason: 'opencode-session-home-inside-worktree' };
+      }
+    } catch (error) {
+      return { ok: false, reason: `opencode-session-home-check-failed: ${error?.message ?? error}` };
     }
 
     // Created, and mode-restricted, before any before-start check runs —
@@ -1252,6 +1260,16 @@ export async function runOpencodeExec({
     // throwing is a different case — an unexpected port failure, held with
     // a named reason rather than rejected.
     const argv = buildOpencodeArgv(config);
+
+    // The checks above are synchronous: yield so a pending SIGTERM is seen
+    // before the session starts.
+    await new Promise((resolve) => {
+      setImmediate(resolve);
+    });
+    if (signal.terminated) {
+      return { ok: false, reason: 'opencode-sigterm-before-run' };
+    }
+
     let child;
     try {
       child = ports.spawn(argv, { cwd: worktree, env: sessionEnv });
@@ -1266,6 +1284,9 @@ export async function runOpencodeExec({
       settleValue = result;
       child.kill('SIGKILL');
     };
+
+    signal.stop = () => finish({ ok: false, reason: 'opencode-sigterm' });
+    if (signal.terminated) signal.stop();
 
     if (child.stdin) {
       // EPIPE from a child that exits before it ever reads stdin (e.g. an
@@ -1410,6 +1431,19 @@ export async function runOpencodeExec({
         }
         if (records.length > 0) {
           acceptance = acceptLoadRecord({ records, expectedPluginFile, expectedDigest, expectedCwd: worktree });
+          break;
+        }
+        // Read once more: a record may land between the read above and the exit.
+        if (exitFired) {
+          const postExit = readOpencodeAttestationRecords(attemptDir);
+          acceptance = postExit.hadUnparseableLine
+            ? { accepted: false, reason: 'opencode-attestation-unparseable' }
+            : acceptLoadRecord({
+                records: postExit.records,
+                expectedPluginFile,
+                expectedDigest,
+                expectedCwd: worktree,
+              });
           break;
         }
         const waitedMs = Date.now() - acceptanceStartedAt;
@@ -1656,8 +1690,52 @@ export function sessionTimeoutMsFor({ timeoutS, elapsedMs }) {
   return timeoutS * 1000 - OPENCODE_SESSION_TIMEOUT_MARGIN_MS - elapsedMs;
 }
 
+const BARE_REASON_PATTERN = /^opencode-[a-z0-9-]+$/;
+
+/** `runner.mjs` reads the last stderr line, so the bare reason goes last. @param {string} reason */
+function writeHoldReason(reason) {
+  const sep = reason.indexOf(': ');
+  const prefix = sep === -1 ? null : reason.slice(0, sep);
+  if (prefix !== null && BARE_REASON_PATTERN.test(prefix)) {
+    const message = reason.slice(sep + 2).replace(/[\r\n]+/g, ' ');
+    process.stderr.write(`${message}\n`);
+    process.stderr.write(`${prefix}\n`);
+  } else {
+    process.stderr.write(`${reason}\n`);
+  }
+}
+
 async function runOpencodeExecCli(attemptDir, configPath, promptFile, scriptPath) {
   const dispatcherStartedAt = Date.now();
+
+  const signal = { terminated: false, stop: null };
+  const onSigterm = () => {
+    signal.terminated = true;
+    if (typeof signal.stop === 'function') signal.stop();
+  };
+  process.on('SIGTERM', onSigterm);
+  try {
+    return await runOpencodeExecCliBody({
+      attemptDir,
+      configPath,
+      promptFile,
+      scriptPath,
+      dispatcherStartedAt,
+      signal,
+    });
+  } finally {
+    process.removeListener('SIGTERM', onSigterm);
+  }
+}
+
+async function runOpencodeExecCliBody({
+  attemptDir,
+  configPath,
+  promptFile,
+  scriptPath,
+  dispatcherStartedAt,
+  signal,
+}) {
   let configText;
   try {
     configText = readFileSync(configPath, 'utf8');
@@ -1781,6 +1859,7 @@ async function runOpencodeExecCli(attemptDir, configPath, promptFile, scriptPath
     acceptanceTimeoutMs: 30_000,
     deadlineMs,
     opencodeKey,
+    signal,
     ports: {
       host: { platform: process.platform, arch: process.arch },
       exec: (argv, options) => execOpencodeCheck(argv, options),
@@ -1800,7 +1879,7 @@ async function runOpencodeExecCli(attemptDir, configPath, promptFile, scriptPath
   });
 
   if (!result.ok) {
-    process.stderr.write(`${result.reason}\n`);
+    writeHoldReason(result.reason);
     return 3;
   }
   return 0;

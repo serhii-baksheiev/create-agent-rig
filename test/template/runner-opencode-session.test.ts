@@ -607,6 +607,35 @@ describe('RP-680 — runOpencodeExec handles the child process defensively', () 
   }, 5000);
 });
 
+describe('RP-689 — the acceptance poll stops as soon as the child has exited, instead of waiting out acceptanceTimeoutMs', () => {
+  it('a child that exits immediately with no stdout output at all ends the wait promptly, well under a generous acceptanceTimeoutMs', async () => {
+    const { runOpencodeExec } = await load();
+    const fixture = await buildFixture();
+    let child: ChildProcess | undefined;
+    const ports = basePorts(fixture, (_argv, options) => {
+      // No attestation written, no stdout line at all — `firstLineArrived`
+      // never becomes true, so only the child's own exit (never a stdout
+      // line) can end this wait early.
+      child = startFixtureChild([], { exitCode: 0 }, options);
+      return child;
+    });
+    const started = Date.now();
+
+    const result = await runOpencodeExec({
+      ...baseOptions(fixture, ports),
+      // A deliberately large, generous window: the assertion below checks
+      // the call returns in a small fraction of it, never a tight sleep
+      // racing the implementation's own poll interval.
+      acceptanceTimeoutMs: 5000,
+      sessionTimeoutMs: 8000,
+    });
+    const elapsedMs = Date.now() - started;
+
+    expect(result.ok).toBe(false);
+    expect(elapsedMs).toBeLessThan(1500);
+  }, 10_000);
+});
+
 describe('RP-680 — a session that keeps working well past acceptance before exiting cleanly still succeeds', () => {
   it('a child alive ~600ms after acceptance, then exiting 0 with a clean stream, is reported ok: true', async () => {
     const { runOpencodeExec } = await load();
@@ -1294,6 +1323,46 @@ describe('RP-680 — session HOME/XDG directories are mkdtemp-created for every 
 
     expect(capturedHome, 'before-start should have run with a HOME already in place').toBeTruthy();
     expect(existsSync(capturedHome as string)).toBe(false);
+  });
+});
+
+describe('RP-689 — a checkout or worktree directory gone before isRealPathInside resolves it holds, rather than throwing', () => {
+  it('a checkout directory removed before the call resolves with a named opencode- hold, never rejecting', async () => {
+    const { runOpencodeExec } = await load();
+    const fixture = await buildFixture();
+    const spawnCalls: unknown[] = [];
+    const ports = basePorts(fixture, (...args) => {
+      spawnCalls.push(args);
+      return startFixtureChild([]);
+    });
+
+    await removeFixture(fixture.checkoutDir);
+
+    const result = await runOpencodeExec(baseOptions(fixture, ports));
+
+    expect(result.ok).toBe(false);
+    expect(typeof (result as { reason: unknown }).reason).toBe('string');
+    expect((result as { reason: string }).reason.startsWith('opencode-')).toBe(true);
+    expect(spawnCalls).toEqual([]);
+  });
+
+  it('a worktree directory removed before the call resolves with a named opencode- hold, never rejecting', async () => {
+    const { runOpencodeExec } = await load();
+    const fixture = await buildFixture();
+    const spawnCalls: unknown[] = [];
+    const ports = basePorts(fixture, (...args) => {
+      spawnCalls.push(args);
+      return startFixtureChild([]);
+    });
+
+    await removeFixture(fixture.worktree);
+
+    const result = await runOpencodeExec(baseOptions(fixture, ports));
+
+    expect(result.ok).toBe(false);
+    expect(typeof (result as { reason: unknown }).reason).toBe('string');
+    expect((result as { reason: string }).reason.startsWith('opencode-')).toBe(true);
+    expect(spawnCalls).toEqual([]);
   });
 });
 

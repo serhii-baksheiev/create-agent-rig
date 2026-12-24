@@ -78,6 +78,19 @@ const readIfWritten = async (file: string): Promise<string | typeof NOT_WRITTEN>
 const expectMissingMessage = (file: string, what: string) =>
   `expected ${what} at ${file} — the opencode-dispatch.mjs "exec" CLI entry does not exist yet`;
 
+// RP-689 — the last non-empty line of a hold's stderr, independent of the
+// production module's own parsing (`runner.mjs`'s `dispatcherReasonFrom`):
+// a plain split-and-trim, never an import of that regex.
+const lastNonEmptyLine = (text: string): string | null => {
+  const lines = text.split('\n');
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const trimmed = lines[i]?.trim() ?? '';
+    if (trimmed !== '') return trimmed;
+  }
+  return null;
+};
+const OPENCODE_REASON_PATTERN = /^opencode-[a-z0-9-]+$/;
+
 // The fake `opencode` binary: every subcommand Decision 8's before-start
 // checks and the final `run` invocation use, driven by `.fixture-info.json`
 // (found beside the fake binary's own bin directory: <root>/attempt)
@@ -138,6 +151,17 @@ const FAKE_OPENCODE = [
   '}',
   '',
   "if (joined === 'models --standalone') {",
+  // RP-689 — signals readiness (its own pid and HOME) by a file, then
+  // blocks until a stop file appears, bounded so a test that fails to
+  // intervene still unblocks rather than hanging forever.
+  '  if (info.modelsBlockReadyFile) {',
+  '    writeFileSync(',
+  '      info.modelsBlockReadyFile,',
+  '      JSON.stringify({ pid: process.pid, home: process.env.HOME }),',
+  '    );',
+  '    const blockUntil = Date.now() + 5000;',
+  '    while (Date.now() < blockUntil && !existsSync(info.modelsBlockStopFile)) {}',
+  '  }',
   '  if (info.modelsSleepMs) {',
   '    const until = Date.now() + info.modelsSleepMs;',
   '    while (Date.now() < until) {}',
@@ -206,6 +230,20 @@ const FAKE_OPENCODE = [
   '      while (!existsSync(acceptancePath) && Date.now() < deadline) {}',
   '      const sleepUntil = Date.now() + info.sleepAfterAcceptanceMs;',
   '      while (Date.now() < sleepUntil) {}',
+  '    }',
+  // RP-689 — stays alive, past acceptance, signalling readiness by a file
+  // (never a sleep): the dispatcher's own SIGTERM handling is what is
+  // under test here, not this fake child's own timing.
+  '    if (info.runHangReadyFile) {',
+  "      const acceptancePath2 = path.join(runDir, 'opencode-guard.accepted');",
+  '      const acceptedDeadline = Date.now() + 10000;',
+  '      while (!existsSync(acceptancePath2) && Date.now() < acceptedDeadline) {}',
+  '      writeFileSync(',
+  '        info.runHangReadyFile,',
+  '        JSON.stringify({ pid: process.pid, home: process.env.HOME }),',
+  '      );',
+  '      const hangUntil = Date.now() + 10000;',
+  '      while (Date.now() < hangUntil && !existsSync(info.runHangStopFile)) {}',
   '    }',
   "    process.stdout.write(`${JSON.stringify({ type: 'probe', note: 'clean' })}\\n`);",
   '    process.exit(0);',
@@ -1132,5 +1170,286 @@ describe('RP-680 — a manifest that exists but cannot be parsed holds before an
     expect(result.code).toBe(3);
     expect(result.stderr).toContain('opencode-checkout-tree-mismatch');
     expect(await readIfWritten(fx.callLogFile)).toBe(NOT_WRITTEN);
+  });
+});
+
+describe('RP-689 — a SIGTERM to the dispatcher during the before-start phase', () => {
+  // `process.kill(-pid, ...)` (negative pid = the whole process group) only
+  // means "every process check-run.mjs's own --grace path would reach" on
+  // POSIX; onlyOnDarwinArm64 already implies POSIX (darwin always is), but
+  // this test's own signalling mechanism is POSIX-specific independently of
+  // that host check, so it states its own reason too.
+  const onlyOnPosixGroupSignal = (): { ok: boolean; reason: string } => ({
+    ok: process.platform !== 'win32',
+    reason: 'negative-pid (process-group) signalling is POSIX-only; Windows has no equivalent',
+  });
+
+  it('ends non-zero with the session home removed and the blocked before-start child no longer alive, never a stack trace', async (ctx) => {
+    skipUnless(
+      ctx,
+      onlyOnDarwinArm64().ok && onlyOnPosixGroupSignal().ok,
+      `${onlyOnDarwinArm64().reason} / ${onlyOnPosixGroupSignal().reason}`,
+    );
+    const fx = await buildFixture('clean');
+
+    // Readiness is signalled by a file the blocked fake-opencode `models`
+    // call writes itself — never a sleep: this test waits on that file,
+    // not on a fixed delay guessed to be "long enough".
+    const readyFile = path.join(fx.root, 'models-blocked-ready.json');
+    const stopFile = path.join(fx.root, 'models-blocked-stop');
+    const infoPath = path.join(fx.attemptDir, '.fixture-info.json');
+    const info = JSON.parse(await readFile(infoPath, 'utf8')) as Record<string, unknown>;
+    info.modelsBlockReadyFile = readyFile;
+    info.modelsBlockStopFile = stopFile;
+    await writeFile(infoPath, JSON.stringify(info), 'utf8');
+
+    // `detached: true`, the same spawn option check-run.mjs itself uses for
+    // the command it runs, so the dispatcher is its own process-group
+    // leader and a group-targeted SIGTERM reaches it exactly the way
+    // check-run.mjs's own --grace path would reach it, never through a
+    // literal shell `kill` command.
+    const child = spawn(
+      process.execPath,
+      [
+        fx.dispatchScript,
+        'exec',
+        '--attempt-dir',
+        fx.attemptDir,
+        '--config',
+        fx.configPath,
+        '--prompt-file',
+        fx.promptFile,
+      ],
+      { cwd: fx.worktreeDir, env: fx.env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+    let stderr = '';
+    child.stderr?.on('data', (chunk: Buffer) => {
+      stderr += chunk.toString('utf8');
+    });
+
+    let readyText: string | typeof NOT_WRITTEN = NOT_WRITTEN;
+    for (let i = 0; i < 250 && readyText === NOT_WRITTEN; i += 1) {
+      readyText = await readIfWritten(readyFile);
+      if (readyText === NOT_WRITTEN) await new Promise((r) => setTimeout(r, 20));
+    }
+    if (readyText === NOT_WRITTEN) {
+      child.kill('SIGKILL');
+      throw new Error(
+        expectMissingMessage(readyFile, 'the blocked before-start child readiness marker'),
+      );
+    }
+    const readyInfo = JSON.parse(readyText) as { pid: number; home: string };
+
+    const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((res) => {
+      child.once('exit', (code, signal) => res({ code, signal }));
+    });
+
+    const dispatcherPid = child.pid;
+    if (typeof dispatcherPid !== 'number')
+      throw new Error('dispatcher child was never assigned a pid');
+    process.kill(-dispatcherPid, 'SIGTERM');
+
+    const { code, signal } = await exited;
+
+    // The blocked before-start child must no longer be alive — killed by
+    // the group signal, not left as an orphan.
+    let childAlive: boolean;
+    try {
+      process.kill(readyInfo.pid, 0);
+      childAlive = true;
+    } catch {
+      childAlive = false;
+    }
+    expect(childAlive).toBe(false);
+
+    // A raw, unhandled SIGTERM (today's behaviour) kills the dispatcher
+    // with signal !== null and code === null — never reaching its own
+    // stderr-reason-plus-exit-code path. This is the one assertion that
+    // distinguishes a graceful, named hold from the default kill.
+    expect(signal).toBeNull();
+    expect(code).not.toBeNull();
+    expect(code).not.toBe(0);
+    // Never a Node stack trace on stderr — a held attempt reports a reason,
+    // not an uncaught exception.
+    expect(stderr).not.toContain(' at ');
+    // The last non-empty stderr line is a named opencode- reason, not a
+    // stack trace line or anything else.
+    expect(lastNonEmptyLine(stderr)).toMatch(OPENCODE_REASON_PATTERN);
+
+    // The session HOME/XDG root (this attempt's own, created by
+    // runOpencodeExec, never the test's own HOME) must be removed.
+    const homeRoot = path.dirname(readyInfo.home);
+    expect(existsSync(homeRoot)).toBe(false);
+  });
+});
+
+describe("RP-689 — a SIGTERM to only the dispatcher's own pid during the run phase, after acceptance", () => {
+  it('stops the already-running child itself, ends non-zero well before the session timeout, with the session home gone and a named reason as the last stderr line', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwinArm64().ok, onlyOnDarwinArm64().reason);
+    const fx = await buildFixture('clean');
+
+    // Readiness is signalled by a file the fake `opencode run` child writes
+    // itself, only once the plugin's own acceptance file already exists —
+    // never a sleep.
+    const runReadyFile = path.join(fx.root, 'run-hang-ready.json');
+    const runStopFile = path.join(fx.root, 'run-hang-stop');
+    const infoPath = path.join(fx.attemptDir, '.fixture-info.json');
+    const info = JSON.parse(await readFile(infoPath, 'utf8')) as Record<string, unknown>;
+    info.runHangReadyFile = runReadyFile;
+    info.runHangStopFile = runStopFile;
+    await writeFile(infoPath, JSON.stringify(info), 'utf8');
+
+    // No `detached: true` here, and the signal below targets `child.pid`
+    // directly (never a negative pid) — only the dispatcher's own process
+    // receives it, unlike the before-start test above.
+    const child = spawn(
+      process.execPath,
+      [
+        fx.dispatchScript,
+        'exec',
+        '--attempt-dir',
+        fx.attemptDir,
+        '--config',
+        fx.configPath,
+        '--prompt-file',
+        fx.promptFile,
+      ],
+      { cwd: fx.worktreeDir, env: fx.env, stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+    let stderr = '';
+    child.stderr?.on('data', (chunk: Buffer) => {
+      stderr += chunk.toString('utf8');
+    });
+
+    let readyText: string | typeof NOT_WRITTEN = NOT_WRITTEN;
+    for (let i = 0; i < 250 && readyText === NOT_WRITTEN; i += 1) {
+      readyText = await readIfWritten(runReadyFile);
+      if (readyText === NOT_WRITTEN) await new Promise((r) => setTimeout(r, 20));
+    }
+    if (readyText === NOT_WRITTEN) {
+      child.kill('SIGKILL');
+      throw new Error(
+        expectMissingMessage(
+          runReadyFile,
+          'the accepted, still-running fake opencode run readiness marker',
+        ),
+      );
+    }
+    const readyInfo = JSON.parse(readyText) as { pid: number; home: string };
+
+    const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((res) => {
+      child.once('exit', (code, signal) => res({ code, signal }));
+    });
+
+    const dispatcherPid = child.pid;
+    if (typeof dispatcherPid !== 'number')
+      throw new Error('dispatcher child was never assigned a pid');
+    const started = Date.now();
+    process.kill(dispatcherPid, 'SIGTERM');
+
+    const { code, signal } = await exited;
+    const elapsedMs = Date.now() - started;
+
+    // The already-accepted, still-running fake opencode child must no
+    // longer be alive — nothing propagates this signal to it (it is not in
+    // the dispatcher's process group here), so only the dispatcher's own,
+    // explicit handling can have stopped it.
+    let childAlive: boolean;
+    try {
+      process.kill(readyInfo.pid, 0);
+      childAlive = true;
+    } catch {
+      childAlive = false;
+    }
+    if (childAlive) {
+      try {
+        process.kill(readyInfo.pid, 'SIGKILL');
+      } catch {
+        // best-effort cleanup of a child this run left behind.
+      }
+    }
+    expect(childAlive).toBe(false);
+
+    expect(signal).toBeNull();
+    expect(code).not.toBeNull();
+    expect(code).not.toBe(0);
+    // Config timeoutS is 600s for the 'clean' fixture — this is nowhere
+    // near that, proving the dispatcher ended on its own, not on the
+    // session timeout.
+    expect(elapsedMs).toBeLessThan(5000);
+    expect(lastNonEmptyLine(stderr)).toMatch(OPENCODE_REASON_PATTERN);
+
+    const homeRoot = path.dirname(readyInfo.home);
+    expect(existsSync(homeRoot)).toBe(false);
+  });
+});
+
+describe("RP-689 — a SIGTERM to only the dispatcher's own pid during before-start, released afterward", () => {
+  it('never starts opencode run, and still ends non-zero with the session home gone, even though the blocked check goes on to finish successfully', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwinArm64().ok, onlyOnDarwinArm64().reason);
+    const fx = await buildFixture('clean');
+
+    const readyFile = path.join(fx.root, 'models-blocked-ready-c.json');
+    const stopFile = path.join(fx.root, 'models-blocked-stop-c');
+    const infoPath = path.join(fx.attemptDir, '.fixture-info.json');
+    const info = JSON.parse(await readFile(infoPath, 'utf8')) as Record<string, unknown>;
+    info.modelsBlockReadyFile = readyFile;
+    info.modelsBlockStopFile = stopFile;
+    await writeFile(infoPath, JSON.stringify(info), 'utf8');
+
+    // No `detached: true`; the signal below targets `child.pid` directly.
+    const child = spawn(
+      process.execPath,
+      [
+        fx.dispatchScript,
+        'exec',
+        '--attempt-dir',
+        fx.attemptDir,
+        '--config',
+        fx.configPath,
+        '--prompt-file',
+        fx.promptFile,
+      ],
+      { cwd: fx.worktreeDir, env: fx.env, stdio: ['ignore', 'pipe', 'ignore'] },
+    );
+
+    let readyText: string | typeof NOT_WRITTEN = NOT_WRITTEN;
+    for (let i = 0; i < 250 && readyText === NOT_WRITTEN; i += 1) {
+      readyText = await readIfWritten(readyFile);
+      if (readyText === NOT_WRITTEN) await new Promise((r) => setTimeout(r, 20));
+    }
+    if (readyText === NOT_WRITTEN) {
+      child.kill('SIGKILL');
+      throw new Error(
+        expectMissingMessage(readyFile, 'the blocked before-start child readiness marker'),
+      );
+    }
+    const readyInfo = JSON.parse(readyText) as { pid: number; home: string };
+
+    const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((res) => {
+      child.once('exit', (code, signal) => res({ code, signal }));
+    });
+
+    const dispatcherPid = child.pid;
+    if (typeof dispatcherPid !== 'number')
+      throw new Error('dispatcher child was never assigned a pid');
+    process.kill(dispatcherPid, 'SIGTERM');
+
+    // Only now released — the blocked before-start check goes on to finish
+    // SUCCESSFULLY, the same way it would have without any signal at all.
+    // A dispatcher that only checked for the signal once, before resuming
+    // its own normal control flow, would still reach `opencode run` from
+    // here.
+    await writeFile(stopFile, 'release', 'utf8');
+
+    const { code, signal } = await exited;
+
+    expect(signal).toBeNull();
+    expect(code).not.toBeNull();
+    expect(code).not.toBe(0);
+    expect(await readIfWritten(fx.runInvokedMarker)).toBe(NOT_WRITTEN);
+
+    const homeRoot = path.dirname(readyInfo.home);
+    expect(existsSync(homeRoot)).toBe(false);
   });
 });

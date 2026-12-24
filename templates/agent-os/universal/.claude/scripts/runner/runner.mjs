@@ -88,10 +88,20 @@ export const RUNNER_LIMITS_LINE =
 
 const DISPATCHER_REASON_PATTERN = /^opencode-[a-z0-9-]+$/;
 
+// `opencode-dispatch.mjs`'s hold reasons without the `opencode-` prefix.
+const DISPATCHER_KNOWN_REASONS = new Set([
+  'max-turns-exceeded',
+  'budget-exceeded',
+  'usage-unknown',
+  'checkout-git-identity-name-missing',
+  'checkout-git-identity-email-missing',
+]);
+
 /**
  * The OpenCode dispatcher's own hold reason, from check-run's own capture of
  * its stderr tail (`checkResult.tail`). `null` when absent, or the last
- * non-empty line does not match `DISPATCHER_REASON_PATTERN`.
+ * non-empty line matches neither `DISPATCHER_REASON_PATTERN` nor one of
+ * `DISPATCHER_KNOWN_REASONS`.
  * @param {{ tail?: string } | null} checkResult
  * @returns {string | null}
  */
@@ -107,7 +117,10 @@ const dispatcherReasonFrom = (checkResult) => {
       break;
     }
   }
-  return lastLine !== null && DISPATCHER_REASON_PATTERN.test(lastLine) ? lastLine : null;
+  if (lastLine === null) return null;
+  return DISPATCHER_REASON_PATTERN.test(lastLine) || DISPATCHER_KNOWN_REASONS.has(lastLine)
+    ? lastLine
+    : null;
 };
 
 /** Is this ticket the runner's to work? The bare topic label `runner` is not. */
