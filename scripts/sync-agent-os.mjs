@@ -228,12 +228,12 @@ function compose() {
   // stays unchanged for every project the rig generates. A generated project raising
   // its own cap is that project's decision to make, and AR-103 owns whether the
   // default itself moves. `maxDelegatedRounds` is likewise repository-only:
-  // nine separately head-bound delegated grants under owner permission, while
-  // generated rigs retain their one-round default in
+  // this recovery needs seven separately head-bound delegated grants under owner
+  // permission, while generated rigs retain their one-round default in
   // delegated-decision.mjs.
   // See test/template/delegated-rounds.test.ts:
-  // "admits H9/R12 as the ninth real grant and twelfth real consume",
-  // "refuses fresh-head H10 and R13 without advancing either durable count"
+  // "admits H7/R10 as the seventh real grant and tenth real consume",
+  // "refuses fresh-head H8 and R11 without advancing either durable count"
   // and "absent maxDelegatedRounds defaults to 1: a first record succeeds, a second for the same ticket+branch is refused".
   out.set(
     '.claude/queue.json',
@@ -251,7 +251,7 @@ function compose() {
           AR: { project: 'AR', owner: 'create-agent-rig' },
           RP: { project: 'RP', owner: 'rig' },
         },
-        options: { maxGateRounds: 3, maxDelegatedRounds: 9 },
+        options: { maxGateRounds: 3, maxDelegatedRounds: 7 },
       },
       null,
       2,

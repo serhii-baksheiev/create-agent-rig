@@ -92,6 +92,35 @@ is accepted or frozen. Entries are added here as their changes merge.
   — `test/template/file-identity-bigint.test.ts` and the 64-bit-collapse
   tests in `item-records.test.ts`, `evidence-attach.test.ts` and
   `check-run-graceful.test.ts`.
+- **RP-680 — an OpenCode executor for the runner layer, experimental.**
+  `harness: "opencode"` in `.claude/runner.json` starts a runner attempt as
+  an OpenCode session instead of Claude Code (`runner-opencode-runner.test.ts`
+  › "a fake claude binary on a controlled PATH is never invoked when harness
+  is opencode", absent in a generated rig). The runner layer ships a project
+  plugin for it, `.opencode/plugins/rig-guard`, which refuses a tool call
+  outside a closed list (`runner-opencode-guard-tools.test.ts` › "refuses a
+  tool name outside the closed list even when it is not a string", absent in
+  a generated rig). `maxBudgetUsd` is refused together with
+  `harness: "opencode"` (`runner-opencode-config.test.ts` › "a maxBudgetUsd
+  alongside the opencode harness is refused, though the value itself is
+  valid", absent in a generated rig). `.opencode/` joins the protected
+  rulebook paths (`runner-opencode-install.test.ts` › "protects .opencode/
+  through the existing exported rulebook-path mechanism", absent in a
+  generated rig). Design: `docs/decisions/runner-layer.md`, Decision 8.
+- **RP-668 — a Tier-2 design note carries a "Threat model" section, and the
+  `security-scanner` brief carries it.** The wording is in
+  `.claude/rules/autonomy.md` ("Tier 2") and
+  `.claude/agents/security-scanner.md` ("Threat model").
+- **RP-684 — the `git` children of `duplicate-work.mjs` are bounded by a
+  timeout**, `GIT_CHILD_TIMEOUT_MS` (`duplicate-work-git-child-bound.test.ts`
+  › "defaults to 10_000 when RIG_GIT_CHILD_TIMEOUT_MS is unset", absent in a
+  generated rig). A timed-out call is named by its subcommand and the bound
+  (same file › "originStatus: names \"remote\"/\"get-url\" and the
+  configured bound, never the origin URL or the checkout directory").
+- **RP-688 — a gate-round counter lock that cannot be reclaimed names which
+  check refused** (`gate-rounds.test.ts` › "names the marker branch when a
+  stranded reclaim marker refuses, even over an owner that reads live",
+  absent in a generated rig).
 
 ## 1.8.0
 
