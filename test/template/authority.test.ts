@@ -93,6 +93,9 @@ const EXPECTED_NON_DELEGABLE_IDS = [
   'credential-protection',
   'hard-external-boundary',
   'publication',
+  'own-authority-expansion',
+  'hard-resource-ceiling',
+  'trust-boundary-expansion',
 ];
 
 const KEBAB_CASE = /^[a-z]+(-[a-z]+)*$/;
@@ -233,6 +236,24 @@ describe('mayResolve (RP-339)', () => {
     for (const id of EXPECTED_DELEGABLE_IDS) {
       expect(mayResolve(id, 'delegated'), id).toBe(true);
     }
+  });
+
+  it('the elevated-change summary and the loop row that leads to it both exclude the non-delegable boundaries', async () => {
+    const { DELEGABLE_DECISIONS } = await load();
+    const summary = DELEGABLE_DECISIONS.find((d) => d.id === 'elevated-change-acceptance')?.summary;
+    expect(summary).toMatch(/crosses none of the non-delegable boundaries/);
+
+    const loop = await readFile(
+      path.join(universalDir, '.claude', 'skills', 'loop', 'SKILL.md'),
+      'utf8',
+    );
+    const row = loop.split('\n').find((line) => line.endsWith('| `elevated-path-scope` |'));
+    expect(row).toMatch(/crosses none of the non-delegable boundaries/);
+  });
+
+  it('"extra-gate-round" stays delegable under "delegated" — it is bounded by options.maxDelegatedRounds, not a ceiling bypass', async () => {
+    const { mayResolve } = await load();
+    expect(mayResolve('extra-gate-round', 'delegated')).toBe(true);
   });
 
   it('is false for every delegable id under owner, unknown, undefined, or any other string', async () => {
