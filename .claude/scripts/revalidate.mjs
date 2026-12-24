@@ -6,14 +6,23 @@
  *
  *   node .claude/scripts/revalidate.mjs --point BEFORE_PR --ticket <id> [--base origin/master] [--config <queue.json>] [--json]
  *   node .claude/scripts/revalidate.mjs --point BEFORE_PR --owner-directed [--base origin/master] [--json]
+ *   node .claude/scripts/revalidate.mjs --point BEFORE_PR --runner-attempt <id> [--base origin/master] [--config <queue.json>] [--json]
  *
- * BEFORE_PR has two mutually exclusive modes and neither is inferred (RP-94):
+ * BEFORE_PR has three mutually exclusive modes and none is inferred. Two are for a session (RP-94):
  * `--ticket` for a branch that is an item's take-up, `--owner-directed` for
  * owner-directed work or a hotfix that has no item — the path `pr-ship` step 4
  * already named while step 1 could not execute it. Passing both, or neither,
  * is exit 1 — owner-directed-revalidation.test.ts › "refuses both modes at
  * once: exit 1, stderr only, nothing journaled" and › "refuses neither mode:
  * exit 1, and the message names both ways forward".
+ *
+ * `--runner-attempt` is for an item the runner owns. It compares the tracker
+ * item with the scope the runner stored in its attempt record, adds the
+ * `main:<path>` comparison below, and reads or writes no claim record —
+ * `test/template/runner-attempt-revalidation.test.ts` › "holds on a changed
+ * title, naming claim:scope as the ticketed path names it", › "holds when the
+ * default branch moved under a path the attempt touches, naming main:<path>"
+ * and › "writes no .rig/claims file either way".
  *
  * Owner-directed mode runs the `main:<path>` comparison below and nothing
  * else. It resolves no queue config, so no tracker or adapter is reached and
@@ -101,16 +110,16 @@
  * "re-reads each dependant's state, and names one the tracker no longer
  * offers") for the loop's write-back.
  *
- * `outcome --point <P> {--ticket <id> | --owner-directed} --action-changed
+ * `outcome --point <P> {--ticket <id> | --owner-directed | --runner-attempt <id>} --action-changed
  * true|false [--note …]` (AR-136, extended by RP-94) is the second half of the
  * evidence: after the re-read, it appends a `revalidation-outcome` record whose
  * `answers` is the seq of the latest matching `revalidation` at that point in
  * this run — the join a report needs, made by the writer rather than guessed by
  * the reader.
  *
- * **Which revalidation it matches depends on the mode, and the two never
+ * **Which revalidation it matches depends on the mode, and they never
  * cross.** `--ticket` matches by key and skips owner-directed detections
- * outright; `--owner-directed` matches by `mode`, because such a detection
+ * outright; `--runner-attempt` matches by key and mode; `--owner-directed` matches by `mode`, because such a detection
  * carries `ticket: null` and cannot be addressed by key — and a ticketed
  * `--ticket null` must not answer it either. Pinned in the generator's
  * `test/template/owner-directed-revalidation.test.ts` (absent in a generated
@@ -124,8 +133,8 @@
  * stable detection id and clears only the matching run-level hold — and only a
  * hold whose id it actually names, which is why an owner-directed outcome
  * cannot release a ticketed one. Exit 2 on `hold` or `unverifiable`, 0 on
- * `continue`, and 1 when the call cannot be acted on (unknown point, neither
- * mode or both, a base that is not a revision — or, on the paths that reach it,
+ * `continue`, and 1 when the call cannot be acted on (unknown point, no
+ * mode or several, a base that is not a revision — or, on the paths that reach it,
  * a queue config that does not resolve) — and then nothing is journalled,
  * because a refusal is not an answer.
  *
@@ -608,15 +617,12 @@ if (invokedDirectly()) {
   if (!known.includes(args.point)) {
     refuse(`unknown point: ${args.point ?? '(none)'}. This script knows ${known.join(', ')}.`);
   }
-  // RP-94. BEFORE_PR has two modes, and neither is ever inferred. `pr-ship`
+  // RP-94. BEFORE_PR modes are never inferred. `pr-ship`
   // already named owner-directed work with no item as a legitimate path while
   // this script refused every call without `--ticket`, so that path could not
   // be walked at all. The mode is now stated at the call site — silence is a
   // refusal, not a default, because a mode chosen by absence is a mode nobody
   // reviewed.
-  // A third explicit mode, for an item the runner owns — neither the item's
-  // own take-up (`--ticket`) nor work with no item (`--owner-directed`), and
-  // never inferred for the same reason neither of those is.
   if (args.runnerAttempt && args.ticket) {
     refuse(
       '--runner-attempt and --ticket are mutually exclusive: an item the runner owns is ' +
