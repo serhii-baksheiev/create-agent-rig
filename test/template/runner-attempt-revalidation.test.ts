@@ -243,6 +243,44 @@ const runnerAttempt = (f: Fixture, extra: string[] = []) =>
     f.env,
   );
 
+// No `.rig/claims/<ticket>.json` is written anywhere in this file — the
+// ticketed mode's own "missing claim record" UNVERIFIABLE is the boring,
+// deterministic way to latch a revalidation hold through the OTHER mode,
+// without touching the tracker at all.
+const ticketed = (f: Fixture, extra: string[] = []) =>
+  runOperation(
+    process.execPath,
+    [
+      revalidateScript,
+      '--point',
+      'BEFORE_PR',
+      '--ticket',
+      ITEM,
+      '--base',
+      'origin/master',
+      '--config',
+      f.configPath,
+      ...extra,
+    ],
+    f.clone,
+    f.env,
+  );
+
+const outcomeFor = (f: Fixture, extra: string[]) =>
+  runOperation(
+    process.execPath,
+    [revalidateScript, 'outcome', '--point', 'BEFORE_PR', ...extra, '--action-changed', 'false'],
+    f.clone,
+    f.env,
+  );
+
+const revalidationHoldOf = async (runDir: string) =>
+  (
+    JSON.parse(await readFile(path.join(runDir, 'state.json'), 'utf8')) as {
+      revalidationHold?: { detectionId: string };
+    }
+  ).revalidationHold;
+
 interface Result {
   ticket: string;
   mode?: string;
@@ -821,7 +859,39 @@ describe('revalidate.mjs --runner-attempt (RP-620 slice 2)', () => {
     await writeFile(f.configPath, JSON.stringify({ adapter: 'jira', options: { project: 'RP' } }));
     const r = await runnerAttempt(f, ['--json']);
     expect(r.code, r.out).toBe(2);
-    expect(jsonOf(r).action).toBe('unverifiable');
+    const result = jsonOf(r);
+    expect(result.action).toBe('unverifiable');
+    // This detection reaches `answerUnverifiable`'s shared adapter-unreadable
+    // path, not `runnerAttemptUnverifiable` — the one place a runner-attempt
+    // detection could lose its own mode and become indistinguishable from a
+    // ticketed one.
+    expect(result.mode).toBe('runner-attempt');
+    const [event] = revalidationEvents(f.runDir);
+    expect(event?.data?.mode).toBe('runner-attempt');
+  });
+
+  // A detection that lost its `mode` is answerable by the WRONG outcome
+  // selector: `outcome --ticket` would wrongly resolve it (mode is read as
+  // "not runner-attempt, not owner-directed"), and `outcome --runner-attempt`
+  // would wrongly fail to find it (mode is read as "not runner-attempt"
+  // either). Both directions are asserted, against the very detection the
+  // test above pins.
+  it('after a tracker-unreadable detection, a ticketed outcome is refused and the hold stays, but a runner-attempt outcome clears it', async () => {
+    const f = await fixture();
+    const baseline = await baselineFor(f.clone, openIssue());
+    await acquireAttempt(f.clone, baseline);
+    await writeFile(f.configPath, JSON.stringify({ adapter: 'jira', options: { project: 'RP' } }));
+    const held = await runnerAttempt(f, ['--json']);
+    expect(held.code, held.out).toBe(2);
+    const detection = jsonOf(held);
+
+    const ticketedOutcome = await outcomeFor(f, ['--ticket', ITEM]);
+    expect(ticketedOutcome.code, ticketedOutcome.out).toBe(1);
+    expect((await revalidationHoldOf(f.runDir))?.detectionId).toBe(detection.id);
+
+    const runnerOutcome = await outcomeFor(f, ['--runner-attempt', ITEM]);
+    expect(runnerOutcome.code, runnerOutcome.out).toBe(0);
+    expect((await revalidationHoldOf(f.runDir))?.detectionId).not.toBe(detection.id);
   });
 
   it('holds when the default branch moved under a path the attempt touches, naming main:<path>', async () => {
@@ -936,6 +1006,17 @@ describe('revalidate.mjs --runner-attempt (RP-620 slice 2)', () => {
       expect(JSON.stringify(result)).toMatch(/master/);
     });
 
+    it('without --json, still prints the reason naming both branches, and still exits 2', async () => {
+      const f = await fixture();
+      const baseline = await baselineFor(f.clone, openIssue());
+      await acquireAttempt(f.clone, baseline);
+      await git(['checkout', 'master'], f.clone);
+      const r = await runnerAttempt(f, []);
+      expect(r.code, r.out).toBe(2);
+      expect(r.stdout).toMatch(/runner\/RP-1-abc/);
+      expect(r.stdout).toMatch(/master/);
+    });
+
     it('is unverifiable, exit 2, naming the attempt branch, when HEAD is detached at the very same commit', async () => {
       const f = await fixture();
       const baseline = await baselineFor(f.clone, openIssue());
@@ -1004,6 +1085,66 @@ describe('revalidate.mjs --runner-attempt (RP-620 slice 2)', () => {
       expect(result.action).toBe('unverifiable');
       expect(JSON.stringify(result)).not.toMatch(/claim:scope/);
       expect(result.action).not.toBe('continue');
+    });
+  });
+
+  // Mirrors owner-directed's own refusal (RP-94): a run that already carries
+  // an unresolved revalidation hold must not run a second, different
+  // detection on top of it — `--owner-directed` refuses this; `--runner-attempt`
+  // today does not even look at `state.revalidationHold`.
+  describe('latched hold', () => {
+    it('refuses, nothing new journalled, when the run carries a hold the ticketed mode wrote', async () => {
+      const f = await fixture();
+      const baseline = await baselineFor(f.clone, openIssue());
+      await acquireAttempt(f.clone, baseline);
+      const ticketedHold = await ticketed(f, ['--json']);
+      expect(ticketedHold.code, ticketedHold.out).toBe(2);
+      const before = await revalidationHoldOf(f.runDir);
+      expect(before?.detectionId).toBeTruthy();
+      expect(revalidationEvents(f.runDir)).toHaveLength(1);
+
+      const r = await runnerAttempt(f, ['--json']);
+      expect(r.code, r.out).toBe(1);
+      expect(r.stdout).toBe('');
+      expect(r.stderr).toMatch(/unresolved revalidation hold/);
+      expect(r.stderr).toMatch(new RegExp(ITEM));
+      expect(revalidationEvents(f.runDir)).toHaveLength(1);
+      expect((await revalidationHoldOf(f.runDir))?.detectionId).toBe(before?.detectionId);
+
+      const outcome = await outcomeFor(f, ['--ticket', ITEM]);
+      expect(outcome.code, outcome.out).toBe(0);
+      expect((await revalidationHoldOf(f.runDir))?.detectionId).not.toBe(before?.detectionId);
+
+      const after = await runnerAttempt(f, ['--json']);
+      expect(after.code, after.out).toBe(0);
+      expect(jsonOf(after).action).toBe('continue');
+    });
+
+    it('refuses, nothing new journalled, when the run carries a hold an earlier --runner-attempt wrote', async () => {
+      const f = await fixture();
+      const baseline = await baselineFor(f.clone, openIssue());
+      await acquireAttempt(f.clone, baseline);
+      await f.moveMain(['a.txt']);
+      const firstHold = await runnerAttempt(f, ['--json']);
+      expect(firstHold.code, firstHold.out).toBe(2);
+      const detection = jsonOf(firstHold);
+      expect(revalidationEvents(f.runDir)).toHaveLength(1);
+
+      const r = await runnerAttempt(f, ['--json']);
+      expect(r.code, r.out).toBe(1);
+      expect(r.stdout).toBe('');
+      expect(r.stderr).toMatch(/unresolved revalidation hold/);
+      expect(r.stderr).toMatch(new RegExp(ITEM));
+      expect(revalidationEvents(f.runDir)).toHaveLength(1);
+      expect((await revalidationHoldOf(f.runDir))?.detectionId).toBe(detection.id);
+
+      const outcome = await outcomeFor(f, ['--runner-attempt', ITEM]);
+      expect(outcome.code, outcome.out).toBe(0);
+      expect((await revalidationHoldOf(f.runDir))?.detectionId).not.toBe(detection.id);
+
+      const after = await runnerAttempt(f, ['--json']);
+      expect(after.code, after.out).toBe(2);
+      expect(jsonOf(after).action).toBe('hold');
     });
   });
 });

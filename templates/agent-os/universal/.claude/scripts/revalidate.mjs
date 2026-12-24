@@ -200,7 +200,7 @@ import {
 import { DEFAULT_SCAN_LIMIT, findSecretValues } from './lib/secrets.mjs';
 import { typedResolutionOf, typedResolutionsOf } from './lib/revalidation-evidence.mjs';
 // Never a static import: `runner/attempts.mjs` ships only in the runner
-// layer, this script in the core layer. Loaded dynamically, scoped to the
+// layer, this script in the workflow layer. Loaded dynamically, scoped to the
 // --runner-attempt branch below, which is the only caller.
 
 // Derived from the one source, never restated here (AR-137).
@@ -550,9 +550,9 @@ const runnerAttemptResult = ({ item, point, base, mergeBase, cited, changed, sco
 /**
  * The UNVERIFIABLE verdict for `--runner-attempt`: the item was not found, or
  * the attempt record this mode compares against is missing, unreadable, or
- * carries no scope baseline at all. Distinct from `answerUnverifiable`'s
- * adapter-read failures below, which this mode also reaches through the
- * shared `readAdapter` — both hold the same way.
+ * carries no scope baseline at all, or the tracker could not be read. Never
+ * the shared `readAdapter`: its result carries no `mode`, so a ticketed
+ * outcome would answer it.
  */
 const runnerAttemptUnverifiable = ({ item, point, reason, identity, now }) => ({
   schemaVersion: CLAIM_SCHEMA_VERSION,
@@ -958,6 +958,25 @@ if (invokedDirectly()) {
     const cwd = process.cwd();
     const now = new Date().toISOString();
 
+    if (runDir) {
+      let state;
+      try {
+        state = readStateForSelection(runDir);
+      } catch (error) {
+        refuse(
+          `--runner-attempt refused: this run's state could not be read (${runDir}): ${error.message}`,
+        );
+      }
+      const hold = state.revalidationHold;
+      if (hold) {
+        refuse(
+          `--runner-attempt refused: this run carries an unresolved revalidation hold ` +
+            `(${hold.ticket ?? 'no item'} at ${hold.checkpoint}, ${hold.result}). ` +
+            'Resolve it with `revalidate.mjs outcome` first.',
+        );
+      }
+    }
+
     const finish = (result) => {
       if (runDir) {
         recordEvent({ runDir, kind: 'revalidation', data: result, now: result.observedAt });
@@ -972,6 +991,8 @@ if (invokedDirectly()) {
         process.stdout.write(`revalidate ${args.point}: ${item} ${result.action}${detail}\n`);
         if (result.action === 'hold') {
           process.stdout.write('  re-read the item and the default branch before opening or updating the PR.\n');
+        } else if (result.action === 'unverifiable') {
+          process.stdout.write(`  ${result.evidence.error}\n  this is NOT a pass.\n`);
         }
       }
       process.exit(result.action === 'hold' || result.action === 'unverifiable' ? 2 : 0);
@@ -1033,7 +1054,9 @@ if (invokedDirectly()) {
         runnerAttemptUnverifiable({
           item,
           point: args.point,
-          reason: `this checkout is on ${describeCurrent}, not the attempt's own branch ${recordRead.record.branch}`,
+          reason: safeReason(
+            `this checkout is on ${describeCurrent}, not the attempt's own branch ${recordRead.record.branch}`,
+          ),
           identity: 'wrong-checkout',
           now,
         }),
@@ -1080,12 +1103,26 @@ if (invokedDirectly()) {
         );
       }
       const options = optionsWithPlanPath(config.options, configPath);
-      const context = { runDir, ticket: item, point: args.point, json: args.json };
       // `adapter.find`, never `listEligible`: `listEligible` drops items an
       // adapter excludes from selection (e.g. jira's own EXCLUDED_LABELS),
       // which would otherwise read as "not found" for an item this run
       // genuinely still owns.
-      const ticket = await readAdapter('find', () => adapter.find(item, options), context);
+      let ticket;
+      try {
+        ticket = await adapter.find(item, options);
+      } catch (error) {
+        finish(
+          runnerAttemptUnverifiable({
+            item,
+            point: args.point,
+            reason: safeReason(
+              `the queue adapter could not be read (find): ${error?.message ?? error}`,
+            ),
+            identity: 'adapter-unreadable:find',
+            now,
+          }),
+        );
+      }
       if (!ticket) {
         finish(
           runnerAttemptUnverifiable({
