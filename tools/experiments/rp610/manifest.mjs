@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { withoutGitLocation } from '../../../.claude/scripts/git-env.mjs';
 import { isRulebookPath } from '../../../.claude/scripts/unattended-flag.mjs';
 
 const COMMIT_ID = /^[0-9a-f]{40}$/;
@@ -20,6 +21,7 @@ function oneLine(error) {
 function git(repo, args) {
   return execFileSync('git', ['-C', repo, ...args], {
     encoding: 'utf8',
+    env: withoutGitLocation(),
     shell: false,
     stdio: ['ignore', 'pipe', 'pipe'],
     timeout: GIT_TIMEOUT_MS,
@@ -65,6 +67,7 @@ export function checkManifest(entries, { repo }) {
 
   if (!Array.isArray(entries) || list.length < 10 || list.length > 12) {
     problems.push(`manifest must contain 10 to 12 entries; found ${list.length}`);
+    return problems;
   }
 
   const seenPrs = new Set();
@@ -78,7 +81,9 @@ export function checkManifest(entries, { repo }) {
     if (seenPrs.has(entry.pr)) problems.push(`${name}: repeated pr ${String(entry.pr)}`);
     seenPrs.add(entry.pr);
 
-    const malformed = ['merge', 'parent'].filter((field) => !COMMIT_ID.test(entry[field]));
+    const malformed = ['merge', 'parent'].filter(
+      (field) => typeof entry[field] !== 'string' || !COMMIT_ID.test(entry[field]),
+    );
     for (const field of malformed) {
       problems.push(`${name}: ${field} must be 40 lowercase hex characters`);
     }
