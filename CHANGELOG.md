@@ -15,12 +15,14 @@ and this paragraph deliberately does not restate them — a numbering rule with
 two copies of its exceptions is the shape 0.8.0 exists to remove. 1.2.1 is the
 third, recorded the same way.
 
-## 1.9.0 (release candidate)
+## 1.10.0 (release candidate)
 
-**1.9.0 is being prepared on top of the published 1.8.0; nothing in this
+**1.10.0 is being prepared on top of the published 1.9.0; nothing in this
 entry has shipped.** The heading keeps the candidate form the release
 tooling reads for the version in `package.json`; it does not say the release
 is accepted or frozen. Entries are added here as their changes merge.
+
+## 1.9.0
 
 - **RP-683 — a runner session under `harness: "opencode"` can use an
   OpenCode Go model.** `opencodeKeyFile` in `.claude/runner.json` names a

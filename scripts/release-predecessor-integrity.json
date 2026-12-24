@@ -62,5 +62,9 @@
   "1.8.0": {
     "integrity": "sha512-DWA768pvbkkJcEi4BxEJd91SVDgNTNNQfZmQkmV0zh2OtzwGmk+2i4oduSRF9atwccLX5Ejt5+NeqXljGuHANQ==",
     "shasum": "da5b380f17e3a3757f48f20f1327322f3b944b94"
+  },
+  "1.9.0": {
+    "integrity": "sha512-G5ZyxsXSy+ozL8pEYCyPpkJQT8x24iKfzvY/qOlaJL1M28fPrCitMzHwMy8rn0ta9SNPXapAm7Txevrtu2AVGA==",
+    "shasum": "09b94397e4b1e8e4ae29aef9a8994a5be9fa5304"
   }
 }
