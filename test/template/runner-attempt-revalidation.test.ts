@@ -10,20 +10,7 @@ import { removeFixture } from '../helpers/remove-fixture.js';
 import { stubCommand } from '../helpers/stub-command.js';
 
 /**
- * RP-620 slice 2 — a third explicit BEFORE_PR mode, `--runner-attempt <item>`,
- * for an item the runner owns. No `.rig/claims` file, no tracker status move:
- * the comparison baseline lives inside the runner's own attempt record
- * (`runner/attempts.mjs`), stored at acquisition time from the same scope
- * fingerprint `lib/claim-records.mjs` already computes for an open item.
- *
- * None of this exists yet:
- *   lib/claim-records.mjs: openScopeFingerprintOf({ projectRoot, ticket })
- *   runner/attempts.mjs:   acquire({ ..., scopeBaseline? })  — additive
- *   runner/runner.mjs:     runAttempt holds (never acquires) when
- *                          ctx.scopeBaseline is { ok: false }, and forwards
- *                          ctx.scopeBaseline.baseline to attempts.acquire
- *                          when it is { ok: true }
- *   revalidate.mjs:        --point BEFORE_PR --runner-attempt <item> --base <ref>
+ * `--runner-attempt <item>`: the BEFORE_PR mode for an item the runner owns (RP-620).
  */
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -243,10 +230,8 @@ const runnerAttempt = (f: Fixture, extra: string[] = []) =>
     f.env,
   );
 
-// No `.rig/claims/<ticket>.json` is written anywhere in this file — the
-// ticketed mode's own "missing claim record" UNVERIFIABLE is the boring,
-// deterministic way to latch a revalidation hold through the OTHER mode,
-// without touching the tracker at all.
+// No claim record exists in these fixtures, so the ticketed mode latches a
+// "missing claim record" hold without reading the tracker.
 const ticketed = (f: Fixture, extra: string[] = []) =>
   runOperation(
     process.execPath,
@@ -384,9 +369,6 @@ describe('runner/attempts.mjs — acquire stores an optional scope baseline', ()
     ).not.toThrow();
   });
 
-  // Corrected design: a baseline that could not be computed never holds the
-  // attempt (see the runAttempt describe block below) — it still acquires,
-  // with no `scopeBaseline` field, naming why in `scopeBaselineError`.
   it('stores scopeBaselineError, and no scopeBaseline, when the baseline could not be computed', async () => {
     const f = await fixture();
     const reason = 'no-detection-contract: detection contract .rig/revalidation.json is missing';
@@ -403,12 +385,6 @@ describe('runner/attempts.mjs — acquire stores an optional scope baseline', ()
 });
 
 describe('runner/runner.mjs — runAttempt and the scope baseline (RP-620 slice 2)', () => {
-  // Corrected design (the coordinator's brief originally said a baseline
-  // that cannot be computed holds the attempt before acquire — wrong: that
-  // would change today's documented runner behaviour on a repository with
-  // no `.rig/revalidation.json`, which ~72 other runner tests already pin).
-  // The attempt runs exactly as it does today; only `--runner-attempt`
-  // later reads the absence as unverifiable.
   it('runs normally and records why in scopeBaselineError when the scope baseline could not be computed', async () => {
     const { runAttempt } = await loadRunner('runner.mjs');
     const calls: string[] = [];
@@ -861,21 +837,11 @@ describe('revalidate.mjs --runner-attempt (RP-620 slice 2)', () => {
     expect(r.code, r.out).toBe(2);
     const result = jsonOf(r);
     expect(result.action).toBe('unverifiable');
-    // This detection reaches `answerUnverifiable`'s shared adapter-unreadable
-    // path, not `runnerAttemptUnverifiable` — the one place a runner-attempt
-    // detection could lose its own mode and become indistinguishable from a
-    // ticketed one.
     expect(result.mode).toBe('runner-attempt');
     const [event] = revalidationEvents(f.runDir);
     expect(event?.data?.mode).toBe('runner-attempt');
   });
 
-  // A detection that lost its `mode` is answerable by the WRONG outcome
-  // selector: `outcome --ticket` would wrongly resolve it (mode is read as
-  // "not runner-attempt, not owner-directed"), and `outcome --runner-attempt`
-  // would wrongly fail to find it (mode is read as "not runner-attempt"
-  // either). Both directions are asserted, against the very detection the
-  // test above pins.
   it('after a tracker-unreadable detection, a ticketed outcome is refused and the hold stays, but a runner-attempt outcome clears it', async () => {
     const f = await fixture();
     const baseline = await baselineFor(f.clone, openIssue());
@@ -907,11 +873,6 @@ describe('revalidate.mjs --runner-attempt (RP-620 slice 2)', () => {
     expect(result.main.changed).toEqual(['a.txt']);
   });
 
-  // Also the control for "only the default branch moved and no touched path
-  // changed": the branch's own baseline scope fingerprint is unchanged here
-  // too (the ticket is never re-written), and the result is `continue` —
-  // `main:<path>` is the only comparison a default-branch-only move can ever
-  // reach, scope or no scope.
   it('does not hold when the default branch moved under an unrelated path', async () => {
     const f = await fixture();
     const baseline = await baselineFor(f.clone, openIssue());
@@ -922,12 +883,7 @@ describe('revalidate.mjs --runner-attempt (RP-620 slice 2)', () => {
     expect(jsonOf(r).action).toBe('continue');
   });
 
-  // Measured: an implementation that resolves the current ticket through
-  // `adapter.listEligible` and then searches that list for the item, instead
-  // of `adapter.find(item, options)`, cannot see an item `listEligible` drops
-  // (jira's own `EXCLUDED_LABELS` — RP-685) and falls back to a stub ticket
-  // with no title/labels/body at all — which differs from the real baseline
-  // and is wrongly reported as `claim:scope` drift.
+  // `listEligible` drops an item with jira's EXCLUDED_LABELS; `find` does not.
   it('continues on an item listEligible excludes from its scope, whose content is otherwise unchanged', async () => {
     const f = await fixture();
     const excludedIssue = openIssue({ labels: ['runner-owned', 'operator-queue'] });
@@ -985,12 +941,6 @@ describe('revalidate.mjs --runner-attempt (RP-620 slice 2)', () => {
     expect(existsSync(path.join(f.clone, '.rig', 'claims'))).toBe(false);
   });
 
-  // The attempt lives on `record.branch` (`runner/RP-1-abc` — `acquireAttempt`
-  // always records that exact branch). Today's comparison reads plain `HEAD`
-  // of whatever checkout the command happens to run in, never checking it
-  // against the record at all — so a caller sitting on the wrong branch
-  // (or on no branch — detached HEAD) gets a silent, wrong answer instead of
-  // a refusal.
   describe('wrong checkout', () => {
     it('is unverifiable, exit 2, naming both the attempt branch and the current one, when the checkout is not the attempt branch', async () => {
       const f = await fixture();
@@ -1035,12 +985,6 @@ describe('revalidate.mjs --runner-attempt (RP-620 slice 2)', () => {
     });
   });
 
-  // `scopeBaseline` is read straight off the attempt record with no shape
-  // check before its `.scope.value` is compared — `null`, `{}` and
-  // `{scope:{}}` all reach that comparison with nothing a `.value` access
-  // can read, and today's code never compares `.scope.algorithm` at all, so
-  // a baseline computed under a different algorithm is silently compared as
-  // if it were the current one.
   describe('malformed baseline', () => {
     it('is unverifiable, exit 2, never a crash, when scopeBaseline is null', async () => {
       const f = await fixture();
@@ -1088,10 +1032,6 @@ describe('revalidate.mjs --runner-attempt (RP-620 slice 2)', () => {
     });
   });
 
-  // Mirrors owner-directed's own refusal (RP-94): a run that already carries
-  // an unresolved revalidation hold must not run a second, different
-  // detection on top of it — `--owner-directed` refuses this; `--runner-attempt`
-  // today does not even look at `state.revalidationHold`.
   describe('latched hold', () => {
     it('refuses, nothing new journalled, when the run carries a hold the ticketed mode wrote', async () => {
       const f = await fixture();
@@ -1228,12 +1168,8 @@ describe('revalidate.mjs outcome --runner-attempt (RP-620 slice 2)', () => {
   });
 });
 
-// A REAL runner start, not injected `runAttempt` ports: the same fake-`claude`
-// dispatcher and plan-md-adapter rig `runner-cli.test.ts` drives end to end.
-// Nothing above this point proves a genuine acquisition actually computes and
-// stores a baseline — every `runAttempt`-level test hands `ctx.scopeBaseline`
-// in by hand, so an implementation that never sets it at all is still green
-// against them.
+// A real runner start with a fake `claude`: the `runAttempt` tests above are
+// handed `ctx.scopeBaseline`, so they cannot show that a start computes it.
 describe('runner.mjs — a real attempt actually computes and stores the baseline (RP-620 slice 2)', () => {
   const realRunnerRoots: string[] = [];
   afterEach(async () => {
@@ -1296,14 +1232,8 @@ describe('runner.mjs — a real attempt actually computes and stores the baselin
     await writeFile(path.join(root, 'baseline.txt'), 'baseline\n', 'utf8');
     await git(['add', '.'], root);
     await git(['commit', '-q', '-m', 'baseline'], root);
-    // A `--runner-attempt` follow-up call runs from the attempt's own
-    // worktree (the "wrong checkout" fix below), not `root` — but the
-    // worktree's OWN `PLAN.md` already lost the dispatched item (the fake
-    // dispatcher removes its `[runner-owned]` line as part of "completing"
-    // it, on that very branch). An explicit, untracked `--config` naming
-    // `root`'s own, never-mutated `PLAN.md` by absolute path keeps ticket
-    // lookup stable regardless of which checkout the git comparison itself
-    // runs from.
+    // The completed attempt's own PLAN.md no longer lists the item, so the
+    // lookup is pointed at `root`'s copy.
     const revalidateConfigPath = path.join(root, 'revalidate-queue.json');
     await writeFile(
       revalidateConfigPath,
@@ -1316,10 +1246,7 @@ describe('runner.mjs — a real attempt actually computes and stores the baselin
 
     const runDir = path.join(root, '.claude', 'runs', 'cli');
     await mkdir(runDir, { recursive: true });
-    // A second, never-run, run dir for a follow-up `--runner-attempt` CLI
-    // call: `runDir` above carries the real runner's own completed run (its
-    // `run-end` marker), and a second event recorded against an ended run
-    // is refused.
+    // `runDir` belongs to an ended run and accepts no further events.
     await mkdir(path.join(root, '.claude', 'runs', 'revalidate'), { recursive: true });
     const marker = path.join(root, 'claude-invoked');
     const bin = path.join(root, 'bin');
@@ -1374,12 +1301,8 @@ describe('runner.mjs — a real attempt actually computes and stores the baselin
       clearUnattended: (env: NodeJS.ProcessEnv) => void;
     }>;
 
-  // The real unattended flag is mirrored into the OPERATOR'S REAL home
-  // regardless of any fixture HOME override (`stop-flag.mjs`'s `homesOf`,
-  // by design — RP-271) — a hold that retains the attempt (rather than
-  // clearing it, as `runAttempt` deliberately does for several hold reasons)
-  // leaves it armed there unless cleared explicitly, exactly as
-  // `runner-cli.test.ts`'s own real-runner tests already do.
+  // The unattended flag is mirrored into the operator's real home, whatever
+  // HOME the fixture sets, so a retained attempt is disarmed explicitly.
   const clearRealUnattended = async (rig: RealRunnerRig): Promise<void> => {
     let names: string[];
     try {
@@ -1430,11 +1353,6 @@ describe('runner.mjs — a real attempt actually computes and stores the baselin
     };
     expect(typeof record.scopeBaseline?.scope?.value).toBe('string');
 
-    // Run from the attempt's OWN worktree, not the main checkout: the main
-    // checkout stays on the default branch the whole time, and comparing
-    // ITS HEAD against `origin/master` would trivially read as unchanged
-    // regardless of what the attempt branch actually did (the "wrong
-    // checkout" fix below).
     expect(typeof record.worktree).toBe('string');
     const revalidated = await runOperation(
       process.execPath,
@@ -1457,13 +1375,6 @@ describe('runner.mjs — a real attempt actually computes and stores the baselin
     expect(jsonOf(revalidated).action).toBe('continue');
   });
 
-  // Corrected design: a baseline that cannot be computed (no
-  // `.rig/revalidation.json`) never holds the attempt or skips dispatch —
-  // that would change documented runner behaviour on a repository with no
-  // detection contract, which ~72 other runner tests already pin. The
-  // session runs exactly as it does today; only the later
-  // `--runner-attempt` revalidation reads the absence as unverifiable,
-  // naming why.
   it('dispatches the session normally when the baseline cannot be computed, and --runner-attempt later reports unverifiable naming the reason', async (ctx) => {
     skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
     const rig = await realRunnerFixture({ withContract: false });
@@ -1513,11 +1424,6 @@ describe('runner.mjs — a real attempt actually computes and stores the baselin
   });
 });
 
-// `layers.json` ships `revalidate.mjs` in the workflow layer and
-// `runner/attempts.mjs` only in the runner layer — but `revalidate.mjs`
-// now imports the latter statically, at module top level, so merely
-// LOADING it (any mode, any args) fails on a workflow-only rig that never
-// installed `.claude/scripts/runner/`.
 describe('revalidate.mjs — layer independence (RP-620 slice 2 fix)', () => {
   const NO_CRASH = /Cannot find module|ERR_MODULE_NOT_FOUND|at Object\.|at Module\./;
 
