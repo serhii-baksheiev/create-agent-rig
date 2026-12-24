@@ -230,8 +230,6 @@ const runnerAttempt = (f: Fixture, extra: string[] = []) =>
     f.env,
   );
 
-// No claim record exists in these fixtures, so the ticketed mode latches a
-// "missing claim record" hold without reading the tracker.
 const ticketed = (f: Fixture, extra: string[] = []) =>
   runOperation(
     process.execPath,
