@@ -27,6 +27,7 @@ import {
   chmodSync,
   closeSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   openSync,
@@ -38,7 +39,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir, userInfo } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadRunnerConfig } from './config.mjs';
 import { buildPrompt, readCredentialFile } from './claude-dispatch.mjs';
@@ -319,18 +320,32 @@ export function guardedPathsChanged(before, after) {
  * error or a null entry. Any OTHER read failure (e.g. unreadable
  * permissions) is never silently treated as unchanged: it is recorded under
  * a marker unique to that one call, so two snapshots of the same unreadable
- * file never compare equal to each other. See
+ * file never compare equal to each other. `stat` (following links) runs
+ * first, and anything other than a regular file is marked unreadable. See
  * `test/template/runner-opencode-tree-snapshot.test.ts` (absent in a
- * generated rig).
+ * generated rig) › "a FIFO at the guarded path returns promptly, marked unreadable, rather than blocking indefinitely".
  * @param {{ root: string, paths: string[] }} options
  * @returns {Record<string, string>}
  */
 export function snapshotFileHashes({ root, paths }) {
   const result = {};
   for (const relPath of paths) {
+    const fullPath = join(root, relPath);
+    let stat;
+    try {
+      stat = statSync(fullPath);
+    } catch (error) {
+      if (error?.code === 'ENOENT') continue;
+      result[relPath] = `unreadable:${randomUUID()}`;
+      continue;
+    }
+    if (!stat.isFile()) {
+      result[relPath] = `unreadable:${randomUUID()}`;
+      continue;
+    }
     let bytes;
     try {
-      bytes = readFileSync(join(root, relPath));
+      bytes = readFileSync(fullPath);
     } catch (error) {
       if (error?.code === 'ENOENT') continue;
       result[relPath] = `unreadable:${randomUUID()}`;
@@ -380,28 +395,34 @@ export function readRigManifestHashes({ manifestPath, prefix }) {
  */
 export const OPENCODE_SHIPPED_FILES = Object.freeze(['.opencode/plugins/rig-guard/index.js']);
 
-// A bound on the total number of files `listFilesUnder` will ever return —
+// A bound on the number of files `listFilesUnder` will ever return, and
+// independently on the number of directories it will ever recurse into —
 // the shipped `.opencode/` tree is a handful of files; a tree with more
-// than this holds rather than growing the result (and this walk's own
-// memory) without limit.
+// files, or more directories, than this holds rather than growing the
+// result (or this walk's own recursion) without limit.
 export const MAX_OPENCODE_TREE_FILES = 4096;
 
 /**
  * Every file under `root/<sub>`, as a `sub/...` relative path. A missing
  * `sub` directory (the walk's own starting point) is simply no files, never
- * thrown or refused — but once inside, a symlink, any entry that is neither
- * a regular file nor a directory (a socket, FIFO, device, …), a nested
- * directory that cannot be read, or more files than `MAX_OPENCODE_TREE_FILES`
- * makes the WHOLE walk return `null` rather than a partial or silently
- * incomplete list — a symlink under `.opencode/plugins/` is never silently
- * excluded from the tree it is planted in. Every caller holds on `null`. The
- * starting directory is the one ENOENT exception above; any other error
- * reading it (e.g. unreadable) is the same failure a nested unreadable
- * directory gives. See
+ * thrown or refused — but once inside, a symlink, any entry that is
+ * neither a regular file nor a directory (a socket, FIFO, device, …), a
+ * nested directory that cannot be read, or more files or more directories
+ * than `MAX_OPENCODE_TREE_FILES` (each kind counted against that same bound,
+ * independently) makes the WHOLE walk return `null` rather than a partial or
+ * silently incomplete list — a symlink under `.opencode/plugins/` is never
+ * silently excluded from the tree it is planted in. A starting directory
+ * that is itself a symlink also gives `null`. Every caller holds on `null`. The starting directory is the one ENOENT exception above; any
+ * other error reading it (e.g. unreadable) is the same failure a nested
+ * unreadable directory gives. See
  * `test/template/runner-opencode-exec.test.ts` (absent in a generated rig) ›
  * "a symlinked file under the checkout .opencode/plugins/ holds before run"
  * and the sibling symlinked-directory/worktree cases in the same describe
- * block.
+ * block, › "the checkout .opencode directory itself being a symlink holds before run",
+ * › "the worktree .opencode directory itself being a symlink holds before run",
+ * and `test/template/runner-opencode-tree-snapshot.test.ts` (absent in
+ * a generated rig) › "a tree of 5000 empty subdirectories and zero files
+ * holds (null), never an empty list".
  * @param {string} root
  * @param {string} sub
  * @returns {string[] | null}
@@ -409,6 +430,20 @@ export const MAX_OPENCODE_TREE_FILES = 4096;
 export function listFilesUnder(root, sub) {
   const out = [];
   let failed = false;
+  let visitedDirs = 0;
+  const startDir = join(root, sub);
+
+  let startStat;
+  try {
+    startStat = lstatSync(startDir);
+  } catch (error) {
+    // The walk's own starting point is the one ENOENT exception: simply no
+    // files, never a refusal.
+    if (error?.code === 'ENOENT') return out;
+    return null;
+  }
+  if (startStat.isSymbolicLink()) return null;
+
   const walk = (dir, relBase) => {
     if (failed) return;
     let entries;
@@ -430,6 +465,11 @@ export function listFilesUnder(root, sub) {
         return;
       }
       if (entry.isDirectory()) {
+        if (visitedDirs >= MAX_OPENCODE_TREE_FILES) {
+          failed = true;
+          return;
+        }
+        visitedDirs += 1;
         walk(join(dir, entry.name), rel);
       } else if (entry.isFile()) {
         if (out.length >= MAX_OPENCODE_TREE_FILES) {
@@ -445,7 +485,7 @@ export function listFilesUnder(root, sub) {
       }
     }
   };
-  walk(join(root, sub), '');
+  walk(startDir, '');
   return failed ? null : out;
 }
 
@@ -468,6 +508,13 @@ export function listFilesUnder(root, sub) {
  */
 function createOpencodeHomeRoot() {
   return mkdtempSync(join(tmpdir(), 'rig-opencode-session-'));
+}
+
+// Native real paths: on a case-insensitive volume they also settle the case.
+function isRealPathInside(candidate, container) {
+  const inner = realpathSync.native(candidate);
+  const outer = realpathSync.native(container);
+  return inner === outer || inner.startsWith(outer.endsWith(sep) ? outer : outer + sep);
 }
 
 const finiteOrZero = (value) => (typeof value === 'number' && Number.isFinite(value) ? value : 0);
@@ -1026,6 +1073,14 @@ export async function runOpencodeExec({
   if (hasOpencodeKey) sessionEnv.OPENCODE_API_KEY = opencodeKey;
 
   try {
+    // `tmpdir()` reads TMPDIR as given, so it may point into either tree.
+    if (isRealPathInside(homeRoot, checkoutDir)) {
+      return { ok: false, reason: 'opencode-session-home-inside-checkout' };
+    }
+    if (isRealPathInside(homeRoot, worktree)) {
+      return { ok: false, reason: 'opencode-session-home-inside-worktree' };
+    }
+
     // Created, and mode-restricted, before any before-start check runs —
     // the four exec-based checks below run with `HOME`/the XDG directories
     // already on disk. See `test/template/runner-opencode-session.test.ts`
@@ -1655,10 +1710,8 @@ async function runOpencodeExecCli(attemptDir, configPath, promptFile, scriptPath
 
   // Decision 8, "Before the start": the worktree's own `.opencode/` tree
   // must be byte-equal to the checkout's. `listFilesUnder` returning `null`
-  // (a symlink, a non-file/non-directory entry, an unreadable nested
-  // directory, or more files than its own cap) is held on immediately,
-  // before anything is built from it, naming which side's tree the walk
-  // could not trust.
+  // is held on immediately, before anything is built from it, naming which
+  // side's tree the walk could not trust.
   const checkoutOpencodeFiles = listFilesUnder(checkoutDir, '.opencode');
   if (checkoutOpencodeFiles === null) {
     process.stderr.write('opencode-checkout-tree-mismatch\n');

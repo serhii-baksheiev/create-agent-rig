@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import { spawn, execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
@@ -8,6 +9,7 @@ import {
   readdir,
   readFile,
   realpath,
+  rename,
   rm,
   symlink,
   writeFile,
@@ -235,6 +237,8 @@ type Scenario =
   | 'checkout-symlink-dir'
   | 'worktree-symlink-file'
   | 'worktree-symlink-dir'
+  | 'checkout-top-opencode-symlink'
+  | 'worktree-top-opencode-symlink'
   | 'guarded-paths-unresolved'
   | 'late-added-checkout-file'
   | 'timeout-too-short'
@@ -362,6 +366,26 @@ const buildFixture = async (scenario: Scenario) => {
     await mkdir(target, { recursive: true });
     await writeFile(path.join(target, 'inner.js'), '// outside the walk', 'utf8');
     await symlink(target, path.join(worktreeDir, '.opencode', 'plugins', 'symlinked-dir'));
+  }
+
+  // RP-689 — the TOP-LEVEL `.opencode` directory itself becomes a symlink
+  // (never a nested entry under it, already covered above) to a directory
+  // moved from its original location, so the byte content reached by
+  // following it is identical to what the manifest/worktree comparison
+  // already expects — isolating the one thing under test: whether the walk
+  // ever notices `.opencode` itself is a symlink, as opposed to a mismatch
+  // in what it leads to.
+  if (scenario === 'checkout-top-opencode-symlink') {
+    const realOpencodeDir = path.join(checkoutDir, '.opencode');
+    const movedTarget = path.join(root, 'checkout-opencode-symlink-target');
+    await rename(realOpencodeDir, movedTarget);
+    await symlink(movedTarget, realOpencodeDir);
+  }
+  if (scenario === 'worktree-top-opencode-symlink') {
+    const realOpencodeDir = path.join(worktreeDir, '.opencode');
+    const movedTarget = path.join(root, 'worktree-opencode-symlink-target');
+    await rename(realOpencodeDir, movedTarget);
+    await symlink(movedTarget, realOpencodeDir);
   }
 
   const attemptDir = path.join(root, 'attempt');
@@ -845,6 +869,81 @@ describe('RP-680 — a symlink under .opencode/plugins/ is never silently exclud
 
     expect(result.code).toBe(3);
     expect(result.stderr).toContain('opencode-worktree-mismatch');
+    expect(await readIfWritten(fx.runInvokedMarker)).toBe(NOT_WRITTEN);
+  });
+});
+
+describe('RP-689 — a top-level .opencode symlink is refused exactly like a nested one, through the real CLI entry', () => {
+  it('the checkout .opencode directory itself being a symlink holds before run', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwinArm64().ok && symlinksAvailable().ok, onlyOnDarwinArm64().reason);
+    const fx = await buildFixture('checkout-top-opencode-symlink');
+
+    const result = await invokeExec(fx);
+
+    expect(result.code).toBe(3);
+    expect(result.stderr).toContain('opencode-checkout-tree-mismatch');
+    expect(await readIfWritten(fx.runInvokedMarker)).toBe(NOT_WRITTEN);
+  });
+
+  it('the worktree .opencode directory itself being a symlink holds before run', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwinArm64().ok && symlinksAvailable().ok, onlyOnDarwinArm64().reason);
+    const fx = await buildFixture('worktree-top-opencode-symlink');
+
+    const result = await invokeExec(fx);
+
+    expect(result.code).toBe(3);
+    expect(result.stderr).toContain('opencode-worktree-mismatch');
+    expect(await readIfWritten(fx.runInvokedMarker)).toBe(NOT_WRITTEN);
+  });
+});
+
+// `os.tmpdir()` reads `process.env.TMPDIR` on POSIX.
+describe('RP-689 — a session HOME root inside the checkout or the worktree is refused, through the real CLI entry', () => {
+  it('TMPDIR pointing inside the checkout holds before any opencode spawn', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwinArm64().ok, onlyOnDarwinArm64().reason);
+    const fx = await buildFixture('clean');
+    const insideCheckout = path.join(fx.checkoutDir, 'tmp-inside-checkout');
+    await mkdir(insideCheckout, { recursive: true });
+
+    const result = await invokeExec({ ...fx, env: { ...fx.env, TMPDIR: insideCheckout } });
+
+    expect(result.code).toBe(3);
+    expect(result.stderr).toContain('opencode-session-home-inside-checkout');
+    expect(await readIfWritten(fx.runInvokedMarker)).toBe(NOT_WRITTEN);
+  });
+
+  it('TMPDIR pointing inside the worktree holds before any opencode spawn', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwinArm64().ok, onlyOnDarwinArm64().reason);
+    const fx = await buildFixture('clean');
+    const insideWorktree = path.join(fx.worktreeDir, 'tmp-inside-worktree');
+    await mkdir(insideWorktree, { recursive: true });
+
+    const result = await invokeExec({ ...fx, env: { ...fx.env, TMPDIR: insideWorktree } });
+
+    expect(result.code).toBe(3);
+    expect(result.stderr).toContain('opencode-session-home-inside-worktree');
+    expect(await readIfWritten(fx.runInvokedMarker)).toBe(NOT_WRITTEN);
+  });
+
+  it('TMPDIR inside the checkout spelled in another letter case still holds', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwinArm64().ok, onlyOnDarwinArm64().reason);
+    const fx = await buildFixture('clean');
+    const name = path.basename(fx.checkoutDir);
+    const respelled = path.join(path.dirname(fx.checkoutDir), name.toUpperCase());
+    skipUnless(
+      ctx,
+      respelled !== fx.checkoutDir && existsSync(respelled),
+      'needs a case-insensitive volume',
+    );
+    await mkdir(path.join(fx.checkoutDir, 'tmp-inside-checkout'), { recursive: true });
+
+    const result = await invokeExec({
+      ...fx,
+      env: { ...fx.env, TMPDIR: path.join(respelled, 'tmp-inside-checkout') },
+    });
+
+    expect(result.code).toBe(3);
+    expect(result.stderr).toContain('opencode-session-home-inside-checkout');
     expect(await readIfWritten(fx.runInvokedMarker)).toBe(NOT_WRITTEN);
   });
 });
