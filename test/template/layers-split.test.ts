@@ -166,13 +166,14 @@ describe('layers.json — the core/workflow split (RP-180)', () => {
   // shell that delegates to it, `.opencode/plugins/rig-guard/index.js`,
   // and `opencode-dispatch.mjs` (the executor's pure/injectable core,
   // Decision 8).
-  it('ships `runner` as exactly its own fifteen files, overlapping neither other layer', async () => {
+  it('ships `runner` as exactly its own sixteen files, overlapping neither other layer', async () => {
     const manifest = await layers();
     expect(manifest.runner).toEqual([
       '.claude/scripts/runner/attempts.mjs',
       '.claude/scripts/runner/attribution.mjs',
       '.claude/scripts/runner/checks.mjs',
       '.claude/scripts/runner/claude-dispatch.mjs',
+      '.claude/scripts/runner/clients.mjs',
       '.claude/scripts/runner/config.mjs',
       '.claude/scripts/runner/observer.mjs',
       '.claude/scripts/runner/opencode-dispatch.mjs',

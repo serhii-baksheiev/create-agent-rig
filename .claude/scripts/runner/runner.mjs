@@ -47,17 +47,13 @@ import { parsePlan } from '../queue/plan-md.mjs';
 import * as attempts from './attempts.mjs';
 import { attributeDefaultMove } from './attribution.mjs';
 import {
-  argvDigest,
-  buildClaudeArgv,
-  buildPrompt,
-  exceedsCeiling,
   minimalChildEnv,
   readClaudeToken,
   readCredentialFile,
 } from './claude-dispatch.mjs';
 import { runOutsideChecks } from './checks.mjs';
+import { clientOf } from './clients.mjs';
 import { loadRunnerConfig } from './config.mjs';
-import { buildOpencodeArgv, buildOpencodePrompt, exceedsOpencodeCeiling } from './opencode-dispatch.mjs';
 import { outcomeOf } from './observer.mjs';
 import { compileScope } from './scope.mjs';
 import { release } from './attempts.mjs';
@@ -86,30 +82,6 @@ export const RUNNER_OWNED_LABEL = 'runner-owned';
  */
 export const RUNNER_LIMITS_LINE =
   "rig runner: not a sandbox — sessions run with the operator's privileges and can reach what the operator's user can reach; use it only for runner-owned items the operator chose, never for items from an untrusted source.";
-
-const DISPATCHER_REASON_PATTERN = /^opencode-[a-z0-9-]+$/;
-
-/**
- * The OpenCode dispatcher's own hold reason, from check-run's own capture of
- * its stderr tail (`checkResult.tail`). `null` when absent, or the last
- * non-empty line does not match `DISPATCHER_REASON_PATTERN`.
- * @param {{ tail?: string } | null} checkResult
- * @returns {string | null}
- */
-const dispatcherReasonFrom = (checkResult) => {
-  const text = typeof checkResult?.tail === 'string' ? checkResult.tail : null;
-  if (text === null) return null;
-  const lines = text.split('\n');
-  let lastLine = null;
-  for (let i = lines.length - 1; i >= 0; i -= 1) {
-    const trimmed = lines[i].trim();
-    if (trimmed !== '') {
-      lastLine = trimmed;
-      break;
-    }
-  }
-  return lastLine !== null && DISPATCHER_REASON_PATTERN.test(lastLine) ? lastLine : null;
-};
 
 /** Is this ticket the runner's to work? The bare topic label `runner` is not. */
 export const runnerEligible = (ticket) => (ticket?.labels ?? []).includes(RUNNER_OWNED_LABEL);
@@ -525,18 +497,7 @@ export const runAttempt = async (ctx, ports) => {
     try {
       digest = await ports.readDigest();
     } catch {
-      // OpenCode's own dispatcher exit (3) never writes a digest at all —
-      // its hold reason is carried separately, via check-run's own capture
-      // of the dispatcher's output, rather than read as a plain
-      // digest-unreadable hold.
-      terminalOutcome =
-        ctx.config.harness === 'opencode'
-          ? {
-              outcome: 'hold',
-              reason: 'opencode-hold',
-              dispatcherReason: dispatcherReasonFrom(checkResult),
-            }
-          : { outcome: 'hold', reason: 'digest-unreadable' };
+      terminalOutcome = clientOf(ctx.config).digestMissing(checkResult);
     }
     if (!terminalOutcome) {
       if (digest.init?.trusted !== true) {
@@ -553,12 +514,7 @@ export const runAttempt = async (ctx, ports) => {
           init,
         };
       } else {
-        // RP-680 (Decision 8): an OpenCode-shaped `usageOfOpencode` digest
-        // carries `source: 'steps'`, unrecognised by `exceedsCeiling`'s own
-        // `KNOWN_USAGE_SOURCES` — select the harness's own ceiling check
-        // rather than teach the Claude one a second source.
-        const ceilingCheck = ctx.config.harness === 'opencode' ? exceedsOpencodeCeiling : exceedsCeiling;
-        const ceiling = ceilingCheck(digest.usage, ctx.config);
+        const ceiling = clientOf(ctx.config).ceilingCheck(digest.usage, ctx.config);
         if (ceiling.exceeded) terminalOutcome = { outcome: 'hold', reason: ceiling.reason };
       }
       if (!terminalOutcome && stopClass.action !== 'continue') {
@@ -1514,32 +1470,12 @@ const runCliAttempt = async ({
     config,
     allow,
   };
-  const prompt = (config.harness === 'opencode' ? buildOpencodePrompt : buildPrompt)(
-    ticket.body ?? ticket.title,
-    branch,
-  );
+  const client = clientOf(config);
+  const prompt = client.buildPrompt(ticket.body ?? ticket.title, branch);
   const promptFile = join(attemptDir, 'runner-prompt.txt');
   writeFileSync(promptFile, prompt, { encoding: 'utf8', mode: 0o600 });
   chmodSync(promptFile, 0o600);
-  // One selection point (same pattern as the ceiling check above): the
-  // recorded harness follows `config.harness`, never a hardcoded literal.
-  const effectStarted =
-    config.harness === 'opencode'
-      ? {
-          harness: 'opencode',
-          argvDigest: argvDigest(buildOpencodeArgv(config)),
-          maxTurns: config.maxTurns,
-        }
-      : {
-          harness: 'claude',
-          permissionMode: config.permissionMode,
-          argvDigest: argvDigest(
-            buildClaudeArgv(config, {
-              mcpConfigPath: join(attemptDir, 'empty-mcp.json'),
-            }),
-          ),
-          maxTurns: config.maxTurns,
-        };
+  const effectStarted = client.effectStarted(config, attemptDir);
   const git = (args, options = {}) => {
     if (args[0] === 'worktree' && args[1] === 'add') {
       // `ctx.baseSha` came from the `ls-remote` snapshot above, which reads
@@ -1581,12 +1517,8 @@ const runCliAttempt = async ({
         );
       }
       if (command !== 'check-run') throw new Error(`unsupported runner child: ${command}`);
-      // `config.harness === 'opencode'` spawns `opencode-dispatch.mjs exec`,
-      // never `claude-dispatch.mjs` — and never with `--token-stdin`:
-      // `config.mjs` refuses `claudeTokenFile` together with harness:
-      // "opencode", so `claudeToken` is always undefined on this path.
-      const dispatchScript =
-        config.harness === 'opencode' ? './opencode-dispatch.mjs' : './claude-dispatch.mjs';
+      // `config.mjs` refuses `claudeTokenFile` with any harness but claude, so
+      // `--token-stdin` never reaches another client.
       const spawned = spawn(
         process.execPath,
         [
@@ -1599,7 +1531,7 @@ const runCliAttempt = async ({
           String(config.graceS),
           '--',
           process.execPath,
-          fileURLToPath(new URL(dispatchScript, import.meta.url)),
+          fileURLToPath(new URL(client.dispatchScript, import.meta.url)),
           'exec',
           ...(typeof claudeToken === 'string' ? ['--token-stdin'] : []),
           '--attempt-dir',
