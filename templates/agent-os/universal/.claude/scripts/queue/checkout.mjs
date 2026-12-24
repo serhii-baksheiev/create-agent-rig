@@ -104,7 +104,11 @@ export const mainCheckoutRoot = (startDir) => {
   } catch (error) {
     if (error?.code === 'ENOENT') return startDir; // git is not installed
     const stderr = String(error?.stderr ?? '');
-    if (/not a git repository|not a work tree/i.test(stderr)) return startDir;
+    // The text fallback applies to an ordinary git exit only (no
+    // `error.code`); a failure node itself reports is raised.
+    if (error?.code === undefined && /not a git repository|not a work tree/i.test(stderr)) {
+      return startDir;
+    }
     throw new Error(
       `could not determine the main checkout for ${startDir}: ${stderr.trim() || error?.message}`,
       { cause: error },
@@ -163,7 +167,11 @@ export const commonDirOf = (cwd) => {
   } catch (error) {
     if (error?.code === 'ENOENT') return cwd; // git is not installed
     const stderr = String(error?.stderr ?? '');
-    if (/not a git repository|not a work tree/i.test(stderr)) return cwd;
+    // The text fallback applies to an ordinary git exit only (no
+    // `error.code`); a failure node itself reports is raised.
+    if (error?.code === undefined && /not a git repository|not a work tree/i.test(stderr)) {
+      return cwd;
+    }
     throw new Error(
       `could not determine the git common directory for ${cwd}: ${stderr.trim() || error?.message}`,
       { cause: error },
@@ -342,13 +350,16 @@ export const readHandedBackReceipt = ({ commonDir, item }) => {
   // itself reports, never by "did git merely exit nonzero" (review round 2,
   // item 2 — that used to read EVERY numeric exit status as "invalid branch
   // name", which also swallowed a plain exit 1/2 and an unrelated exit 128):
-  // only `error.status === 128` together with git's own exact "is not a
-  // valid branch name" text (captured below, under a forced `LC_ALL=C` so the
-  // match cannot miss under another locale) is read as `null`. A 128 with no
-  // stderr at all is not that answer and is re-thrown like any other.
+  // only an ordinary exit (no `error.code`) with BOTH `error.status === 128`
+  // AND git's own exact "is not a valid branch name" text (captured below,
+  // under a forced `LC_ALL=C` so the match cannot miss under another locale)
+  // is read as `null`. A 128 with no stderr at all is not that answer and is
+  // re-thrown like any other.
   // Every other outcome — any other status, a signal, a spawn error, a
-  // timeout, a 128 with OTHER, non-matching text — is re-thrown rather than
-  // swallowed. This function has two callers: the CLI in
+  // timeout, a 128 with OTHER, non-matching text, or a 128 that also carries
+  // `error.code` (node's own failure — a maxBuffer overrun or a timeout after
+  // the exit) — is re-thrown rather than swallowed. This function has
+  // two callers: the CLI in
   // `duplicate-work.mjs` already forces `unverifiable` on any throw here —
   // see that file's Limits section — and `writeHandedBackReceipt`, above in
   // this same file, treats a throw here as a refusal to write rather than
@@ -371,7 +382,7 @@ export const readHandedBackReceipt = ({ commonDir, item }) => {
   } catch (error) {
     const stderr = typeof error?.stderr === 'string' ? error.stderr.trim() : '';
     const matchesInvalidBranchName = invalidBranchNameStderr(receipt.branch).test(stderr);
-    if (error?.status === 128 && matchesInvalidBranchName) return null;
+    if (error?.status === 128 && error?.code === undefined && matchesInvalidBranchName) return null;
     throw error;
   }
   return receipt;

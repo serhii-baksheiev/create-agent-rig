@@ -58,6 +58,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { skipUnless } from '../helpers/env.js';
 import { removeFixture } from '../helpers/remove-fixture.js';
 import { stubCommand, type StubHandle } from '../helpers/stub-command.js';
 
@@ -446,6 +447,65 @@ describe('RP-684 round 1: currentBranch, originStatus, remoteBranches (duplicate
         expect(result.code, result.out).toBe(3);
         const parsed = JSON.parse(result.stdout.trim()) as DuplicateWorkResult;
         expect(parsed.verdict, JSON.stringify(parsed)).toBe('unverifiable');
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    // Exit 2 with the stderr pipe held past the bound: node reports
+    // `{ code: 'ETIMEDOUT', status: 2 }` (measured), which is not git's
+    // "no origin" answer.
+    it(
+      'originStatus: "git remote get-url origin" exiting 2 while a detached grandchild holds the inherited stderr pipe past the bound is never read as noOrigin — branch unavailable, verdict unverifiable, never the "no origin" clean verdict',
+      async (ctx) => {
+        skipUnless(
+          ctx,
+          process.platform !== 'win32',
+          "a detached grandchild holding its exited parent's inherited stderr pipe open is unverified on Windows in this suite",
+        );
+
+        const markerPath = path.join(root, 'git-reached-origin-exitfirst.marker');
+        const originalPath = process.env.PATH ?? '';
+        const grandchildCode = `Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ${STUB_HANG_MS}); process.exit(0);`;
+        const gitStub = await warmStub(
+          'git',
+          `
+            ${stubDelayPrelude}
+            if (args[0] === 'remote' && args.includes('get-url') && args.includes('origin')) {
+              require('node:fs').writeFileSync(process.env.RP684_GIT_MARKER, 'reached\\n');
+              const { spawn } = require('node:child_process');
+              spawn(process.execPath, ['-e', ${JSON.stringify(grandchildCode)}], {
+                stdio: ['ignore', 'ignore', 'inherit'],
+                detached: true,
+                env: { ...process.env, NODE_OPTIONS: '', __STUB_COMMAND: '' },
+              }).unref();
+              return { exitCode: 2 };
+            }
+            ${gitPassThroughCore(originalPath)}
+          `,
+        );
+        stubs.push(gitStub);
+        const ghStub = await warmStub('gh', EMPTY_GH_BODY);
+        stubs.push(ghStub);
+
+        const result = await runBounded(
+          process.execPath,
+          [scriptPath('duplicate-work.mjs'), '--ticket', 'RP-9694', '--json'],
+          { cwd: checkout, env: hermeticEnv(markerPath) },
+        );
+
+        expect(
+          existsSync(markerPath),
+          `git was never invoked with remote get-url origin: ${result.out}`,
+        ).toBe(true);
+        expect(
+          result.signal,
+          `must exit on its own bound, not this test's outer kill (signal ${result.signal}): ${result.out}`,
+        ).toBeNull();
+        expect(result.code, result.out).toBe(3);
+        const parsed = JSON.parse(result.stdout.trim()) as DuplicateWorkResult;
+        expect(parsed.verdict, JSON.stringify(parsed)).toBe('unverifiable');
+        const branchSource = parsed.sources.find((s) => s.name === 'branch');
+        expect(branchSource?.status, JSON.stringify(parsed)).toBe('unavailable');
       },
       TEST_TIMEOUT_MS,
     );
@@ -1133,10 +1193,11 @@ describe('duplicate-work.mjs: a timed-out git child is named on stderr with its 
 
 // --- Review round 2 (code/security/prose reviewers), item 2 ----------------
 //
-// `readHandedBackReceipt`'s own confirmation reads ONLY `error.status === 128`
-// together with git's own exact "is not a valid branch name" text as "no
-// receipt" — not every numeric exit status its `check-ref-format` call could
-// come back with. Measured directly on this machine (git 2.54.0):
+// `readHandedBackReceipt`'s own confirmation reads "no receipt" only for an
+// ORDINARY exit (no `error.code`) at status 128 carrying git's own exact "is
+// not a valid branch name" text — not every numeric exit status its
+// `check-ref-format` call could come back with. Measured directly on this
+// machine (git 2.54.0):
 //
 //   $ git check-ref-format --branch 'bad..name'; echo $?
 //   fatal: 'bad..name' is not a valid branch name
@@ -1183,6 +1244,16 @@ describe('queue/checkout.mjs readHandedBackReceipt: only git\'s own invalid-bran
   const item = 'RP-9700';
   const branch = `runner/${item}-owned`;
 
+  // A detached grandchild continuing to hold a pipe handle its already-exited
+  // direct parent inherited is unverified on Windows in this suite — RP-680's
+  // own analogous fixture (`runner-opencode-session.test.ts`) stays
+  // POSIX-only too.
+  const detachedGrandchildPipeHoldAvailable = (): { ok: boolean; reason: string } => ({
+    ok: process.platform !== 'win32',
+    reason:
+      "a detached grandchild holding its exited direct parent's inherited stderr pipe open is unverified on Windows in this suite",
+  });
+
   const redCases: Array<{ name: string; body: string }> = [
     { name: 'exit 1 with no stderr at all', body: 'return { exitCode: 1 };' },
     {
@@ -1224,19 +1295,20 @@ describe('queue/checkout.mjs readHandedBackReceipt: only git\'s own invalid-bran
     expect(readHandedBackReceipt({ commonDir, item })).toBeNull();
   });
 
-  // The other half of the same conjunction: the EXACT invalid-branch-name
-  // text alone is not enough either. Only `error.status === 128` together
-  // with that text reads as "no receipt" — the same text at any OTHER exit
-  // status still throws. Each case below writes git's own exact wording
-  // (the one string the "exit 128" pin above also uses) and varies only the
-  // exit code, so the single variable each test introduces is that status.
+  // Another part of the same three-part rule: the EXACT invalid-branch-name
+  // text alone is not enough either. Only an ORDINARY exit (no `error.code`)
+  // at status 128 together with that text reads as "no receipt" — the same
+  // text at any OTHER exit status still throws. Each case below writes git's
+  // own exact wording (the one string the "exit 128" pin above also uses)
+  // and varies only the exit code, so the single variable each test
+  // introduces is that status.
   const statusMismatchWithExactTextCases: Array<{ name: string; status: number }> = [
     { name: 'exit 1', status: 1 },
     { name: 'exit 129', status: 129 },
   ];
 
   for (const testCase of statusMismatchWithExactTextCases) {
-    it(`${testCase.name} with the EXACT "is not a valid branch name" text still throws — the text alone is not enough; only status 128 together with it reads as "no receipt"`, async () => {
+    it(`${testCase.name} with the EXACT "is not a valid branch name" text still throws — the text alone is not enough; only an ordinary exit (no error.code) at status 128 together with it reads as "no receipt"`, async () => {
       const commonDir = await mkdtemp(
         path.join(tmpdir(), 'rp684-receipt-classify-status-mismatch-'),
       );
@@ -1254,12 +1326,12 @@ describe('queue/checkout.mjs readHandedBackReceipt: only git\'s own invalid-bran
   // Exceeding the capture buffer must not turn into a silent match: the
   // EXACT invalid-branch-name line, followed by far more stderr than
   // `CHECK_REF_FORMAT_STDERR_MAX_BUFFER` holds, still throws at exit 128 —
-  // because node reports a maxBuffer overflow as a killed child (measured
-  // directly: `error.status` is `null`, not `128`, for this exact shape),
-  // never as the ordinary exit-128 answer the pin above reads as "no
-  // receipt". A classifier that matched on text alone, without the status
-  // check, would read the TRUNCATED stderr — which still trims to exactly
-  // the one line once the trailing filler is stripped — as a match.
+  // because node reports a maxBuffer overflow as a killed child here
+  // (measured directly: `error.status` is `null`, not `128`, when the child
+  // is still alive at the moment the overflow is detected). A classifier
+  // that matched on text alone, without the status check, would read the
+  // TRUNCATED stderr — which still trims to exactly the one line once the
+  // trailing filler is stripped — as a match.
   it('exit 128 with the exact text followed by stderr far larger than the capture buffer still throws, never reads as "no receipt"', async () => {
     const commonDir = await mkdtemp(path.join(tmpdir(), 'rp684-receipt-classify-overflow-'));
     await writeValidSchemaReceipt(commonDir, item, branch);
@@ -1271,6 +1343,46 @@ describe('queue/checkout.mjs readHandedBackReceipt: only git\'s own invalid-bran
     stubs.push(stub);
     expect(() => readHandedBackReceipt({ commonDir, item })).toThrow();
   });
+
+  // The ordering the diagnosis actually found: when the check-ref-format
+  // child itself exits 128 BEFORE the maxBuffer overflow is detected — here,
+  // because a detached grandchild, not the child, is still holding the
+  // inherited stderr pipe open — node preserves the real exit status (128)
+  // on the thrown error instead of reporting a killed (`status: null`)
+  // child. The captured text still trims to the exact invalid-branch-name
+  // line, so a check that reads `error.status === 128` together with that
+  // text, without also reading `error.code`, cannot tell this apart from the
+  // ordinary "no receipt" answer the pin earlier in this describe reads as
+  // `null`.
+  it('a check-ref-format child that exits 128 immediately, while a detached grandchild holding its inherited stderr writes the exact invalid-branch-name text afterwards, still throws — the exit-first ordering must not read as "no receipt"', async (ctx) => {
+    const availability = detachedGrandchildPipeHoldAvailable();
+    skipUnless(ctx, availability.ok, availability.reason);
+    const commonDir = await mkdtemp(path.join(tmpdir(), 'rp684-receipt-classify-exit-first-'));
+    await writeValidSchemaReceipt(commonDir, item, branch);
+    const readHandedBackReceipt = await freshReadHandedBackReceipt();
+    const line = `fatal: '${branch}' is not a valid branch name\n`;
+    const grandchildCode =
+      'Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200); ' +
+      `process.stderr.write(${JSON.stringify(line)}); ` +
+      "process.stderr.write(' '.repeat(100 * 1024)); " +
+      'process.exit(0);';
+    const stub = await warmStub(
+      'git',
+      // NODE_OPTIONS/__STUB_COMMAND are cleared for the grandchild: left
+      // inherited, the preload this stub itself runs under would re-fire
+      // inside the grandchild's own node and exit it before its eval code
+      // ever ran.
+      `const { spawn } = require('node:child_process');
+         spawn(process.execPath, ['-e', ${JSON.stringify(grandchildCode)}], {
+           stdio: ['ignore', 'ignore', 'inherit'],
+           detached: true,
+           env: { ...process.env, NODE_OPTIONS: '', __STUB_COMMAND: '' },
+         }).unref();
+         return { exitCode: 128 };`,
+    );
+    stubs.push(stub);
+    expect(() => readHandedBackReceipt({ commonDir, item })).toThrow();
+  }, 20_000);
 
   // The capture itself is bounded, not merely the classification above it: a
   // child that writes several MEGABYTES of stderr before hanging must still
@@ -1512,4 +1624,53 @@ describe('isGitChildTimeout: what node actually reports, measured directly (revi
       expect(isGitChildTimeout(caught)).toBe(false);
     },
   );
+});
+
+// `commonDirOf` and `mainCheckoutRoot`: git's "not a git repository" text
+// from a child that node then kills at the bound is raised, not read as the
+// fallback. Both run under the default 10_000 ms bound: git-env.mjs is
+// already cached by the earlier in-process import of checkout.mjs, so a
+// later RIG_GIT_CHILD_TIMEOUT_MS override is not read (measured).
+type CommonDirOfFn = (cwd: string) => string;
+type MainCheckoutRootFn = (startDir: string) => string;
+
+const freshCommonDirOfAndMainCheckoutRoot = async (): Promise<{
+  commonDirOf: CommonDirOfFn;
+  mainCheckoutRoot: MainCheckoutRootFn;
+}> =>
+  (await import(`${checkoutUrlForReceipts}?rp684review3=${Math.random()}`)) as {
+    commonDirOf: CommonDirOfFn;
+    mainCheckoutRoot: MainCheckoutRootFn;
+  };
+
+const NOT_A_GIT_REPO_LINE =
+  'fatal: not a git repository (or any of the parent directories): .git\n';
+
+/** Writes git's own exact "not a git repository" line, then hangs until this
+ *  suite's own bound kills it. Unconditional (every argv matches) because
+ *  each function under test makes exactly one git call — no pass-through
+ *  branch is needed, unlike the narrow hang fixtures above that run the full
+ *  CLI. */
+const writeNotAGitRepoLineThenHang = (): string => `
+  process.stderr.write(${JSON.stringify(NOT_A_GIT_REPO_LINE)});
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15000);
+  return {};
+`;
+
+describe('queue/checkout.mjs commonDirOf and mainCheckoutRoot: a timed-out child must not be read as git\'s own "not a git repository" answer', () => {
+  it('commonDirOf throws, never silently falls back to cwd, when the child writes the exact "not a git repository" line and then hangs past the bound', async () => {
+    const cwd = await mkdtemp(path.join(tmpdir(), 'rp684-commondirof-timeout-'));
+    const stub = await stubCommand('git', writeNotAGitRepoLineThenHang());
+    stubs.push(stub);
+    const { commonDirOf } = await freshCommonDirOfAndMainCheckoutRoot();
+    expect(() => commonDirOf(cwd)).toThrow();
+  }, 20_000);
+
+  it('mainCheckoutRoot throws, never silently falls back to startDir, when the child writes the exact "not a git repository" line and then hangs past the bound', async () => {
+    const startDir = await mkdtemp(path.join(tmpdir(), 'rp684-maincheckoutroot-timeout-'));
+    const stub = await stubCommand('git', writeNotAGitRepoLineThenHang());
+    stubs.push(stub);
+    const { mainCheckoutRoot } = await freshCommonDirOfAndMainCheckoutRoot();
+    expect(() => mainCheckoutRoot(startDir)).toThrow();
+  }, 20_000);
 });

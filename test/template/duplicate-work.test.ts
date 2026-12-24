@@ -393,6 +393,36 @@ const ghSayingFailure = (stderr: string, exitCode = 1): Promise<StubHandle> =>
     `process.stderr.write(${JSON.stringify(`${stderr}\n`)}); return { exitCode: ${exitCode} };`,
   );
 
+// The bound this fixture asks `openPrs`'s own gh child to honour (see
+// `lib/gh.mjs`), and how long the stub blocks past it — kept well apart, the
+// same shape `gh-child-bound.test.ts` already uses: the stub hangs far
+// longer than the override, so what actually ends the child is node's own
+// `timeout`, never the stub finishing on its own.
+const GH_CHILD_TIMEOUT_OVERRIDE_MS = '300';
+const GH_STUB_HANG_MS = 5_000;
+
+/**
+ * A `gh` that writes gh's own exact "not a known GitHub host" stderr line —
+ * the same text `ghSayingFailure` uses above — and then HANGS, so the
+ * process that actually ends it is node's own `timeout`
+ * (`GH_CHILD_TIMEOUT_MS`/`RIG_GH_CHILD_TIMEOUT_MS`), not gh exiting on its
+ * own. Measured directly (this Node, this platform): a execFileSync child
+ * killed by `timeout` after writing to stderr reports `error.code ===
+ * 'ETIMEDOUT'` with the already-written text still in `error.stderr` — so a
+ * classifier that reads only the stderr text, without checking
+ * `error.code`, cannot tell this apart from gh's own genuine "not a known
+ * GitHub host" answer.
+ */
+const ghNotAGitHubRemoteThenHang = (): Promise<StubHandle> =>
+  stubCommand(
+    'gh',
+    [
+      "process.stderr.write('none of the git remotes configured for this repository point to a known GitHub host\\n');",
+      `Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ${GH_STUB_HANG_MS});`,
+      'return {};',
+    ].join('\n'),
+  );
+
 /**
  * A directory on PATH that has a real, working `git` and nothing else — in
  * particular no `gh`, even where the two normally live side by side (e.g.
@@ -742,6 +772,39 @@ describe('duplicate-work CLI — real git evidence, a stubbed gh', () => {
 
       const text = await runCli(checkout, ['--ticket', 'RP-9031'], hermeticEnv());
       expect(text.code, text.out).toBe(0);
+    } finally {
+      gh.restore();
+    }
+  });
+
+  it('exit 3, verdict unverifiable — a gh child that is killed by its own bound AFTER writing gh\'s exact "not a known GitHub host" line is never read as that genuine answer (a node-reported timeout, not gh\'s own refusal)', async () => {
+    // Contrast with the test directly above: there, `gh` itself chose to
+    // exit with this exact stderr line, and that is a real "not applicable"
+    // answer. Here the SAME line reaches stderr only because this fixture
+    // wrote it before hanging — `gh` never got to decide anything, and node's
+    // own `timeout` is what ends the child (`error.code === 'ETIMEDOUT'`).
+    // Reading the stderr text alone, with no check of that code, cannot tell
+    // the two apart — which is exactly the bug this test pins: it must report
+    // `unavailable`/`unverifiable`/exit 3, never the `not-applicable`/`clean`/
+    // exit 0 the genuine-answer test above gets for the identical text.
+    const gh = await ghNotAGitHubRemoteThenHang();
+    try {
+      const parsed = await runCliJson(
+        checkout,
+        'RP-9037',
+        hermeticEnv({ RIG_GH_CHILD_TIMEOUT_MS: GH_CHILD_TIMEOUT_OVERRIDE_MS }),
+      );
+      const prSource = parsed.sources.find((s) => s.name === 'pr');
+      expect(prSource, JSON.stringify(parsed)).toBeDefined();
+      expect(prSource!.status, JSON.stringify(parsed)).toBe('unavailable');
+      expect(parsed.verdict, JSON.stringify(parsed)).toBe('unverifiable');
+
+      const text = await runCli(
+        checkout,
+        ['--ticket', 'RP-9037'],
+        hermeticEnv({ RIG_GH_CHILD_TIMEOUT_MS: GH_CHILD_TIMEOUT_OVERRIDE_MS }),
+      );
+      expect(text.code, text.out).toBe(3);
     } finally {
       gh.restore();
     }
