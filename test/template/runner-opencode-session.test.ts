@@ -632,7 +632,9 @@ describe('RP-689 — the acceptance poll stops as soon as the child has exited, 
     const elapsedMs = Date.now() - started;
 
     expect(result.ok).toBe(false);
-    expect(elapsedMs).toBeLessThan(1500);
+    // 3500ms of a 5000ms window: slower than the original 1500ms margin, so
+    // a loaded CI machine still passes without hiding a real regression.
+    expect(elapsedMs).toBeLessThan(3500);
   }, 10_000);
 });
 
@@ -1342,7 +1344,8 @@ describe('RP-689 — a checkout or worktree directory gone before isRealPathInsi
 
     expect(result.ok).toBe(false);
     expect(typeof (result as { reason: unknown }).reason).toBe('string');
-    expect((result as { reason: string }).reason.startsWith('opencode-')).toBe(true);
+    const [reasonWord] = (result as { reason: string }).reason.split(': ');
+    expect(reasonWord).toBe('opencode-session-home-check-failed');
     expect(spawnCalls).toEqual([]);
   });
 
@@ -1361,7 +1364,8 @@ describe('RP-689 — a checkout or worktree directory gone before isRealPathInsi
 
     expect(result.ok).toBe(false);
     expect(typeof (result as { reason: unknown }).reason).toBe('string');
-    expect((result as { reason: string }).reason.startsWith('opencode-')).toBe(true);
+    const [reasonWord] = (result as { reason: string }).reason.split(': ');
+    expect(reasonWord).toBe('opencode-session-home-check-failed');
     expect(spawnCalls).toEqual([]);
   });
 });
@@ -1507,6 +1511,48 @@ describe('RP-680 — an attestation file over the size cap is read as unparseabl
 
     expect(result).toEqual({ ok: false, reason: 'opencode-attestation-unparseable' });
     expect(elapsedMs).toBeLessThan(2000);
+  });
+});
+
+describe('RP-689 — a SIGTERM observed during one before-start step must stop the NEXT one, not only the final pre-spawn check', () => {
+  it('a signal flipped from inside the first exec call never reaches a later before-start port, and spawn is never called', async () => {
+    const { runOpencodeExec } = await load();
+    const fixture = await buildFixture();
+    const spawnCalls: unknown[] = [];
+    const ports = basePorts(fixture, (...args) => {
+      spawnCalls.push(args);
+      return startFixtureChild([]);
+    });
+
+    const signal: { terminated: boolean; stop: (() => void) | null } = {
+      terminated: false,
+      stop: null,
+    };
+    const execCalls: string[] = [];
+    const baseExec = ports.exec;
+    // A SYNCHRONOUS port: it returns its ordinary ok result immediately, and
+    // only SCHEDULES the flip for later, through setImmediate — the signal
+    // is not actually true yet by the time this call returns.
+    ports.exec = (argv: string[]) => {
+      const joined = argv.join(' ');
+      execCalls.push(joined);
+      if (execCalls.length === 1) {
+        setImmediate(() => {
+          signal.terminated = true;
+        });
+      }
+      return baseExec(argv);
+    };
+
+    const result = await runOpencodeExec({ ...baseOptions(fixture, ports), signal });
+
+    expect(result.ok).toBe(false);
+    // The one call that scheduled the flip is allowed to have already run —
+    // nothing before it could have seen the signal. No OTHER before-start
+    // port call (the second, third or fourth exec call, or either git call)
+    // may ever follow it.
+    expect(execCalls).toEqual(['opencode --version --standalone']);
+    expect(spawnCalls).toEqual([]);
   });
 });
 

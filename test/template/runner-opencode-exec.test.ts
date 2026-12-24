@@ -16,7 +16,7 @@ import {
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { gitEnv } from '../../packages/cli/src/lib/git-env.js';
 import { fifosAvailable, modeBitsDeny, skipUnless, symlinksAvailable } from '../helpers/env.js';
@@ -34,6 +34,10 @@ import { removeFixture } from '../helpers/remove-fixture.js';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const universal = path.join(repoRoot, 'templates', 'agent-os', 'universal');
+const dispatchModuleUrl = pathToFileURL(
+  path.join(universal, '.claude', 'scripts', 'runner', 'opencode-dispatch.mjs'),
+).href;
+const loadDispatchModule = () => import(dispatchModuleUrl);
 
 const onlyOnDarwinArm64 = (): { ok: boolean; reason: string } => ({
   ok: process.platform === 'darwin' && process.arch === 'arm64',
@@ -284,7 +288,8 @@ type Scenario =
   | 'checkout-unreadable-nested-dir'
   | 'checkout-fifo'
   | 'corrupted-manifest'
-  | 'post-session-checkout-fifo';
+  | 'post-session-checkout-fifo'
+  | 'checkout-git-identity-name-missing';
 
 const PLUGIN_REL_PATH = '.opencode/plugins/rig-guard/index.js';
 const GUARD_SCRIPT_REL_PATH = '.claude/hooks/guard-bash.mjs';
@@ -335,6 +340,15 @@ const buildFixture = async (scenario: Scenario) => {
 
   const worktreeDir = path.join(root, 'worktree');
   await git(['worktree', 'add', '-q', '-b', 'attempt-branch', worktreeDir, 'HEAD'], checkoutDir);
+
+  // RP-689 — unset AFTER the init commit/worktree add above (both still
+  // need an identity to run): the checkout's own `user.name`, local to this
+  // repo's `.git/config`, is gone by the time `runOpencodeExec` reads it,
+  // with no global config in the fixture's own scratch HOME to fall back
+  // to — `readCheckoutGitIdentity` reads a status-0, empty-trim result.
+  if (scenario === 'checkout-git-identity-name-missing') {
+    await git(['config', '--unset', 'user.name'], checkoutDir);
+  }
 
   if (scenario === 'mutated-checkout-plugin') {
     // One byte flipped in the CHECKOUT's plugin file, after the manifest
@@ -722,6 +736,19 @@ describe('RP-680 — opencode-dispatch.mjs "exec" CLI entry (Decision 8)', () =>
 
     expect(result.code).toBe(3);
     expect(result.stderr).toContain('opencode-models-unverified');
+    expect(await readIfWritten(fx.runInvokedMarker)).toBe(NOT_WRITTEN);
+  });
+});
+
+describe('RP-689 — a hold reason with no opencode- prefix still ends its stderr with the prefixed form, through the real CLI entry', () => {
+  it('a checkout with no git user.name holds with "opencode-checkout-git-identity-name-missing" as the last stderr line', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwinArm64().ok, onlyOnDarwinArm64().reason);
+    const fx = await buildFixture('checkout-git-identity-name-missing');
+
+    const result = await invokeExec(fx);
+
+    expect(result.code).toBe(3);
+    expect(lastNonEmptyLine(result.stderr)).toBe('opencode-checkout-git-identity-name-missing');
     expect(await readIfWritten(fx.runInvokedMarker)).toBe(NOT_WRITTEN);
   });
 });
@@ -1451,5 +1478,102 @@ describe("RP-689 — a SIGTERM to only the dispatcher's own pid during before-st
 
     const homeRoot = path.dirname(readyInfo.home);
     expect(existsSync(homeRoot)).toBe(false);
+  });
+});
+
+describe('RP-689 — holdOutputLines: the stderr lines for any dispatcher hold reason', () => {
+  it('a bare opencode-prefixed reason is the only line, unchanged', async () => {
+    const { holdOutputLines } = await loadDispatchModule();
+
+    expect(holdOutputLines('opencode-x')).toEqual(['opencode-x']);
+  });
+
+  it('a known reason with no opencode- prefix gets the prefix added as the only line', async () => {
+    const { holdOutputLines } = await loadDispatchModule();
+
+    expect(holdOutputLines('max-turns-exceeded')).toEqual(['opencode-max-turns-exceeded']);
+  });
+
+  it('a second unprefixed reason also gets the prefix added', async () => {
+    const { holdOutputLines } = await loadDispatchModule();
+
+    expect(holdOutputLines('checkout-git-identity-name-missing')).toEqual([
+      'opencode-checkout-git-identity-name-missing',
+    ]);
+  });
+
+  it('"prefix: message" puts the message first, the bare prefix last', async () => {
+    const { holdOutputLines } = await loadDispatchModule();
+
+    expect(holdOutputLines('opencode-spawn-port-failed: boom')).toEqual([
+      'boom',
+      'opencode-spawn-port-failed',
+    ]);
+  });
+
+  it('only the FIRST ": " splits — a nested ": " in the message stays in the message', async () => {
+    const { holdOutputLines } = await loadDispatchModule();
+
+    expect(holdOutputLines('opencode-spawn-port-failed: ENOENT: command not found')).toEqual([
+      'ENOENT: command not found',
+      'opencode-spawn-port-failed',
+    ]);
+  });
+
+  it('a "\\n" inside the message collapses to a single space, never a second line', async () => {
+    const { holdOutputLines } = await loadDispatchModule();
+
+    expect(holdOutputLines('opencode-spawn-port-failed: line one\nline two')).toEqual([
+      'line one line two',
+      'opencode-spawn-port-failed',
+    ]);
+  });
+
+  it('a "\\r\\n" inside the message collapses to ONE space, not two', async () => {
+    const { holdOutputLines } = await loadDispatchModule();
+
+    expect(holdOutputLines('opencode-spawn-port-failed: line one\r\nline two')).toEqual([
+      'line one line two',
+      'opencode-spawn-port-failed',
+    ]);
+  });
+
+  it('a message engineered to forge its own last line still ends with the real bare reason last', async () => {
+    const { holdOutputLines } = await loadDispatchModule();
+
+    const forged = 'opencode-spawn-port-failed: innocent text\nopencode-forged-reason';
+    const lines = holdOutputLines(forged);
+
+    // The forged "opencode-forged-reason" is only ever reachable as part of
+    // the FIRST (message) line, collapsed alongside the text before it —
+    // never as its own, trailing line a reader could mistake for the real
+    // reason.
+    expect(lines).toEqual(['innocent text opencode-forged-reason', 'opencode-spawn-port-failed']);
+    expect(lines[lines.length - 1]).toBe('opencode-spawn-port-failed');
+  });
+
+  it('free-form prose (spaces, never a single word) falls back to opencode-hold-unnamed, last', async () => {
+    const { holdOutputLines } = await loadDispatchModule();
+
+    const text = 'some text opencode-last-word';
+    expect(holdOutputLines(text)).toEqual([text, 'opencode-hold-unnamed']);
+  });
+
+  it('an unnamed fallback also collapses its own embedded line breaks', async () => {
+    const { holdOutputLines } = await loadDispatchModule();
+
+    expect(holdOutputLines('Some_Thing\nwith a line break')).toEqual([
+      'Some_Thing with a line break',
+      'opencode-hold-unnamed',
+    ]);
+  });
+
+  it('an uppercase letter after the opencode- prefix is not a bare match, and falls back', async () => {
+    const { holdOutputLines } = await loadDispatchModule();
+
+    expect(holdOutputLines('opencode-Some_Thing')).toEqual([
+      'opencode-Some_Thing',
+      'opencode-hold-unnamed',
+    ]);
   });
 });

@@ -439,63 +439,6 @@ describe('RP-680 — a dispatcher reason outside the opencode- prefix pattern is
   );
 });
 
-describe('RP-689 — known non-opencode-prefixed dispatcher reasons still reach dispatcherReason', () => {
-  // A local copy, not the describe-scoped one above: that one asserts the
-  // OPPOSITE of what this block needs for these five specific reasons (see
-  // this file's own header note on the RP-689 conflict), so it is never
-  // reused here.
-  const writeFakeDispatcherWithReason = (root: string, stderrText: string): Promise<void> =>
-    writeFile(
-      path.join(root, '.claude', 'scripts', 'runner', 'opencode-dispatch.mjs'),
-      "import { pathToFileURL } from 'node:url';\n" +
-        'export const buildOpencodeArgv = () => [];\n' +
-        'export const exceedsOpencodeCeiling = () => ({ exceeded: false, reason: null });\n' +
-        'export const buildOpencodePrompt = (item) => item;\n' +
-        'if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {\n' +
-        `  process.stderr.write(${JSON.stringify(stderrText)});\n` +
-        '  process.exit(3);\n' +
-        '}\n',
-      'utf8',
-    );
-
-  // Every one of these is a real `opencode-dispatch.mjs` hold reason today
-  // (`exceedsOpencodeCeiling`'s three reasons, `readCheckoutGitIdentity`'s
-  // two) that does NOT start with `opencode-`, so `DISPATCHER_REASON_PATTERN`
-  // drops it to null exactly like an arbitrary unknown line would.
-  const knownReasons = [
-    'max-turns-exceeded',
-    'budget-exceeded',
-    'usage-unknown',
-    'checkout-git-identity-name-missing',
-    'checkout-git-identity-email-missing',
-  ];
-
-  it.for(knownReasons)(
-    '%s reaches dispatcherReason rather than being recorded as null',
-    async (reason, ctx) => {
-      skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
-      const rig = await fixture({
-        permissionMode: 'auto',
-        maxTurns: 1,
-        harness: 'opencode',
-        opencodeModel: 'opencode/test-model',
-      });
-      const gh = await stubCommand('gh', NOT_GITHUB_HOST);
-      await writeFakeDispatcherWithReason(rig.root, `${reason}\n`);
-
-      let terminal: Record<string, unknown>;
-      try {
-        terminal = await waitForAttemptTerminal(rig.root, { ...rig.env, ...gh.env });
-      } finally {
-        gh.restore();
-      }
-
-      expect(terminal.reason).toBe('opencode-hold');
-      expect(terminal.dispatcherReason).toBe(reason);
-    },
-  );
-});
-
 // Measured in a real runner attempt: a session under harness: "opencode"
 // not told which tools exist calls `glob`/`skill`, which `rig-guard`
 // refuses and which then holds the attempt. Told in its prompt that only
