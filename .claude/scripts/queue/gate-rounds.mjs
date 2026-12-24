@@ -167,6 +167,18 @@ const READ_BACKOFF_MS = 10;
 // allows without a spin.
 const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 
+/** Run `step`, retrying a Windows-style refusal within the read budget. */
+const retryRefused = (step) => {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return step();
+    } catch (error) {
+      if (!RETRIED_CODES.has(error?.code) || attempt >= READ_ATTEMPTS) throw error;
+      pause(READ_BACKOFF_MS);
+    }
+  }
+};
+
 const readRoundState = (file) => {
   let raw;
   let observedTransientRefusal = false;
@@ -430,13 +442,13 @@ const tryReclaimCounterLock = (lock) => {
 const releaseCounterLock = ({ lock, owner }) => {
   let lockOwner;
   try {
-    lockOwner = readFileSync(lock, 'utf8');
+    lockOwner = retryRefused(() => readFileSync(lock, 'utf8'));
   } catch (error) {
     // Gone or replaced: this caller no longer owns anything to release.
     if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return;
     throw error;
   }
-  if (lockOwner === owner) rmSync(lock, { force: true });
+  if (lockOwner === owner) retryRefused(() => rmSync(lock, { force: true }));
 };
 
 const withCounterLock = (file, work) => {
@@ -445,22 +457,33 @@ const withCounterLock = (file, work) => {
   let held = false;
   let reclaimAttempted = false;
   let refusalReason;
+  let accessError;
   for (let attempt = 1; attempt <= COUNTER_LOCK_ATTEMPTS; attempt += 1) {
+    let fd;
     try {
-      const fd = openSync(lock, 'wx');
-      writeFileSync(fd, owner);
-      closeSync(fd);
-      held = true;
-      break;
+      fd = openSync(lock, 'wx');
     } catch (error) {
-      if (error?.code !== 'EEXIST') throw error;
-      if (!reclaimAttempted) {
+      accessError = RETRIED_CODES.has(error?.code) ? error : undefined;
+      if (!accessError && error?.code !== 'EEXIST') throw error;
+      if (!accessError && !reclaimAttempted) {
         reclaimAttempted = true;
         refusalReason = tryReclaimCounterLock(lock);
         continue;
       }
       if (attempt < COUNTER_LOCK_ATTEMPTS) pause(COUNTER_LOCK_BACKOFF_MS);
+      continue;
     }
+    writeFileSync(fd, owner);
+    closeSync(fd);
+    held = true;
+    break;
+  }
+  if (!held && accessError) {
+    throw new Error(
+      `${lock} could not be opened after ${COUNTER_LOCK_ATTEMPTS} attempts ` +
+        `(${accessError.code}); nothing was counted.`,
+      { cause: accessError },
+    );
   }
   if (!held) {
     throw new Error(

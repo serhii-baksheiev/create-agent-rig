@@ -2992,4 +2992,198 @@ describe('the counter is shared with every worktree, and on Windows a reader can
       holder.kill();
     }
   });
+
+  describe("the counter's own lock retries EPERM/EBUSY like the counter and the rename, instead of rethrowing at once", () => {
+    type CounterLockFaultResult = {
+      code: number;
+      stdout: string;
+      stderr: string;
+      attempts: number;
+      lockExists: boolean;
+      lockPath: string;
+      roundsAfter: Record<string, unknown>;
+    };
+
+    const runCounterLockFault = async ({
+      patch,
+      injectedCode,
+      failTimes,
+      branch,
+      evidenceIdentity,
+    }: {
+      patch: 'openSync' | 'readFileSync' | 'rmSync';
+      injectedCode: string;
+      failTimes: number;
+      branch: string;
+      evidenceIdentity: string;
+    }): Promise<CounterLockFaultResult> => {
+      const root = await mkdtemp(path.join(tmpdir(), 'rp688-counter-lock-fault-'));
+      const roundsPath = path.join(root, 'gate-rounds.json');
+      const lockPath = `${roundsPath}.lock`;
+      const preloadPath = path.join(root, 'fault-counter-lock.cjs');
+      const attemptsPath = path.join(root, 'attempts');
+      const moduleUrl = pathToFileURL(path.join(queueDir, 'gate-rounds.mjs')).href;
+
+      await writeFile(roundsPath, JSON.stringify({}));
+      await writeFile(attemptsPath, '0');
+      await writeFile(
+        preloadPath,
+        [
+          "const fs = require('node:fs');",
+          "const { syncBuiltinESMExports } = require('node:module');",
+          `const original = fs.${patch};`,
+          'let calls = 0;',
+          `fs.${patch} = (...args) => {`,
+          '  if (args[0] === process.env.RP688_LOCK_PATH) {',
+          '    calls += 1;',
+          '    fs.writeFileSync(process.env.RP688_ATTEMPTS, String(calls));',
+          '    if (calls <= Number(process.env.RP688_FAIL_TIMES)) {',
+          "      const error = new Error('injected counter lock fault');",
+          '      error.code = process.env.RP688_FAULT_CODE;',
+          '      throw error;',
+          '    }',
+          '  }',
+          '  return original.apply(this, args);',
+          '};',
+          'syncBuiltinESMExports();',
+          '',
+        ].join('\n'),
+      );
+
+      const result = await new Promise<{ code: number; stdout: string; stderr: string }>(
+        (resolve) => {
+          execFile(
+            process.execPath,
+            [
+              '--input-type=module',
+              '--eval',
+              `import { recordEvidenceGateRound } from ${JSON.stringify(moduleUrl)}; try { const result = recordEvidenceGateRound({ branch: process.env.RP688_BRANCH, roundsPath: process.env.RP688_COUNTER_PATH, evidenceIdentity: process.env.RP688_EVIDENCE, max: 5 }); console.log(JSON.stringify({ result })); } catch (error) { process.stderr.write(String(error.message)); process.exitCode = 1; }`,
+            ],
+            {
+              timeout: 14_000,
+              env: {
+                ...process.env,
+                NODE_OPTIONS: `--require=${preloadPath}`,
+                RP688_BRANCH: branch,
+                RP688_COUNTER_PATH: roundsPath,
+                RP688_LOCK_PATH: lockPath,
+                RP688_EVIDENCE: evidenceIdentity,
+                RP688_FAIL_TIMES: String(failTimes),
+                RP688_FAULT_CODE: injectedCode,
+                RP688_ATTEMPTS: attemptsPath,
+              },
+            },
+            (error, stdout, stderr) =>
+              resolve({
+                code: error && typeof error.code === 'number' ? error.code : 0,
+                stdout: String(stdout),
+                stderr: String(stderr),
+              }),
+          );
+        },
+      );
+
+      try {
+        return {
+          ...result,
+          attempts: Number(await readFile(attemptsPath, 'utf8')),
+          lockExists: existsSync(lockPath),
+          lockPath,
+          roundsAfter: JSON.parse(await readFile(roundsPath, 'utf8')) as Record<string, unknown>,
+        };
+      } finally {
+        await removeFixture(root);
+      }
+    };
+
+    it.each(['EPERM', 'EBUSY'] as const)(
+      'retries a single %s refusal opening the lock for acquisition, and still counts the round',
+      async (code) => {
+        const branch = `fix/rp-688-acquire-${code}`;
+        const outcome = await runCounterLockFault({
+          patch: 'openSync',
+          injectedCode: code,
+          failTimes: 1,
+          branch,
+          evidenceIdentity: 'acquire-fault',
+        });
+
+        expect(outcome.code, outcome.stderr).toBe(0);
+        expect(JSON.parse(outcome.stdout)).toEqual({ result: { rounds: 1, recorded: true } });
+        expect(outcome.attempts).toBeGreaterThan(1);
+        expect(outcome.lockExists).toBe(false);
+        expect(outcome.roundsAfter[branch]).toBe(1);
+      },
+    );
+
+    it('retries a single EPERM refusal reading the lock owner at release, and still counts the round', async () => {
+      const branch = 'fix/rp-688-release-read';
+      const outcome = await runCounterLockFault({
+        patch: 'readFileSync',
+        injectedCode: 'EPERM',
+        failTimes: 1,
+        branch,
+        evidenceIdentity: 'release-read-fault',
+      });
+
+      expect(outcome.code, outcome.stderr).toBe(0);
+      expect(JSON.parse(outcome.stdout)).toEqual({ result: { rounds: 1, recorded: true } });
+      expect(outcome.attempts).toBeGreaterThan(1);
+      expect(outcome.lockExists).toBe(false);
+      expect(outcome.roundsAfter[branch]).toBe(1);
+    });
+
+    it('retries a single EPERM refusal removing the lock at release, and still counts the round', async () => {
+      const branch = 'fix/rp-688-release-remove';
+      const outcome = await runCounterLockFault({
+        patch: 'rmSync',
+        injectedCode: 'EPERM',
+        failTimes: 1,
+        branch,
+        evidenceIdentity: 'release-remove-fault',
+      });
+
+      expect(outcome.code, outcome.stderr).toBe(0);
+      expect(JSON.parse(outcome.stdout)).toEqual({ result: { rounds: 1, recorded: true } });
+      expect(outcome.attempts).toBeGreaterThan(1);
+      expect(outcome.lockExists).toBe(false);
+      expect(outcome.roundsAfter[branch]).toBe(1);
+    });
+
+    it('gives up within the existing acquisition budget on a persistent EPERM, counts nothing, and names the lock file and the code without claiming an owner holds it', async () => {
+      const branch = 'fix/rp-688-acquire-persistent-eperm';
+      const outcome = await runCounterLockFault({
+        patch: 'openSync',
+        injectedCode: 'EPERM',
+        failTimes: 10_000,
+        branch,
+        evidenceIdentity: 'persistent-acquire-fault',
+      });
+
+      expect(outcome.code).not.toBe(0);
+      expect(outcome.stderr).toContain(outcome.lockPath);
+      expect(outcome.stderr).toContain('EPERM');
+      expect(outcome.stderr).not.toMatch(/owner/i);
+      expect(outcome.roundsAfter[branch]).toBeUndefined();
+      expect(outcome.attempts).toBe(200);
+    });
+
+    it.each(['EACCES', 'ENOSPC'] as const)(
+      'does not retry a %s refusal opening the lock for acquisition — it still throws after exactly one call',
+      async (code) => {
+        const branch = `fix/rp-688-acquire-no-retry-${code}`;
+        const outcome = await runCounterLockFault({
+          patch: 'openSync',
+          injectedCode: code,
+          failTimes: 10_000,
+          branch,
+          evidenceIdentity: 'no-retry-fault',
+        });
+
+        expect(outcome.code).not.toBe(0);
+        expect(outcome.attempts).toBe(1);
+        expect(outcome.roundsAfter[branch]).toBeUndefined();
+      },
+    );
+  });
 });
