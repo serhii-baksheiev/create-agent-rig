@@ -1,16 +1,16 @@
 # PLAN — `create-agent-rig` (harness package manager and composition layer)
 
-> **Current release:** 1.8.0. Live work, status, dependencies and acceptance
+> **Current release:** 1.9.0. Live work, status, dependencies and acceptance
 > are on the Jira `RP` board. This file records the product boundary and the
 > order that makes those tickets coherent; it is not a second queue.
 
-> **Registry reconciliation (20 Dec 2026):** npm contains published `1.8.0`
-> (`gitHead` `3e93546ecdf5845d223019dee87d56512ffa2d6a`); `latest` is `1.8.0`.
+> **Registry reconciliation (24 Dec 2026):** npm contains published `1.9.0`
+> (published from frozen candidate `f3a35cdebf7e3efd944c5e40d44a8a78a3ee1c6c`; the registry records no `gitHead`); `latest` is `1.9.0`.
 > npm metadata SHA1/SHA512 are recorded in the predecessor-integrity file.
-> The preceding reconciliation (14 Dec 2026) recorded published `1.7.2`
-> (`gitHead` `e6ecdb1af0418d02abd0d1c43b0b33233ab7dc02`).
+> The preceding reconciliation (20 Dec 2026) recorded published `1.8.0`
+> (`gitHead` `3e93546ecdf5845d223019dee87d56512ffa2d6a`).
 > Earlier releases are recorded in the ledger.
-> `1.9.0` is being prepared; acceptance and freeze remain pending.
+> `1.10.0` is being prepared; acceptance and freeze remain pending.
 >
 > **The default branch is not that release.** Work merges to `master`
 > continuously, so what is on it at any moment is ahead of `latest`,

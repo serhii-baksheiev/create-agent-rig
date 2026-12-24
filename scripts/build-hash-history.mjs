@@ -3,7 +3,7 @@
 //
 // The ledger is `templates/release-ledger.json`: `"X.Y.Z": "<commit>"`, the
 // commit each version was PUBLISHED from (`npm view create-agent-rig@X.Y.Z
-// gitHead`), or `null` where the published bytes are not recoverable from git
+// gitHead`; none there: CHANGELOG.md, "Releasing", step 4), or `null` where the published bytes are not recoverable from git
 // and the version deliberately gets no row. Releases here ship untagged (the
 // owner publishes by hand — CHANGELOG.md, "Releasing"), so a tag is neither
 // required nor trusted: one that exists and disagrees with the ledger is
@@ -129,7 +129,7 @@ export function releasedFromLedger(ledger, currentVersion, changelogVersions) {
       throw new Error(
         `release-ledger.json has no entry for ${version}, which CHANGELOG.md lists as released. ` +
           `Record the commit it was published from: npm view create-agent-rig@${version} gitHead ` +
-          '(or null if its published bytes are not recoverable).',
+          '(no gitHead there: CHANGELOG.md, "Releasing", step 4; null if its published bytes are not recoverable).',
       );
     }
     if (ledger[version] === null) continue;

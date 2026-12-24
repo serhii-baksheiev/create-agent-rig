@@ -15,12 +15,14 @@ and this paragraph deliberately does not restate them — a numbering rule with
 two copies of its exceptions is the shape 0.8.0 exists to remove. 1.2.1 is the
 third, recorded the same way.
 
-## 1.9.0 (release candidate)
+## 1.10.0 (release candidate)
 
-**1.9.0 is being prepared on top of the published 1.8.0; nothing in this
+**1.10.0 is being prepared on top of the published 1.9.0; nothing in this
 entry has shipped.** The heading keeps the candidate form the release
 tooling reads for the version in `package.json`; it does not say the release
 is accepted or frozen. Entries are added here as their changes merge.
+
+## 1.9.0
 
 - **RP-683 — a runner session under `harness: "opencode"` can use an
   OpenCode Go model.** `opencodeKeyFile` in `.claude/runner.json` names a
@@ -3601,6 +3603,10 @@ sometimes earlier (step 6). Everything before that is mechanical:
    npm view create-agent-rig@<previous> gitHead   # → the sha for the ledger
    node scripts/build-hash-history.mjs             # rebuilds the table from it
    ```
+
+   If npm recorded no `gitHead` (1.9.0 has none), use the commit of the
+   frozen candidate, after comparing every tracked file in the downloaded
+   tarball with that commit byte for byte.
 
    In the same change, record that release's published `dist.integrity` and
    `dist.shasum` in `scripts/release-predecessor-integrity.json`, checked

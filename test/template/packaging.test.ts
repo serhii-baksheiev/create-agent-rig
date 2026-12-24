@@ -86,7 +86,7 @@ describe('the root manifest is publish-complete', () => {
     expect(compareSemver(root.version, highestReleased)).toBeGreaterThan(0);
   });
 
-  it('puts the 1.9.0 release candidate first and preserves the published 1.8.0, 1.7.2, 1.7.1, 1.7.0, 1.6.1, 1.6.0, 1.5.2, 1.5.1 and 1.5.0 history', async () => {
+  it('puts the 1.10.0 release candidate first and preserves the published 1.9.0, 1.8.0, 1.7.2, 1.7.1, 1.7.0, 1.6.1, 1.6.0, 1.5.2, 1.5.1 and 1.5.0 history', async () => {
     const changelog = await readFile(path.join(repoRoot, 'CHANGELOG.md'), 'utf8');
     // RP-374: the previous form of this regex required the heading's digits
     // to be followed immediately by a newline, so a "(release candidate)"
@@ -96,11 +96,17 @@ describe('the root manifest is publish-complete', () => {
     const first = changelog.match(
       /^## (\d+\.\d+\.\d+)(?: \(release candidate\))?\n([\s\S]*?)(?=^## \d+\.\d+\.\d+)/m,
     );
-    expect(first?.[1]).toBe('1.9.0');
-    // 1.9.0 was opened with nothing merged on top of 1.8.0: its entry names
-    // the published baseline and must not carry 1.8.0's subjects forward.
-    expect(first?.[2]).toMatch(/published 1\.8\.0/);
-    expect(first?.[2]).not.toMatch(/RP-619/);
+    expect(first?.[1]).toBe('1.10.0');
+    // 1.10.0 was opened with nothing merged on top of 1.9.0: its entry names
+    // the published baseline and must not carry 1.9.0's subjects forward.
+    expect(first?.[2]).toMatch(/published 1\.9\.0/);
+    expect(first?.[2]).not.toMatch(/RP-680/);
+
+    const published190 = changelog.match(/^## 1\.9\.0\n([\s\S]*?)(?=^## \d+\.\d+\.\d+)/m);
+    // The named subjects of THIS release, so an entry copied forward fails.
+    for (const ticket of ['RP-683', 'RP-685', 'RP-690', 'RP-680', 'RP-668', 'RP-684', 'RP-688']) {
+      expect(published190?.[1]).toMatch(new RegExp(ticket));
+    }
 
     const published180 = changelog.match(/^## 1\.8\.0\n([\s\S]*?)(?=^## \d+\.\d+\.\d+)/m);
     // The named subjects of THIS release, so an entry copied forward fails.
@@ -448,9 +454,9 @@ describe('the root manifest is publish-complete', () => {
     );
   });
 
-  it('records published 1.8.0 as `latest` and 1.9.0 pending acceptance and freeze', async () => {
+  it('records published 1.9.0 as `latest` and 1.10.0 pending acceptance and freeze', async () => {
     const plan = await readFile(path.join(repoRoot, 'PLAN.md'), 'utf8');
-    // The 20 Dec 2026 published 1.8.0 reconciliation and retained 1.7.2
+    // The 24 Dec 2026 published 1.9.0 reconciliation and retained 1.8.0
     // history keep their registry identities literal.
     // 🔴 This assertion has been wrong in BOTH directions now, one release
     // apart, and it carries a guard for each.
@@ -479,24 +485,25 @@ describe('the root manifest is publish-complete', () => {
     // those would grow a list forever against a shape that cannot recur.
     //
     expect(plan).toMatch(
-      /npm contains published `1\.8\.0`\s*\r?\n>\s*\(`gitHead` `3e93546ecdf5845d223019dee87d56512ffa2d6a`\); `latest` is `1\.8\.0`\./,
+      /npm contains published `1\.9\.0`\s*\r?\n>\s*\(published from frozen candidate `f3a35cdebf7e3efd944c5e40d44a8a78a3ee1c6c`; the registry records no `gitHead`\); `latest` is `1\.9\.0`\./,
     );
-    expect(plan).toMatch(/`latest` is `1\.8\.0`/);
-    expect(plan).toMatch(/Current release:\*\* 1\.8\.0/);
+    expect(plan).toMatch(/`latest` is `1\.9\.0`/);
+    expect(plan).toMatch(/Current release:\*\* 1\.9\.0/);
     expect(plan).toMatch(
-      /The preceding reconciliation \(14 Dec 2026\) recorded published `1\.7\.2`\s*\r?\n>\s*\(`gitHead` `e6ecdb1af0418d02abd0d1c43b0b33233ab7dc02`\)\./,
+      /The preceding reconciliation \(20 Dec 2026\) recorded published `1\.8\.0`\s*\r?\n>\s*\(`gitHead` `3e93546ecdf5845d223019dee87d56512ffa2d6a`\)\./,
     );
-    expect(plan).toMatch(/`1\.9\.0` is being prepared; acceptance and freeze remain pending/);
+    expect(plan).toMatch(/`1\.10\.0` is being prepared; acceptance and freeze remain pending/);
+    expect(plan).not.toMatch(/`latest` is `1\.8\.0`/);
+    expect(plan).not.toMatch(/`?1\.8\.0`? is `latest`/);
+    // The overtaken versions accumulate here, per the comment above: 1.8.0's
+    // pair joins 1.7.2's, 1.7.1's and 1.7.0's, none of them dropped.
     expect(plan).not.toMatch(/`latest` is `1\.7\.2`/);
     expect(plan).not.toMatch(/`?1\.7\.2`? is `latest`/);
-    // The overtaken versions accumulate here, per the comment above: 1.7.1's
-    // pair is kept beside 1.7.2's, and 1.7.0's — dropped when 1.8.0 was
-    // opened — is restored.
     expect(plan).not.toMatch(/`latest` is `1\.7\.1`/);
     expect(plan).not.toMatch(/`?1\.7\.1`? is `latest`/);
     expect(plan).not.toMatch(/`latest` is `1\.7\.0`/);
     expect(plan).not.toMatch(/`?1\.7\.0`? is `latest`/);
-    expect(plan).not.toMatch(/`1\.8\.0` is being prepared/);
+    expect(plan).not.toMatch(/`1\.9\.0` is being prepared/);
     expect(plan).not.toMatch(
       /`?1\.6\.1`? is (?:the [^.`]*)?(?:being )?prepared|`?1\.6\.1`? prepared|`?1\.6\.1`? is the release candidate|1\.6\.1 publish pending|owner publishes `?1\.6\.1`?|`?1\.6\.1`? is waiting on the owner/,
     );
@@ -537,8 +544,9 @@ describe('the root manifest is publish-complete', () => {
     expect(plan).not.toMatch(/`?0\.7\.0`? is `latest`/);
     expect(plan).not.toMatch(/`?0\.6\.2`? is `latest`/);
     expect(plan).not.toMatch(/`1\.7\.0` is the Outcome Evidence minor being prepared/);
-    expect(plan).not.toMatch(/Status \(1\.9\.0 published/);
-    expect(plan).not.toMatch(/`?1\.9\.0`? is `latest`/);
+    expect(plan).not.toMatch(/Status \(1\.10\.0 published/);
+    expect(plan).not.toMatch(/`?1\.10\.0`? is `latest`/);
+    expect(plan).not.toMatch(/`?1\.10\.0`? is frozen|frozen (?:release candidate )?`?1\.10\.0`?/i);
     expect(plan).not.toMatch(/`?1\.9\.0`? is frozen|frozen (?:release candidate )?`?1\.9\.0`?/i);
     expect(plan).not.toMatch(/`?1\.8\.0`? is frozen|frozen (?:release candidate )?`?1\.8\.0`?/i);
     expect(plan).not.toMatch(/`?1\.7\.2`? is frozen|frozen (?:release candidate )?`?1\.7\.2`?/i);
@@ -596,8 +604,10 @@ describe('the root manifest is publish-complete', () => {
     expect(ledger['1.7.2']).toBe('e6ecdb1af0418d02abd0d1c43b0b33233ab7dc02');
     // `npm view create-agent-rig@1.8.0 gitHead`, read on 2026-12-20.
     expect(ledger['1.8.0']).toBe('3e93546ecdf5845d223019dee87d56512ffa2d6a');
-    // 1.9.0 is being prepared and unpublished, so it has no ledger row.
-    expect(ledger).not.toHaveProperty('1.9.0');
+    // frozen candidate release/1.9.0-rc, published 2026-12-24; the registry itself records no gitHead for 1.9.0.
+    expect(ledger['1.9.0']).toBe('f3a35cdebf7e3efd944c5e40d44a8a78a3ee1c6c');
+    // 1.10.0 is being prepared and unpublished, so it has no ledger row.
+    expect(ledger).not.toHaveProperty('1.10.0');
     // and every row is a full sha, never an abbreviation
     for (const [version, sha] of Object.entries(ledger)) {
       if (sha !== null) expect(sha, `${version} is not a full sha`).toMatch(/^[0-9a-f]{40}$/);

@@ -196,6 +196,11 @@ repo records, never from the registry" for that binding, and
 published predecessor upgrade with an exact packed candidate" for the
 upgrade itself.
 
+**Open for 1.10.0:** npm records no `gitHead` for 1.9.0, and the run refuses
+such a predecessor — `test/template/release-acceptance-upgrade.test.ts` › "a
+registry record with no gitHead is refused before the predecessor runs". The
+1.10.0 acceptance run cannot pass until that is resolved by a reviewed change.
+
 ## Why the owner types the publish
 
 `npm publish` needs 2FA and cannot be undone, so an agent prepares a release and
@@ -213,7 +218,7 @@ before the publish rather than being merely postponed until after it.
 Two values are worth writing down at that moment, because nothing in the
 repository can derive them and the next release needs one of them: the published
 `gitHead` and `dist.shasum`, from `npm view create-agent-rig@<version> gitHead
-dist.shasum`. Record them in the release's journal entry under `journal/`, which
+dist.shasum` (step 4 says what to do when there is no `gitHead`). Record them in the release's journal entry under `journal/`, which
 is where 0.7.0's and 0.7.1's pairs live. They do **not** go in
 `templates/release-ledger.json` now: that file gets this release's row at the
 **next** release, per step 4, because a commit cannot carry its own sha.
