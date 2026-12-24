@@ -258,6 +258,36 @@ describe('release acceptance predecessor identity', () => {
     expect(installCalls).toBe(0);
   });
 
+  it('a registry record with no gitHead is refused before the predecessor runs', async () => {
+    const module = await importScript();
+    expect(module.acquirePredecessor).toBeTypeOf('function');
+
+    const tarballPath = await stubTarball('predecessor bytes with a correct shasum\n');
+    const expectedShasum = await sha1File(tarballPath);
+    const expectedIntegrity = await sha512IntegrityOf(tarballPath);
+    let installCalls = 0;
+
+    let caught: unknown;
+    try {
+      await module.acquirePredecessor!({
+        expectedGitHead: REAL_1_1_1_GIT_HEAD,
+        expectedShasum,
+        expectedIntegrity,
+        registryView: {},
+        tarballPath,
+        install: async () => {
+          installCalls += 1;
+          return 'should never run';
+        },
+      });
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(errorCode(caught)).toBe('predecessor-identity-incomplete');
+    expect(installCalls).toBe(0);
+  });
+
   it('integrity mismatch is refused before the predecessor runs, even when the shasum and gitHead are correct', async () => {
     const module = await importScript();
     expect(module.acquirePredecessor).toBeTypeOf('function');

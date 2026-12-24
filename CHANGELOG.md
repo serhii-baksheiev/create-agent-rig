@@ -3604,6 +3604,10 @@ sometimes earlier (step 6). Everything before that is mechanical:
    node scripts/build-hash-history.mjs             # rebuilds the table from it
    ```
 
+   If npm recorded no `gitHead` (1.9.0 has none), use the commit of the
+   frozen candidate, after comparing every tracked file in the downloaded
+   tarball with that commit byte for byte.
+
    In the same change, record that release's published `dist.integrity` and
    `dist.shasum` in `scripts/release-predecessor-integrity.json`, checked
    against the downloaded tarball bytes rather than trusted from the registry
