@@ -3,5 +3,13 @@
   "maxTurns": 20,
   "harness": "opencode",
   "opencodeModel": "opencode-go/kimi-k3",
-  "opencodeKeyFile": "/Users/Shared/rig/opencode-key"
+  "opencodeKeyFile": "/Users/Shared/rig/opencode-key",
+  "timeoutS": 1800,
+  "items": {
+    "RP-691": {
+      "scope": [
+        "tools/experiments/rp610/**"
+      ]
+    }
+  }
 }
