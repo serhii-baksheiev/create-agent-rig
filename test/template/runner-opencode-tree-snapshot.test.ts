@@ -352,32 +352,33 @@ describe('listFilesUnder stops at its file cap', () => {
   });
 });
 
-// RP-689 — the existing cap (literal 4096 below, matching the module's own
-// MAX_OPENCODE_TREE_FILES) only ever counts a FILE (`out.push` in the
-// `isFile()` branch) — a directory is recursed into with no counter check at
-// all. A tree of nothing but empty subdirectories, well past 4096 of them,
-// never hits the existing check and returns `[]`, not `null`: the bound does
-// not see a directory-only tree grow at all today.
-describe('listFilesUnder bounds directories too, not only files, against the same total-entry cap', () => {
+describe('listFilesUnder bounds directories with their own counter at the same limit', () => {
+  it('4096 empty subdirectories are allowed, one more holds (null)', async () => {
+    const { listFilesUnder } = await load();
+    const root = await tempDir('rig-opencode-tree-dir-edge-');
+    const base = path.join(root, '.opencode');
+    await mkdir(base, { recursive: true });
+    await Promise.all(Array.from({ length: 4096 }, (_, i) => mkdir(path.join(base, `d${i}`))));
+    expect(listFilesUnder(root, '.opencode')).toEqual([]);
+
+    await mkdir(path.join(base, 'one-more'));
+    expect(listFilesUnder(root, '.opencode')).toBeNull();
+  });
+
   it('a tree of 5000 empty subdirectories and zero files holds (null), never an empty list', async () => {
     const { listFilesUnder } = await load();
     const root = await tempDir('rig-opencode-tree-dir-cap-');
     const base = path.join(root, '.opencode');
     await mkdir(base, { recursive: true });
-    const DIR_COUNT = 5000; // well past the existing 4096 total-entry cap
+    const DIR_COUNT = 5000;
     await Promise.all(Array.from({ length: DIR_COUNT }, (_, i) => mkdir(path.join(base, `d${i}`))));
 
     expect(listFilesUnder(root, '.opencode')).toBeNull();
   });
 });
 
-// RP-689 — `snapshotFileHashes` calls `readFileSync` with no check of the
-// path's type first. A directory happens to fail fast (EISDIR, caught by the
-// generic non-ENOENT branch below) — but a FIFO with no writer on the other
-// end blocks the open(2) call indefinitely, which is a hang this function's
-// own doc comment never discloses. The probe below runs the real call in a
-// bounded child process (`execFile`'s own `timeout`) so a hang here fails the
-// assertion instead of hanging this test file's own worker.
+// Opening a FIFO with no writer blocks. The probe runs in a child process with
+// a timeout, so a hang fails the assertion instead of hanging this worker.
 const SNAPSHOT_FIFO_PROBE = [
   "import { pathToFileURL } from 'node:url';",
   'const [, , modulePath, root, relPath] = process.argv;',

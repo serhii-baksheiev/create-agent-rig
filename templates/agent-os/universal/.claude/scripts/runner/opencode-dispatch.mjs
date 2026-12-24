@@ -321,10 +321,9 @@ export function guardedPathsChanged(before, after) {
  * permissions) is never silently treated as unchanged: it is recorded under
  * a marker unique to that one call, so two snapshots of the same unreadable
  * file never compare equal to each other. `stat` (following links) runs
- * first — anything other than a regular file is marked unreadable without
- * ever being opened, so a FIFO with no writer never blocks this call. See
+ * first, and anything other than a regular file is marked unreadable. See
  * `test/template/runner-opencode-tree-snapshot.test.ts` (absent in a
- * generated rig).
+ * generated rig) › "a FIFO at the guarded path returns promptly, marked unreadable, rather than blocking indefinitely".
  * @param {{ root: string, paths: string[] }} options
  * @returns {Record<string, string>}
  */
@@ -406,21 +405,22 @@ export const MAX_OPENCODE_TREE_FILES = 4096;
 /**
  * Every file under `root/<sub>`, as a `sub/...` relative path. A missing
  * `sub` directory (the walk's own starting point) is simply no files, never
- * thrown or refused — but once inside, a symlink (the starting directory
- * itself included — checked with `lstat`, never followed), any entry that is
+ * thrown or refused — but once inside, a symlink, any entry that is
  * neither a regular file nor a directory (a socket, FIFO, device, …), a
  * nested directory that cannot be read, or more files or more directories
  * than `MAX_OPENCODE_TREE_FILES` (each kind counted against that same bound,
  * independently) makes the WHOLE walk return `null` rather than a partial or
  * silently incomplete list — a symlink under `.opencode/plugins/` is never
- * silently excluded from the tree it is planted in. Every caller holds on
- * `null`. The starting directory is the one ENOENT exception above; any
+ * silently excluded from the tree it is planted in. A starting directory
+ * that is itself a symlink also gives `null`. Every caller holds on `null`. The starting directory is the one ENOENT exception above; any
  * other error reading it (e.g. unreadable) is the same failure a nested
  * unreadable directory gives. See
  * `test/template/runner-opencode-exec.test.ts` (absent in a generated rig) ›
  * "a symlinked file under the checkout .opencode/plugins/ holds before run"
  * and the sibling symlinked-directory/worktree cases in the same describe
- * block, and `test/template/runner-opencode-tree-snapshot.test.ts` (absent in
+ * block, › "the checkout .opencode directory itself being a symlink holds before run",
+ * › "the worktree .opencode directory itself being a symlink holds before run",
+ * and `test/template/runner-opencode-tree-snapshot.test.ts` (absent in
  * a generated rig) › "a tree of 5000 empty subdirectories and zero files
  * holds (null), never an empty list".
  * @param {string} root
@@ -1710,10 +1710,8 @@ async function runOpencodeExecCli(attemptDir, configPath, promptFile, scriptPath
 
   // Decision 8, "Before the start": the worktree's own `.opencode/` tree
   // must be byte-equal to the checkout's. `listFilesUnder` returning `null`
-  // (a symlink, a non-file/non-directory entry, an unreadable nested
-  // directory, or more files than its own cap) is held on immediately,
-  // before anything is built from it, naming which side's tree the walk
-  // could not trust.
+  // is held on immediately, before anything is built from it, naming which
+  // side's tree the walk could not trust.
   const checkoutOpencodeFiles = listFilesUnder(checkoutDir, '.opencode');
   if (checkoutOpencodeFiles === null) {
     process.stderr.write('opencode-checkout-tree-mismatch\n');

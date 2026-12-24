@@ -873,12 +873,6 @@ describe('RP-680 — a symlink under .opencode/plugins/ is never silently exclud
   });
 });
 
-// RP-689 — `listFilesUnder`'s own symlink refusal is read only off the
-// entries INSIDE the directory it walks (`entry.isSymbolicLink()` on each
-// dirent) — never off the starting directory itself. A top-level `.opencode`
-// that is itself a symlink is never lstat'd before `readdirSync` follows it,
-// so it is walked exactly like a real directory and never refused, even
-// though a symlink one level down already is.
 describe('RP-689 — a top-level .opencode symlink is refused exactly like a nested one, through the real CLI entry', () => {
   it('the checkout .opencode directory itself being a symlink holds before run', async (ctx) => {
     skipUnless(ctx, onlyOnDarwinArm64().ok && symlinksAvailable().ok, onlyOnDarwinArm64().reason);
@@ -903,13 +897,8 @@ describe('RP-689 — a top-level .opencode symlink is refused exactly like a nes
   });
 });
 
-// RP-689 — `createOpencodeHomeRoot` trusts `os.tmpdir()` outright and never
-// checks the directory it just created against the checkout or the
-// worktree. `os.tmpdir()` reads `process.env.TMPDIR` on POSIX, so an attempt
-// whose TMPDIR has been pointed inside either one gets a session HOME/XDG
-// root nested there, unnoticed, rather than refused before any opencode
-// spawn.
-describe('RP-689 — a session HOME root is never created inside the checkout or the worktree, through the real CLI entry', () => {
+// `os.tmpdir()` reads `process.env.TMPDIR` on POSIX.
+describe('RP-689 — a session HOME root inside the checkout or the worktree is refused, through the real CLI entry', () => {
   it('TMPDIR pointing inside the checkout holds before any opencode spawn', async (ctx) => {
     skipUnless(ctx, onlyOnDarwinArm64().ok, onlyOnDarwinArm64().reason);
     const fx = await buildFixture('clean');
