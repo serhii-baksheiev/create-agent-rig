@@ -497,7 +497,7 @@ export const runAttempt = async (ctx, ports) => {
     try {
       digest = await ports.readDigest();
     } catch {
-      terminalOutcome = clientOf(ctx.config).digestMissing(checkResult);
+      terminalOutcome = clientOf(ctx.config).digestMissing(checkResult, ctx.attemptDir);
     }
     if (!terminalOutcome) {
       if (digest.init?.trusted !== true) {

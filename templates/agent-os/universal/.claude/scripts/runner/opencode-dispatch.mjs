@@ -16,9 +16,10 @@
  * Pinned by `test/template/runner-opencode-dispatch.test.ts`,
  * `test/template/runner-opencode-before-start.test.ts`,
  * `test/template/runner-opencode-session.test.ts`,
- * `test/template/runner-opencode-tree-snapshot.test.ts` and
- * `test/template/runner-opencode-exec.test.ts` (absent in a generated
- * rig) — see each file's own header for the exact surface.
+ * `test/template/runner-opencode-tree-snapshot.test.ts`,
+ * `test/template/runner-opencode-exec.test.ts` and
+ * `test/template/runner-opencode-held-session.test.ts` (absent in a
+ * generated rig) — see each file's own header for the exact surface.
  */
 
 import { execFileSync, spawn } from 'node:child_process';
@@ -1205,11 +1206,24 @@ export async function runOpencodeExec({
     }
     let settled = false;
     let settleValue;
+    const events = [];
     const finish = (result) => {
       if (settled) return;
       settled = true;
       settleValue = result;
       child.kill('SIGKILL');
+      if (result.ok) return;
+      try {
+        const heldFile = join(attemptDir, 'held-session.json');
+        rmSync(heldFile, { force: true });
+        // `wx` never writes through a link left at this path.
+        writeFileSync(heldFile, JSON.stringify({ reason: result.reason, usage: usageOfOpencode(events) }), {
+          encoding: 'utf8',
+          flag: 'wx',
+        });
+      } catch {
+        // The hold and its reason stand without this file.
+      }
     };
 
     if (child.stdin) {
@@ -1238,7 +1252,6 @@ export async function runOpencodeExec({
 
     try {
       let firstLineArrived = false;
-      const events = [];
       let pendingLine = Buffer.alloc(0);
       let totalStreamBytes = 0;
 
