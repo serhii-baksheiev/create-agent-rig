@@ -404,3 +404,84 @@ describe('RP-689 — held-session.json never carries the opencode key, even when
     });
   });
 });
+
+describe('RP-689 — SIGTERM stop meets the held-session write', () => {
+  it('signal.stop after one step: kill precedes the write, reason opencode-sigterm, usage carries the step', async () => {
+    const { runOpencodeExec } = await load();
+    const fixture = await buildFixture();
+    const order: Array<[string, boolean]> = [];
+    const signal: { terminated: boolean; stop: null | (() => void) } = {
+      terminated: false,
+      stop: null,
+    };
+    const ports = basePorts(fixture, (_argv, options) => {
+      fixture.writeAttestationSync([loadRecordFor(fixture)]);
+      const child = startFixtureChild([stepFinish()], { hang: true }, options);
+      const orig = child.kill.bind(child);
+      child.kill = ((s?: NodeJS.Signals) => {
+        order.push(['kill', existsSync(heldSessionPath(fixture))]);
+        return orig(s);
+      }) as typeof child.kill;
+      child.stdout!.on('data', () =>
+        setTimeout(() => {
+          signal.terminated = true;
+          signal.stop?.();
+        }, 100),
+      );
+      return child;
+    });
+    const result = await runOpencodeExec({
+      ...baseOptions(fixture, ports),
+      signal,
+      sessionTimeoutMs: 5000,
+    });
+    expect(result).toEqual({ ok: false, reason: 'opencode-sigterm' });
+    expect(order[0]).toEqual(['kill', false]);
+    expect(readHeldSession(fixture).usage.numTurns).toBe(1);
+    expect(Object.keys(readHeldSession(fixture))).toEqual(['usage']);
+  });
+
+  it('signal.stop with held-session.json as a directory: reason survives', async () => {
+    const { runOpencodeExec } = await load();
+    const fixture = await buildFixture();
+    await mkdir(heldSessionPath(fixture));
+    const signal: { terminated: boolean; stop: null | (() => void) } = {
+      terminated: false,
+      stop: null,
+    };
+    const ports = basePorts(fixture, (_argv, options) => {
+      fixture.writeAttestationSync([loadRecordFor(fixture)]);
+      const child = startFixtureChild([stepFinish()], { hang: true }, options);
+      child.stdout!.on('data', () =>
+        setTimeout(() => {
+          signal.terminated = true;
+          signal.stop?.();
+        }, 100),
+      );
+      return child;
+    });
+    const result = await runOpencodeExec({
+      ...baseOptions(fixture, ports),
+      signal,
+      sessionTimeoutMs: 5000,
+    });
+    expect(result).toEqual({ ok: false, reason: 'opencode-sigterm' });
+  });
+
+  it('a SIGTERM after a clean finish writes nothing', async () => {
+    const { runOpencodeExec } = await load();
+    const fixture = await buildFixture();
+    const signal: { terminated: boolean; stop: null | (() => void) } = {
+      terminated: false,
+      stop: null,
+    };
+    const ports = basePorts(fixture, (_argv, options) => {
+      fixture.writeAttestationSync([loadRecordFor(fixture)]);
+      return startFixtureChild([], { exitCode: 0 }, options);
+    });
+    const result = await runOpencodeExec({ ...baseOptions(fixture, ports), signal });
+    expect(result).toEqual({ ok: true, reason: null });
+    signal.stop?.();
+    expect(existsSync(heldSessionPath(fixture))).toBe(false);
+  });
+});

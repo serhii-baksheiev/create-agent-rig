@@ -8,7 +8,7 @@
 // reason? }`, `reason` present only for a refusal, and never any part of the
 // tool's own input. Both land as one JSON line each in `ATTESTATION_FILE`
 // (`opencode-guard.jsonl`) under the attempt directory (`runDir`,
-// `RIG_RUN_DIR` in the real plugin). The acceptance gate is
+// `RIG_OPENCODE_ATTEMPT_DIR` in the real plugin). The acceptance gate is
 // `ACCEPTANCE_FILE` (`opencode-guard.accepted`) in that same directory:
 // Decision 8 — "The plugin refuses every call until the dispatcher has
 // accepted its load record and written an acceptance file into the attempt

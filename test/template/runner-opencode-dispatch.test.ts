@@ -21,7 +21,7 @@ import { removeFixture } from '../helpers/remove-fixture.js';
  *     non-empty string)
  *
  *   OPENCODE_SESSION_ENV_NAMES: readonly string[]
- *     (the exactly-eleven closed set buildOpencodeSessionEnv below produces)
+ *     (the exactly-twelve closed set buildOpencodeSessionEnv below produces)
  *
  *   buildOpencodeSessionEnv({ attemptDir: string, source?: NodeJS.ProcessEnv })
  *     -> Record<string, string>
@@ -121,8 +121,8 @@ describe('RP-680 — buildOpencodeArgv carries exactly the measured, prompt-less
   });
 });
 
-describe('RP-680 — buildOpencodeSessionEnv produces exactly the closed eleven-name session environment', () => {
-  it('the result has exactly PATH, TMPDIR, LANG, USER, HOME, the four XDG_*_HOME names, RIG_RUN_DIR and GIT_CONFIG_GLOBAL, and no other name', async () => {
+describe('RP-680/RP-689 — buildOpencodeSessionEnv produces exactly the closed twelve-name session environment', () => {
+  it('the result has exactly PATH, TMPDIR, LANG, USER, HOME, the four XDG_*_HOME names, RIG_RUN_DIR, RIG_OPENCODE_ATTEMPT_DIR and GIT_CONFIG_GLOBAL, and no other name', async () => {
     const { buildOpencodeSessionEnv, OPENCODE_SESSION_ENV_NAMES } = await load();
     const attemptDir = await tempDir('rig-opencode-env-');
 
@@ -138,6 +138,7 @@ describe('RP-680 — buildOpencodeSessionEnv produces exactly the closed eleven-
         'HOME',
         'LANG',
         'PATH',
+        'RIG_OPENCODE_ATTEMPT_DIR',
         'RIG_RUN_DIR',
         'TMPDIR',
         'USER',
@@ -185,7 +186,7 @@ describe('RP-680 — buildOpencodeSessionEnv produces exactly the closed eleven-
     expect(new Set(dirs).size).toBe(5);
   });
 
-  it('RIG_RUN_DIR is the attempt directory and GIT_CONFIG_GLOBAL names an attempt-owned file', async () => {
+  it('RIG_RUN_DIR and RIG_OPENCODE_ATTEMPT_DIR are both the attempt directory, and GIT_CONFIG_GLOBAL names an attempt-owned file', async () => {
     const { buildOpencodeSessionEnv } = await load();
     const attemptDir = await tempDir('rig-opencode-env-');
 
@@ -195,8 +196,29 @@ describe('RP-680 — buildOpencodeSessionEnv produces exactly the closed eleven-
     });
 
     expect(env.RIG_RUN_DIR).toBe(attemptDir);
+    expect(env.RIG_OPENCODE_ATTEMPT_DIR).toBe(attemptDir);
     expect(env.GIT_CONFIG_GLOBAL.startsWith(attemptDir)).toBe(true);
     expect(env.GIT_CONFIG_GLOBAL).not.toBe(env.HOME);
+  });
+
+  it('RIG_OPENCODE_ATTEMPT_DIR is set to the attempt directory whatever the ambient value is', async () => {
+    const { buildOpencodeSessionEnv } = await load();
+    const attemptDir = await tempDir('rig-opencode-env-');
+
+    const env = buildOpencodeSessionEnv({
+      attemptDir,
+      source: {
+        PATH: '/usr/bin',
+        TMPDIR: '/tmp',
+        LANG: 'C',
+        USER: 'operator',
+        RIG_OPENCODE_ATTEMPT_DIR: '/some/other/stale/attempt',
+        RIG_RUN_DIR: '/some/other/stale/rundir',
+      },
+    });
+
+    expect(env.RIG_OPENCODE_ATTEMPT_DIR).toBe(attemptDir);
+    expect(env.RIG_RUN_DIR).toBe(attemptDir);
   });
 
   it('an ambient variable of the parent does not reach the session, including one beginning OPENCODE_', async () => {

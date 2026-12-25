@@ -69,7 +69,7 @@ describe('RP-680 Decision 8 — opencode-guard.mjs carries no OpenCode dependenc
   });
 });
 
-describe('RP-680 Decision 8 — the plugin is inert when RIG_RUN_DIR is unset', () => {
+describe('RP-689 — the plugin is inert when RIG_OPENCODE_ATTEMPT_DIR is unset', () => {
   // `@opencode/plugin` is not installed, so loading the plugin live needs a
   // scratch checkout with a hand-written stub of `Plugin.define` — never a
   // mock or a patch of Node's module internals.
@@ -167,8 +167,25 @@ describe('RP-680 Decision 8 — the plugin is inert when RIG_RUN_DIR is unset', 
     };
   }
 
-  /** Saves/restores RIG_RUN_DIR around `run`, the way the existing test above does. */
-  async function withRigRunDir<T>(value: string | undefined, run: () => Promise<T>): Promise<T> {
+  /** Saves/restores RIG_OPENCODE_ATTEMPT_DIR around `run`, the way the existing test above does. */
+  async function withAttemptDir<T>(value: string | undefined, run: () => Promise<T>): Promise<T> {
+    const hadAttemptDir = Object.prototype.hasOwnProperty.call(
+      process.env,
+      'RIG_OPENCODE_ATTEMPT_DIR',
+    );
+    const previousAttemptDir = process.env.RIG_OPENCODE_ATTEMPT_DIR;
+    if (value === undefined) delete process.env.RIG_OPENCODE_ATTEMPT_DIR;
+    else process.env.RIG_OPENCODE_ATTEMPT_DIR = value;
+    try {
+      return await run();
+    } finally {
+      if (hadAttemptDir) process.env.RIG_OPENCODE_ATTEMPT_DIR = previousAttemptDir;
+      else delete process.env.RIG_OPENCODE_ATTEMPT_DIR;
+    }
+  }
+
+  /** Saves/restores RIG_RUN_DIR, the workflow layer's variable. */
+  async function withRunDir<T>(value: string | undefined, run: () => Promise<T>): Promise<T> {
     const hadRunDir = Object.prototype.hasOwnProperty.call(process.env, 'RIG_RUN_DIR');
     const previousRunDir = process.env.RIG_RUN_DIR;
     if (value === undefined) delete process.env.RIG_RUN_DIR;
@@ -181,13 +198,11 @@ describe('RP-680 Decision 8 — the plugin is inert when RIG_RUN_DIR is unset', 
     }
   }
 
-  // An operator's own OpenCode session, opened by hand, has no RIG_RUN_DIR
-  // and is not a runner attempt — the plugin stays inert for it.
-  it('registers no execute.before hook, writes no load record, and does not throw, when RIG_RUN_DIR is unset', async () => {
-    const hadRunDir = Object.prototype.hasOwnProperty.call(process.env, 'RIG_RUN_DIR');
-    const previousRunDir = process.env.RIG_RUN_DIR;
-    delete process.env.RIG_RUN_DIR;
-    try {
+  // An operator's own OpenCode session, opened by hand, has no
+  // RIG_OPENCODE_ATTEMPT_DIR and is not a runner attempt — the plugin stays
+  // inert for it.
+  it('registers no execute.before hook, writes no load record, and does not throw, when RIG_OPENCODE_ATTEMPT_DIR is unset', async () => {
+    await withAttemptDir(undefined, async () => {
       const definition = await loadLivePluginDefinition();
       expect(definition.id).toBe('rig-guard');
 
@@ -202,17 +217,11 @@ describe('RP-680 Decision 8 — the plugin is inert when RIG_RUN_DIR is unset', 
 
       await expect(definition.setup(ctx)).resolves.toBeUndefined();
       expect(hookCalls).toBe(0);
-    } finally {
-      if (hadRunDir) process.env.RIG_RUN_DIR = previousRunDir;
-      else delete process.env.RIG_RUN_DIR;
-    }
+    });
   });
 
-  it('registers no execute.before hook when RIG_RUN_DIR is set to the empty string', async () => {
-    const hadRunDir = Object.prototype.hasOwnProperty.call(process.env, 'RIG_RUN_DIR');
-    const previousRunDir = process.env.RIG_RUN_DIR;
-    process.env.RIG_RUN_DIR = '';
-    try {
+  it('registers no execute.before hook when RIG_OPENCODE_ATTEMPT_DIR is set to the empty string', async () => {
+    await withAttemptDir('', async () => {
       const definition = await loadLivePluginDefinition();
       let hookCalls = 0;
       const ctx: FakeCtx = {
@@ -225,22 +234,49 @@ describe('RP-680 Decision 8 — the plugin is inert when RIG_RUN_DIR is unset', 
 
       await expect(definition.setup(ctx)).resolves.toBeUndefined();
       expect(hookCalls).toBe(0);
-    } finally {
-      if (hadRunDir) process.env.RIG_RUN_DIR = previousRunDir;
-      else delete process.env.RIG_RUN_DIR;
-    }
+    });
+  });
+
+  it('registers no execute.before hook and writes nothing into RIG_RUN_DIR, even when RIG_RUN_DIR names a real, writable directory, while RIG_OPENCODE_ATTEMPT_DIR is unset', async () => {
+    const foreignRunDir = await mkdtemp(path.join(tmpdir(), 'rig-opencode-foreign-rundir-'));
+    pending.push(foreignRunDir);
+
+    await withRunDir(foreignRunDir, async () => {
+      await withAttemptDir(undefined, async () => {
+        const definition = await loadLivePluginDefinition();
+
+        let hookCalls = 0;
+        const ctx: FakeCtx = {
+          tool: {
+            hook: async () => {
+              hookCalls += 1;
+            },
+          },
+        };
+
+        await expect(definition.setup(ctx)).resolves.toBeUndefined();
+        expect(hookCalls).toBe(0);
+
+        const { ATTESTATION_FILE } = (await import(pathToFileURL(modulePath).href)) as {
+          ATTESTATION_FILE: string;
+        };
+        await expect(
+          readFile(path.join(foreignRunDir, ATTESTATION_FILE), 'utf8'),
+        ).rejects.toThrow();
+      });
+    });
   });
 
   // A run directory that does not exist or cannot hold a load record still
   // gets a registered, refusing hook — never a thrown `setup` that leaves
   // every subsequent call unguarded.
   describe('RP-680 — a run directory that cannot be written to still gets a registered, refusing hook', () => {
-    it('registers execute.before even when RIG_RUN_DIR names a directory that does not exist, and every call is then refused', async () => {
+    it('registers execute.before even when RIG_OPENCODE_ATTEMPT_DIR names a directory that does not exist, and every call is then refused', async () => {
       const outerDir = await mkdtemp(path.join(tmpdir(), 'rig-opencode-missing-rundir-'));
       pending.push(outerDir);
       const missingRunDir = path.join(outerDir, 'does-not-exist');
 
-      await withRigRunDir(missingRunDir, async () => {
+      await withAttemptDir(missingRunDir, async () => {
         const definition = await loadLivePluginDefinition();
         const { ctx, registeredName, hook } = recordingFakeCtx();
 
@@ -253,7 +289,7 @@ describe('RP-680 Decision 8 — the plugin is inert when RIG_RUN_DIR is unset', 
       });
     });
 
-    it('registers execute.before even when RIG_RUN_DIR names a directory that cannot accept the load record, and every call is then refused', async () => {
+    it('registers execute.before even when RIG_OPENCODE_ATTEMPT_DIR names a directory that cannot accept the load record, and every call is then refused', async () => {
       // Same EISDIR trick `runner-opencode-guard-attestation.test.ts` uses:
       // portable across this process's own uid, unlike a permission-bit
       // fixture.
@@ -264,7 +300,7 @@ describe('RP-680 Decision 8 — the plugin is inert when RIG_RUN_DIR is unset', 
       pending.push(runDir);
       await mkdir(path.join(runDir, ATTESTATION_FILE), { recursive: true });
 
-      await withRigRunDir(runDir, async () => {
+      await withAttemptDir(runDir, async () => {
         const definition = await loadLivePluginDefinition();
         const { ctx, registeredName, hook } = recordingFakeCtx();
 
@@ -287,7 +323,7 @@ describe('RP-680 Decision 8 — the plugin is inert when RIG_RUN_DIR is unset', 
       pending.push(runDir);
 
       const { pluginFilePath } = await setupFixtureCheckout();
-      await withRigRunDir(runDir, async () => {
+      await withAttemptDir(runDir, async () => {
         const mod = (await import(pathToFileURL(pluginFilePath).href)) as {
           default: { id: string; setup: (ctx: FakeCtx) => Promise<void> };
         };
@@ -330,7 +366,7 @@ describe('RP-680 Decision 8 — the plugin is inert when RIG_RUN_DIR is unset', 
       pending.push(runDir);
       await writeFile(path.join(runDir, ACCEPTANCE_FILE), '{}');
 
-      await withRigRunDir(runDir, async () => {
+      await withAttemptDir(runDir, async () => {
         const definition = await loadLivePluginDefinition();
         const { ctx, hook } = recordingFakeCtx();
         await definition.setup(ctx);
@@ -365,7 +401,7 @@ describe('RP-680 Decision 8 — the plugin is inert when RIG_RUN_DIR is unset', 
       pending.push(runDir);
       await writeFile(path.join(runDir, ACCEPTANCE_FILE), '{}');
 
-      await withRigRunDir(runDir, async () => {
+      await withAttemptDir(runDir, async () => {
         const definition = await loadLivePluginDefinition();
         const { ctx, hook } = recordingFakeCtx();
         await definition.setup(ctx);
@@ -406,7 +442,7 @@ describe('RP-680 Decision 8 — the plugin is inert when RIG_RUN_DIR is unset', 
       // every other `loadError`-adjacent test above.
       await writeFile(path.join(runDir, ACCEPTANCE_FILE), '{}');
 
-      await withRigRunDir(runDir, async () => {
+      await withAttemptDir(runDir, async () => {
         const definition = await loadLivePluginDefinition();
         const { ctx, registeredName, hook } = recordingFakeCtx();
 
@@ -493,7 +529,7 @@ describe('RP-680 Decision 8 — the plugin is inert when RIG_RUN_DIR is unset', 
       const { pluginFilePath } = await setupFixtureCheckoutWithRealGuards();
       const worktreeDir = await freshWorktreeDir();
 
-      await withRigRunDir(runDir, async () => {
+      await withAttemptDir(runDir, async () => {
         const mod = await importPluginWithWorktree(pluginFilePath, worktreeDir);
         const { ctx, hook } = recordingFakeCtx();
         await mod.default.setup(ctx);
@@ -522,7 +558,7 @@ describe('RP-680 Decision 8 — the plugin is inert when RIG_RUN_DIR is unset', 
         const { pluginFilePath } = await setupFixtureCheckoutWithRealGuards();
         const worktreeDir = await freshWorktreeDir();
 
-        await withRigRunDir(runDir, async () => {
+        await withAttemptDir(runDir, async () => {
           const mod = await importPluginWithWorktree(pluginFilePath, worktreeDir);
           const { ctx, hook } = recordingFakeCtx();
           await mod.default.setup(ctx);

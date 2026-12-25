@@ -106,7 +106,7 @@ const FAKE_OPENCODE = [
   "import path from 'node:path';",
   '',
   'const args = process.argv.slice(2);',
-  "const runDir = process.env.RIG_RUN_DIR ?? '';",
+  "const runDir = process.env.RIG_OPENCODE_ATTEMPT_DIR ?? '';",
   'let info = {};',
   'try {',
   "  info = JSON.parse(readFileSync(path.join(path.dirname(path.dirname(process.argv[1])), 'attempt', '.fixture-info.json'), 'utf8'));",
@@ -123,8 +123,8 @@ const FAKE_OPENCODE = [
   '}',
   '',
   // The real plugin host loads into ANY opencode subcommand, not only
-  // `run`, as long as the environment carries RIG_RUN_DIR — and it does so
-  // before the subcommand's own output is produced. `run` keeps its own
+  // `run`, as long as the environment carries RIG_OPENCODE_ATTEMPT_DIR — and
+  // it does so before the subcommand's own output is produced. `run` keeps its own
   // write below (guarded by info.writeLoadRecord, so the no-load-record
   // scenario still sees none) — this universal write is for every OTHER
   // subcommand only, so a clean attempt never gets two load records for
@@ -558,7 +558,7 @@ const invokeExec = (fx: Awaited<ReturnType<typeof buildFixture>>): Promise<Run> 
   });
 
 // Literal, independent of the production module's own export (which this
-// file never imports) — Decision 8's closed, eleven-name session
+// file never imports) — Decision 8's closed, twelve-name session
 // environment, spelled out here so a mutation of the production list alone
 // cannot make this test agree with it by construction.
 const OPENCODE_SESSION_ENV_NAMES_FOR_ASSERTION = [
@@ -572,6 +572,7 @@ const OPENCODE_SESSION_ENV_NAMES_FOR_ASSERTION = [
   'XDG_STATE_HOME',
   'XDG_CACHE_HOME',
   'RIG_RUN_DIR',
+  'RIG_OPENCODE_ATTEMPT_DIR',
   'GIT_CONFIG_GLOBAL',
 ];
 
@@ -671,7 +672,7 @@ describe('RP-680 — opencode-dispatch.mjs "exec" CLI entry (Decision 8)', () =>
     expect(await readIfWritten(fx.runInvokedMarker)).toBe(NOT_WRITTEN);
   });
 
-  // The plugin host loads in every opencode subcommand that sees RIG_RUN_DIR.
+  // The plugin host loads in every opencode subcommand that sees RIG_OPENCODE_ATTEMPT_DIR.
   it('the version check alone — the first before-start call — must never write a load record into the attempt directory before run is ever spawned', async (ctx) => {
     skipUnless(ctx, onlyOnDarwinArm64().ok, onlyOnDarwinArm64().reason);
     const fx = await buildFixture('bad-version');

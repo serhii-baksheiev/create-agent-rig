@@ -782,6 +782,7 @@ const passingPorts = () => {
       XDG_STATE_HOME: 'x',
       XDG_CACHE_HOME: 'x',
       RIG_RUN_DIR: 'x',
+      RIG_OPENCODE_ATTEMPT_DIR: 'x',
       GIT_CONFIG_GLOBAL: 'x',
     },
   };
