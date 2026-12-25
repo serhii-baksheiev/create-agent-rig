@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
+import { skipUnless } from '../helpers/env.js';
 import { removeFixture } from '../helpers/remove-fixture.js';
 
 // RP-521 — review rounds are evidence of work that was actually launched, not
@@ -243,8 +244,11 @@ fs.writeFileSync = function(file, ...args) {
     let observedJournalWaits = 0;
     try {
       const progress = process.env.RP521_PROGRESS;
-      let deadline = Date.now() + ${inactivityDeadlineMs};
-      while (!fs.existsSync(process.env.RP521_RESUME) && Date.now() < deadline) {
+      // Counted in polls, not clock time, so a stall of the whole machine
+      // costs one poll rather than the window.
+      const pollMs = 10;
+      let idleMs = 0;
+      while (!fs.existsSync(process.env.RP521_RESUME) && idleMs < ${inactivityDeadlineMs}) {
         // One positional read: readFileSync reads to EOF and can join the old
         // value with the rewritten one ("9" then "0" parsed as 90).
         let journalWaits = 0;
@@ -262,9 +266,10 @@ fs.writeFileSync = function(file, ...args) {
           if (maxJournalWaits === 0 || journalWaits > maxJournalWaits) {
             throw new Error('counter write barrier exceeded journal lock bound');
           }
-          deadline = Date.now() + ${inactivityDeadlineMs};
+          idleMs = 0;
         }
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, pollMs);
+        idleMs += pollMs;
       }
       if (!fs.existsSync(process.env.RP521_RESUME)) throw new Error('counter write barrier timed out');
     } catch (error) {
@@ -307,6 +312,7 @@ syncBuiltinESMExports();
     const exit = new Promise<number | null>((resolve) => child.once('close', resolve));
 
     return {
+      child,
       marker,
       progress,
       resume,
@@ -2571,6 +2577,31 @@ syncBuiltinESMExports();
     expect(Atomics.wait).toBe(originalWait);
     expect(evidenceAfter).toBe(evidenceBefore);
     expect(await counterAt(value.configPath, value.branch)).toBe(1);
+  });
+
+  it('a pause of the barrier process longer than its inactivity window does not time it out', async (ctx) => {
+    skipUnless(ctx, process.platform !== 'win32', 'win32 has no SIGSTOP');
+    const value = await newFixture(2);
+    const runDir = await mkdtemp(path.join(tmpdir(), 'rp688-barrier-pause-'));
+    roots.push(runDir);
+    const env = { ...process.env, RIG_RUN_DIR: runDir };
+    const args = ['gate-round', '--branch', value.branch, '--config', value.configPath];
+    const barrier = await startCounterWriteBarrier({
+      value,
+      actionArgs: [...args, '--reserve'],
+      env,
+      inactivityDeadlineMs: 1_000,
+      maxJournalWaits: 0,
+    });
+    await waitForFile(barrier.marker);
+
+    barrier.child.kill('SIGSTOP');
+    await new Promise((resolve) => setTimeout(resolve, 1_500));
+    barrier.child.kill('SIGCONT');
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    await writeFile(barrier.resume, 'continue');
+
+    expect(await barrier.exit, barrier.stderr.join('')).toBe(0);
   });
 
   it('times out without progress or resume and leaves its token and counter lock reusable', async () => {
