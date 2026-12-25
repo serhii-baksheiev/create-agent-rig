@@ -1,0 +1,82 @@
+[
+  {
+    "pr": 561,
+    "merge": "80868debde16a7d13363ef58dec8e7af73fae709",
+    "parent": "b3e619d642e0c52c7b8445b1f3455274fcebc3bd",
+    "files": 2,
+    "insertions": 62,
+    "deletions": 2
+  },
+  {
+    "pr": 589,
+    "merge": "6e5b2612b4b25cefb514d3e38ca30c5edfbc2991",
+    "parent": "e52689c0edf35827dbda98c51043fc45f7467cf6",
+    "files": 2,
+    "insertions": 98,
+    "deletions": 8
+  },
+  {
+    "pr": 567,
+    "merge": "b7f3eeb6424a1d7c26d42ac5d311f1b51158edbe",
+    "parent": "cb57143ea5704e36fb2a2f18cb75039b30908fea",
+    "files": 2,
+    "insertions": 208,
+    "deletions": 5
+  },
+  {
+    "pr": 541,
+    "merge": "dabb33d8a1ccc189456190a0f52d0d82685e4e99",
+    "parent": "4b11d7be02b13fa327ea9dd4e51efeb264168564",
+    "files": 2,
+    "insertions": 527,
+    "deletions": 26
+  },
+  {
+    "pr": 596,
+    "merge": "1a992c5cc7299af334c27b32351d85d5aae80141",
+    "parent": "09cb3e77926ae0cfbc88f2296042eaf53c0559a3",
+    "files": 1,
+    "insertions": 31,
+    "deletions": 0
+  },
+  {
+    "pr": 549,
+    "merge": "f1f264427940e4ab75c04ed3d5427171c494abd7",
+    "parent": "48732701e6c15a4d9d14a151b3e67f43f5ed3542",
+    "files": 1,
+    "insertions": 42,
+    "deletions": 5
+  },
+  {
+    "pr": 582,
+    "merge": "9a9184054b9dcbdaf1e76b5b94c875dbd2ced240",
+    "parent": "174049a891f6451aa9a64b601a09e059bd07f14f",
+    "files": 1,
+    "insertions": 50,
+    "deletions": 39
+  },
+  {
+    "pr": 623,
+    "merge": "3a21cc650bb721e8aede3919cb3755fd3e57d33b",
+    "parent": "466c80c8925d14ebc20f0cd40619d87ea8a17ca6",
+    "files": 1,
+    "insertions": 12,
+    "deletions": 17
+  },
+  {
+    "pr": 554,
+    "merge": "a6a1796aca732c1e21492cebc1e5b6210e3d0468",
+    "parent": "460fb71a1f82b7d2e99d7355fa4a9f9659189056",
+    "files": 1,
+    "insertions": 21,
+    "deletions": 11
+  },
+  {
+    "pr": 539,
+    "merge": "4b11d7be02b13fa327ea9dd4e51efeb264168564",
+    "parent": "e8f2826d82e8516877f3dc163490bdbf9287bc03",
+    "files": 1,
+    "insertions": 123,
+    "deletions": 49
+  }
+]

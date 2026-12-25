@@ -54,6 +54,24 @@ re-lists its decision or boundary ids — pinned in the same file › "does not
 re-list any decision or boundary id — it points at the module instead of
 duplicating it".
 
+## What an owner decision changes
+
+No mechanism checks the three rules in this list; a session follows them and a
+reviewer reads for them.
+
+- An owner may change approved scope, policy or threat model going forward,
+  through the governed process. The change is recorded, and review then reads
+  the work against the new statement.
+- An owner decision does not convert a failing mandatory check into a passing
+  one, or invalid evidence into valid evidence.
+- The exits from a failing gate are: fix the cause, change the check through a
+  reviewed change, or stop.
+
+A delegate may disposition non-blocking findings and may not accept unresolved
+blocking risk: a blocking verdict escalates the item under delegated authority
+too — the generator's `test/template/stop-class.test.ts` (absent in a generated
+rig) › "work-blocked resolves to escalate-item under every authority".
+
 ## Stop classes
 
 The opt-in workflow layer sorts each stop it catalogues into a decision the

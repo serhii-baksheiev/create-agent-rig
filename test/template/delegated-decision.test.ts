@@ -272,6 +272,33 @@ describe('delegated-decision.mjs record — refusals write nothing and journal n
     },
   );
 
+  // An unknown id is refused too, with another message: only the boundary
+  // message shows the contract names these.
+  const NEW_NON_DELEGABLE = [
+    'own-authority-expansion',
+    'hard-resource-ceiling',
+    'trust-boundary-expansion',
+  ];
+  it.each(NEW_NON_DELEGABLE)(
+    'refuses the new non-delegable boundary id (%s) specifically as a boundary that stays with the owner, even under a delegated authority',
+    async (decisionId) => {
+      const { dir, env } = await delegatedFixture();
+      const result = await runCli(
+        recordArgs({ ticket: 'RP-1', decision: decisionId, summary: 'ok' }),
+        dir,
+        env,
+      );
+      expect(result.code, result.out).toBe(1);
+      expect(result.out, 'the CLI crashed on import rather than refusing').not.toMatch(
+        /Cannot find module|MODULE_NOT_FOUND/,
+      );
+      expect(result.out).toContain(
+        `"${decisionId}" is a boundary that stays with the owner regardless of delegation.`,
+      );
+      await expect(readFile(decisionsFile(dir, 'RP-1'), 'utf8')).rejects.toThrow();
+    },
+  );
+
   it('refuses a decision id the contract does not name at all, naming it', async () => {
     const { dir, env } = await delegatedFixture();
     const result = await runCli(

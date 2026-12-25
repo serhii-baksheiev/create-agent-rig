@@ -607,6 +607,37 @@ describe('RP-680 — runOpencodeExec handles the child process defensively', () 
   }, 5000);
 });
 
+describe('RP-689 — the acceptance poll stops as soon as the child has exited, instead of waiting out acceptanceTimeoutMs', () => {
+  it('a child that exits immediately with no stdout output at all ends the wait promptly, well under a generous acceptanceTimeoutMs', async () => {
+    const { runOpencodeExec } = await load();
+    const fixture = await buildFixture();
+    let child: ChildProcess | undefined;
+    const ports = basePorts(fixture, (_argv, options) => {
+      // No attestation written, no stdout line at all — `firstLineArrived`
+      // never becomes true, so only the child's own exit (never a stdout
+      // line) can end this wait early.
+      child = startFixtureChild([], { exitCode: 0 }, options);
+      return child;
+    });
+    const started = Date.now();
+
+    const result = await runOpencodeExec({
+      ...baseOptions(fixture, ports),
+      // A deliberately large, generous window: the assertion below checks
+      // the call returns in a small fraction of it, never a tight sleep
+      // racing the implementation's own poll interval.
+      acceptanceTimeoutMs: 5000,
+      sessionTimeoutMs: 8000,
+    });
+    const elapsedMs = Date.now() - started;
+
+    expect(result.ok).toBe(false);
+    // 3500ms of a 5000ms window: slower than the original 1500ms margin, so
+    // a loaded CI machine still passes without hiding a real regression.
+    expect(elapsedMs).toBeLessThan(3500);
+  }, 10_000);
+});
+
 describe('RP-680 — a session that keeps working well past acceptance before exiting cleanly still succeeds', () => {
   it('a child alive ~600ms after acceptance, then exiting 0 with a clean stream, is reported ok: true', async () => {
     const { runOpencodeExec } = await load();
@@ -1297,6 +1328,48 @@ describe('RP-680 — session HOME/XDG directories are mkdtemp-created for every 
   });
 });
 
+describe('RP-689 — a checkout or worktree directory gone before isRealPathInside resolves it holds, rather than throwing', () => {
+  it('a checkout directory removed before the call resolves with a named opencode- hold, never rejecting', async () => {
+    const { runOpencodeExec } = await load();
+    const fixture = await buildFixture();
+    const spawnCalls: unknown[] = [];
+    const ports = basePorts(fixture, (...args) => {
+      spawnCalls.push(args);
+      return startFixtureChild([]);
+    });
+
+    await removeFixture(fixture.checkoutDir);
+
+    const result = await runOpencodeExec(baseOptions(fixture, ports));
+
+    expect(result.ok).toBe(false);
+    expect(typeof (result as { reason: unknown }).reason).toBe('string');
+    const [reasonWord] = (result as { reason: string }).reason.split(': ');
+    expect(reasonWord).toBe('opencode-session-home-check-failed');
+    expect(spawnCalls).toEqual([]);
+  });
+
+  it('a worktree directory removed before the call resolves with a named opencode- hold, never rejecting', async () => {
+    const { runOpencodeExec } = await load();
+    const fixture = await buildFixture();
+    const spawnCalls: unknown[] = [];
+    const ports = basePorts(fixture, (...args) => {
+      spawnCalls.push(args);
+      return startFixtureChild([]);
+    });
+
+    await removeFixture(fixture.worktree);
+
+    const result = await runOpencodeExec(baseOptions(fixture, ports));
+
+    expect(result.ok).toBe(false);
+    expect(typeof (result as { reason: unknown }).reason).toBe('string');
+    const [reasonWord] = (result as { reason: string }).reason.split(': ');
+    expect(reasonWord).toBe('opencode-session-home-check-failed');
+    expect(spawnCalls).toEqual([]);
+  });
+});
+
 describe('RP-680 — a second load record appearing after acceptance holds the attempt after the session', () => {
   it('one accepted load record, a second one appended 20ms into the session, a clean exit — still holds', async () => {
     const { runOpencodeExec } = await load();
@@ -1438,6 +1511,48 @@ describe('RP-680 — an attestation file over the size cap is read as unparseabl
 
     expect(result).toEqual({ ok: false, reason: 'opencode-attestation-unparseable' });
     expect(elapsedMs).toBeLessThan(2000);
+  });
+});
+
+describe('RP-689 — a SIGTERM observed during one before-start step must stop the NEXT one, not only the final pre-spawn check', () => {
+  it('a signal flipped from inside the first exec call never reaches a later before-start port, and spawn is never called', async () => {
+    const { runOpencodeExec } = await load();
+    const fixture = await buildFixture();
+    const spawnCalls: unknown[] = [];
+    const ports = basePorts(fixture, (...args) => {
+      spawnCalls.push(args);
+      return startFixtureChild([]);
+    });
+
+    const signal: { terminated: boolean; stop: (() => void) | null } = {
+      terminated: false,
+      stop: null,
+    };
+    const execCalls: string[] = [];
+    const baseExec = ports.exec;
+    // A SYNCHRONOUS port: it returns its ordinary ok result immediately, and
+    // only SCHEDULES the flip for later, through setImmediate — the signal
+    // is not actually true yet by the time this call returns.
+    ports.exec = (argv: string[]) => {
+      const joined = argv.join(' ');
+      execCalls.push(joined);
+      if (execCalls.length === 1) {
+        setImmediate(() => {
+          signal.terminated = true;
+        });
+      }
+      return baseExec(argv);
+    };
+
+    const result = await runOpencodeExec({ ...baseOptions(fixture, ports), signal });
+
+    expect(result.ok).toBe(false);
+    // The one call that scheduled the flip is allowed to have already run —
+    // nothing before it could have seen the signal. No OTHER before-start
+    // port call (the second, third or fourth exec call, or either git call)
+    // may ever follow it.
+    expect(execCalls).toEqual(['opencode --version --standalone']);
+    expect(spawnCalls).toEqual([]);
   });
 });
 

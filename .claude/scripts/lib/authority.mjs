@@ -53,7 +53,7 @@ export const DELEGABLE_DECISIONS = Object.freeze([
   ),
   decision(
     'elevated-change-acceptance',
-    'Accept a change that is Tier 2 only because it reaches a declared elevated path — none of the change kinds the autonomy rules list under Tier 2 — after the full review and check flow.',
+    'Accept a change that is Tier 2 only because it reaches a declared elevated path — it is none of the change kinds the autonomy rules list under Tier 2 and crosses none of the non-delegable boundaries — after the full review and check flow.',
   ),
   decision('merge', 'Merge a change whose required reviews and required checks passed for its exact head.'),
   decision(
@@ -77,6 +77,15 @@ export const NON_DELEGABLE_BOUNDARIES = Object.freeze([
     'A fact outside the repository the controller cannot change — quota, outage, missing access or credential.',
   ),
   decision('publication', 'Irreversible external publication — a package registry, a release, a tag.'),
+  decision('own-authority-expansion', 'Expansion of an agent’s own authority.'),
+  decision(
+    'hard-resource-ceiling',
+    'Bypassing or changing a configured hard resource ceiling — a cap, a limit, a timeout bound, a rerun rule. A gate round inside options.maxDelegatedRounds is within that ceiling.',
+  ),
+  decision(
+    'trust-boundary-expansion',
+    'Expansion of a credential or execution trust boundary — permission mode, hook trust, sandbox settings.',
+  ),
 ]);
 
 /** Exactly `undefined`/`null` default to `owner`; `owner`/`delegated` read as themselves; anything else is `unknown`. */

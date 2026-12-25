@@ -11,8 +11,7 @@ import { removeFixture } from '../helpers/remove-fixture.js';
 import { stubCommand } from '../helpers/stub-command.js';
 
 /**
- * RP-680 — `runner.mjs`'s CLI wiring records `effectStarted.harness` from
- * `config.harness`, instead of the literal `'claude'` it writes today.
+ * RP-680 — the attempt record names the harness from `config.harness`.
  * Limit: the runner gate is macOS-only (elsewhere this file only confirms
  * the gate refuses); the fixture reads the attempt record mid-flight,
  * before `reconcileTerminal` deletes it, and lets the runner exit on its own.
@@ -316,12 +315,7 @@ describe("RP-680 — an OpenCode dispatcher hold is recorded as opencode-hold, c
 });
 
 describe('RP-680 — a dispatcher reason outside the opencode- prefix pattern is never surfaced as dispatcherReason', () => {
-  // `runner.mjs` statically imports `buildOpencodeArgv`/`exceedsOpencodeCeiling`
-  // from this module at its own startup — a replacement that unconditionally
-  // ran its hold instead of exporting them would exit the runner itself on
-  // import. Guarded the same way the real file's own CLI entry is: only when
-  // this file is run directly (`node opencode-dispatch.mjs exec ...`), never
-  // on import.
+  // The runner loads this module on start, so the fake holds only when run directly.
   const writeFakeDispatcher = (root: string, stderrText: string): Promise<void> =>
     writeFile(
       path.join(root, '.claude', 'scripts', 'runner', 'opencode-dispatch.mjs'),

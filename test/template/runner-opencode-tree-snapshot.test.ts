@@ -1,9 +1,10 @@
+import { execFile, execFileSync } from 'node:child_process';
 import { chmod, mkdir, mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
-import { modeBitsDeny, skipUnless } from '../helpers/env.js';
+import { fifosAvailable, modeBitsDeny, skipUnless } from '../helpers/env.js';
 import { removeFixture } from '../helpers/remove-fixture.js';
 
 /**
@@ -348,5 +349,69 @@ describe('listFilesUnder stops at its file cap', () => {
 
     await writeFile(path.join(dir, 'one-more.js'), '');
     expect(listFilesUnder(root, '.opencode')).toBeNull();
+  });
+});
+
+describe('listFilesUnder bounds directories with their own counter at the same limit', () => {
+  it('4096 empty subdirectories are allowed, one more holds (null)', async () => {
+    const { listFilesUnder } = await load();
+    const root = await tempDir('rig-opencode-tree-dir-edge-');
+    const base = path.join(root, '.opencode');
+    await mkdir(base, { recursive: true });
+    await Promise.all(Array.from({ length: 4096 }, (_, i) => mkdir(path.join(base, `d${i}`))));
+    expect(listFilesUnder(root, '.opencode')).toEqual([]);
+
+    await mkdir(path.join(base, 'one-more'));
+    expect(listFilesUnder(root, '.opencode')).toBeNull();
+  });
+
+  it('a tree of 5000 empty subdirectories and zero files holds (null), never an empty list', async () => {
+    const { listFilesUnder } = await load();
+    const root = await tempDir('rig-opencode-tree-dir-cap-');
+    const base = path.join(root, '.opencode');
+    await mkdir(base, { recursive: true });
+    const DIR_COUNT = 5000;
+    await Promise.all(Array.from({ length: DIR_COUNT }, (_, i) => mkdir(path.join(base, `d${i}`))));
+
+    expect(listFilesUnder(root, '.opencode')).toBeNull();
+  });
+});
+
+// Opening a FIFO with no writer blocks. The probe runs in a child process with
+// a timeout, so a hang fails the assertion instead of hanging this worker.
+const SNAPSHOT_FIFO_PROBE = [
+  "import { pathToFileURL } from 'node:url';",
+  'const [, , modulePath, root, relPath] = process.argv;',
+  'const { snapshotFileHashes } = await import(pathToFileURL(modulePath).href);',
+  'const result = snapshotFileHashes({ root, paths: [relPath] });',
+  'process.stdout.write(JSON.stringify(result));',
+].join('\n');
+const SNAPSHOT_FIFO_PROBE_TIMEOUT_MS = 2000;
+
+describe('RP-689 — snapshotFileHashes never blocks on a guarded path that is a FIFO', () => {
+  it('a FIFO at the guarded path returns promptly, marked unreadable, rather than blocking indefinitely', async (ctx) => {
+    skipUnless(ctx, fifosAvailable().ok, fifosAvailable().reason);
+    const root = await tempDir('rig-opencode-snapshot-fifo-');
+    execFileSync('mkfifo', [path.join(root, 'pipe')]);
+    const probeScript = path.join(root, 'probe.mjs');
+    await writeFile(probeScript, SNAPSHOT_FIFO_PROBE, 'utf8');
+    const dispatchModulePath = path.join(runnerDir, 'opencode-dispatch.mjs');
+
+    const outcome = await new Promise<{ timedOut: boolean; stdout: string }>((resolveOuter) => {
+      execFile(
+        process.execPath,
+        [probeScript, dispatchModulePath, root, 'pipe'],
+        { timeout: SNAPSHOT_FIFO_PROBE_TIMEOUT_MS, maxBuffer: 64 * 1024 },
+        (error, stdout) => {
+          resolveOuter({
+            timedOut: Boolean((error as { killed?: boolean } | null)?.killed),
+            stdout,
+          });
+        },
+      );
+    });
+
+    expect(outcome.timedOut).toBe(false);
+    expect(JSON.parse(outcome.stdout).pipe).toMatch(/^unreadable:/);
   });
 });
