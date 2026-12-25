@@ -460,7 +460,7 @@ describe("RP-689 — an opencode hold's terminal record carries the usage held-s
         '  const idx = process.argv.indexOf("--attempt-dir");\n' +
         '  const dir = process.argv[idx + 1];\n' +
         `  writeFileSync(path.join(dir, 'held-session.json'), ${JSON.stringify(
-          JSON.stringify({ reason: 'opencode-held-session-test-reason', usage }),
+          JSON.stringify({ usage }),
         )});\n` +
         `  process.stderr.write(${JSON.stringify(stderrText)});\n` +
         '  process.exit(3);\n' +

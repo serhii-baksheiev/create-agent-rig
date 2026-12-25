@@ -315,9 +315,33 @@ describe('RP-689 client.digestMissing — usage read from a held-session.json in
     const client = clientOf(OPENCODE_CONFIG);
     const dir = await attemptDir();
     const usage = { source: 'steps', numTurns: 2, costUsd: 0.25 };
-    await writeHeldSession(dir, JSON.stringify({ reason: 'max-turns-exceeded', usage }));
+    await writeHeldSession(dir, JSON.stringify({ usage }));
 
     expect(client.digestMissing({ tail: 'opencode-timeout' }, dir)).toEqual({
+      outcome: 'hold',
+      reason: 'opencode-hold',
+      dispatcherReason: 'opencode-timeout',
+      usage,
+    });
+  });
+
+  it.each([
+    [
+      'an unknown field, a string, a null and an overflowing number beside known ones',
+      '{"usage":{"source":"steps","input":7,"output":"9","reasoning":null,"costUsd":1e999,"note":"x","numTurns":2}}',
+      { source: 'steps', input: 7, numTurns: 2 },
+    ],
+    [
+      'every other field when the source is "none"',
+      '{"usage":{"source":"none","input":7,"note":"x"}}',
+      { source: 'none' },
+    ],
+  ])('drops %s', async (_title, content, usage) => {
+    const { clientOf } = await load();
+    const dir = await attemptDir();
+    await writeHeldSession(dir, content);
+
+    expect(clientOf(OPENCODE_CONFIG).digestMissing({ tail: 'opencode-timeout' }, dir)).toEqual({
       outcome: 'hold',
       reason: 'opencode-hold',
       dispatcherReason: 'opencode-timeout',
@@ -330,7 +354,7 @@ describe('RP-689 client.digestMissing — usage read from a held-session.json in
     const client = clientOf(OPENCODE_CONFIG);
     const dir = await attemptDir();
     const usage = { source: 'none' };
-    await writeHeldSession(dir, JSON.stringify({ reason: 'opencode-child-exit-1', usage }));
+    await writeHeldSession(dir, JSON.stringify({ usage }));
 
     expect(client.digestMissing({}, dir)).toEqual({
       outcome: 'hold',
@@ -382,7 +406,7 @@ describe('RP-689 client.digestMissing — usage read from a held-session.json in
     const { clientOf } = await load();
     const client = clientOf(OPENCODE_CONFIG);
     const dir = await attemptDir();
-    await writeHeldSession(dir, JSON.stringify({ reason: 'r', usage: 'steps' }));
+    await writeHeldSession(dir, JSON.stringify({ usage: 'steps' }));
 
     expect(client.digestMissing({}, dir)).toEqual({
       outcome: 'hold',
@@ -395,7 +419,7 @@ describe('RP-689 client.digestMissing — usage read from a held-session.json in
     const { clientOf } = await load();
     const client = clientOf(OPENCODE_CONFIG);
     const dir = await attemptDir();
-    await writeHeldSession(dir, JSON.stringify({ reason: 'r', usage: { source: 'bogus' } }));
+    await writeHeldSession(dir, JSON.stringify({ usage: { source: 'bogus' } }));
 
     expect(client.digestMissing({}, dir)).toEqual({
       outcome: 'hold',
@@ -410,7 +434,7 @@ describe('RP-689 client.digestMissing — usage read from a held-session.json in
     const client = clientOf(OPENCODE_CONFIG);
     const dir = await attemptDir();
     const realFile = path.join(dir, 'held-session-real.json');
-    await writeFile(realFile, JSON.stringify({ reason: 'r', usage: { source: 'none' } }), 'utf8');
+    await writeFile(realFile, JSON.stringify({ usage: { source: 'none' } }), 'utf8');
     await symlink(realFile, path.join(dir, 'held-session.json'));
 
     expect(client.digestMissing({}, dir)).toEqual({
@@ -425,10 +449,7 @@ describe('RP-689 client.digestMissing — usage read from a held-session.json in
     const client = clientOf(OPENCODE_CONFIG);
     const dir = await attemptDir();
     const usage = { source: 'steps', numTurns: 1 };
-    await writeHeldSession(
-      dir,
-      JSON.stringify({ reason: 'r', usage, padding: 'x'.repeat(70 * 1024) }),
-    );
+    await writeHeldSession(dir, JSON.stringify({ usage, padding: 'x'.repeat(70 * 1024) }));
 
     expect(client.digestMissing({}, dir)).toEqual({
       outcome: 'hold',
@@ -441,10 +462,7 @@ describe('RP-689 client.digestMissing — usage read from a held-session.json in
     const { clientOf } = await load();
     const client = clientOf(CLAUDE_CONFIG);
     const dir = await attemptDir();
-    await writeHeldSession(
-      dir,
-      JSON.stringify({ reason: 'r', usage: { source: 'steps', numTurns: 1 } }),
-    );
+    await writeHeldSession(dir, JSON.stringify({ usage: { source: 'steps', numTurns: 1 } }));
 
     expect(client.digestMissing(undefined, dir)).toEqual({
       outcome: 'hold',

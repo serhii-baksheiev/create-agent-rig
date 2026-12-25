@@ -1217,7 +1217,7 @@ export async function runOpencodeExec({
         const heldFile = join(attemptDir, 'held-session.json');
         rmSync(heldFile, { force: true });
         // `wx` never writes through a link left at this path.
-        writeFileSync(heldFile, JSON.stringify({ reason: result.reason, usage: usageOfOpencode(events) }), {
+        writeFileSync(heldFile, JSON.stringify({ usage: usageOfOpencode(events) }), {
           encoding: 'utf8',
           flag: 'wx',
         });

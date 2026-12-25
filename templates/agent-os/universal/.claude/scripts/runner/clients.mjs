@@ -45,7 +45,7 @@ const usageFromHeldSession = (attemptDir) => {
   try {
     // Windows has no O_NOFOLLOW, so the link check comes first.
     if (!lstatSync(path).isFile()) return undefined;
-    fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
   } catch {
     return undefined;
   }

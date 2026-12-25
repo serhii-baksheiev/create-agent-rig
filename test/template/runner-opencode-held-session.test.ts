@@ -12,7 +12,7 @@ import { removeFixture } from '../helpers/remove-fixture.js';
 /**
  * RP-689 — a dispatcher hold that happens after the OpenCode session process
  * was started writes `held-session.json` in the attempt directory, carrying
- * the hold's own reason and the usage seen before the hold.
+ * the usage seen before the hold.
  *
  * Fixture/port style duplicated from `runner-opencode-session.test.ts` —
  * this repository has no shared helper module for it (each file under
@@ -207,7 +207,6 @@ describe('RP-689 — a hold after the session process started writes held-sessio
 
     expect(result).toEqual({ ok: false, reason: 'max-turns-exceeded' });
     expect(readHeldSession(fixture)).toEqual({
-      reason: 'max-turns-exceeded',
       usage: {
         source: 'steps',
         input: 2,
@@ -234,7 +233,6 @@ describe('RP-689 — a hold after the session process started writes held-sessio
 
     expect(result).toEqual({ ok: false, reason: 'opencode-session-timeout' });
     expect(readHeldSession(fixture)).toEqual({
-      reason: 'opencode-session-timeout',
       usage: {
         source: 'steps',
         input: 1,
@@ -260,7 +258,6 @@ describe('RP-689 — a hold after the session process started writes held-sessio
 
     expect(result).toEqual({ ok: false, reason: 'opencode-child-exit-1' });
     expect(readHeldSession(fixture)).toEqual({
-      reason: 'opencode-child-exit-1',
       usage: NO_FINISHED_STEP_USAGE,
     });
   });
@@ -291,7 +288,6 @@ describe('RP-689 — a hold after the session process started writes held-sessio
 
     expect(result).toEqual({ ok: false, reason: 'opencode-call-record-tool-disallowed' });
     expect(readHeldSession(fixture)).toEqual({
-      reason: 'opencode-call-record-tool-disallowed',
       usage: {
         source: 'steps',
         input: 1,
@@ -362,7 +358,6 @@ describe('RP-689 — a held-session.json write failure never throws and never ch
     expect(result).toEqual({ ok: false, reason: 'opencode-child-exit-1' });
     expect(await readFile(target, 'utf8')).toBe('untouched');
     expect(JSON.parse(await readFile(heldSessionPath(fixture), 'utf8'))).toEqual({
-      reason: 'opencode-child-exit-1',
       usage: { source: 'none' },
     });
   });
@@ -405,7 +400,6 @@ describe('RP-689 — held-session.json never carries the opencode key, even when
     const rawText = readFileSync(heldSessionPath(fixture), 'utf8');
     expect(rawText.includes(keyValue)).toBe(false);
     expect(JSON.parse(rawText)).toEqual({
-      reason: 'opencode-key-in-stream',
       usage: NO_FINISHED_STEP_USAGE,
     });
   });
