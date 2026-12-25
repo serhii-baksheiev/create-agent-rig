@@ -401,7 +401,12 @@ a thing is there, the limits at the end say so by name.
   - The checkout's `.opencode/` tree holds exactly the files the runner
     layer ships there, and nothing else: no second plugin, no custom tool,
     no agent definition, no configuration file. Where the rig has an
-    install manifest, each file also has the hash the manifest records.
+    install manifest, each file also has the hash the manifest records. A
+    manifest the worktree has and the checkout does not holds the attempt
+    (`test/template/runner-opencode-exec.test.ts`, absent in a generated
+    rig, › "the checkout manifest deleted, with the worktree still holding
+    its own copy, holds opencode-checkout-tree-mismatch before any opencode
+    call").
   - The worktree's `.opencode/` tree, its `.claude/settings.json`, and the
     guard scripts that file wires with the modules they import, are
     byte-for-byte what the checkout has.
