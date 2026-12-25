@@ -6,14 +6,23 @@
  *
  *   node .claude/scripts/revalidate.mjs --point BEFORE_PR --ticket <id> [--base origin/master] [--config <queue.json>] [--json]
  *   node .claude/scripts/revalidate.mjs --point BEFORE_PR --owner-directed [--base origin/master] [--json]
+ *   node .claude/scripts/revalidate.mjs --point BEFORE_PR --runner-attempt <id> [--base origin/master] [--config <queue.json>] [--json]
  *
- * BEFORE_PR has two mutually exclusive modes and neither is inferred (RP-94):
+ * BEFORE_PR has three mutually exclusive modes and none is inferred. Two are for a session (RP-94):
  * `--ticket` for a branch that is an item's take-up, `--owner-directed` for
  * owner-directed work or a hotfix that has no item — the path `pr-ship` step 4
  * already named while step 1 could not execute it. Passing both, or neither,
  * is exit 1 — owner-directed-revalidation.test.ts › "refuses both modes at
  * once: exit 1, stderr only, nothing journaled" and › "refuses neither mode:
  * exit 1, and the message names both ways forward".
+ *
+ * `--runner-attempt` is for an item the runner owns. It compares the tracker
+ * item with the scope the runner stored in its attempt record, adds the
+ * `main:<path>` comparison below, and reads or writes no claim record —
+ * `test/template/runner-attempt-revalidation.test.ts` › "holds on a changed
+ * title, naming claim:scope as the ticketed path names it", › "holds when the
+ * default branch moved under a path the attempt touches, naming main:<path>"
+ * and › "writes no .rig/claims file either way".
  *
  * Owner-directed mode runs the `main:<path>` comparison below and nothing
  * else. It resolves no queue config, so no tracker or adapter is reached and
@@ -101,16 +110,16 @@
  * "re-reads each dependant's state, and names one the tracker no longer
  * offers") for the loop's write-back.
  *
- * `outcome --point <P> {--ticket <id> | --owner-directed} --action-changed
+ * `outcome --point <P> {--ticket <id> | --owner-directed | --runner-attempt <id>} --action-changed
  * true|false [--note …]` (AR-136, extended by RP-94) is the second half of the
  * evidence: after the re-read, it appends a `revalidation-outcome` record whose
  * `answers` is the seq of the latest matching `revalidation` at that point in
  * this run — the join a report needs, made by the writer rather than guessed by
  * the reader.
  *
- * **Which revalidation it matches depends on the mode, and the two never
+ * **Which revalidation it matches depends on the mode, and they never
  * cross.** `--ticket` matches by key and skips owner-directed detections
- * outright; `--owner-directed` matches by `mode`, because such a detection
+ * outright; `--runner-attempt` matches by key and mode; `--owner-directed` matches by `mode`, because such a detection
  * carries `ticket: null` and cannot be addressed by key — and a ticketed
  * `--ticket null` must not answer it either. Pinned in the generator's
  * `test/template/owner-directed-revalidation.test.ts` (absent in a generated
@@ -124,8 +133,8 @@
  * stable detection id and clears only the matching run-level hold — and only a
  * hold whose id it actually names, which is why an owner-directed outcome
  * cannot release a ticketed one. Exit 2 on `hold` or `unverifiable`, 0 on
- * `continue`, and 1 when the call cannot be acted on (unknown point, neither
- * mode or both, a base that is not a revision — or, on the paths that reach it,
+ * `continue`, and 1 when the call cannot be acted on (unknown point, no
+ * mode or several, a base that is not a revision — or, on the paths that reach it,
  * a queue config that does not resolve) — and then nothing is journalled,
  * because a refusal is not an answer.
  *
@@ -181,6 +190,8 @@ import { loadConfig, optionsWithPlanPath, resolveAdapter } from './queue/index.m
 import { projectRootOfConfig } from './queue/index.mjs';
 import {
   CLAIM_SCHEMA_VERSION,
+  SCOPE_FINGERPRINT_ALGORITHM,
+  openScopeFingerprintOf,
   revalidateClaim,
   targetShaOf,
   unverifiableResult,
@@ -188,6 +199,9 @@ import {
 } from './lib/claim-records.mjs';
 import { DEFAULT_SCAN_LIMIT, findSecretValues } from './lib/secrets.mjs';
 import { typedResolutionOf, typedResolutionsOf } from './lib/revalidation-evidence.mjs';
+// Never a static import: `runner/attempts.mjs` ships only in the runner
+// layer, this script in the workflow layer. Loaded dynamically, scoped to the
+// --runner-attempt branch below, which is the only caller.
 
 // Derived from the one source, never restated here (AR-137).
 export const POINTS = REVALIDATES;
@@ -201,6 +215,7 @@ const parseArgs = (argv) => {
     point: null,
     ticket: null,
     ownerDirected: false,
+    runnerAttempt: null,
     base: 'origin/master',
     config: null,
     json: false,
@@ -225,6 +240,13 @@ const parseArgs = (argv) => {
       const value = revisionOrNull(argv[++i]);
       if (value === null) args.bad = arg;
       else args.ticket = value;
+    }
+    else if (arg === '--runner-attempt') {
+      // Same defensive read as --ticket: the runner's own item id, never a
+      // value that could be read as another option.
+      const value = revisionOrNull(argv[++i]);
+      if (value === null) args.bad = arg;
+      else args.runnerAttempt = value;
     }
     else if (arg === '--config') args.config = argv[++i] ?? null;
     else if (arg === '--base') {
@@ -492,6 +514,77 @@ const ownerDirectedResult = ({ point, base, mergeBase, cited, changed, now, runD
   };
 };
 
+const RUNNER_ATTEMPT = 'runner-attempt';
+
+/**
+ * The BEFORE_PR verdict for an item the runner itself owns. Carries the SAME
+ * `main:<path>` drift decision the other two modes reach, plus a scope
+ * comparison against the baseline the runner stored at acquisition — never
+ * the `.rig/claims` file the ticketed path writes and reads: a runner
+ * attempt has no claim record, and this mode writes none.
+ */
+const runnerAttemptResult = ({ item, point, base, mergeBase, cited, changed, scopeMoved, now }) => {
+  const source = [...(scopeMoved ? ['claim:scope'] : []), ...changed.map((path) => `main:${path}`)];
+  const held = source.length > 0;
+  return {
+    schemaVersion: CLAIM_SCHEMA_VERSION,
+    id: createHash('sha256')
+      .update(JSON.stringify({ mode: RUNNER_ATTEMPT, point, ticket: item, mergeBase, source }))
+      .digest('hex'),
+    ticket: item,
+    mode: RUNNER_ATTEMPT,
+    point,
+    checkpoint: point,
+    result: held ? 'CHANGED' : 'CURRENT',
+    changed: held,
+    source,
+    action: held ? 'hold' : 'continue',
+    movedFingerprintSet: scopeMoved ? ['scope'] : [],
+    sourcePointer: null,
+    evidence: { claim: `runner attempt scope baseline for ${item}` },
+    observedAt: now,
+    main: { base, mergeBase, cited, changed },
+  };
+};
+
+/**
+ * The UNVERIFIABLE verdict for `--runner-attempt`: the item was not found, or
+ * the attempt record this mode compares against is missing, unreadable, or
+ * carries no scope baseline at all, or the tracker could not be read. Never
+ * the shared `readAdapter`: its result carries no `mode`, so a ticketed
+ * outcome would answer it.
+ */
+const runnerAttemptUnverifiable = ({ item, point, reason, identity, now }) => ({
+  schemaVersion: CLAIM_SCHEMA_VERSION,
+  id: createHash('sha256')
+    .update(JSON.stringify({ mode: RUNNER_ATTEMPT, point, ticket: item, identity }))
+    .digest('hex'),
+  ticket: item,
+  mode: RUNNER_ATTEMPT,
+  point,
+  checkpoint: point,
+  result: 'UNVERIFIABLE',
+  changed: null,
+  source: [],
+  action: 'unverifiable',
+  movedFingerprintSet: [],
+  sourcePointer: null,
+  evidence: { error: reason },
+  observedAt: now,
+  main: { base: null, mergeBase: null, cited: [], changed: [] },
+});
+
+// `openScopeFingerprintOf` always produces this shape and algorithm; a
+// stored baseline that does not is malformed, not merely "not computed".
+const isValidScopeBaseline = (value) =>
+  value !== null &&
+  typeof value === 'object' &&
+  value.scope !== null &&
+  typeof value.scope === 'object' &&
+  typeof value.scope.value === 'string' &&
+  value.scope.value !== '' &&
+  value.scope.algorithm === SCOPE_FINGERPRINT_ALGORITHM;
+
 /** Every adapter call in this script goes through here, or it can still crash. */
 const readAdapter = async (operation, read, context) => {
   try {
@@ -524,19 +617,39 @@ if (invokedDirectly()) {
   if (!known.includes(args.point)) {
     refuse(`unknown point: ${args.point ?? '(none)'}. This script knows ${known.join(', ')}.`);
   }
-  // RP-94. BEFORE_PR has two modes, and neither is ever inferred. `pr-ship`
+  // RP-94. BEFORE_PR modes are never inferred. `pr-ship`
   // already named owner-directed work with no item as a legitimate path while
   // this script refused every call without `--ticket`, so that path could not
   // be walked at all. The mode is now stated at the call site — silence is a
   // refusal, not a default, because a mode chosen by absence is a mode nobody
   // reviewed.
+  if (args.runnerAttempt && args.ticket) {
+    refuse(
+      '--runner-attempt and --ticket are mutually exclusive: an item the runner owns is ' +
+        "revalidated with --runner-attempt alone, never the item's own --ticket take-up. " +
+        'Pass exactly one.',
+    );
+  }
+  if (args.runnerAttempt && args.ownerDirected) {
+    refuse(
+      '--runner-attempt and --owner-directed are mutually exclusive: a runner-owned item is ' +
+        'not owner-directed work. Pass exactly one.',
+    );
+  }
   if (args.ticket && args.ownerDirected) {
     refuse(
       '--ticket and --owner-directed are mutually exclusive: a branch that is an item\'s ' +
         'take-up is not owner-directed work. Pass exactly one.',
     );
   }
-  if (args.ownerDirected) {
+  if (args.runnerAttempt) {
+    if (args.point !== 'BEFORE_PR') {
+      refuse(
+        `--runner-attempt is a BEFORE_PR mode only; ${args.point} compares the claim record ` +
+          'itself and still needs --ticket.',
+      );
+    }
+  } else if (args.ownerDirected) {
     if (args.point !== 'BEFORE_PR') {
       refuse(
         `--owner-directed is a BEFORE_PR mode only; ${args.point} compares the claim record ` +
@@ -571,11 +684,22 @@ if (invokedDirectly()) {
     // returned had no way to be answered at all: the skill's stated exit-2
     // remedy was a command the script refused, which is the same shape of
     // contradiction RP-94 exists to remove.
-    const subject = args.ownerDirected ? `${OWNER_DIRECTED} work` : args.ticket;
-    const matchesSubject = (event) =>
-      args.ownerDirected
+    // A runner-attempt detection carries its item as a real ticket string
+    // (unlike owner-directed, which carries none), so it is addressed by key
+    // AND mode — mode alone would also match a ticketed detection naming the
+    // same item, which must stay unanswerable by this selector and vice
+    // versa (neither mode ever crosses).
+    const subject = args.runnerAttempt ?? (args.ownerDirected ? `${OWNER_DIRECTED} work` : args.ticket);
+    const matchesSubject = (event) => {
+      if (args.runnerAttempt) {
+        return event.data?.mode === RUNNER_ATTEMPT && String(event.data?.ticket) === String(args.runnerAttempt);
+      }
+      return args.ownerDirected
         ? event.data?.mode === OWNER_DIRECTED
-        : event.data?.mode !== OWNER_DIRECTED && String(event.data?.ticket) === String(args.ticket);
+        : event.data?.mode !== OWNER_DIRECTED &&
+            event.data?.mode !== RUNNER_ATTEMPT &&
+            String(event.data?.ticket) === String(args.ticket);
+    };
     const resolutions = args.detection === undefined ? null : typedResolutionsOf(events);
     const target =
       args.detection === undefined
@@ -597,7 +721,10 @@ if (invokedDirectly()) {
                 (event.data?.checkpoint ?? event.data?.point) !== args.point ||
                 !matchesSubject(event) ||
                 (!args.ownerDirected &&
+                  !args.runnerAttempt &&
                   (typeof event.data?.ticket !== 'string' || event.data.ticket !== args.ticket)) ||
+                (args.runnerAttempt &&
+                  (typeof event.data?.ticket !== 'string' || event.data.ticket !== args.runnerAttempt)) ||
                 !['CHANGED', 'CONFLICT', 'UNVERIFIABLE'].includes(event.data?.result)
               ) {
                 return false;
@@ -617,8 +744,9 @@ if (invokedDirectly()) {
       resolvedAt: now,
       // `null`, never a placeholder, for the same reason the detection this
       // answers carries none.
-      ticket: args.ownerDirected ? null : args.ticket,
+      ticket: args.runnerAttempt ?? (args.ownerDirected ? null : args.ticket),
       ...(args.ownerDirected ? { mode: OWNER_DIRECTED } : {}),
+      ...(args.runnerAttempt ? { mode: RUNNER_ATTEMPT } : {}),
       point: args.point,
       actionChanged: actionRequired,
       note: args.note,
@@ -819,6 +947,234 @@ if (invokedDirectly()) {
       }
     }
     process.exit(result.action === 'hold' ? 2 : 0);
+  }
+
+  if (args.runnerAttempt) {
+    // The comparison baseline lives inside the runner's own attempt record,
+    // not `.rig/claims` — this mode writes no claim record either way.
+    // `cwd`, never the script's own on-disk location, is the checkout the
+    // attempt store and the detection contract both belong to.
+    const item = args.runnerAttempt;
+    const cwd = process.cwd();
+    const now = new Date().toISOString();
+
+    if (runDir) {
+      let state;
+      try {
+        state = readStateForSelection(runDir);
+      } catch (error) {
+        refuse(
+          `--runner-attempt refused: this run's state could not be read (${runDir}): ${error.message}`,
+        );
+      }
+      const hold = state.revalidationHold;
+      if (hold) {
+        refuse(
+          `--runner-attempt refused: this run carries an unresolved revalidation hold ` +
+            `(${hold.ticket ?? 'no item'} at ${hold.checkpoint}, ${hold.result}). ` +
+            'Resolve it with `revalidate.mjs outcome` first.',
+        );
+      }
+    }
+
+    const finish = (result) => {
+      if (runDir) {
+        recordEvent({ runDir, kind: 'revalidation', data: result, now: result.observedAt });
+        if (result.action === 'hold' || result.action === 'unverifiable') {
+          recordRevalidationHold(runDir, result);
+        }
+      }
+      if (args.json) {
+        process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+      } else {
+        const detail = result.source.length > 0 ? ` — ${result.source.join(', ')}` : '';
+        process.stdout.write(`revalidate ${args.point}: ${item} ${result.action}${detail}\n`);
+        if (result.action === 'hold') {
+          process.stdout.write('  re-read the item and the default branch before opening or updating the PR.\n');
+        } else if (result.action === 'unverifiable') {
+          process.stdout.write(`  ${result.evidence.error}\n  this is NOT a pass.\n`);
+        }
+      }
+      process.exit(result.action === 'hold' || result.action === 'unverifiable' ? 2 : 0);
+    };
+
+    // Never a static import — see the comment at the top of the file: a
+    // missing runner/attempts.mjs is the runner layer not installed; any
+    // other load failure is something else and propagates as such. Built
+    // from a URL rather than a quoted specifier, so a plain text scan for a
+    // static import of that path does not also catch this dynamic one.
+    let attemptsModule;
+    try {
+      attemptsModule = await import(new URL('./runner/attempts.mjs', import.meta.url).href);
+    } catch (error) {
+      if (
+        error?.code === 'ERR_MODULE_NOT_FOUND' &&
+        typeof error.url === 'string' &&
+        error.url.endsWith('/runner/attempts.mjs')
+      ) {
+        refuse(
+          '--runner-attempt needs the runner layer (.claude/scripts/runner/attempts.mjs), which is not installed in this rig.',
+        );
+      }
+      throw error;
+    }
+    const { commonDirOf, readRecord } = attemptsModule;
+
+    const commonDir = commonDirOf(cwd);
+    const recordRead = readRecord(commonDir, item);
+    // A detached HEAD reports as the literal name "HEAD", which never
+    // equals a real branch name.
+    const currentBranch = git(['rev-parse', '--abbrev-ref', 'HEAD']).trim();
+    if (recordRead.status === 'absent') {
+      finish(
+        runnerAttemptUnverifiable({
+          item,
+          point: args.point,
+          reason: `no attempt record for ${item}: the runner never acquired it, or already released it`,
+          identity: 'missing-attempt',
+          now,
+        }),
+      );
+    } else if (recordRead.status === 'unreadable') {
+      finish(
+        runnerAttemptUnverifiable({
+          item,
+          point: args.point,
+          reason: safeReason(
+            `attempt record for ${item} is unreadable: ${recordRead.error?.message ?? recordRead.error}`,
+          ),
+          identity: 'unreadable-attempt',
+          now,
+        }),
+      );
+    } else if (currentBranch !== recordRead.record.branch) {
+      // Before any comparison: the checkout must be the attempt's own branch.
+      const describeCurrent = currentBranch === 'HEAD' ? 'a detached HEAD' : currentBranch;
+      finish(
+        runnerAttemptUnverifiable({
+          item,
+          point: args.point,
+          reason: safeReason(
+            `this checkout is on ${describeCurrent}, not the attempt's own branch ${recordRead.record.branch}`,
+          ),
+          identity: 'wrong-checkout',
+          now,
+        }),
+      );
+    } else if (recordRead.record?.scopeBaseline === undefined) {
+      // `scopeBaselineError` is the runner's own reason the baseline could
+      // not be computed at acquisition (e.g. a missing detection contract);
+      // fall back to a generic message for an older record that has neither.
+      const reason =
+        typeof recordRead.record?.scopeBaselineError === 'string'
+          ? recordRead.record.scopeBaselineError
+          : `attempt record for ${item} carries no scope baseline`;
+      finish(
+        runnerAttemptUnverifiable({
+          item,
+          point: args.point,
+          reason: safeReason(reason),
+          identity: 'missing-baseline',
+          now,
+        }),
+      );
+    } else if (!isValidScopeBaseline(recordRead.record.scopeBaseline)) {
+      finish(
+        runnerAttemptUnverifiable({
+          item,
+          point: args.point,
+          reason: `attempt record for ${item} carries a malformed scope baseline`,
+          identity: 'malformed-baseline',
+          now,
+        }),
+      );
+    } else {
+      const baseline = recordRead.record.scopeBaseline;
+      const configPath = args.config ?? join(cwd, '.claude', 'queue.json');
+      let config;
+      let adapter;
+      try {
+        config = loadConfig(configPath);
+        adapter = await resolveAdapter(config.adapter ?? 'plan-md');
+      } catch (error) {
+        refuse(
+          `the queue configuration at ${configPath} could not be resolved: ` +
+            safeReason(error?.message ?? String(error)),
+        );
+      }
+      const options = optionsWithPlanPath(config.options, configPath);
+      // `adapter.find`, never `listEligible`: `listEligible` drops items an
+      // adapter excludes from selection (e.g. jira's own EXCLUDED_LABELS),
+      // which would otherwise read as "not found" for an item this run
+      // genuinely still owns.
+      let ticket;
+      try {
+        ticket = await adapter.find(item, options);
+      } catch (error) {
+        finish(
+          runnerAttemptUnverifiable({
+            item,
+            point: args.point,
+            reason: safeReason(
+              `the queue adapter could not be read (find): ${error?.message ?? error}`,
+            ),
+            identity: 'adapter-unreadable:find',
+            now,
+          }),
+        );
+      }
+      if (!ticket) {
+        finish(
+          runnerAttemptUnverifiable({
+            item,
+            point: args.point,
+            reason: `${item} not found: the tracker no longer offers this item`,
+            identity: 'missing',
+            now,
+          }),
+        );
+      } else {
+        let current;
+        try {
+          current = openScopeFingerprintOf({ projectRoot: cwd, ticket });
+        } catch (error) {
+          finish(
+            runnerAttemptUnverifiable({
+              item,
+              point: args.point,
+              reason: safeReason(error?.message ?? String(error)),
+              identity: 'scope-unreadable',
+              now,
+            }),
+          );
+        }
+        const scopeMoved = current.scope.value !== baseline.scope.value;
+
+        let mergeBase;
+        try {
+          mergeBase = git(['merge-base', args.base, 'HEAD']).trim();
+        } catch (error) {
+          refuse(`--base ${args.base} is not a revision this checkout can compare against: ${error.message}`);
+        }
+        const branchPaths = pathsOf(git(['diff', '--name-only', '-z', mergeBase, 'HEAD']));
+        const mainPaths = pathsOf(git(['diff', '--name-only', '-z', mergeBase, args.base]));
+        const cited = [...new Set([...branchPaths, ...citedByPremises(runDir)])];
+        const mainChanged = mainPaths.filter((path) => cited.includes(path));
+
+        finish(
+          runnerAttemptResult({
+            item,
+            point: args.point,
+            base: args.base,
+            mergeBase,
+            cited,
+            changed: mainChanged,
+            scopeMoved,
+            now,
+          }),
+        );
+      }
+    }
   }
 
   const projectRoot = join(dirname(fileURLToPath(import.meta.url)), '..', '..');

@@ -31,6 +31,7 @@ import {
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { withoutGitLocation } from '../git-env.mjs';
+import { openScopeFingerprintOf } from '../lib/claim-records.mjs';
 import { recordEvent, readRun, endRun } from '../run-journal.mjs';
 import { brakeIsOn } from '../stop-flag.mjs';
 import { readStateForSelection } from '../run-state.mjs';
@@ -332,7 +333,14 @@ export const runAttempt = async (ctx, ports) => {
     return result;
   }
 
-  const acquired = await ports.attempts.acquire({ ...ctx, now: ports.now() });
+  // `ctx.scopeBaseline` is `{ ok, baseline | reason }`, computed from the
+  // ticket the caller already resolved. `ok: false` never holds the attempt —
+  // `acquire` stores the reason as `scopeBaselineError` instead, and only
+  // `--runner-attempt` later reads that absence as unverifiable.
+  const scopeBaseline = ctx.scopeBaseline?.ok === true ? ctx.scopeBaseline.baseline : undefined;
+  const scopeBaselineError = ctx.scopeBaseline?.ok === false ? ctx.scopeBaseline.reason : undefined;
+
+  const acquired = await ports.attempts.acquire({ ...ctx, scopeBaseline, scopeBaselineError, now: ports.now() });
   if (!acquired.ok) {
     const result = { outcome: 'hold', reason: 'exists', stop: false };
     await ports.journal.recordEvent({
@@ -1482,12 +1490,24 @@ const runCliAttempt = async ({
   const itemConfig = config.items?.[scopeKey];
   const allow = Array.isArray(itemConfig?.allow) ? itemConfig.allow : [];
 
+  // Computed from the SAME ticket already resolved above — never a second
+  // tracker read — so `--runner-attempt` can later compare against exactly
+  // what this attempt took up. `ok: false` never blocks this attempt; it is
+  // stored as `scopeBaselineError` instead (see `runAttempt`, below).
+  let scopeBaseline;
+  try {
+    scopeBaseline = { ok: true, baseline: openScopeFingerprintOf({ projectRoot: root, ticket }) };
+  } catch (error) {
+    scopeBaseline = { ok: false, reason: error?.message ?? String(error) };
+  }
+
   const ctx = {
     commonDir,
     item: ticket.id,
     token,
     baseSha: base.defaultSha,
     branch,
+    scopeBaseline,
     worktree,
     runDir: attemptDir,
     attemptDir,
