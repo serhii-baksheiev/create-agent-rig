@@ -96,7 +96,7 @@ const fakeOpencodeScript = (pushValue: 'session' | 'rewritten', rewrittenValue: 
     "import path from 'node:path';",
     '',
     'const args = process.argv.slice(2);',
-    "const runDir = process.env.RIG_RUN_DIR ?? '';",
+    "const runDir = process.env.RIG_OPENCODE_ATTEMPT_DIR ?? '';",
     "const info = JSON.parse(readFileSync(path.join(path.dirname(process.argv[1]), '.fixture-info.json'), 'utf8'));",
     "const joined = args.join(' ');",
     "const hasKey = typeof process.env.OPENCODE_API_KEY === 'string' && process.env.OPENCODE_API_KEY !== '';",

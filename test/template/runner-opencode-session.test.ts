@@ -274,7 +274,7 @@ describe('RP-680 — runOpencodeExec refuses to start when a before-start check 
 });
 
 describe('RP-680 — runOpencodeExec builds the attempt-owned environment and spawns the measured argv', () => {
-  it('spawns in the worktree with the closed session-env names, RIG_RUN_DIR outside the worktree, and owned HOME/XDG dirs', async () => {
+  it('spawns in the worktree with the closed session-env names, RIG_RUN_DIR and RIG_OPENCODE_ATTEMPT_DIR outside the worktree, and owned HOME/XDG dirs', async () => {
     const { runOpencodeExec, OPENCODE_SESSION_ENV_NAMES } = await load();
     const fixture = await buildFixture();
     const spawnCalls: Array<{
@@ -308,6 +308,7 @@ describe('RP-680 — runOpencodeExec builds the attempt-owned environment and sp
     expect(options.cwd).toBe(fixture.worktree);
     expect(Object.keys(options.env).sort()).toEqual([...OPENCODE_SESSION_ENV_NAMES].sort());
     expect(options.env.RIG_RUN_DIR).toBe(fixture.attemptDir);
+    expect(options.env.RIG_OPENCODE_ATTEMPT_DIR).toBe(fixture.attemptDir);
     expect(fixture.attemptDir.startsWith(fixture.worktree)).toBe(false);
     expect(typeof options.env.HOME).toBe('string');
     expect(typeof options.env.XDG_CONFIG_HOME).toBe('string');
@@ -671,8 +672,8 @@ describe('RP-680 — a session that keeps working well past acceptance before ex
   }, 8000);
 });
 
-describe('RP-680 — before-start exec calls carry the session env (minus RIG_RUN_DIR) and worktree cwd, after the attempt dirs exist', () => {
-  it('each of the four opencode exec calls receives { cwd: worktree, env: <closed session env, minus RIG_RUN_DIR> }; the spawned run keeps RIG_RUN_DIR', async () => {
+describe('RP-680/RP-689 — before-start exec calls carry the session env (minus RIG_RUN_DIR and RIG_OPENCODE_ATTEMPT_DIR) and worktree cwd, after the attempt dirs exist', () => {
+  it('each of the four opencode exec calls receives { cwd: worktree, env: <closed session env, minus RIG_RUN_DIR and RIG_OPENCODE_ATTEMPT_DIR> }; the spawned run keeps both', async () => {
     const { runOpencodeExec, OPENCODE_SESSION_ENV_NAMES } = await load();
     const fixture = await buildFixture();
     const execCalls: Array<{ argv: string[]; options: unknown; homeExistedAtCallTime: boolean }> =
@@ -698,21 +699,26 @@ describe('RP-680 — before-start exec calls carry the session env (minus RIG_RU
 
     expect(result.ok).toBe(true);
     expect(execCalls.length).toBeGreaterThanOrEqual(4);
-    const namesMinusRunDir = OPENCODE_SESSION_ENV_NAMES.filter(
-      (name: string) => name !== 'RIG_RUN_DIR',
+    const beforeStartNames = OPENCODE_SESSION_ENV_NAMES.filter(
+      (name: string) => name !== 'RIG_RUN_DIR' && name !== 'RIG_OPENCODE_ATTEMPT_DIR',
     );
     for (const call of execCalls) {
       const options = call.options as { cwd?: string; env?: Record<string, string> } | undefined;
       expect(options?.cwd, JSON.stringify(call.argv)).toBe(fixture.worktree);
       expect(options?.env?.RIG_RUN_DIR, JSON.stringify(call.argv)).toBeUndefined();
+      expect(options?.env?.RIG_OPENCODE_ATTEMPT_DIR, JSON.stringify(call.argv)).toBeUndefined();
       expect(Object.keys(options?.env ?? {}).sort(), JSON.stringify(call.argv)).toEqual(
-        [...namesMinusRunDir].sort(),
+        [...beforeStartNames].sort(),
       );
       expect(call.homeExistedAtCallTime, JSON.stringify(call.argv)).toBe(true);
     }
     expect(spawnEnv?.RIG_RUN_DIR, 'the spawned run must still carry RIG_RUN_DIR').toBe(
       fixture.attemptDir,
     );
+    expect(
+      spawnEnv?.RIG_OPENCODE_ATTEMPT_DIR,
+      'the spawned run must still carry RIG_OPENCODE_ATTEMPT_DIR',
+    ).toBe(fixture.attemptDir);
   });
 
   it('readCheckoutGitIdentity reads with cwd: checkoutDir, never the worktree or no cwd at all', async () => {

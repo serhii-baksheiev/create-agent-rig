@@ -52,7 +52,7 @@ describe('RP-680 code review — the GUARD_TIMEOUT_MS limit no longer claims no 
 });
 
 // RP-680 code review advisory — "calls refused before acceptance /
-// without RIG_RUN_DIR / on load error write no call record, vs Decision 8
+// without the attempt variable / on load error write no call record, vs Decision 8
 // 'one per call'". Decision 8's own "The plugin attests" bullet claims one
 // call record per call with no exception named; the exception (a call
 // refused before the dispatcher has accepted the load record writes no

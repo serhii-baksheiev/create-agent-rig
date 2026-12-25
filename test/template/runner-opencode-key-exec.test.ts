@@ -69,7 +69,7 @@ const fakeOpencodeScript = (leakKeyInStream: boolean): string =>
     "import path from 'node:path';",
     '',
     'const args = process.argv.slice(2);',
-    "const runDir = process.env.RIG_RUN_DIR ?? '';",
+    "const runDir = process.env.RIG_OPENCODE_ATTEMPT_DIR ?? '';",
     'let info = {};',
     'try {',
     "  info = JSON.parse(readFileSync(path.join(path.dirname(path.dirname(process.argv[1])), 'attempt', '.fixture-info.json'), 'utf8'));",

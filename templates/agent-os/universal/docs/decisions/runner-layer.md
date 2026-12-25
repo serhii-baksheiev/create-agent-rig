@@ -339,11 +339,16 @@ a thing is there, the limits at the end say so by name.
 - The plugin refuses every call until the dispatcher has accepted its load
   record and written an acceptance file into the attempt directory. This and
   the point above both describe a runner attempt that is under way, with
-  `RIG_RUN_DIR` set: with no `RIG_RUN_DIR` at all — an operator's own
-  OpenCode session, opened by hand in the checkout, is not a runner attempt
-  — the plugin is inert outside a runner attempt. It registers no hook,
-  judges no call, and writes nothing; that session is not refused by this
-  plugin and not protected by it either. A session whose plugin did not
+  `RIG_OPENCODE_ATTEMPT_DIR` set by the dispatcher. With that variable
+  unset the plugin is inert outside a runner attempt, for example in an
+  operator's own OpenCode session in the checkout. Inert, it registers no
+  hook, judges no call, and writes nothing; that session is not refused by
+  this plugin and not protected by it either. Limit: an operator's session
+  started from a shell that exports the variable is judged, and refused —
+  `test/template/runner-opencode-guard-plugin-shell.test.ts` (absent in a
+  generated rig) › "registers execute.before even when
+  RIG_OPENCODE_ATTEMPT_DIR names a directory that does not exist, and every
+  call is then refused". A session whose plugin did not
   load, inside a real runner attempt, is the dispatcher's own acceptance
   gate's job to stop, not this plugin's.
 - The dispatcher starts a fresh `opencode run --standalone --format json`
@@ -353,7 +358,8 @@ a thing is there, the limits at the end say so by name.
   directory the attempt owns, outside the checkout; `XDG_CONFIG_HOME`,
   `XDG_DATA_HOME`, `XDG_STATE_HOME` and `XDG_CACHE_HOME`, set to four more
   empty directories the attempt owns; `RIG_RUN_DIR`, the attempt directory,
-  as the Claude dispatcher sets it; and `GIT_CONFIG_GLOBAL`, naming a file
+  as the Claude dispatcher sets it, and `RIG_OPENCODE_ATTEMPT_DIR`, the same
+  directory for the plugin; and `GIT_CONFIG_GLOBAL`, naming a file
   the attempt owns that holds two keys and nothing else, `user.name` and
   `user.email`. The dispatcher reads those two values before the start, for
   the checkout, in its own environment, and holds the attempt if either is
@@ -368,9 +374,9 @@ a thing is there, the limits at the end say so by name.
   is true. What a session loads is settled here, because nothing the
   session reports about itself showed it.
   - `opencode --version --standalone`, run with the session's environment
-    without `RIG_RUN_DIR` (result 36), exits 0 and prints the version the report measured, and the host is
-    macOS on Apple silicon. A
-    newer OpenCode gets in by a new probe and a change to this list, never
+    without either of those two variables (result 36), exits 0 and prints
+    the version the report measured, and the host is macOS on Apple silicon.
+    A newer OpenCode gets in by a new probe and a change to this list, never
     by an upgrade on the operator's machine.
   - `opencode auth list --standalone` and `opencode models --standalone`,
     run the same way, each exit 0. The first, with

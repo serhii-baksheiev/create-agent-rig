@@ -2511,7 +2511,7 @@ provider ownership`); the only delivery path this contract covers is a
   Rationale: `docs/decisions/runner-layer.md`,
   "Threat model and limits". The `rig-guard` OpenCode plugin this layer
   installs (RP-680) is inert outside a runner attempt — with no
-  `RIG_RUN_DIR` set, as in an operator's own OpenCode session opened by hand
+  `RIG_OPENCODE_ATTEMPT_DIR` set, as in an operator's own OpenCode session opened by hand
   in the checkout, it registers no hook and judges no call.
   `runner.json`'s optional `harness` key (RP-680) selects `"claude"` (the
   default) or `"opencode"`; an unrecognised value is `invalid-harness`.

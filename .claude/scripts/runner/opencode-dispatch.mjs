@@ -68,7 +68,7 @@ export const readOpencodeKey = async (keyFilePath) => {
 };
 
 /**
- * The closed, exactly-eleven-name session environment Decision 8 gives an
+ * The closed session environment Decision 8 gives an
  * OpenCode session: nothing ambient reaches it outside this list.
  */
 // Not frozen: a caller (the test suite included) sorts this array in place.
@@ -83,6 +83,7 @@ export const OPENCODE_SESSION_ENV_NAMES = [
   'XDG_STATE_HOME',
   'XDG_CACHE_HOME',
   'RIG_RUN_DIR',
+  'RIG_OPENCODE_ATTEMPT_DIR',
   'GIT_CONFIG_GLOBAL',
 ];
 
@@ -118,6 +119,7 @@ export function buildOpencodeSessionEnv({ attemptDir, source = process.env, home
   env.XDG_STATE_HOME = join(homeRoot, 'opencode-xdg-state');
   env.XDG_CACHE_HOME = join(homeRoot, 'opencode-xdg-cache');
   env.RIG_RUN_DIR = attemptDir;
+  env.RIG_OPENCODE_ATTEMPT_DIR = attemptDir;
   env.GIT_CONFIG_GLOBAL = join(attemptDir, 'opencode-git-config');
   return env;
 }
@@ -857,9 +859,7 @@ export function checkConfigSources({ exec, expectedDirs }) {
 
 /**
  * RP-683: with `{ hasKey: true }`, the one additional name `OPENCODE_API_KEY`
- * is also allowed — never silently accepted either way on its own (absent
- * the flag, a twelve-name env is still a mismatch; present the flag, an
- * eleven-name env missing the key is still a mismatch too).
+ * is required as well; without the flag it is a mismatch.
  *
  * @param {Record<string, string>} env
  * @param {{ hasKey?: boolean }} [options]
@@ -1114,11 +1114,7 @@ export async function runOpencodeExec({
     // Created, and mode-restricted, before any before-start check runs —
     // the four exec-based checks below run with `HOME`/the XDG directories
     // already on disk. See `test/template/runner-opencode-session.test.ts`
-    // (absent in a generated rig) › "each of the four opencode exec calls
-    // receives { cwd: worktree, env: <closed session env, minus
-    // RIG_RUN_DIR> }; the spawned run keeps RIG_RUN_DIR" and › "an
-    // attemptDir nested inside the checkout still gets HOME/XDG directories
-    // outside the checkout, mode 0700, removed afterward".
+    // (absent in a generated rig) › "an attemptDir nested inside the checkout still gets HOME/XDG directories outside the checkout, mode 0700, removed afterward".
     for (const dir of [
       sessionEnv.HOME,
       sessionEnv.XDG_CONFIG_HOME,
@@ -1139,20 +1135,14 @@ export async function runOpencodeExec({
       }
     }
 
-    // Every before-start check that shells out does so with the worktree as
-    // `cwd` and the closed session environment MINUS `RIG_RUN_DIR`, never
-    // the dispatcher's own ambient one, and never the full session env: the
-    // real plugin host loads into every `opencode` subcommand that sees
-    // `RIG_RUN_DIR`, not only `run` — carrying it into these four before-
-    // start exec calls would make each one write its own load record into
-    // the attempt directory, which the pre-existing-attestation check below
-    // then refuses before `run` is ever spawned. See
-    // `test/template/runner-opencode-session.test.ts` (absent in a
-    // generated rig) › "each of the four opencode exec calls receives {
-    // cwd: worktree, env: <closed session env, minus RIG_RUN_DIR> }; the
-    // spawned run keeps RIG_RUN_DIR".
+    // The before-start checks run in the worktree without either attempt
+    // variable: the plugin loads into every `opencode` subcommand and would
+    // write a load record for each. See
+    // `test/template/runner-opencode-session.test.ts` (absent in a generated
+    // rig) › "each of the four opencode exec calls receives { cwd: worktree, env: <closed session env, minus RIG_RUN_DIR and RIG_OPENCODE_ATTEMPT_DIR> }; the spawned run keeps both".
     const beforeStartEnv = { ...sessionEnv };
     delete beforeStartEnv.RIG_RUN_DIR;
+    delete beforeStartEnv.RIG_OPENCODE_ATTEMPT_DIR;
     // RP-683: `--version` is a before-start capability probe,
     // never a call that needs an identity — owner decision of 2026-12-21.
     // The three other before-start calls (`auth list`, `models`,
