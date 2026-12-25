@@ -1855,7 +1855,7 @@ async function runOpencodeExecCliBody({
 
   // Derived from the checkout's own `.claude/settings.json`, never a
   // hard-coded list — every guard script wired for Bash/Write/Edit, plus
-  // every module each one statically imports. `null` (settings unreadable,
+  // every module each one imports or re-exports. `null` (settings unreadable,
   // a matcher this plugin cannot parse, or a cap hit) holds before any
   // spawn, the same as every other before-start refusal.
   const guardedPaths = resolveGuardedPaths(checkoutDir);

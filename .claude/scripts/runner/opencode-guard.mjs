@@ -207,19 +207,18 @@ const PLUGIN_MATCHER_WORDS = Object.freeze(['Bash', 'Write', 'Edit']);
 const MAX_GUARDED_IMPORT_FILES = 64;
 const MAX_GUARDED_IMPORT_FILE_BYTES = 256 * 1024;
 
-// One forward scan per file, no backtracking across the excluded-char
-// classes (`invariants.md`, "no recursion over input... one forward
-// pass"). Matches both `import {…} from '…'` (including a specifier spread
-// over several lines, since the negated class also matches `\n`) and the
-// bare side-effect form `import '…'`; never `import.meta` (no whitespace
-// follows `import`) or a dynamic `import(…)` call (same reason).
-const STATIC_IMPORT_RE = /\bimport\s+(?:[^'";]*?\sfrom\s+)?['"]([^'"]+)['"]/g;
+// Every quoted specifier after `from`, `import` or `import(`, one inside a
+// comment included. Limit: a computed specifier, or a comment before the
+// quote, is not seen. See `test/template/runner-opencode-guard-limits.test.ts`
+// (absent in a generated rig) › "a computed specifier and a comment before the
+// quote are not seen".
+const IMPORT_SPECIFIER_RE = /\b(?:from|import)\s*(?:\(\s*)?['"]([^'"\n]+)['"]/g;
 
-function staticImportSpecifiers(source) {
+function importSpecifiers(source) {
   const specifiers = [];
-  STATIC_IMPORT_RE.lastIndex = 0;
+  IMPORT_SPECIFIER_RE.lastIndex = 0;
   let match;
-  while ((match = STATIC_IMPORT_RE.exec(source))) {
+  while ((match = IMPORT_SPECIFIER_RE.exec(source))) {
     specifiers.push(match[1]);
   }
   return specifiers;
@@ -228,7 +227,7 @@ function staticImportSpecifiers(source) {
 /**
  * Every guard script `checkoutDir`'s own `.claude/settings.json` wires for
  * the tools `planCall` ever dispatches to (Bash, Write, Edit), plus every
- * module each of those scripts statically imports, transitively —
+ * module each of those scripts imports or re-exports, transitively —
  * repo-relative, POSIX-style paths under `checkoutDir`, always including
  * `.claude/settings.json` itself. Reuses `loadChain`'s own settings parsing
  * rather than a second one (`.claude/rules/invariants.md`, "one mechanism,
@@ -281,7 +280,7 @@ export function resolveGuardedPaths(checkoutDir) {
       return null;
     }
 
-    for (const specifier of staticImportSpecifiers(text)) {
+    for (const specifier of importSpecifiers(text)) {
       if (!specifier.startsWith('./') && !specifier.startsWith('../')) continue;
       const importedAbs = path.resolve(path.dirname(absPath), specifier);
       const importedRel = path.relative(checkoutDir, importedAbs).split(path.sep).join('/');
