@@ -31,6 +31,26 @@ is accepted or frozen. Entries are added here as their changes merge.
   attempt record (`runner-opencode-runner.test.ts` › "a hold whose dispatcher
   wrote held-session.json carries that usage on the attempt-terminal record",
   absent in a generated rig).
+- **RP-689 — the OpenCode guard plugin has its own variable,**
+  `RIG_OPENCODE_ATTEMPT_DIR`, set by the runner; `RIG_RUN_DIR` no longer arms
+  it (`runner-opencode-guard-plugin-shell.test.ts` › "registers no
+  execute.before hook and writes nothing into RIG_RUN_DIR, even when
+  RIG_RUN_DIR names a real, writable directory, while RIG_OPENCODE_ATTEMPT_DIR
+  is unset", absent in a generated rig).
+- **RP-689 — a call the plugin itself refuses records why**
+  (`runner-opencode-guard-attestation.test.ts` › "has a row for every refusal
+  in planCall", absent in a generated rig).
+- **RP-689 — the runner's list of guard files follows re-exports**
+  (`runner-opencode-guard-limits.test.ts` › "export {...} from, export * from,
+  and export * as ns from are each followed, including a module one of them
+  imports", absent in a generated rig) **and dynamic imports** (same file ›
+  "a single-quoted, a double-quoted, and a whitespace/line-broken dynamic
+  import() are each followed").
+- **RP-689 — the runner holds when only the worktree still has the install
+  manifest** (`runner-opencode-exec.test.ts` › "the checkout manifest deleted,
+  with the worktree still holding its own copy, holds
+  opencode-checkout-tree-mismatch before any opencode call", absent in a
+  generated rig).
 - **RP-620 — the runner records an item's scope when it takes the item up,**
   and `revalidate.mjs --runner-attempt <id>` compares it before a PR
   (`runner-attempt-revalidation.test.ts` › "holds on a changed title, naming

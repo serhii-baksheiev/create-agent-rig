@@ -518,8 +518,8 @@ does". The rest is specific to this client.
     nothing else, and the search that found them is a set of patterns over
     the client's strings, not a reading of how it finds configuration.
   - An install manifest deleted from the checkout that the attempt's commit
-    does not hold either. The plugin's file name is then compared, its
-    content is not. See (absent in a generated rig)
+    does not hold either. The plugin is then compared with the worktree's
+    copy, not with an install hash. See (absent in a generated rig)
     `test/template/runner-opencode-exec.test.ts` › "no manifest and the
     .opencode/ tree exactly matching the shipped file list starts the attempt".
   - Skill directories. Which ones a session finds was not measured. A
