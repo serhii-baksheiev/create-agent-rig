@@ -334,7 +334,8 @@ a thing is there, the limits at the end say so by name.
   trusted one; and a call refused because the load record itself could not
   be written. The load record carries the plugin file's digest and the
   directory and process it runs in. A call record carries the call's id,
-  tool and session, and what the guards answered. Neither carries a tool's
+  tool and session, what the guards answered, and, when the plugin refused
+  without running a guard, which of its rules did. Neither carries a tool's
   input.
 - The plugin refuses every call until the dispatcher has accepted its load
   record and written an acceptance file into the attempt directory. This and
