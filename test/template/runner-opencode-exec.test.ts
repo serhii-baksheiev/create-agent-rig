@@ -1201,6 +1201,30 @@ describe('RP-680 — a manifest that exists but cannot be parsed holds before an
   });
 });
 
+describe('RP-689 — a manifest missing from only one side of the checkout/worktree pair, through the real CLI entry', () => {
+  it('the checkout manifest deleted, with the worktree still holding its own copy, holds opencode-checkout-tree-mismatch before any opencode call', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwinArm64().ok, onlyOnDarwinArm64().reason);
+    const fx = await buildFixture('clean');
+    await rm(path.join(fx.checkoutDir, '.claude', '.rig-manifest.json'));
+
+    const result = await invokeExec(fx);
+
+    expect(result.code).toBe(3);
+    expect(result.stderr).toContain('opencode-checkout-tree-mismatch');
+    expect(await readIfWritten(fx.callLogFile)).toBe(NOT_WRITTEN);
+  });
+
+  it('the worktree manifest deleted, with the checkout manifest intact, still starts the attempt', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwinArm64().ok, onlyOnDarwinArm64().reason);
+    const fx = await buildFixture('clean');
+    await rm(path.join(fx.worktreeDir, '.claude', '.rig-manifest.json'));
+
+    const result = await invokeExec(fx);
+
+    expect(result.code).toBe(0);
+  });
+});
+
 describe('RP-689 — a SIGTERM to the dispatcher during the before-start phase', () => {
   // `process.kill(-pid, ...)` (negative pid = the whole process group) only
   // means "every process check-run.mjs's own --grace path would reach" on

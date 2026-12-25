@@ -1841,11 +1841,16 @@ async function runOpencodeExecCliBody({
 
   // With an install manifest the oracle is its hashes; without one, the
   // shipped file list. An unparseable manifest reads as empty and mismatches.
+  // One that only the worktree has was removed from the checkout, and holds.
   const manifestPath = join(checkoutDir, '.claude', '.rig-manifest.json');
   const presentMapOf = (paths) => Object.fromEntries(paths.map((path) => [path, 'present']));
   let checkoutManifest;
   let checkoutActual;
   if (!existsSync(manifestPath)) {
+    if (existsSync(join(worktree, '.claude', '.rig-manifest.json'))) {
+      printHold('opencode-checkout-tree-mismatch');
+      return 3;
+    }
     checkoutManifest = presentMapOf(OPENCODE_SHIPPED_FILES);
     checkoutActual = presentMapOf(checkoutOpencodeFiles);
   } else {
