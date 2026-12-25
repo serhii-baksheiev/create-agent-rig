@@ -2,30 +2,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
-/**
- * RP-680 — one loop-level pass of `runAttempt` (`runner/runner.mjs`, already
- * shipped and harness-agnostic by design) carrying an OpenCode-shaped
- * session digest end to end, modelled directly on
- * `test/template/runner-loop.test.ts`'s ports-level fixtures.
- *
- * Decision 8's own closing bullet ("Everything after the session is
- * unchanged: the observer, the scope and credential check over the pushed
- * diff, the outside checks and the terminal record do not know which client
- * ran") means `runAttempt` itself needs no opencode-specific branch for the
- * observer/checks/terminal machinery — `digest.init` is already the
- * harness-neutral `{ trusted, servers, count }` shape both dispatchers
- * produce. The CEILING check IS harness-specific: `runAttempt` selects
- * `exceedsOpencodeCeiling` over `exceedsCeiling` when
- * `ctx.config.harness === 'opencode'`, so a `'steps'`-sourced usage is read
- * on its own terms rather than through `claude-dispatch.mjs`'s
- * `KNOWN_USAGE_SOURCES`. Both tests below pin that selection.
- *
- * `runAttempt`'s CLI wiring itself (`runCliAttempt`, same file) is not
- * exercised here — selecting which dispatch module to spawn by
- * `config.harness` is a wiring decision with no ports-level seam today; see
- * `test/template/runner-opencode-runner.test.ts` for the CLI-level wiring
- * coverage instead.
- */
+/** RP-680: `runAttempt` with an OpenCode-shaped session digest, including its usage ceiling. */
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const universal = path.join(repoRoot, 'templates', 'agent-os', 'universal');

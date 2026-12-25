@@ -133,6 +133,7 @@
     ".claude/scripts/runner/attribution.mjs",
     ".claude/scripts/runner/checks.mjs",
     ".claude/scripts/runner/claude-dispatch.mjs",
+    ".claude/scripts/runner/clients.mjs",
     ".claude/scripts/runner/config.mjs",
     ".claude/scripts/runner/observer.mjs",
     ".claude/scripts/runner/opencode-dispatch.mjs",
