@@ -207,22 +207,17 @@ const PLUGIN_MATCHER_WORDS = Object.freeze(['Bash', 'Write', 'Edit']);
 const MAX_GUARDED_IMPORT_FILES = 64;
 const MAX_GUARDED_IMPORT_FILE_BYTES = 256 * 1024;
 
-// Every quoted specifier after `from`, `import` or `import(`, one inside a
-// comment included. Limit: a computed specifier, or a comment before the
-// quote, is not seen. See `test/template/runner-opencode-guard-limits.test.ts`
-// (absent in a generated rig) › "a computed specifier and a comment before the
-// quote are not seen".
-const IMPORT_SPECIFIER_RE = /\b(?:from|import)\s*(?:\(\s*)?['"]([^'"\n]+)['"]/g;
+// Every quoted specifier after `from`, `import` or `require`, one inside a
+// comment included. The quotes are only looked at, so a string that ends in one
+// of those words cannot hide the next specifier. Not seen: a computed or escaped
+// specifier, a comment before the quote, an absolute path or URL, a bare name,
+// and a loader under another name. See
+// `test/template/runner-opencode-guard-limits.test.ts` (absent in a generated
+// rig) › "%s is not seen".
+const IMPORT_SPECIFIER_RE = /\b(?:from|import|require)\s*(?:\(\s*)?(?=['"`]([^'"`\n]+)['"`])/g;
 
-function importSpecifiers(source) {
-  const specifiers = [];
-  IMPORT_SPECIFIER_RE.lastIndex = 0;
-  let match;
-  while ((match = IMPORT_SPECIFIER_RE.exec(source))) {
-    specifiers.push(match[1]);
-  }
-  return specifiers;
-}
+const importSpecifiers = (source) =>
+  new Set(Array.from(source.matchAll(IMPORT_SPECIFIER_RE), (match) => match[1]));
 
 /**
  * Every guard script `checkoutDir`'s own `.claude/settings.json` wires for
@@ -234,8 +229,8 @@ function importSpecifiers(source) {
  * one implementation"): any matcher word `loadChain` cannot resolve fails
  * this closed (`null`) the same way it fails `planCall`.
  *
- * Only a RELATIVE specifier (`./x`, `../x`) is followed; a bare or `node:`
- * specifier is left alone — it is not a file this checkout owns. Bounded:
+ * Only a RELATIVE specifier (`./x`, `../x`) is followed; a `#` specifier
+ * fails this closed, and any other is left alone. Bounded:
  * at most `MAX_GUARDED_IMPORT_FILES` files, each capped at
  * `MAX_GUARDED_IMPORT_FILE_BYTES` — a cap hit, or a file that cannot be
  * read, also fails this closed rather than returning a partial set. See
@@ -248,22 +243,16 @@ function importSpecifiers(source) {
  * @returns {string[] | null}
  */
 export function resolveGuardedPaths(checkoutDir) {
-  const seedScripts = new Set();
+  const files = new Set();
   for (const word of PLUGIN_MATCHER_WORDS) {
     const chain = loadChain(checkoutDir, word);
     if (!chain) return null;
-    for (const step of chain) seedScripts.add(guardPathOf(step.hookName));
+    for (const step of chain) files.add(guardPathOf(step.hookName));
   }
 
-  const result = new Set(['.claude/settings.json']);
-  const visited = new Set();
-  const queue = [...seedScripts];
-  while (queue.length > 0) {
-    const relPath = queue.shift();
-    if (visited.has(relPath)) continue;
-    if (visited.size >= MAX_GUARDED_IMPORT_FILES) return null;
-    visited.add(relPath);
-    result.add(relPath);
+  // The loop also visits what it adds.
+  for (const relPath of files) {
+    if (files.size > MAX_GUARDED_IMPORT_FILES) return null;
 
     const absPath = path.join(checkoutDir, ...relPath.split('/'));
     let size;
@@ -281,13 +270,15 @@ export function resolveGuardedPaths(checkoutDir) {
     }
 
     for (const specifier of importSpecifiers(text)) {
+      if (specifier.startsWith('#')) return null;
       if (!specifier.startsWith('./') && !specifier.startsWith('../')) continue;
       const importedAbs = path.resolve(path.dirname(absPath), specifier);
       const importedRel = path.relative(checkoutDir, importedAbs).split(path.sep).join('/');
-      if (!visited.has(importedRel)) queue.push(importedRel);
+      files.add(importedRel);
     }
   }
-  return [...result].sort();
+  files.add('.claude/settings.json');
+  return [...files].sort();
 }
 
 const resolveAgainstWorktree = (worktreeDir, candidate) =>

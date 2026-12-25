@@ -410,12 +410,37 @@ describe('RP-689 — what the specifier scan does not see', () => {
     return resolveGuardedPaths(checkoutDir);
   };
 
-  it('a computed specifier and a comment before the quote are not seen', async () => {
-    const result = await resolveWith(
-      "await import(name);\nexport * from /* c */ './fixture-unseen.mjs';\n",
-    );
+  it.each([
+    ['a computed specifier', 'await import(name);'],
+    ['a comment before the quote', "export * from /* c */ './fixture-unseen.mjs';"],
+    ['an escaped specifier', "import '.\\/fixture-unseen.mjs';"],
+    ['an absolute path or URL', "import 'file:///fixture-unseen.mjs';"],
+    ['a bare name', "import 'pkg/fixture-unseen.mjs';"],
+    ['a loader under another name', "load('./fixture-unseen.mjs');"],
+  ])('%s is not seen', async (_name, line) => {
+    const result = await resolveWith(`${line}\n`);
     expect(result).toContain('.claude/hooks/fixture-limit.mjs');
-    expect(result).not.toContain('.claude/hooks/fixture-unseen.mjs');
+    expect(result?.filter((p: string) => p.includes('unseen'))).toEqual([]);
+  });
+
+  it.each([
+    ['after a string ending in "import"', "const k = 'import'; import './TARGET';"],
+    ['after a string ending in "from"', "const k = 'taken from'; import { x } from './TARGET';"],
+    ['in backticks', 'await import(`./TARGET`);'],
+    ['through require()', "require('./TARGET');"],
+  ])('a specifier %s is followed', async (_name, line) => {
+    const spare = 'lib/fixture-followed.mjs';
+    const checkoutDir = await buildCheckout();
+    const hooks = path.join(checkoutDir, '.claude', 'hooks');
+    await writeFile(path.join(hooks, spare), '// target\n');
+    await writeFile(path.join(hooks, 'fixture-form.mjs'), `${line.replace('TARGET', spare)}\n`);
+    await addBashHook(checkoutDir, 'node "$CLAUDE_PROJECT_DIR/.claude/hooks/fixture-form.mjs"');
+    const { resolveGuardedPaths } = await load();
+    expect(resolveGuardedPaths(checkoutDir)).toContain(`.claude/hooks/${spare}`);
+  });
+
+  it('a "#" specifier returns null', async () => {
+    expect(await resolveWith("import '#lib/x.mjs';\n")).toBeNull();
   });
 
   it('a specifier inside a comment is followed, so one with no file returns null', async () => {
@@ -452,6 +477,21 @@ describe('RP-689 — resolveGuardedPaths does bounded work against pathological 
   ])('%s, just under the size cap, resolves within the bound', async (_name, unit) => {
     const content = unit.repeat(Math.floor((sizeCap - headroom) / unit.length));
     expect(await timeFor('fixture-pathological.mjs', content)).toBeLessThan(boundMs);
+  });
+
+  it('files that import each other thousands of times resolve within the bound', async () => {
+    const checkoutDir = await buildCheckout();
+    const hooks = path.join(checkoutDir, '.claude', 'hooks');
+    const names = Array.from({ length: 12 }, (_, i) => `fixture-c${i}.mjs`);
+    const fill = "from'./fixture-c11.mjs'\n".repeat(10_000);
+    const all = names.map((n) => `import './${n}';\n`).join('');
+    await Promise.all(names.map((n) => writeFile(path.join(hooks, n), all + fill)));
+    await addBashHook(checkoutDir, 'node "$CLAUDE_PROJECT_DIR/.claude/hooks/fixture-c0.mjs"');
+    const { resolveGuardedPaths } = await load();
+    const start = process.hrtime.bigint();
+    const result = resolveGuardedPaths(checkoutDir);
+    expect(Number(process.hrtime.bigint() - start) / 1e6).toBeLessThan(boundMs);
+    expect(result).toEqual(expect.arrayContaining(names.map((n) => `.claude/hooks/${n}`)));
   });
 
   it.each(['from', 'import('])(
