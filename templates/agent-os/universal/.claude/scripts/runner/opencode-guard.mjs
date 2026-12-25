@@ -47,10 +47,8 @@
 // running any guard".
 //
 // The attestation record `judgeToolCall` persists never carries a guard's
-// own reason or any part of the tool's input — only the guard script's path
-// and its verdict, or this file's own fixed text when no guard ran; the
-// verdict RETURNED to the caller still carries the
-// reason, because the session has to see why. See
+// own reason or any part of the tool's input; the verdict RETURNED to the
+// caller still carries the reason, because the session has to see why. See
 // `test/template/runner-opencode-guard-attestation.test.ts` (absent in a
 // generated rig) › "does not carry a real guard's own refusal text —
 // including the input path it quotes — in the attestation record, even
