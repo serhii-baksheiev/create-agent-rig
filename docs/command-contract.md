@@ -2542,7 +2542,11 @@ provider ownership`); the only delivery path this contract covers is a
   opencode harness is refused, though the value itself is valid").
   A dispatcher hold ends the attempt with terminal reason `opencode-hold`
   and a `dispatcherReason` field: the dispatcher's last output line when
-  that line is one `opencode-`-prefixed reason word, else `null`.
+  that line is one `opencode-`-prefixed reason word, else `null`. After a
+  started session it can also carry `usage`, the sum over the steps seen —
+  `test/template/runner-opencode-runner.test.ts` › "a hold
+  whose dispatcher wrote held-session.json carries that usage on the
+  attempt-terminal record".
   A value left in a file inside the attempt directory, never committed or
   pushed, is searched once the session child has ended, before any
   terminal reason is decided, overriding whatever reason the session's

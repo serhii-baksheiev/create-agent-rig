@@ -1,7 +1,11 @@
 import { existsSync, readFileSync } from 'node:fs';
+import { mkdtemp, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
+import { skipUnless, symlinksAvailable } from '../helpers/env.js';
+import { removeFixture } from '../helpers/remove-fixture.js';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const universal = path.join(repoRoot, 'templates', 'agent-os', 'universal');
@@ -286,6 +290,187 @@ describe('RP-620 client.digestMissing — the hold recorded when the dispatcher 
       outcome: 'hold',
       reason: 'opencode-hold',
       dispatcherReason: null,
+    });
+  });
+});
+
+describe('RP-689 client.digestMissing — usage read from a held-session.json in attemptDir', () => {
+  const tempRoots: string[] = [];
+  afterEach(async () => {
+    while (tempRoots.length > 0) {
+      const dir = tempRoots.pop();
+      if (dir) await removeFixture(dir);
+    }
+  });
+  const attemptDir = async (): Promise<string> => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'rig-clients-held-session-'));
+    tempRoots.push(dir);
+    return dir;
+  };
+  const writeHeldSession = (dir: string, content: string) =>
+    writeFile(path.join(dir, 'held-session.json'), content, 'utf8');
+
+  it('adds usage from a valid held-session.json whose usage carries source: "steps"', async () => {
+    const { clientOf } = await load();
+    const client = clientOf(OPENCODE_CONFIG);
+    const dir = await attemptDir();
+    const usage = { source: 'steps', numTurns: 2, costUsd: 0.25 };
+    await writeHeldSession(dir, JSON.stringify({ usage }));
+
+    expect(client.digestMissing({ tail: 'opencode-timeout' }, dir)).toEqual({
+      outcome: 'hold',
+      reason: 'opencode-hold',
+      dispatcherReason: 'opencode-timeout',
+      usage,
+    });
+  });
+
+  it.each([
+    [
+      'an unknown field, a string, a null and an overflowing number beside known ones',
+      '{"usage":{"source":"steps","input":7,"output":"9","reasoning":null,"costUsd":1e999,"note":"x","numTurns":2}}',
+      { source: 'steps', input: 7, numTurns: 2 },
+    ],
+    [
+      'every other field when the source is "none"',
+      '{"usage":{"source":"none","input":7,"note":"x"}}',
+      { source: 'none' },
+    ],
+  ])('drops %s', async (_title, content, usage) => {
+    const { clientOf } = await load();
+    const dir = await attemptDir();
+    await writeHeldSession(dir, content);
+
+    expect(clientOf(OPENCODE_CONFIG).digestMissing({ tail: 'opencode-timeout' }, dir)).toEqual({
+      outcome: 'hold',
+      reason: 'opencode-hold',
+      dispatcherReason: 'opencode-timeout',
+      usage,
+    });
+  });
+
+  it('adds usage from a valid held-session.json whose usage carries source: "none"', async () => {
+    const { clientOf } = await load();
+    const client = clientOf(OPENCODE_CONFIG);
+    const dir = await attemptDir();
+    const usage = { source: 'none' };
+    await writeHeldSession(dir, JSON.stringify({ usage }));
+
+    expect(client.digestMissing({}, dir)).toEqual({
+      outcome: 'hold',
+      reason: 'opencode-hold',
+      dispatcherReason: null,
+      usage,
+    });
+  });
+
+  it('adds no usage field when attemptDir carries no held-session.json at all', async () => {
+    const { clientOf } = await load();
+    const client = clientOf(OPENCODE_CONFIG);
+    const dir = await attemptDir();
+
+    expect(client.digestMissing({}, dir)).toEqual({
+      outcome: 'hold',
+      reason: 'opencode-hold',
+      dispatcherReason: null,
+    });
+  });
+
+  it('adds no usage field when held-session.json is not valid JSON', async () => {
+    const { clientOf } = await load();
+    const client = clientOf(OPENCODE_CONFIG);
+    const dir = await attemptDir();
+    await writeHeldSession(dir, 'not-json-at-all');
+
+    expect(client.digestMissing({}, dir)).toEqual({
+      outcome: 'hold',
+      reason: 'opencode-hold',
+      dispatcherReason: null,
+    });
+  });
+
+  it('adds no usage field when held-session.json carries no usage key at all', async () => {
+    const { clientOf } = await load();
+    const client = clientOf(OPENCODE_CONFIG);
+    const dir = await attemptDir();
+    await writeHeldSession(dir, JSON.stringify({ reason: 'opencode-child-exit-1' }));
+
+    expect(client.digestMissing({}, dir)).toEqual({
+      outcome: 'hold',
+      reason: 'opencode-hold',
+      dispatcherReason: null,
+    });
+  });
+
+  it('adds no usage field when usage is a string rather than an object', async () => {
+    const { clientOf } = await load();
+    const client = clientOf(OPENCODE_CONFIG);
+    const dir = await attemptDir();
+    await writeHeldSession(dir, JSON.stringify({ usage: 'steps' }));
+
+    expect(client.digestMissing({}, dir)).toEqual({
+      outcome: 'hold',
+      reason: 'opencode-hold',
+      dispatcherReason: null,
+    });
+  });
+
+  it('adds no usage field when usage.source is neither "steps" nor "none"', async () => {
+    const { clientOf } = await load();
+    const client = clientOf(OPENCODE_CONFIG);
+    const dir = await attemptDir();
+    await writeHeldSession(dir, JSON.stringify({ usage: { source: 'bogus' } }));
+
+    expect(client.digestMissing({}, dir)).toEqual({
+      outcome: 'hold',
+      reason: 'opencode-hold',
+      dispatcherReason: null,
+    });
+  });
+
+  it('adds no usage field when held-session.json is a symlink', async (ctx) => {
+    skipUnless(ctx, symlinksAvailable().ok, symlinksAvailable().reason);
+    const { clientOf } = await load();
+    const client = clientOf(OPENCODE_CONFIG);
+    const dir = await attemptDir();
+    const realFile = path.join(dir, 'held-session-real.json');
+    await writeFile(realFile, JSON.stringify({ usage: { source: 'none' } }), 'utf8');
+    await symlink(realFile, path.join(dir, 'held-session.json'));
+
+    expect(client.digestMissing({}, dir)).toEqual({
+      outcome: 'hold',
+      reason: 'opencode-hold',
+      dispatcherReason: null,
+    });
+  });
+
+  it('adds no usage field when held-session.json is over 64 KiB, even with otherwise-valid usage JSON', async () => {
+    const { clientOf } = await load();
+    const client = clientOf(OPENCODE_CONFIG);
+    const dir = await attemptDir();
+    const usage = { source: 'steps', numTurns: 1 };
+    await writeHeldSession(dir, JSON.stringify({ usage, padding: 'x'.repeat(70 * 1024) }));
+
+    expect(client.digestMissing({}, dir)).toEqual({
+      outcome: 'hold',
+      reason: 'opencode-hold',
+      dispatcherReason: null,
+    });
+  });
+
+  it('the claude client ignores attemptDir entirely, even one carrying a valid held-session.json', async () => {
+    const { clientOf } = await load();
+    const client = clientOf(CLAUDE_CONFIG);
+    const dir = await attemptDir();
+    await writeHeldSession(dir, JSON.stringify({ usage: { source: 'steps', numTurns: 1 } }));
+
+    expect(client.digestMissing(undefined, dir)).toEqual({
+      outcome: 'hold',
+      reason: 'digest-unreadable',
+    });
+    expect(client.digestMissing({ tail: 'opencode-timeout' }, dir)).toEqual({
+      outcome: 'hold',
+      reason: 'digest-unreadable',
     });
   });
 });

@@ -433,6 +433,73 @@ describe('RP-680 — a dispatcher reason outside the opencode- prefix pattern is
   );
 });
 
+describe("RP-689 — an opencode hold's terminal record carries the usage held-session.json wrote", () => {
+  // Same shape as the fake dispatcher above, plus a write of held-session.json
+  // into the attempt directory the real CLI entry passes via --attempt-dir —
+  // standing in for what `runOpencodeExec` itself writes on a real hold.
+  const writeFakeDispatcherWithHeldSession = (
+    root: string,
+    stderrText: string,
+    usage: unknown,
+  ): Promise<void> =>
+    writeFile(
+      path.join(root, '.claude', 'scripts', 'runner', 'opencode-dispatch.mjs'),
+      "import { pathToFileURL } from 'node:url';\n" +
+        "import { writeFileSync } from 'node:fs';\n" +
+        "import path from 'node:path';\n" +
+        'export const buildOpencodeArgv = () => [];\n' +
+        'export const exceedsOpencodeCeiling = () => ({ exceeded: false, reason: null });\n' +
+        'export const buildOpencodePrompt = (item) => item;\n' +
+        'if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {\n' +
+        '  const idx = process.argv.indexOf("--attempt-dir");\n' +
+        '  const dir = process.argv[idx + 1];\n' +
+        `  writeFileSync(path.join(dir, 'held-session.json'), ${JSON.stringify(
+          JSON.stringify({ usage }),
+        )});\n` +
+        `  process.stderr.write(${JSON.stringify(stderrText)});\n` +
+        '  process.exit(3);\n' +
+        '}\n',
+      'utf8',
+    );
+
+  it('a hold whose dispatcher wrote held-session.json carries that usage on the attempt-terminal record', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    const rig = await fixture({
+      permissionMode: 'auto',
+      maxTurns: 1,
+      harness: 'opencode',
+      opencodeModel: 'opencode/test-model',
+    });
+    const gh = await stubCommand('gh', NOT_GITHUB_HOST);
+    const usage = {
+      source: 'steps',
+      input: 7,
+      output: 3,
+      reasoning: 0,
+      cacheRead: 0,
+      cacheCreation: 0,
+      costUsd: 0.25,
+      numTurns: 2,
+    };
+    await writeFakeDispatcherWithHeldSession(
+      rig.root,
+      'opencode-held-session-test-reason\n',
+      usage,
+    );
+
+    let terminal: Record<string, unknown>;
+    try {
+      terminal = await waitForAttemptTerminal(rig.root, { ...rig.env, ...gh.env });
+    } finally {
+      gh.restore();
+    }
+
+    expect(terminal.reason).toBe('opencode-hold');
+    expect(terminal.dispatcherReason).toBe('opencode-held-session-test-reason');
+    expect(terminal.usage).toEqual(usage);
+  });
+});
+
 // Measured in a real runner attempt: a session under harness: "opencode"
 // not told which tools exist calls `glob`/`skill`, which `rig-guard`
 // refuses and which then holds the attempt. Told in its prompt that only
