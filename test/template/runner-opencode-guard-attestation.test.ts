@@ -449,3 +449,247 @@ process.exit(2);
     },
   );
 });
+
+describe('RP-689 — a refusal the plugin itself made names the rule in the attestation record', () => {
+  async function firstCallRecord(runDir: string, ATTESTATION_FILE: string) {
+    const records = await readAttestationLines(runDir, ATTESTATION_FILE);
+    const callRecords = records.filter((r) => (r as { kind?: string }).kind === 'call');
+    expect(callRecords).toHaveLength(1);
+    return callRecords[0] as Record<string, unknown>;
+  }
+
+  it('names "read call carries a field beyond path" for a read call with an extra field, without leaking that field\'s name or value', async () => {
+    const { judgeToolCall, ACCEPTANCE_FILE, ATTESTATION_FILE } = await load();
+    const checkoutDir = await scratchDir('rig-opencode-checkout-');
+    const worktreeDir = await scratchDir('rig-opencode-worktree-');
+    const runDir = await scratchDir('rig-opencode-rundir-');
+    await writeFile(path.join(runDir, ACCEPTANCE_FILE), '{}');
+    const pathMarker = 'MARKER-READ-PATH-RP689-4d21';
+    const extraMarker = 'MARKER-READ-EXTRA-FIELD-RP689-7a3f';
+    const ctx = { checkoutDir, worktreeDir, runDir, runGuard: alwaysAllow() };
+
+    const verdict = await judgeToolCall(
+      {
+        tool: 'read',
+        input: { path: pathMarker, [extraMarker]: extraMarker },
+        id: 'c1',
+        session: 's1',
+      },
+      ctx,
+    );
+
+    expect(verdict.decision).toBe('refuse');
+    const record = await firstCallRecord(runDir, ATTESTATION_FILE);
+    expect(record.reason).toBe('read call carries a field beyond path');
+    const raw = await readFile(path.join(runDir, ATTESTATION_FILE), 'utf8');
+    expect(raw).not.toContain(pathMarker);
+    expect(raw).not.toContain(extraMarker);
+  });
+
+  it('names "shell call carries a field beyond command/workdir" for a shell call with an extra field, without leaking that field\'s name or value', async () => {
+    const { judgeToolCall, ACCEPTANCE_FILE, ATTESTATION_FILE } = await load();
+    const checkoutDir = await scratchDir('rig-opencode-checkout-');
+    const worktreeDir = await scratchDir('rig-opencode-worktree-');
+    const runDir = await scratchDir('rig-opencode-rundir-');
+    await writeFile(path.join(runDir, ACCEPTANCE_FILE), '{}');
+    const commandMarker = 'MARKER-SHELL-COMMAND-RP689-9c04';
+    const extraMarker = 'MARKER-SHELL-EXTRA-FIELD-RP689-2e88';
+    const ctx = { checkoutDir, worktreeDir, runDir, runGuard: alwaysAllow() };
+
+    const verdict = await judgeToolCall(
+      {
+        tool: 'shell',
+        input: { command: commandMarker, [extraMarker]: extraMarker },
+        id: 'c1',
+        session: 's1',
+      },
+      ctx,
+    );
+
+    expect(verdict.decision).toBe('refuse');
+    const record = await firstCallRecord(runDir, ATTESTATION_FILE);
+    expect(record.reason).toBe('shell call carries a field beyond command/workdir');
+    const raw = await readFile(path.join(runDir, ATTESTATION_FILE), 'utf8');
+    expect(raw).not.toContain(commandMarker);
+    expect(raw).not.toContain(extraMarker);
+  });
+
+  it('names "write call is missing a string path/content" for a write call missing a string path, without leaking the content value', async () => {
+    const { judgeToolCall, ACCEPTANCE_FILE, ATTESTATION_FILE } = await load();
+    const checkoutDir = await scratchDir('rig-opencode-checkout-');
+    const worktreeDir = await scratchDir('rig-opencode-worktree-');
+    const runDir = await scratchDir('rig-opencode-rundir-');
+    await writeFile(path.join(runDir, ACCEPTANCE_FILE), '{}');
+    const contentMarker = 'MARKER-WRITE-CONTENT-RP689-5f17';
+    const ctx = { checkoutDir, worktreeDir, runDir, runGuard: alwaysAllow() };
+
+    const verdict = await judgeToolCall(
+      { tool: 'write', input: { content: contentMarker }, id: 'c1', session: 's1' },
+      ctx,
+    );
+
+    expect(verdict.decision).toBe('refuse');
+    const record = await firstCallRecord(runDir, ATTESTATION_FILE);
+    expect(record.reason).toBe('write call is missing a string path/content');
+    const raw = await readFile(path.join(runDir, ATTESTATION_FILE), 'utf8');
+    expect(raw).not.toContain(contentMarker);
+  });
+
+  it('names "shell workdir is unreadable" for a shell call whose workdir carries a quote, without leaking the command', async () => {
+    const { judgeToolCall, ACCEPTANCE_FILE, ATTESTATION_FILE } = await load();
+    const checkoutDir = await scratchDir('rig-opencode-checkout-');
+    const worktreeDir = await scratchDir('rig-opencode-worktree-');
+    const runDir = await scratchDir('rig-opencode-rundir-');
+    await writeFile(path.join(runDir, ACCEPTANCE_FILE), '{}');
+    const commandMarker = 'MARKER-SHELL-WORKDIR-COMMAND-RP689-6b90';
+    const ctx = { checkoutDir, worktreeDir, runDir, runGuard: alwaysAllow() };
+
+    const verdict = await judgeToolCall(
+      {
+        tool: 'shell',
+        input: { command: commandMarker, workdir: "/tmp/o'brien" },
+        id: 'c1',
+        session: 's1',
+      },
+      ctx,
+    );
+
+    expect(verdict.decision).toBe('refuse');
+    const record = await firstCallRecord(runDir, ATTESTATION_FILE);
+    expect(record.reason).toBe('shell workdir is unreadable');
+    const raw = await readFile(path.join(runDir, ATTESTATION_FILE), 'utf8');
+    expect(raw).not.toContain(commandMarker);
+  });
+
+  it('names the fixed text "tool is outside the closed list" in the attestation record, while the returned verdict still names the tool', async () => {
+    const { judgeToolCall, ACCEPTANCE_FILE, ATTESTATION_FILE } = await load();
+    const checkoutDir = await scratchDir('rig-opencode-checkout-');
+    const worktreeDir = await scratchDir('rig-opencode-worktree-');
+    const runDir = await scratchDir('rig-opencode-rundir-');
+    await writeFile(path.join(runDir, ACCEPTANCE_FILE), '{}');
+    const patternMarker = 'MARKER-GLOB-PATTERN-RP689-3d55';
+    const ctx = { checkoutDir, worktreeDir, runDir, runGuard: alwaysAllow() };
+
+    const verdict = await judgeToolCall(
+      { tool: 'glob', input: { pattern: patternMarker }, id: 'c1', session: 's1' },
+      ctx,
+    );
+
+    expect(verdict.decision).toBe('refuse');
+    expect(verdict.reason).toBe('tool is outside the closed list: glob');
+    const record = await firstCallRecord(runDir, ATTESTATION_FILE);
+    expect(record.reason).toBe('tool is outside the closed list');
+    const raw = await readFile(path.join(runDir, ATTESTATION_FILE), 'utf8');
+    expect(raw).not.toContain(patternMarker);
+  });
+});
+
+describe("RP-689 — a guard's own refusal, or a guard that could not run, carries no reason in the attestation record", () => {
+  it('carries no reason key when a real guard script refuses the call', async () => {
+    const { judgeToolCall, defaultRunGuard, ACCEPTANCE_FILE, ATTESTATION_FILE } = await load();
+    const checkoutDir = await scratchDir('rig-opencode-checkout-');
+    const worktreeDir = await scratchDir('rig-opencode-worktree-');
+    const runDir = await scratchDir('rig-opencode-rundir-');
+    await writeFile(path.join(runDir, ACCEPTANCE_FILE), '{}');
+    const hooksDir = path.join(checkoutDir, '.claude', 'hooks');
+    await mkdir(hooksDir, { recursive: true });
+    await writeFile(
+      path.join(hooksDir, 'fixture-refuse-guard.mjs'),
+      `
+import { readFileSync } from 'node:fs';
+readFileSync(0, 'utf8');
+process.stderr.write('refused by fixture guard\\n');
+process.exit(2);
+`,
+      'utf8',
+    );
+    await writeFile(
+      path.join(checkoutDir, '.claude', 'settings.json'),
+      JSON.stringify({
+        hooks: {
+          PreToolUse: [
+            {
+              matcher: 'Write',
+              hooks: [
+                {
+                  type: 'command',
+                  command: 'node "$CLAUDE_PROJECT_DIR/.claude/hooks/fixture-refuse-guard.mjs"',
+                },
+              ],
+            },
+          ],
+        },
+      }),
+      'utf8',
+    );
+    const ctx = {
+      checkoutDir,
+      worktreeDir,
+      runDir,
+      runGuard: defaultRunGuard({ checkoutDir, worktreeDir }),
+    };
+
+    const verdict = await judgeToolCall(
+      { tool: 'write', input: { path: 'a.txt', content: 'hi' }, id: 'c1', session: 's1' },
+      ctx,
+    );
+
+    expect(verdict.decision).toBe('refuse');
+    expect(verdict.reason).toContain('refused by fixture guard');
+    const records = await readAttestationLines(runDir, ATTESTATION_FILE);
+    const callRecords = records.filter((r) => (r as { kind?: string }).kind === 'call');
+    expect(callRecords).toHaveLength(1);
+    expect(callRecords[0]).not.toHaveProperty('reason');
+  });
+
+  it('carries no reason key when a guard could not run at all', async () => {
+    const { judgeToolCall, ACCEPTANCE_FILE, ATTESTATION_FILE } = await load();
+    const checkoutDir = universal; // real settings.json wiring: guard-secret-file, guard-rulebook, probity-gate
+    const worktreeDir = await scratchDir('rig-opencode-worktree-');
+    const runDir = await scratchDir('rig-opencode-rundir-');
+    await writeFile(path.join(runDir, ACCEPTANCE_FILE), '{}');
+    const ctx = {
+      checkoutDir,
+      worktreeDir,
+      runDir,
+      runGuard: async () => ({
+        decision: 'refuse' as const,
+        reason: 'guard failed to start: spawn node ENOENT',
+      }),
+    };
+
+    const verdict = await judgeToolCall(
+      { tool: 'write', input: { path: 'a.txt', content: 'hi' }, id: 'c1', session: 's1' },
+      ctx,
+    );
+
+    expect(verdict.decision).toBe('refuse');
+    expect(verdict.reason).toBe('guard failed to start: spawn node ENOENT');
+    const records = await readAttestationLines(runDir, ATTESTATION_FILE);
+    const callRecords = records.filter((r) => (r as { kind?: string }).kind === 'call');
+    expect(callRecords).toHaveLength(1);
+    expect(callRecords[0]).not.toHaveProperty('reason');
+  });
+});
+
+describe('RP-689 — an allowed call carries no reason in the attestation record', () => {
+  it('carries no reason key when the call is allowed', async () => {
+    const { judgeToolCall, ACCEPTANCE_FILE, ATTESTATION_FILE } = await load();
+    const checkoutDir = await scratchDir('rig-opencode-checkout-');
+    const worktreeDir = await scratchDir('rig-opencode-worktree-');
+    const runDir = await scratchDir('rig-opencode-rundir-');
+    await writeFile(path.join(runDir, ACCEPTANCE_FILE), '{}');
+    const ctx = { checkoutDir, worktreeDir, runDir, runGuard: alwaysAllow() };
+
+    const verdict = await judgeToolCall(
+      { tool: 'read', input: { path: 'a.txt' }, id: 'c1', session: 's1' },
+      ctx,
+    );
+
+    expect(verdict.decision).toBe('allow');
+    const records = await readAttestationLines(runDir, ATTESTATION_FILE);
+    const callRecords = records.filter((r) => (r as { kind?: string }).kind === 'call');
+    expect(callRecords).toHaveLength(1);
+    expect(callRecords[0]).not.toHaveProperty('reason');
+  });
+});

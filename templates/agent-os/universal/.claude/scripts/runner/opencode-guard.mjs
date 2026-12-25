@@ -48,7 +48,8 @@
 //
 // The attestation record `judgeToolCall` persists never carries a guard's
 // own reason or any part of the tool's input — only the guard script's path
-// and its verdict; the verdict RETURNED to the caller still carries the
+// and its verdict, or this file's own fixed text when no guard ran; the
+// verdict RETURNED to the caller still carries the
 // reason, because the session has to see why. See
 // `test/template/runner-opencode-guard-attestation.test.ts` (absent in a
 // generated rig) › "does not carry a real guard's own refusal text —
@@ -477,7 +478,8 @@ function planCall(call, checkoutDir, worktreeDir) {
   // an MCP reader, or `execute` dispatch through a guard, and a tool name
   // that is not even a string is refused the same way.
   const toolName = typeof tool === 'string' ? tool : null;
-  return { tool: toolName, kind: 'refuse', reason: `tool is outside the closed list: ${String(tool)}` };
+  const recordReason = 'tool is outside the closed list';
+  return { tool: toolName, kind: 'refuse', reason: `${recordReason}: ${String(tool)}`, recordReason };
 }
 
 /** `{kind:'load', pluginFile, digest, cwd, pid}` — exactly these five fields. */
@@ -540,17 +542,15 @@ export async function judgeToolCall(call, ctx) {
     }
   }
 
-  // The attestation record never carries a guard's own reason or any part
-  // of the tool's input (`.claude/rules/invariants.md`'s remedy-belongs-to-
-  // the-refusal shape, applied to this file's own record: the RETURNED
-  // verdict above keeps `reason` for the session to read; the PERSISTED
-  // record below names only the guard script and its verdict).
+  // `planCall`'s reasons are fixed texts; a guard's own reason can quote the
+  // tool's input, so it is returned to the session and never recorded.
   const record = callRecord({
     id: call?.id,
     tool: plan.tool,
     session: call?.session,
     verdict: verdict.decision,
     guards,
+    reason: plan.kind === 'refuse' ? (plan.recordReason ?? plan.reason) : undefined,
   });
 
   try {
