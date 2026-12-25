@@ -22,6 +22,22 @@ entry has shipped.** The heading keeps the candidate form the release
 tooling reads for the version in `package.json`; it does not say the release
 is accepted or frozen. Entries are added here as their changes merge.
 
+- **RP-671 — three more decisions stay with the owner under delegated
+  authority:** expanding an agent's own authority, changing or bypassing a
+  configured limit, and widening a credential or execution boundary
+  (`authority.test.ts` › "is false for every non-delegable id under every
+  authority, including "delegated"", absent in a generated rig).
+- **RP-689 — the OpenCode dispatcher names why it stopped.** A stopped
+  attempt records the reason and, once its session has started, the token
+  usage seen so far. SIGTERM now ends the session.
+- **RP-620 — the runner records an item's scope when it takes the item up,**
+  and `revalidate.mjs --runner-attempt <id>` compares it before a PR
+  (`runner-attempt-revalidation.test.ts` › "holds on a changed title, naming
+  claim:scope as the ticketed path names it", absent in a generated rig). The
+  runner does not call it yet.
+- **RP-688 — the gate-round counter retries a refused lock file** (`EPERM`,
+  `EBUSY`) within its existing attempts.
+
 ## 1.9.0
 
 - **RP-683 — a runner session under `harness: "opencode"` can use an
