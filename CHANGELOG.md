@@ -27,16 +27,18 @@ is accepted or frozen. Entries are added here as their changes merge.
   configured limit, and widening a credential or execution boundary
   (`authority.test.ts` › "is false for every non-delegable id under every
   authority, including "delegated"", absent in a generated rig).
-- **RP-689 — the OpenCode dispatcher names why it stopped.** A stopped
-  attempt records the reason and, once its session has started, the token
-  usage seen so far. SIGTERM now ends the session.
+- **RP-689 — a stopped OpenCode attempt keeps its token usage** in the
+  attempt record (`runner-opencode-runner.test.ts` › "a hold whose dispatcher
+  wrote held-session.json carries that usage on the attempt-terminal record",
+  absent in a generated rig).
 - **RP-620 — the runner records an item's scope when it takes the item up,**
   and `revalidate.mjs --runner-attempt <id>` compares it before a PR
   (`runner-attempt-revalidation.test.ts` › "holds on a changed title, naming
   claim:scope as the ticketed path names it", absent in a generated rig). The
   runner does not call it yet.
-- **RP-688 — the gate-round counter retries a refused lock file** (`EPERM`,
-  `EBUSY`) within its existing attempts.
+- **RP-688 — the gate-round counter retries a lock file the system briefly
+  refuses** (`gate-rounds.test.ts` › "retries a single EPERM refusal removing
+  the lock at release, and still counts the round", absent in a generated rig).
 
 ## 1.9.0
 
