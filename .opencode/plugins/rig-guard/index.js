@@ -15,11 +15,12 @@
 // an environment variable the worktree could set differently
 // (Decision 8: "the plugin runs the checkout's copy of that file, not the
 // worktree's"). The worktree is this process's own working directory. The
-// attempt directory is `RIG_OPENCODE_ATTEMPT_DIR`, which only the runner's
-// OpenCode dispatcher sets. With it unset or empty, `setup` returns at once:
-// the plugin is inert outside a runner attempt, so an operator's own OpenCode
-// session in this checkout is not judged by it (`docs/decisions/runner-layer.md`,
-// Decision 8).
+// attempt directory is `RIG_OPENCODE_ATTEMPT_DIR`, which the runner's OpenCode
+// dispatcher sets. With it unset or empty the plugin is inert.
+//
+// Limit: the variable is the only signal. A session started by hand from a
+// shell that exports it is judged, and refused. Decision 8 of
+// `docs/decisions/runner-layer.md` cites the test.
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';

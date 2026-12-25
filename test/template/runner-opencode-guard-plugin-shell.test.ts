@@ -3,7 +3,7 @@
 // SDK is not importable under vitest), plus a scratch-checkout fixture that
 // loads it live to pin its runtime behaviour.
 import { createHash } from 'node:crypto';
-import { cp, mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readdir, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -167,7 +167,7 @@ describe('RP-689 — the plugin is inert when RIG_OPENCODE_ATTEMPT_DIR is unset'
     };
   }
 
-  /** Saves/restores RIG_OPENCODE_ATTEMPT_DIR around `run`, the way the existing test above does. */
+  /** Saves/restores RIG_OPENCODE_ATTEMPT_DIR around `run`. */
   async function withAttemptDir<T>(value: string | undefined, run: () => Promise<T>): Promise<T> {
     const hadAttemptDir = Object.prototype.hasOwnProperty.call(
       process.env,
@@ -257,12 +257,7 @@ describe('RP-689 — the plugin is inert when RIG_OPENCODE_ATTEMPT_DIR is unset'
         await expect(definition.setup(ctx)).resolves.toBeUndefined();
         expect(hookCalls).toBe(0);
 
-        const { ATTESTATION_FILE } = (await import(pathToFileURL(modulePath).href)) as {
-          ATTESTATION_FILE: string;
-        };
-        await expect(
-          readFile(path.join(foreignRunDir, ATTESTATION_FILE), 'utf8'),
-        ).rejects.toThrow();
+        expect(await readdir(foreignRunDir)).toEqual([]);
       });
     });
   });

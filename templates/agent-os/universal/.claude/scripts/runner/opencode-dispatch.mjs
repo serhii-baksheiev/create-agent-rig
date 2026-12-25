@@ -68,7 +68,7 @@ export const readOpencodeKey = async (keyFilePath) => {
 };
 
 /**
- * The closed, exactly-eleven-name session environment Decision 8 gives an
+ * The closed session environment Decision 8 gives an
  * OpenCode session: nothing ambient reaches it outside this list.
  */
 // Not frozen: a caller (the test suite included) sorts this array in place.
@@ -859,9 +859,7 @@ export function checkConfigSources({ exec, expectedDirs }) {
 
 /**
  * RP-683: with `{ hasKey: true }`, the one additional name `OPENCODE_API_KEY`
- * is also allowed — never silently accepted either way on its own (absent
- * the flag, a twelve-name env is still a mismatch; present the flag, an
- * eleven-name env missing the key is still a mismatch too).
+ * is required as well; without the flag it is a mismatch.
  *
  * @param {Record<string, string>} env
  * @param {{ hasKey?: boolean }} [options]

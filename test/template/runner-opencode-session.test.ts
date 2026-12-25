@@ -699,7 +699,7 @@ describe('RP-680/RP-689 — before-start exec calls carry the session env (minus
 
     expect(result.ok).toBe(true);
     expect(execCalls.length).toBeGreaterThanOrEqual(4);
-    const namesMinusRunDir = OPENCODE_SESSION_ENV_NAMES.filter(
+    const beforeStartNames = OPENCODE_SESSION_ENV_NAMES.filter(
       (name: string) => name !== 'RIG_RUN_DIR' && name !== 'RIG_OPENCODE_ATTEMPT_DIR',
     );
     for (const call of execCalls) {
@@ -708,7 +708,7 @@ describe('RP-680/RP-689 — before-start exec calls carry the session env (minus
       expect(options?.env?.RIG_RUN_DIR, JSON.stringify(call.argv)).toBeUndefined();
       expect(options?.env?.RIG_OPENCODE_ATTEMPT_DIR, JSON.stringify(call.argv)).toBeUndefined();
       expect(Object.keys(options?.env ?? {}).sort(), JSON.stringify(call.argv)).toEqual(
-        [...namesMinusRunDir].sort(),
+        [...beforeStartNames].sort(),
       );
       expect(call.homeExistedAtCallTime, JSON.stringify(call.argv)).toBe(true);
     }

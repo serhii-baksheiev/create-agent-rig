@@ -667,7 +667,7 @@ describe('RP-680 — checkConfigSources parses the measured array-of-{type,path}
 });
 
 describe('RP-680 — checkSessionEnvNames holds on any name outside the session allowlist', () => {
-  it('the exact eleven-name session environment passes', async () => {
+  it('the exact session environment passes', async () => {
     const { checkSessionEnvNames, OPENCODE_SESSION_ENV_NAMES } = await load();
 
     const env = Object.fromEntries(OPENCODE_SESSION_ENV_NAMES.map((name: string) => [name, 'x']));
@@ -698,30 +698,28 @@ describe('RP-683 — checkSessionEnvNames accepts exactly one extra name, OPENCO
   // repository's own credential scanner.
   const keyValue = ['fixture', 'opencode', 'key', 'value'].join('-');
 
-  it('the eleven names plus OPENCODE_API_KEY pass with { hasKey: true } only; neither side accepts it alone', async () => {
+  it('the closed names plus OPENCODE_API_KEY pass with { hasKey: true } only; neither side accepts it alone', async () => {
     const { checkSessionEnvNames, OPENCODE_SESSION_ENV_NAMES } = await load();
 
-    const eleven = Object.fromEntries(
+    const closedEnv = Object.fromEntries(
       OPENCODE_SESSION_ENV_NAMES.map((name: string) => [name, 'x']),
     );
-    const twelve: Record<string, string> = { ...eleven };
-    twelve.OPENCODE_API_KEY = keyValue;
+    const withKey: Record<string, string> = { ...closedEnv };
+    withKey.OPENCODE_API_KEY = keyValue;
 
-    expect(checkSessionEnvNames(twelve, { hasKey: true })).toEqual({ ok: true });
-    // The same twelve-name env, with hasKey not asserted, is still one name
-    // over the closed eleven — never silently accepted either way.
-    expect(checkSessionEnvNames(twelve).ok).toBe(false);
+    expect(checkSessionEnvNames(withKey, { hasKey: true })).toEqual({ ok: true });
+    expect(checkSessionEnvNames(withKey).ok).toBe(false);
     // hasKey: true with the key's own name missing is still a mismatch.
-    expect(checkSessionEnvNames(eleven, { hasKey: true }).ok).toBe(false);
+    expect(checkSessionEnvNames(closedEnv, { hasKey: true }).ok).toBe(false);
   });
 
   it('a second, unrelated extra name alongside OPENCODE_API_KEY still holds even with { hasKey: true }', async () => {
     const { checkSessionEnvNames, OPENCODE_SESSION_ENV_NAMES } = await load();
 
-    const eleven = Object.fromEntries(
+    const closedEnv = Object.fromEntries(
       OPENCODE_SESSION_ENV_NAMES.map((name: string) => [name, 'x']),
     );
-    const withExtra: Record<string, string> = { ...eleven, EXTRA_NAME: 'x' };
+    const withExtra: Record<string, string> = { ...closedEnv, EXTRA_NAME: 'x' };
     withExtra.OPENCODE_API_KEY = keyValue;
 
     const result = checkSessionEnvNames(withExtra, { hasKey: true });
