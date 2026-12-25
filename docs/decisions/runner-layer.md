@@ -402,11 +402,11 @@ a thing is there, the limits at the end say so by name.
     layer ships there, and nothing else: no second plugin, no custom tool,
     no agent definition, no configuration file. Where the rig has an
     install manifest, each file also has the hash the manifest records. A
-    manifest the worktree has and the checkout does not holds the attempt
-    (`test/template/runner-opencode-exec.test.ts`, absent in a generated
-    rig, › "the checkout manifest deleted, with the worktree still holding
-    its own copy, holds opencode-checkout-tree-mismatch before any opencode
-    call").
+    manifest the worktree has and the checkout does not holds the attempt.
+    See (absent in a generated rig)
+    `test/template/runner-opencode-exec.test.ts` › "the checkout manifest
+    deleted, with the worktree still holding its own copy, holds
+    opencode-checkout-tree-mismatch before any opencode call".
   - The worktree's `.opencode/` tree, its `.claude/settings.json`, and the
     guard scripts that file wires with the modules they import, are
     byte-for-byte what the checkout has.
@@ -517,6 +517,11 @@ does". The rest is specific to this client.
     the report found. The check before the start looks at those seven and
     nothing else, and the search that found them is a set of patterns over
     the client's strings, not a reading of how it finds configuration.
+  - An install manifest deleted from the checkout that the attempt's commit
+    does not hold either. The plugin's file name is then compared, its
+    content is not. See (absent in a generated rig)
+    `test/template/runner-opencode-exec.test.ts` › "no manifest and the
+    .opencode/ tree exactly matching the shipped file list starts the attempt".
   - Skill directories. Which ones a session finds was not measured. A
     skill call is refused, so a skill's text is not loaded by one; whether
     the names and descriptions of the skills the client finds reach the
