@@ -101,10 +101,15 @@ const OPENCODE_REASON_PATTERN = /^opencode-[a-z0-9-]+$/;
 // rather than any extra, non-closed-list environment variable.
 const FAKE_OPENCODE = [
   '#!/usr/bin/env node',
-  "import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';",
+  "import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';",
   "import { execFileSync } from 'node:child_process';",
   "import path from 'node:path';",
   '',
+  // Renamed into place, so a waiting reader never sees an empty file.
+  'const publish = (file, text) => {',
+  '  writeFileSync(`${file}.tmp`, text);',
+  '  renameSync(`${file}.tmp`, file);',
+  '};',
   'const args = process.argv.slice(2);',
   "const runDir = process.env.RIG_OPENCODE_ATTEMPT_DIR ?? '';",
   'let info = {};',
@@ -159,7 +164,7 @@ const FAKE_OPENCODE = [
   // blocks until a stop file appears, bounded so a test that fails to
   // intervene still unblocks rather than hanging forever.
   '  if (info.modelsBlockReadyFile) {',
-  '    writeFileSync(',
+  '    publish(',
   '      info.modelsBlockReadyFile,',
   '      JSON.stringify({ pid: process.pid, home: process.env.HOME }),',
   '    );',
@@ -242,7 +247,7 @@ const FAKE_OPENCODE = [
   "      const acceptancePath2 = path.join(runDir, 'opencode-guard.accepted');",
   '      const acceptedDeadline = Date.now() + 10000;',
   '      while (!existsSync(acceptancePath2) && Date.now() < acceptedDeadline) {}',
-  '      writeFileSync(',
+  '      publish(',
   '        info.runHangReadyFile,',
   '        JSON.stringify({ pid: process.pid, home: process.env.HOME }),',
   '      );',
