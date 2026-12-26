@@ -123,13 +123,14 @@ syncBuiltinESMExports();
     ...['--role', role, '--agents-dir', at('agents'), '--config', at('runner.json')],
     ...['--prompt-file', at('prompt.txt'), '--head', HEAD, '--out', at('out.json')],
   ];
-  const run = (args: string[] = reviewArgs) =>
+  const run = (args: string[] = reviewArgs, cwd?: string) =>
     new Promise<{ code: number; output: string }>((resolve) => {
       execFile(
         process.execPath,
         args,
         {
           timeout: 12_000,
+          cwd,
           env: {
             ...process.env,
             NODE_OPTIONS: `--import=${pathToFileURL(at('preload.mjs')).href}`,
@@ -298,7 +299,15 @@ describe('RP-620 — anything but a clean answer from the pinned model is incomp
     expect((await f.json('out.json')).text).toBe('ok');
   });
 
-  it('a reviewer killed on its time limit leaves an incomplete record with no usage', async () => {
+  it('takes the pin from --agents-dir and does not compare the role file it runs beside', async () => {
+    const f = await setup();
+    await mkdir(f.at('.claude/agents'), { recursive: true });
+    await writeFile(f.at('.claude/agents/code-reviewer.md'), '---\nmodel: other\n---\n');
+    expect(await f.run(f.reviewArgs, f.dir)).toEqual({ code: 0, output: '' });
+    expect(await f.json('out.json')).toMatchObject({ text: 'the review text', model: PIN });
+  });
+
+  it('a reviewer killed on its time limit leaves an incomplete record with the usage seen', async () => {
     const f = await setup({ hold: true });
     await mkdir(f.at('gate-run'));
     await f.run([
@@ -313,7 +322,8 @@ describe('RP-620 — anything but a clean answer from the pinned model is incomp
       headSha: HEAD,
       result: 'incomplete',
       reason: 'no-answer',
-      usage: null,
+      usage: spent,
     });
+    expect(existsSync(f.at('out.json.tmp'))).toBe(false);
   });
 });

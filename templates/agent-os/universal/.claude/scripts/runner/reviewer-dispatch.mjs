@@ -11,13 +11,14 @@
  *
  * Limits: it sets no time limit of its own; the caller wraps it in
  * check-run.mjs, and see › "a reviewer killed on its time limit leaves an
- * incomplete record with no usage". Claude loads the role definition from the current directory,
- * while the pin is read from --agents-dir; it does not compare the two files.
- * Run it in a clean checkout.
+ * incomplete record with the usage seen". Claude loads the role definition from
+ * the current directory, and see › "takes the pin from --agents-dir and does not
+ * compare the role file it runs beside".
  */
 
 import { spawn } from 'node:child_process';
-import { readFile, writeFile } from 'node:fs/promises';
+import { renameSync, writeFileSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -123,9 +124,21 @@ const review = async ({ role, agentsDir, configPath, promptFile, headSha, out })
     reason,
     usage: usageSeen(spending),
   });
-  const write = (record) => writeFile(out, `${JSON.stringify(record)}\n`, 'utf8');
-  // Written first, so a killed reviewer leaves "no answer".
-  await write(incomplete('no-answer'));
+  // Renamed into place, so a kill never leaves half a record.
+  const write = (record) => {
+    writeFileSync(`${out}.tmp`, `${JSON.stringify(record)}\n`, 'utf8');
+    renameSync(`${out}.tmp`, out);
+  };
+  // Written first and after each usage report, for a reviewer that is killed.
+  write(incomplete('no-answer'));
+  const spend = (event) => {
+    spending.push(event);
+    try {
+      write(incomplete('no-answer'));
+    } catch {
+      // The write at the end reports a record that cannot be written.
+    }
+  };
 
   const argv = buildClaudeArgv(config, { mcpConfigPath: '{"mcpServers":{}}' });
   const child = spawn('claude', [...argv, '--agent', role], {
@@ -144,10 +157,10 @@ const review = async ({ role, agentsDir, configPath, promptFile, headSha, out })
       if (refusal) child.kill();
     } else if (event?.type === 'result') {
       result = event;
-      spending.push(event);
+      spend(event);
     } else if (event?.type === 'assistant') {
       const { id, usage } = event.message ?? {};
-      spending.push({ type: 'assistant', message: { id, usage } });
+      spend({ type: 'assistant', message: { id, usage } });
     }
   });
   // A child that exits before reading its prompt closes the pipe.
