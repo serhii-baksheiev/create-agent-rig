@@ -44,7 +44,12 @@ import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadRunnerConfig } from './config.mjs';
 import { buildPrompt, readCredentialFile } from './claude-dispatch.mjs';
-import { ATTESTATION_FILE, ACCEPTANCE_FILE, resolveGuardedPaths } from './opencode-guard.mjs';
+import {
+  ATTESTATION_FILE,
+  ACCEPTANCE_FILE,
+  filterGuardPath,
+  resolveGuardedPaths,
+} from './opencode-guard.mjs';
 
 export { ATTESTATION_FILE, ACCEPTANCE_FILE };
 
@@ -1823,6 +1828,15 @@ async function runOpencodeExecCliBody({
   // `os.tmpdir()` itself both do).
   const checkoutDir = resolve(dirname(scriptPath), '..', '..', '..');
   const worktree = process.cwd();
+
+  // Before any child starts. An empty PATH would make the OS search the
+  // current directory, which is the worktree.
+  const childPath = filterGuardPath(process.env.PATH ?? '', worktree);
+  if (childPath === '') {
+    printHold('opencode-path-empty');
+    return 3;
+  }
+  process.env.PATH = childPath;
 
   // Decision 8, "Before the start": the worktree's own `.opencode/` tree
   // must be byte-equal to the checkout's. `listFilesUnder` returning `null`

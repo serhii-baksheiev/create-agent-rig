@@ -354,8 +354,12 @@ a thing is there, the limits at the end say so by name.
   gate's job to stop, not this plugin's.
 - The dispatcher starts a fresh `opencode run --standalone --format json`
   session in the attempt worktree. Its environment is exactly this, and
-  nothing ambient: `PATH`, `TMPDIR`, `LANG` and `USER` as the Claude
-  dispatcher's minimal environment has them; `HOME`, set to an empty
+  nothing ambient: `TMPDIR`, `LANG` and `USER` as the Claude dispatcher's
+  minimal environment has them; `PATH` without its relative, empty and
+  missing entries and those that resolve into the worktree, and an attempt
+  with no entry left holds as `opencode-path-empty` —
+  `test/template/runner-opencode-exec.test.ts` (absent in a generated rig) ›
+  "holds before any opencode start when no entry is left"; `HOME`, set to an empty
   directory the attempt owns, outside the checkout; `XDG_CONFIG_HOME`,
   `XDG_DATA_HOME`, `XDG_STATE_HOME` and `XDG_CACHE_HOME`, set to four more
   empty directories the attempt owns; `RIG_RUN_DIR`, the attempt directory,

@@ -296,7 +296,7 @@ function realPathOrNull(candidate) {
 }
 
 /** Keeps only absolute PATH entries whose real path is neither the worktree nor inside it. */
-function filterGuardPath(rawPath, worktreeDir) {
+export function filterGuardPath(rawPath, worktreeDir) {
   const realWorktree = realPathOrNull(worktreeDir) ?? path.resolve(worktreeDir);
   return rawPath
     .split(path.delimiter, MAX_PATH_ENTRIES)
