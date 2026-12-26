@@ -1657,7 +1657,7 @@ describe('RP-689 — the PATH every child of the dispatcher gets', () => {
       expect(result.code, result.stderr).toBe(0);
       const dumped = JSON.parse(await readFile(fx.envDumpFile, 'utf8')) as { PATH: string };
       expect(dumped.PATH.split(path.delimiter)).toEqual(
-        good.split(path.delimiter).filter((entry) => entry !== '' && existsSync(entry)),
+        good.split(path.delimiter).filter((entry) => path.isAbsolute(entry) && existsSync(entry)),
       );
     },
   );
