@@ -1,8 +1,16 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import { after, before, test } from 'node:test';
 
 import { withoutGitLocation } from '../../../.claude/scripts/git-env.mjs';
@@ -44,6 +52,42 @@ function prepare(out, overrides = {}) {
 function assertRefusal(out, overrides, message) {
   assert.throws(() => prepare(out, overrides), message);
   assert.equal(existsSync(out), false, `${out} was created`);
+}
+
+const REAL_GIT_MISSING_OBJECT_STATUS = 1;
+const UNEXPECTED_CAT_FILE_STATUS = 2;
+
+// Forwards every call to the real git except `cat-file -e <merge>`.
+function writeGitWrapper(dir, realGitPath, { merge, mode, status }) {
+  const wrapperPath = join(dir, 'git');
+  const sabotage =
+    mode === 'signal'
+      ? "process.kill(process.pid, 'SIGKILL'); while (true) {}"
+      : `process.exit(${status});`;
+  const script = `#!/usr/bin/env node
+const { spawnSync } = require('node:child_process');
+const args = process.argv.slice(2);
+const intercepts = args.includes('cat-file') && args.includes('-e') && args.includes(${JSON.stringify(merge)});
+if (intercepts) {
+  ${sabotage}
+} else {
+  const result = spawnSync(${JSON.stringify(realGitPath)}, args, { stdio: 'inherit' });
+  process.exit(result.status === null || result.status === undefined ? 1 : result.status);
+}
+`;
+  writeFileSync(wrapperPath, script);
+  chmodSync(wrapperPath, 0o755);
+  return wrapperPath;
+}
+
+function withFakeGit(wrapperDir, fn) {
+  const originalPath = process.env.PATH;
+  process.env.PATH = `${wrapperDir}${delimiter}${originalPath}`;
+  try {
+    fn();
+  } finally {
+    process.env.PATH = originalPath;
+  }
 }
 
 before(() => {
@@ -216,4 +260,73 @@ test('an overlay that changes nothing makes no commit', () => {
 
   assert.equal(result.base, entry.parent);
   assert.equal(git(['rev-list', '--count', 'master'], result.checkout), '1');
+});
+
+test('refuses an overlay path matching a changed file after normalisation', () => {
+  assertRefusal(
+    join(root, 'normalised-overlay'),
+    { overlayPaths: ['./solution.txt'] },
+    /overlay.*solution\.txt.*changed/,
+  );
+});
+
+test('refuses an overlay path naming the git directory without creating out', () => {
+  for (const [index, path] of ['.git', '.git/hooks', './.git', '.GIT', 'overlay/.git'].entries()) {
+    assertRefusal(
+      join(root, `git-overlay-${index}`),
+      { overlayPaths: [path] },
+      /overlay path.*\.git/,
+    );
+  }
+});
+
+test('throws, rather than treating the object as absent, when cat-file -e dies by signal', (t) => {
+  if (process.platform === 'win32') {
+    t.skip(
+      'the fake git is a #!/usr/bin/env node shebang script; Windows does not execute it as "git"',
+    );
+    return;
+  }
+
+  const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+  const wrapperDir = mkdtempSync(join(tmpdir(), 'rp610-git-wrapper-signal-'));
+  writeGitWrapper(wrapperDir, realGit, { merge: entry.merge, mode: 'signal' });
+  const out = join(root, 'signal-killed-cat-file');
+
+  try {
+    withFakeGit(wrapperDir, () => {
+      assert.throws(() => prepare(out));
+    });
+    assert.equal(existsSync(out), false, `${out} was created`);
+  } finally {
+    rmSync(wrapperDir, { recursive: true, force: true });
+  }
+});
+
+test('throws when cat-file -e exits with an unexpected status, distinct from a real missing-object exit', (t) => {
+  if (process.platform === 'win32') {
+    t.skip(
+      'the fake git is a #!/usr/bin/env node shebang script; Windows does not execute it as "git"',
+    );
+    return;
+  }
+  assert.notEqual(UNEXPECTED_CAT_FILE_STATUS, REAL_GIT_MISSING_OBJECT_STATUS);
+
+  const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+  const wrapperDir = mkdtempSync(join(tmpdir(), 'rp610-git-wrapper-status-'));
+  writeGitWrapper(wrapperDir, realGit, {
+    merge: entry.merge,
+    mode: 'status',
+    status: UNEXPECTED_CAT_FILE_STATUS,
+  });
+  const out = join(root, 'unexpected-status-cat-file');
+
+  try {
+    withFakeGit(wrapperDir, () => {
+      assert.throws(() => prepare(out));
+    });
+    assert.equal(existsSync(out), false, `${out} was created`);
+  } finally {
+    rmSync(wrapperDir, { recursive: true, force: true });
+  }
 });

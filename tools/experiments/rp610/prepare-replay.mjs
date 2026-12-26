@@ -55,6 +55,9 @@ function validate(entry, overlayPaths, out) {
     if (path.split('/').includes('..')) {
       throw new Error(`overlay path contains a .. segment: ${path}`);
     }
+    if (path.split(/[\\/]/).some((part) => part.toLowerCase() === '.git')) {
+      throw new Error(`overlay path names a .git directory: ${path}`);
+    }
     if (path.startsWith('-')) throw new Error(`overlay path starts with -: ${path}`);
   }
 }
@@ -92,8 +95,10 @@ function hasObject(repo, id) {
   try {
     git(repo, ['cat-file', '-e', id]);
     return true;
-  } catch {
-    return false;
+  } catch (error) {
+    // Status 1 is git's "no such object"; any other failure is not an answer.
+    if (error.status === 1) return false;
+    throw error;
   }
 }
 
