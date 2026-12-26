@@ -144,6 +144,7 @@ const CLOSED_KEYS = Object.freeze([
   'harness',
   'opencodeModel',
   'opencodeKeyFile',
+  'gate',
 ]);
 
 // RP-680 round 1 (680b-r1-security): restricted to this character set —
@@ -353,6 +354,18 @@ export function loadRunnerConfig(text) {
     }
     if (Object.hasOwn(parsed, 'opencodeKeyFile')) {
       return { ok: false, reason: 'invalid-opencode-key-file' };
+    }
+  }
+
+  // RP-620: settings for reviewer processes only, under either harness.
+  if (Object.hasOwn(parsed, 'gate')) {
+    if (!isPlainObject(parsed.gate)) return { ok: false, reason: 'invalid-gate' };
+    if (Object.keys(parsed.gate).some((key) => key !== 'claudeTokenFile')) {
+      return { ok: false, reason: 'unknown-gate-key' };
+    }
+    const file = parsed.gate.claudeTokenFile;
+    if (file !== undefined && (typeof file !== 'string' || !isAbsolute(file))) {
+      return { ok: false, reason: 'invalid-gate-claude-token-file' };
     }
   }
 

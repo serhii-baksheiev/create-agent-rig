@@ -251,6 +251,92 @@ describe('RP-619 G1 — loadRunnerConfig validates claudeTokenFile as an absolut
   });
 });
 
+describe('RP-620 — loadRunnerConfig validates the optional gate object', () => {
+  const gateTokenPath = ['', 'abs', 'path', 'to', 'gate', 'token'].join('/');
+
+  it('refuses a gate that is not a plain object', async () => {
+    const { loadRunnerConfig } = await load();
+
+    for (const gate of ['x', 1, [], null]) {
+      const result = loadRunnerConfig(JSON.stringify({ ...MINIMAL, gate }));
+      expect(result, `gate: ${JSON.stringify(gate)}`).toEqual({
+        ok: false,
+        reason: 'invalid-gate',
+      });
+    }
+  });
+
+  it('refuses an unknown key inside gate', async () => {
+    const { loadRunnerConfig } = await load();
+
+    const result = loadRunnerConfig(
+      JSON.stringify({ ...MINIMAL, gate: { claudeTokenFile: gateTokenPath, extraKnob: true } }),
+    );
+    expect(result).toEqual({ ok: false, reason: 'unknown-gate-key' });
+  });
+
+  it('refuses a relative, empty, or non-string gate.claudeTokenFile', async () => {
+    const { loadRunnerConfig } = await load();
+
+    for (const claudeTokenFile of ['', 'rel/gatetoken', 1, null]) {
+      const result = loadRunnerConfig(JSON.stringify({ ...MINIMAL, gate: { claudeTokenFile } }));
+      expect(result, `gate.claudeTokenFile: ${JSON.stringify(claudeTokenFile)}`).toEqual({
+        ok: false,
+        reason: 'invalid-gate-claude-token-file',
+      });
+    }
+  });
+
+  it('accepts a well-formed gate.claudeTokenFile under harness "claude", and an empty gate object', async () => {
+    const { loadRunnerConfig } = await load();
+
+    const withToken = loadRunnerConfig(
+      JSON.stringify({ ...MINIMAL, gate: { claudeTokenFile: gateTokenPath } }),
+    );
+    expect(withToken).toMatchObject({
+      ok: true,
+      config: { gate: { claudeTokenFile: gateTokenPath } },
+    });
+
+    const empty = loadRunnerConfig(JSON.stringify({ ...MINIMAL, gate: {} }));
+    expect(empty.ok).toBe(true);
+  });
+
+  it('accepts a well-formed gate.claudeTokenFile under harness "opencode", alongside opencodeModel', async () => {
+    const { loadRunnerConfig } = await load();
+
+    const result = loadRunnerConfig(
+      JSON.stringify({
+        permissionMode: 'auto',
+        maxTurns: 10,
+        harness: 'opencode',
+        opencodeModel: 'opencode/deepseek-v4.1-flash-free',
+        gate: { claudeTokenFile: gateTokenPath },
+      }),
+    );
+    expect(result).toMatchObject({
+      ok: true,
+      config: { gate: { claudeTokenFile: gateTokenPath } },
+    });
+  });
+
+  it('still refuses the TOP-LEVEL claudeTokenFile under harness "opencode", even with gate.claudeTokenFile also set', async () => {
+    const { loadRunnerConfig } = await load();
+
+    const result = loadRunnerConfig(
+      JSON.stringify({
+        permissionMode: 'auto',
+        maxTurns: 10,
+        harness: 'opencode',
+        opencodeModel: 'opencode/deepseek-v4.1-flash-free',
+        claudeTokenFile: gateTokenPath,
+        gate: { claudeTokenFile: gateTokenPath },
+      }),
+    );
+    expect(result).toEqual({ ok: false, reason: 'invalid-claude-token-file' });
+  });
+});
+
 describe('RP-619 G1 — loadRunnerConfig refuses text that is not a JSON object', () => {
   it('refuses invalid JSON and every valid-JSON shape that is not a plain object', async () => {
     const { loadRunnerConfig } = await load();
