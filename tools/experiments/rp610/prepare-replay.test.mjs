@@ -570,6 +570,47 @@ test('refuses a symlink below the first overlay path folder, not only at the top
   assert.equal(existsSync(out), false);
 });
 
+test('the solution never reaches the copy through a Unicode-normalization mismatch', () => {
+  const NFC = 'caf\u00e9'; // precomposed: e with combining acute folded into one code point
+  const NFD = 'cafe\u0301'; // decomposed: plain e followed by a combining acute accent
+
+  const dir = join(root, 'unicode-mismatch-repo');
+  initRepo(dir);
+  git(['config', 'core.precomposeunicode', 'true'], dir);
+
+  write(join(dir, NFC, 'keep.txt'), 'keep\n');
+  const parent = commitAll(dir, 'parent');
+
+  write(join(dir, NFC, 'solution.txt'), 'solution\n');
+  const merge = commitAll(dir, 'merge');
+  const solutionBlob = git(['rev-parse', `${merge}:${NFC}/solution.txt`], dir);
+
+  const out = join(root, 'unicode-mismatch-out');
+  let threw = null;
+  let result = null;
+  try {
+    result = prepareReplay({
+      repo: dir,
+      entry: { merge, parent },
+      overlayFrom: merge,
+      overlayPaths: [NFD],
+      out,
+    });
+  } catch (error) {
+    threw = error;
+  }
+
+  if (threw) {
+    assert.match(threw.message, /would carry the solution/);
+    assert.equal(existsSync(out), false);
+  } else {
+    assert.equal(existsSync(join(result.checkout, NFC, 'solution.txt')), false);
+    for (const target of [result.checkout, result.origin]) {
+      assert.throws(() => git(['cat-file', '-e', solutionBlob], target));
+    }
+  }
+});
+
 test('refuses an overlay path with backslash parent-directory segments, on every platform', () => {
   assertRefusal(
     join(root, 'backslash-parent-overlay'),
@@ -602,7 +643,7 @@ test('refuses an overlay directory path with a trailing slash that contains a ch
   );
 });
 
-test('refuses an overlay directory covering a file the merge moved out of it, with --no-renames (guard)', () => {
+test('refuses an overlay directory covering a file the merge moved out of it (guard)', () => {
   const dir = join(root, 'rename-repo');
   initRepo(dir);
   write(join(dir, 'overlay', 'moved.txt'), 'rename me\n');

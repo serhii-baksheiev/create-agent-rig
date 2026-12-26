@@ -85,32 +85,23 @@ function refuseSymlinkAbove(checkout, path) {
   }
 }
 
-function covers(changedPath, overlayPath) {
-  return (
-    overlayPath === '.' || changedPath === overlayPath || changedPath.startsWith(`${overlayPath}/`)
-  );
-}
-
+// git matches the paths, so this refusal and the later ls-tree and archive agree.
 function refuseSolutionOverlays(repo, entry, overlayPaths) {
-  const output = git(repo, [
-    'diff',
-    '--name-only',
-    '-z',
-    '--no-renames',
-    '--no-ext-diff',
-    entry.parent,
-    entry.merge,
-    '--',
-  ]);
-  const changedPaths = output.split('\0').filter(Boolean);
-
-  for (const changedPath of changedPaths) {
-    for (const overlayPath of overlayPaths) {
-      if (covers(changedPath, overlayPath)) {
-        throw new Error(
-          `overlay path ${overlayPath} would carry the solution: ${changedPath} changed between parent and merge`,
-        );
-      }
+  for (const path of overlayPaths) {
+    const [changedPath] = git(repo, [
+      'diff',
+      '--name-only',
+      '-z',
+      '--no-ext-diff',
+      entry.parent,
+      entry.merge,
+      '--',
+      `:(literal)${path}`,
+    ]).split('\0');
+    if (changedPath) {
+      throw new Error(
+        `overlay path ${path} would carry the solution: ${changedPath} changed between parent and merge`,
+      );
     }
   }
 }
