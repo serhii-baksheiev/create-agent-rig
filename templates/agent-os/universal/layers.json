@@ -137,6 +137,7 @@
     ".claude/scripts/runner/config.mjs",
     ".claude/scripts/runner/observer.mjs",
     ".claude/scripts/runner/opencode-dispatch.mjs",
+    ".claude/scripts/runner/reviewer-dispatch.mjs",
     ".claude/scripts/runner/runner.mjs",
     ".claude/scripts/runner/scope.mjs",
     ".claude/scripts/runner/stop-class.mjs",

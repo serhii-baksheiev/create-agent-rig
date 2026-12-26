@@ -60,7 +60,7 @@ import { fileURLToPath } from 'node:url';
 import { ALLOWED_PERMISSION_MODES, loadRunnerConfig } from './config.mjs';
 
 const MAX_EVENTS_READ = 10000;
-const MAX_STREAM_LINE_BYTES = 64 * 1024;
+export const MAX_STREAM_LINE_BYTES = 64 * 1024;
 const MAX_PROMPT_BYTES = 64 * 1024;
 const UNTRUSTED_INIT = { trusted: false, servers: [], count: 0 };
 // Matches any Unicode control character (including NUL and DEL) in a
@@ -108,7 +108,7 @@ export function buildClaudeArgv(config, { mcpConfigPath }) {
   return argv;
 }
 
-const readAttemptPrompt = async (attemptDir, promptFile) => {
+export const readAttemptPrompt = async (attemptDir, promptFile) => {
   const promptStat = await lstat(promptFile);
   if (!promptStat.isFile() || promptStat.isSymbolicLink()) {
     throw new Error('prompt-must-be-regular-file');

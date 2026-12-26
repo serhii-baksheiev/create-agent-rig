@@ -2470,9 +2470,9 @@ provider ownership`); the only delivery path this contract covers is a
   "the workflow layer is exactly the named set RP-180 decided on".
 - **The runner layer.** `--layer runner` and the `runner` value of the
   manifest's `layers` are experimental and outside the 1.x guarantee; the
-  layer ships only its own sixteen files, none shared with
+  layer ships only its own seventeen files, none shared with
   `process` or `workflow` — `test/template/layers-split.test.ts` › "ships
-  `runner` as exactly its own sixteen files, overlapping neither other
+  `runner` as exactly its own seventeen files, overlapping neither other
   layer".
   Its payload includes `.claude/runner.json`, the outside-check helper
   `.claude/scripts/runner/checks.mjs`, and its decision record
@@ -2537,6 +2537,13 @@ provider ownership`); the only delivery path this contract covers is a
   characters is refused naming opencodeKeyFile, never claudeTokenFile, and
   never invokes opencode". The dispatcher passes the value to the
   session as `OPENCODE_API_KEY`.
+  `gate` (RP-620), valid under either harness, is an object with one optional
+  key, `claudeTokenFile`, an absolute path read under the `claudeTokenFile`
+  content rules for reviewer processes only — `invalid-gate`,
+  `unknown-gate-key` or `invalid-gate-claude-token-file` otherwise
+  (`test/template/runner-config.test.ts` › "refuses an unknown key inside gate";
+  `test/template/runner-reviewer-dispatch.test.ts` › "gives the Claude executor
+  no gate token"). The runner does not start reviewers yet.
   `maxBudgetUsd` together with `harness: "opencode"` is refused
   `opencode-budget-unsupported`: the measured session there reported a cost of 0 (`runner-opencode-config.test.ts` › "a maxBudgetUsd alongside the
   opencode harness is refused, though the value itself is valid").

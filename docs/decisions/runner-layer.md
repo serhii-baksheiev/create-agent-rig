@@ -20,7 +20,7 @@ generator evidence (absent in a generated rig): `test/e2e/init.test.ts`
 given --layer runner". A rig that never asks for `runner` has no runner
 file, and the `process` array in `layers.json` is unchanged by this
 layer existing — `test/template/layers-split.test.ts` (absent in a
-generated rig) › "ships `runner` as exactly its own sixteen files,
+generated rig) › "ships `runner` as exactly its own seventeen files,
 overlapping neither other layer".
 
 ## Decision 1 — a thin loop over this project's own parts, not an adopted orchestrator
@@ -205,6 +205,12 @@ multi-host).
 The runner launches, observes and stops sessions. It does not decide verdicts,
 coverage or freshness, which remain with the existing governance contracts.
 The preview therefore does not open a PR or run a gate.
+
+**RP-620, first slice.** `runner/reviewer-dispatch.mjs` runs one reviewer role
+as its own Claude process and records its answer. The runner does not call it
+yet. The token comes from `gate.claudeTokenFile` (owner decision,
+2026-12-26) — `test/template/runner-reviewer-dispatch.test.ts` (absent in a
+generated rig) › "gives the Claude executor no gate token".
 
 ## Decision 7 — stop conditions for the runner itself (RP-403)
 
