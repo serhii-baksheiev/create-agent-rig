@@ -611,6 +611,22 @@ test('the solution never reaches the copy through a Unicode-normalization mismat
   }
 });
 
+test('refuses a bad overlay path in any position of the list', () => {
+  const rows = [
+    ['src', /would carry the solution/],
+    ['', /non-empty string/],
+    [join(root, 'overlay'), /absolute/],
+    ['a/../b', /\.\. segment/],
+    ['.git', /\.git directory/],
+    ['-a', /starts with -/],
+    ['a\\b', /backslash/],
+  ];
+  for (const [index, [bad, message]] of rows.entries()) {
+    assertRefusal(join(root, `bad-first-${index}`), { overlayPaths: [bad, 'overlay'] }, message);
+    assertRefusal(join(root, `bad-last-${index}`), { overlayPaths: ['overlay', bad] }, message);
+  }
+});
+
 test('refuses an overlay path with backslash parent-directory segments, on every platform', () => {
   assertRefusal(
     join(root, 'backslash-parent-overlay'),
