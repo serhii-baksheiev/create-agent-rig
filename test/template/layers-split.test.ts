@@ -166,7 +166,7 @@ describe('layers.json — the core/workflow split (RP-180)', () => {
   // shell that delegates to it, `.opencode/plugins/rig-guard/index.js`,
   // and `opencode-dispatch.mjs` (the executor's pure/injectable core,
   // Decision 8).
-  it('ships `runner` as exactly its own seventeen files, overlapping neither other layer', async () => {
+  it('ships `runner` as exactly its own files, overlapping neither other layer', async () => {
     const manifest = await layers();
     expect(manifest.runner).toEqual([
       '.claude/scripts/runner/attempts.mjs',
@@ -183,6 +183,7 @@ describe('layers.json — the core/workflow split (RP-180)', () => {
       '.claude/scripts/runner/stop-class.mjs',
       '.claude/scripts/runner/verify.mjs',
       '.claude/scripts/runner/opencode-guard.mjs',
+      '.claude/scripts/runner/role-routing.mjs',
       '.opencode/plugins/rig-guard/index.js',
       '.claude/runner.json',
       'docs/decisions/runner-layer.md',

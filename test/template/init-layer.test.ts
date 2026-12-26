@@ -33,6 +33,7 @@ const DOCUMENTED_ABSENT: Record<string, string> = {
   // (CLAUDE.md, autonomy.md, workflow.md) or to protect the path whether or
   // not that layer is installed (`unattended-flag.mjs`'s `RULEBOOK_PREFIXES`).
   // CLAUDE.md's "opt-in workflow layer" section says the same thing.
+  '.claude/subagent-routing.json': 'authored by the project, and optional — no layer ships one',
   '.claude/queue.json':
     'ships only with the opt-in workflow layer — protected by ' +
     '`unattended-flag.mjs` either way, and described in CLAUDE.md’s opt-in ' +

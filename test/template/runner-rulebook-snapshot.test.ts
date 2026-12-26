@@ -74,6 +74,7 @@ const PREFIX_TO_REPRESENTATIVE_PATH: Record<string, string> = {
   '.claude/.rig-manifest.json': '.claude/.rig-manifest.json',
   '.claude/doctor-exemptions.json': '.claude/doctor-exemptions.json',
   '.claude/runner.json': '.claude/runner.json',
+  '.claude/subagent-routing.json': '.claude/subagent-routing.json',
   '.claude/agents/': '.claude/agents/a.md',
   '.claude/CLAUDE.md': '.claude/CLAUDE.md',
   '.claude/hooks/': '.claude/hooks/h.mjs',

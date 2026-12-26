@@ -71,3 +71,25 @@ describe('RP-619 G20 — shipped runner configuration', () => {
     expect(isRulebookPath('.claude/runner.json')).toBe(true);
   });
 });
+
+/**
+ * RP-603 slice 1 (case 10, design-603.md): the project role-routing file
+ * joins the protected rulebook paths the same way `.claude/runner.json`
+ * does above, and its reader ships only with the opt-in runner layer, the
+ * same way `.claude/scripts/runner/config.mjs` does.
+ */
+describe('RP-603 — the project role-routing file is runner-layer payload', () => {
+  it('assigns the role-routing reader to the runner layer only', async () => {
+    const manifest = await layers();
+    expect(manifest.runner).toContain('.claude/scripts/runner/role-routing.mjs');
+    expect(manifest.process ?? []).not.toContain('.claude/scripts/runner/role-routing.mjs');
+    expect(manifest.workflow ?? []).not.toContain('.claude/scripts/runner/role-routing.mjs');
+  });
+
+  it('protects .claude/subagent-routing.json through the existing exported rulebook-path mechanism', async () => {
+    const { RULEBOOK_PREFIXES, isRulebookPath } = await loadUnattended();
+
+    expect(RULEBOOK_PREFIXES).toContain('.claude/subagent-routing.json');
+    expect(isRulebookPath('.claude/subagent-routing.json')).toBe(true);
+  });
+});

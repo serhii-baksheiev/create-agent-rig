@@ -701,6 +701,10 @@ describe('readUnattended: what the flag file says, or that it cannot be read', (
       ['.claude/queue.json', false],
       ['.claude/queue.board', false],
       ['.claude/runner.json', false],
+      // RP-603 slice 1: the project's optional role-routing file, protected
+      // the same way `.claude/runner.json` is above — a file entry, not a
+      // directory, so it does not widen anything either.
+      ['.claude/subagent-routing.json', false],
       ['.claude/scripts/', true],
       ['.claude/rules/', false],
       ['.claude/skills/', false],

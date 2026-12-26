@@ -166,6 +166,9 @@ path whenever an unattended session is armed. Pinned in the generator's
 `runner-install.test.ts` › "protects runner.json through the existing
 exported rulebook-path mechanism" (absent in a generated rig).
 
+`.claude/subagent-routing.json` is a file a project may write itself, never one
+an install ships. Nothing applies it yet (`docs/decisions/subagent-routing.md`).
+
 The owner's threat model for this layer is: in
 scope, drift and accident; out of scope, a session that deliberately reads
 the operator's credentials or reaches the network — the runner runs with
