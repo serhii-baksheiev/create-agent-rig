@@ -56,6 +56,51 @@ function commitAll(dir, message) {
   return git(['rev-parse', 'HEAD'], dir);
 }
 
+// Shared by every "symlink already in the parent commit" scenario: a fresh
+// victim directory (with precious.txt inside), a repo whose parent commit
+// tracks `name` as a symlink to that victim, and a merge commit that only
+// adds an unrelated marker file.
+function buildSymlinkParentRepo(testName, name) {
+  const victim = join(root, `victim-${testName}`);
+  mkdirSync(victim, { recursive: true });
+  write(join(victim, 'precious.txt'), `original-${testName}\n`);
+
+  const dir = join(root, `symlink-parent-repo-${testName}`);
+  initRepo(dir);
+  symlinkSync(victim, join(dir, name));
+  const parent = commitAll(dir, `parent tracks ${name} as a symlink`);
+
+  write(join(dir, 'marker.txt'), 'merge marker\n');
+  const merge = commitAll(dir, 'merge');
+
+  return { dir, victim, parent, merge };
+}
+
+// Shared by every "overlay turns a tracked directory into a symlink" scenario:
+// a fresh victim directory (with precious.txt inside), a repo whose parent
+// commit tracks `name` as a plain directory, a merge commit that only adds an
+// unrelated marker file, and an overlayFrom commit that replaces `name` with
+// a symlink to the victim.
+function buildSymlinkOverlayRepo(testName, name) {
+  const victim = join(root, `victim-${testName}`);
+  mkdirSync(victim, { recursive: true });
+  write(join(victim, 'precious.txt'), `original-${testName}\n`);
+
+  const dir = join(root, `symlink-dir-repo-${testName}`);
+  initRepo(dir);
+  write(join(dir, name, 'keep.txt'), 'keep\n');
+  const parent = commitAll(dir, `parent tracks ${name} as a directory`);
+
+  write(join(dir, 'marker.txt'), 'merge marker\n');
+  const merge = commitAll(dir, 'merge');
+
+  rmSync(join(dir, name), { recursive: true, force: true });
+  symlinkSync(victim, join(dir, name));
+  const overlayFrom = commitAll(dir, `overlay turns ${name} into a symlink`);
+
+  return { dir, victim, parent, merge, overlayFrom };
+}
+
 function prepare(out, overrides = {}) {
   return prepareReplay({
     repo,
@@ -379,17 +424,7 @@ test('a symlink the parent commit tracks never lets the overlay escape the check
     return;
   }
 
-  const victim = join(root, 'victim-a');
-  mkdirSync(victim, { recursive: true });
-  write(join(victim, 'precious.txt'), 'original-a\n');
-
-  const dir = join(root, 'symlink-parent-repo');
-  initRepo(dir);
-  symlinkSync(victim, join(dir, 'link'));
-  const parent = commitAll(dir, 'parent tracks a symlink');
-
-  write(join(dir, 'marker.txt'), 'merge marker\n');
-  const merge = commitAll(dir, 'merge');
+  const { dir, victim, parent, merge } = buildSymlinkParentRepo('a', 'link');
 
   rmSync(join(dir, 'link'), { force: true });
   write(join(dir, 'link', 'precious.txt'), 'malicious\n');
@@ -418,21 +453,13 @@ test('an overlay that turns a tracked directory into a symlink never lets a late
     return;
   }
 
-  const victim = join(root, 'victim-b');
-  mkdirSync(victim, { recursive: true });
-  write(join(victim, 'precious.txt'), 'original-b\n');
-
-  const dir = join(root, 'symlink-dir-repo');
-  initRepo(dir);
-  write(join(dir, 'cfg', 'keep.txt'), 'keep\n');
-  const parent = commitAll(dir, 'parent tracks a directory');
-
-  write(join(dir, 'marker.txt'), 'merge marker\n');
-  const merge = commitAll(dir, 'merge');
-
-  rmSync(join(dir, 'cfg'), { recursive: true, force: true });
-  symlinkSync(victim, join(dir, 'cfg'));
-  const overlayFromDirSymlink = commitAll(dir, 'overlay turns cfg into a symlink');
+  const {
+    dir,
+    victim,
+    parent,
+    merge,
+    overlayFrom: overlayFromDirSymlink,
+  } = buildSymlinkOverlayRepo('b', 'cfg');
 
   const out = join(root, 'symlink-escape-b');
   assert.throws(
@@ -448,6 +475,98 @@ test('an overlay that turns a tracked directory into a symlink never lets a late
   );
 
   assert.equal(readFileSync(join(victim, 'precious.txt'), 'utf8'), 'original-b\n');
+  assert.equal(existsSync(out), false);
+});
+
+test('a trailing slash on a symlinked overlay path never lets the victim be destroyed', (t) => {
+  if (process.platform === 'win32') {
+    t.skip('committing and resolving a symlink this way needs POSIX symlink semantics');
+    return;
+  }
+
+  // Rows 1-2: the overlay path IS the parent-tracked symlink itself, named
+  // with one or two trailing slashes.
+  for (const [index, overlayPath] of ['vendor/', 'vendor//'].entries()) {
+    const testName = `trailing-${index}`;
+    const { dir, victim, parent, merge } = buildSymlinkParentRepo(testName, 'vendor');
+    const out = join(root, `symlink-trailing-slash-${index}`);
+
+    try {
+      prepareReplay({
+        repo: dir,
+        entry: { merge, parent },
+        overlayFrom: parent,
+        overlayPaths: [overlayPath],
+        out,
+      });
+    } catch {
+      // Either outcome is acceptable here; only the victim's survival is pinned.
+    }
+
+    assert.equal(existsSync(victim), true, `${overlayPath}: victim directory was destroyed`);
+    assert.equal(readFileSync(join(victim, 'precious.txt'), 'utf8'), `original-${testName}\n`);
+  }
+
+  // Row 3: the overlay turns the directory into a symlink, then a second
+  // overlay path names it again with a trailing slash.
+  const {
+    dir: cfgDir,
+    victim: cfgVictim,
+    parent: cfgParent,
+    merge: cfgMerge,
+    overlayFrom: cfgOverlayFrom,
+  } = buildSymlinkOverlayRepo('trailing-c', 'cfg');
+  const cfgOut = join(root, 'symlink-trailing-slash-c');
+
+  try {
+    prepareReplay({
+      repo: cfgDir,
+      entry: { merge: cfgMerge, parent: cfgParent },
+      overlayFrom: cfgOverlayFrom,
+      overlayPaths: ['cfg', 'cfg/'],
+      out: cfgOut,
+    });
+  } catch {
+    // Either outcome is acceptable here; only the victim's survival is pinned.
+  }
+
+  assert.equal(existsSync(cfgVictim), true, 'cfg/: victim directory was destroyed');
+  assert.equal(readFileSync(join(cfgVictim, 'precious.txt'), 'utf8'), 'original-trailing-c\n');
+});
+
+test('refuses a symlink below the first overlay path folder, not only at the top', (t) => {
+  if (process.platform === 'win32') {
+    t.skip('committing and resolving a symlink this way needs POSIX symlink semantics');
+    return;
+  }
+
+  const victim = join(root, 'victim-nested');
+  mkdirSync(victim, { recursive: true });
+  write(join(victim, 'precious.txt'), 'original-nested\n');
+
+  const dir = join(root, 'symlink-nested-repo');
+  initRepo(dir);
+  mkdirSync(join(dir, 'a'), { recursive: true });
+  symlinkSync(victim, join(dir, 'a', 'link'));
+  const parent = commitAll(dir, 'parent tracks a/link as a symlink');
+
+  write(join(dir, 'marker.txt'), 'merge marker\n');
+  const merge = commitAll(dir, 'merge');
+
+  const out = join(root, 'symlink-nested-escape');
+  assert.throws(
+    () =>
+      prepareReplay({
+        repo: dir,
+        entry: { merge, parent },
+        overlayFrom: parent,
+        overlayPaths: ['a/link/precious.txt'],
+        out,
+      }),
+    /symlink/,
+  );
+
+  assert.equal(readFileSync(join(victim, 'precious.txt'), 'utf8'), 'original-nested\n');
   assert.equal(existsSync(out), false);
 });
 

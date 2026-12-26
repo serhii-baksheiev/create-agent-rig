@@ -77,7 +77,7 @@ function refuseWrongParent(repo, entry) {
 
 function refuseSymlinkAbove(checkout, path) {
   let current = checkout;
-  for (const part of posix.dirname(posix.normalize(path)).split('/')) {
+  for (const part of posix.dirname(path).split('/')) {
     current = join(current, part);
     if (lstatOrNull(current)?.isSymbolicLink()) {
       throw new Error(`overlay path goes through a symlink: ${path}`);
@@ -86,8 +86,9 @@ function refuseSymlinkAbove(checkout, path) {
 }
 
 function covers(changedPath, overlayPath) {
-  const overlay = posix.normalize(overlayPath).replace(/\/+$/, '');
-  return overlay === '.' || changedPath === overlay || changedPath.startsWith(`${overlay}/`);
+  return (
+    overlayPath === '.' || changedPath === overlayPath || changedPath.startsWith(`${overlayPath}/`)
+  );
 }
 
 function refuseSolutionOverlays(repo, entry, overlayPaths) {
@@ -132,8 +133,10 @@ export function prepareReplay({ repo, entry, overlayFrom, overlayPaths, out }) {
   const origin = join(output, 'origin.git');
 
   validate(entry, overlayPaths, output);
+  // A trailing slash would make rmSync follow a symlink.
+  const overlays = overlayPaths.map((path) => posix.normalize(path).replace(/\/+$/, ''));
   refuseWrongParent(source, entry);
-  refuseSolutionOverlays(source, entry, overlayPaths);
+  refuseSolutionOverlays(source, entry, overlays);
 
   try {
     mkdirSync(checkout, { recursive: true });
@@ -148,7 +151,7 @@ export function prepareReplay({ repo, entry, overlayFrom, overlayPaths, out }) {
       `${overlayFrom}^{commit}`,
     ]).trim();
 
-    for (const path of overlayPaths) {
+    for (const path of overlays) {
       refuseSymlinkAbove(checkout, path);
       rmSync(join(checkout, path), { recursive: true, force: true });
       const listed = git(source, [
