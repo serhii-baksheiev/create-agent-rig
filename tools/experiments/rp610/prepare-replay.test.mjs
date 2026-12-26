@@ -3,14 +3,16 @@ import { execFileSync } from 'node:child_process';
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { delimiter, dirname, join } from 'node:path';
+import { delimiter, dirname, join, resolve } from 'node:path';
 import { after, before, test } from 'node:test';
 
 import { withoutGitLocation } from '../../../.claude/scripts/git-env.mjs';
@@ -38,6 +40,22 @@ function write(path, contents) {
   writeFileSync(path, contents);
 }
 
+// A second, throwaway source repository for a scenario the shared fixture above does not cover.
+function initRepo(dir) {
+  mkdirSync(dir, { recursive: true });
+  git(['init', '--initial-branch=main'], dir);
+  git(['config', 'user.name', 'RP-610 Test'], dir);
+  git(['config', 'user.email', 'rp610@example.invalid'], dir);
+  git(['config', 'commit.gpgsign', 'false'], dir);
+  return dir;
+}
+
+function commitAll(dir, message) {
+  git(['add', '-A'], dir);
+  git(['commit', '-m', message], dir);
+  return git(['rev-parse', 'HEAD'], dir);
+}
+
 function prepare(out, overrides = {}) {
   return prepareReplay({
     repo,
@@ -58,12 +76,24 @@ const REAL_GIT_MISSING_OBJECT_STATUS = 1;
 const UNEXPECTED_CAT_FILE_STATUS = 2;
 
 // Forwards every call to the real git except `cat-file -e <merge>`.
-function writeGitWrapper(dir, realGitPath, { merge, mode, status }) {
+// mode 'presentIn' reports the merge commit present only when invoked with
+// `-C <presentIn>`, and forwards every other invocation (including the same
+// cat-file check against a different -C directory) to the real git.
+function writeGitWrapper(dir, realGitPath, { merge, mode, status, presentIn }) {
   const wrapperPath = join(dir, 'git');
   const sabotage =
     mode === 'signal'
       ? "process.kill(process.pid, 'SIGKILL'); while (true) {}"
-      : `process.exit(${status});`;
+      : mode === 'presentIn'
+        ? `
+const cIndex = args.indexOf('-C');
+if (args[cIndex + 1] === ${JSON.stringify(presentIn)}) {
+  process.exit(0);
+} else {
+  const result = spawnSync(${JSON.stringify(realGitPath)}, args, { stdio: 'inherit' });
+  process.exit(result.status === null || result.status === undefined ? 1 : result.status);
+}`
+        : `process.exit(${status});`;
   const script = `#!/usr/bin/env node
 const { spawnSync } = require('node:child_process');
 const args = process.argv.slice(2);
@@ -324,6 +354,206 @@ test('throws when cat-file -e exits with an unexpected status, distinct from a r
   try {
     withFakeGit(wrapperDir, () => {
       assert.throws(() => prepare(out));
+    });
+    assert.equal(existsSync(out), false, `${out} was created`);
+  } finally {
+    rmSync(wrapperDir, { recursive: true, force: true });
+  }
+});
+
+test('refuses a parent that is not the first parent of merge, before creating out', () => {
+  const secondParent = git(['rev-parse', `${entry.merge}^2`]);
+
+  for (const [index, parent] of [secondParent, overlayFrom].entries()) {
+    assertRefusal(
+      join(root, `not-first-parent-${index}`),
+      { entry: { ...entry, parent } },
+      /parent.*first parent/,
+    );
+  }
+});
+
+test('a symlink the parent commit tracks never lets the overlay escape the checkout', (t) => {
+  if (process.platform === 'win32') {
+    t.skip('committing and resolving a symlink this way needs POSIX symlink semantics');
+    return;
+  }
+
+  const victim = join(root, 'victim-a');
+  mkdirSync(victim, { recursive: true });
+  write(join(victim, 'precious.txt'), 'original-a\n');
+
+  const dir = join(root, 'symlink-parent-repo');
+  initRepo(dir);
+  symlinkSync(victim, join(dir, 'link'));
+  const parent = commitAll(dir, 'parent tracks a symlink');
+
+  write(join(dir, 'marker.txt'), 'merge marker\n');
+  const merge = commitAll(dir, 'merge');
+
+  rmSync(join(dir, 'link'), { force: true });
+  write(join(dir, 'link', 'precious.txt'), 'malicious\n');
+  const overlayFromSymlink = commitAll(dir, 'overlay replaces the symlink with a file');
+
+  const out = join(root, 'symlink-escape-a');
+  assert.throws(
+    () =>
+      prepareReplay({
+        repo: dir,
+        entry: { merge, parent },
+        overlayFrom: overlayFromSymlink,
+        overlayPaths: ['link/precious.txt'],
+        out,
+      }),
+    /symlink/,
+  );
+
+  assert.equal(readFileSync(join(victim, 'precious.txt'), 'utf8'), 'original-a\n');
+  assert.equal(existsSync(out), false);
+});
+
+test('an overlay that turns a tracked directory into a symlink never lets a later overlay path escape', (t) => {
+  if (process.platform === 'win32') {
+    t.skip('committing and resolving a symlink this way needs POSIX symlink semantics');
+    return;
+  }
+
+  const victim = join(root, 'victim-b');
+  mkdirSync(victim, { recursive: true });
+  write(join(victim, 'precious.txt'), 'original-b\n');
+
+  const dir = join(root, 'symlink-dir-repo');
+  initRepo(dir);
+  write(join(dir, 'cfg', 'keep.txt'), 'keep\n');
+  const parent = commitAll(dir, 'parent tracks a directory');
+
+  write(join(dir, 'marker.txt'), 'merge marker\n');
+  const merge = commitAll(dir, 'merge');
+
+  rmSync(join(dir, 'cfg'), { recursive: true, force: true });
+  symlinkSync(victim, join(dir, 'cfg'));
+  const overlayFromDirSymlink = commitAll(dir, 'overlay turns cfg into a symlink');
+
+  const out = join(root, 'symlink-escape-b');
+  assert.throws(
+    () =>
+      prepareReplay({
+        repo: dir,
+        entry: { merge, parent },
+        overlayFrom: overlayFromDirSymlink,
+        overlayPaths: ['cfg', 'cfg/precious.txt'],
+        out,
+      }),
+    /symlink/,
+  );
+
+  assert.equal(readFileSync(join(victim, 'precious.txt'), 'utf8'), 'original-b\n');
+  assert.equal(existsSync(out), false);
+});
+
+test('refuses an overlay path with backslash parent-directory segments, on every platform', () => {
+  assertRefusal(
+    join(root, 'backslash-parent-overlay'),
+    { overlayPaths: ['overlay\\..\\..\\victim'] },
+    /overlay path.*\.\. segment/,
+  );
+});
+
+test('refuses an overlay path containing a backslash that is not already refused, on every platform', () => {
+  assertRefusal(
+    join(root, 'backslash-overlay'),
+    { overlayPaths: ['src\\secret.txt'] },
+    /overlay path.*backslash/,
+  );
+});
+
+test('refuses an overlay path naming a changed file through an exact nested path (guard)', () => {
+  assertRefusal(
+    join(root, 'nested-exact-overlay'),
+    { overlayPaths: ['src/secret.txt'] },
+    /overlay.*src\/secret\.txt.*changed/,
+  );
+});
+
+test('refuses an overlay directory path with a trailing slash that contains a changed file (guard)', () => {
+  assertRefusal(
+    join(root, 'trailing-slash-overlay'),
+    { overlayPaths: ['src/'] },
+    /overlay.*src\/secret\.txt.*changed/,
+  );
+});
+
+test('refuses an overlay directory covering a file the merge moved out of it, with --no-renames (guard)', () => {
+  const dir = join(root, 'rename-repo');
+  initRepo(dir);
+  write(join(dir, 'overlay', 'moved.txt'), 'rename me\n');
+  const parent = commitAll(dir, 'parent');
+
+  rmSync(join(dir, 'overlay', 'moved.txt'));
+  write(join(dir, 'src', 'moved.txt'), 'rename me\n');
+  const merge = commitAll(dir, 'merge renames the file');
+
+  assertRefusal(
+    join(root, 'rename-overlay-out'),
+    { repo: dir, entry: { merge, parent }, overlayFrom: parent },
+    /overlay.*overlay\/moved\.txt.*changed/,
+  );
+});
+
+test('refuses a dangling symlink at out, and leaves the symlink in place', (t) => {
+  if (process.platform === 'win32') {
+    t.skip('creating a dangling symlink this way needs POSIX symlink semantics');
+    return;
+  }
+
+  const out = join(root, 'dangling-out');
+  symlinkSync(join(root, 'does-not-exist-target'), out);
+
+  assert.throws(() => prepare(out), /out already exists/);
+  assert.equal(lstatSync(out).isSymbolicLink(), true);
+});
+
+test('throws when the fake git reports the merge commit present only in checkout, and removes out', (t) => {
+  if (process.platform === 'win32') {
+    t.skip(
+      'the fake git is a #!/usr/bin/env node shebang script; Windows does not execute it as "git"',
+    );
+    return;
+  }
+
+  const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+  const wrapperDir = mkdtempSync(join(tmpdir(), 'rp610-git-wrapper-present-checkout-'));
+  const out = join(root, 'present-in-checkout');
+  const presentIn = join(resolve(out), 'checkout');
+  writeGitWrapper(wrapperDir, realGit, { merge: entry.merge, mode: 'presentIn', presentIn });
+
+  try {
+    withFakeGit(wrapperDir, () => {
+      assert.throws(() => prepare(out), /merge commit .* is present/);
+    });
+    assert.equal(existsSync(out), false, `${out} was created`);
+  } finally {
+    rmSync(wrapperDir, { recursive: true, force: true });
+  }
+});
+
+test('throws when the fake git reports the merge commit present only in origin.git, and removes out', (t) => {
+  if (process.platform === 'win32') {
+    t.skip(
+      'the fake git is a #!/usr/bin/env node shebang script; Windows does not execute it as "git"',
+    );
+    return;
+  }
+
+  const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+  const wrapperDir = mkdtempSync(join(tmpdir(), 'rp610-git-wrapper-present-origin-'));
+  const out = join(root, 'present-in-origin');
+  const presentIn = join(resolve(out), 'origin.git');
+  writeGitWrapper(wrapperDir, realGit, { merge: entry.merge, mode: 'presentIn', presentIn });
+
+  try {
+    withFakeGit(wrapperDir, () => {
+      assert.throws(() => prepare(out), /merge commit .* is present/);
     });
     assert.equal(existsSync(out), false, `${out} was created`);
   } finally {

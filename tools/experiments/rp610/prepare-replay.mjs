@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
-import { isAbsolute, join, normalize, resolve } from 'node:path';
+import { lstatSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { isAbsolute, join, posix, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { withoutGitLocation } from '../../../.claude/scripts/git-env.mjs';
@@ -35,6 +35,11 @@ function unpack(archive, checkout) {
   });
 }
 
+// lstat, so that a dangling symlink counts as existing.
+function lstatOrNull(path) {
+  return lstatSync(path, { throwIfNoEntry: false }) ?? null;
+}
+
 function validate(entry, overlayPaths, out) {
   for (const field of ['merge', 'parent']) {
     if (typeof entry?.[field] !== 'string' || !COMMIT_ID.test(entry[field])) {
@@ -42,7 +47,7 @@ function validate(entry, overlayPaths, out) {
     }
   }
 
-  if (existsSync(out)) throw new Error(`out already exists: ${out}`);
+  if (lstatOrNull(out)) throw new Error(`out already exists: ${out}`);
   if (!Array.isArray(overlayPaths) || overlayPaths.length === 0) {
     throw new Error('overlayPaths must be a non-empty array');
   }
@@ -52,18 +57,36 @@ function validate(entry, overlayPaths, out) {
       throw new Error('overlay path must be a non-empty string without NUL characters');
     }
     if (isAbsolute(path)) throw new Error(`overlay path is absolute: ${path}`);
-    if (path.split('/').includes('..')) {
+    if (path.split(/[\\/]/).includes('..')) {
       throw new Error(`overlay path contains a .. segment: ${path}`);
     }
     if (path.split(/[\\/]/).some((part) => part.toLowerCase() === '.git')) {
       throw new Error(`overlay path names a .git directory: ${path}`);
     }
     if (path.startsWith('-')) throw new Error(`overlay path starts with -: ${path}`);
+    if (path.includes('\\')) throw new Error(`overlay path contains a backslash: ${path}`);
+  }
+}
+
+function refuseWrongParent(repo, entry) {
+  const firstParent = git(repo, ['rev-parse', '--verify', `${entry.merge}^1`]).trim();
+  if (firstParent !== entry.parent) {
+    throw new Error(`entry.parent ${entry.parent} is not the first parent of ${entry.merge}`);
+  }
+}
+
+function refuseSymlinkAbove(checkout, path) {
+  let current = checkout;
+  for (const part of posix.dirname(posix.normalize(path)).split('/')) {
+    current = join(current, part);
+    if (lstatOrNull(current)?.isSymbolicLink()) {
+      throw new Error(`overlay path goes through a symlink: ${path}`);
+    }
   }
 }
 
 function covers(changedPath, overlayPath) {
-  const overlay = normalize(overlayPath).replace(/\/+$/, '');
+  const overlay = posix.normalize(overlayPath).replace(/\/+$/, '');
   return overlay === '.' || changedPath === overlay || changedPath.startsWith(`${overlay}/`);
 }
 
@@ -109,6 +132,7 @@ export function prepareReplay({ repo, entry, overlayFrom, overlayPaths, out }) {
   const origin = join(output, 'origin.git');
 
   validate(entry, overlayPaths, output);
+  refuseWrongParent(source, entry);
   refuseSolutionOverlays(source, entry, overlayPaths);
 
   try {
@@ -125,6 +149,7 @@ export function prepareReplay({ repo, entry, overlayFrom, overlayPaths, out }) {
     ]).trim();
 
     for (const path of overlayPaths) {
+      refuseSymlinkAbove(checkout, path);
       rmSync(join(checkout, path), { recursive: true, force: true });
       const listed = git(source, [
         'ls-tree',
