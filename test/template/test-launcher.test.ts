@@ -323,14 +323,20 @@ function isAlive(pid: number): boolean {
  * `config.sleepMs`, and exits `config.exitCode ?? 0`.
  */
 const FIXTURE_CHILD_SOURCE = `
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 
 const config = JSON.parse(process.argv[2] ?? '{}');
 
+// Renamed into place, so a waiting reader never sees an empty file.
+const publish = (file, text) => {
+  writeFileSync(\`\${file}.tmp\`, text);
+  renameSync(\`\${file}.tmp\`, file);
+};
+
 if (config.ignoreTerm) process.on('SIGTERM', () => {});
-if (config.pidFile) writeFileSync(config.pidFile, String(process.pid));
+if (config.pidFile) publish(config.pidFile, String(process.pid));
 
 if (config.grandchildPidFile) {
   // Deliberately NOT detached by default: it stays in the same process group
@@ -388,7 +394,7 @@ if (tmp) {
 }
 
 if (config.reportPath) {
-  writeFileSync(
+  publish(
     config.reportPath,
     JSON.stringify({ tmp, root, marker, pid: process.pid, envTmp, probeOk, probePath }),
   );
