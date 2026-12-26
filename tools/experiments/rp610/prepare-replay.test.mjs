@@ -1,0 +1,219 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { after, before, test } from 'node:test';
+
+import { withoutGitLocation } from '../../../.claude/scripts/git-env.mjs';
+import { prepareReplay } from './prepare-replay.mjs';
+
+let root;
+let repo;
+let entry;
+let overlayFrom;
+let mergeOnlyBlob;
+let prepared;
+
+function git(args, dir = repo) {
+  return execFileSync('git', args, {
+    cwd: dir,
+    encoding: 'utf8',
+    env: withoutGitLocation({ ...process.env, GIT_CONFIG_NOSYSTEM: '1', HOME: dir }),
+    stdio: ['ignore', 'pipe', 'pipe'],
+    timeout: 10_000,
+  }).trim();
+}
+
+function write(path, contents) {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, contents);
+}
+
+function prepare(out, overrides = {}) {
+  return prepareReplay({
+    repo,
+    entry,
+    overlayFrom,
+    overlayPaths: ['overlay'],
+    out,
+    ...overrides,
+  });
+}
+
+function assertRefusal(out, overrides, message) {
+  assert.throws(() => prepare(out, overrides), message);
+  assert.equal(existsSync(out), false, `${out} was created`);
+}
+
+before(() => {
+  root = mkdtempSync(join(tmpdir(), 'rp610-prepare-replay-'));
+  repo = join(root, 'source');
+  mkdirSync(repo);
+  git(['init', '--initial-branch=main']);
+  git(['config', 'user.name', 'RP-610 Test']);
+  git(['config', 'user.email', 'rp610@example.invalid']);
+  git(['config', 'commit.gpgsign', 'false']);
+
+  write(join(repo, 'README.md'), 'base\n');
+  write(join(repo, 'overlay', 'keep.txt'), 'parent content\n');
+  write(join(repo, 'overlay', 'remove.txt'), 'remove at overlay\n');
+  git(['add', '-A']);
+  git(['commit', '-m', 'parent']);
+  const parent = git(['rev-parse', 'HEAD']);
+
+  git(['checkout', '-b', 'solution']);
+  write(join(repo, 'solution.txt'), 'the merged solution\n');
+  write(join(repo, 'src', 'secret.txt'), 'another merged file\n');
+  git(['add', '-A']);
+  git(['commit', '-m', 'solution']);
+  git(['checkout', 'main']);
+  git(['merge', '--no-ff', 'solution', '-m', 'merge solution']);
+  const merge = git(['rev-parse', 'HEAD']);
+  mergeOnlyBlob = git(['rev-parse', `${merge}:solution.txt`]);
+
+  write(join(repo, 'overlay', 'keep.txt'), 'overlay content\n');
+  write(join(repo, 'overlay', 'new.txt'), 'new at overlay\n');
+  rmSync(join(repo, 'overlay', 'remove.txt'));
+  git(['add', '-A']);
+  git(['commit', '-m', 'overlay']);
+  overlayFrom = git(['rev-parse', 'HEAD']);
+
+  entry = { pr: 610, merge, parent };
+  prepared = prepare(join(root, 'valid'));
+});
+
+after(() => {
+  rmSync(root, { recursive: true, force: true });
+});
+
+test('the merge commit is absent from both repositories and the parent is present', () => {
+  for (const dir of [prepared.checkout, prepared.origin]) {
+    assert.throws(() => git(['cat-file', '-e', entry.merge], dir));
+    git(['cat-file', '-e', entry.parent], dir);
+  }
+});
+
+test('a file added only by the merge and its blob are absent from both repositories', () => {
+  assert.equal(existsSync(join(prepared.checkout, 'solution.txt')), false);
+  assert.equal(existsSync(join(prepared.checkout, 'src', 'secret.txt')), false);
+
+  for (const dir of [prepared.checkout, prepared.origin]) {
+    assert.throws(() => git(['cat-file', '-e', mergeOnlyBlob], dir));
+    assert.equal(git(['rev-list', '--objects', '--all'], dir).includes('solution.txt'), false);
+  }
+});
+
+test('overlay content matches overlayFrom and deleted overlay files are gone', () => {
+  assert.equal(
+    readFileSync(join(prepared.checkout, 'overlay', 'keep.txt'), 'utf8'),
+    'overlay content\n',
+  );
+  assert.equal(
+    readFileSync(join(prepared.checkout, 'overlay', 'new.txt'), 'utf8'),
+    'new at overlay\n',
+  );
+  assert.equal(existsSync(join(prepared.checkout, 'overlay', 'remove.txt')), false);
+});
+
+test('origin is the only remote and no configured remote names the source repository', () => {
+  assert.deepEqual(git(['remote'], prepared.checkout).split('\n'), ['origin']);
+  assert.equal(git(['remote', 'get-url', 'origin'], prepared.checkout), prepared.origin);
+
+  const config = readFileSync(join(prepared.checkout, '.git', 'config'), 'utf8');
+  assert.equal(config.includes(repo), false, config);
+});
+
+test('base is the head of master in both repositories', () => {
+  assert.match(prepared.base, /^[0-9a-f]{40}$/);
+  assert.equal(git(['rev-parse', 'master'], prepared.checkout), prepared.base);
+  assert.equal(git(['rev-parse', 'master'], prepared.origin), prepared.base);
+  assert.equal(git(['rev-parse', 'HEAD'], prepared.checkout), prepared.base);
+});
+
+test('refuses a malformed merge id before using git or creating out', () => {
+  for (const [index, merge] of ['short', 'A'.repeat(40), 'g'.repeat(40)].entries()) {
+    assertRefusal(
+      join(root, `bad-merge-${index}`),
+      { entry: { ...entry, merge }, repo: join(root, 'not-a-repository') },
+      /merge.*40 lowercase hex characters/,
+    );
+  }
+});
+
+test('refuses a malformed parent id before using git or creating out', () => {
+  for (const [index, parent] of ['short', 'F'.repeat(40), 'z'.repeat(40)].entries()) {
+    assertRefusal(
+      join(root, `bad-parent-${index}`),
+      { entry: { ...entry, parent }, repo: join(root, 'not-a-repository') },
+      /parent.*40 lowercase hex characters/,
+    );
+  }
+});
+
+test('refuses an existing out without changing it', () => {
+  const out = join(root, 'existing');
+  mkdirSync(out);
+  write(join(out, 'sentinel'), 'keep\n');
+
+  assert.throws(() => prepare(out), /out already exists/);
+  assert.equal(readFileSync(join(out, 'sentinel'), 'utf8'), 'keep\n');
+  assert.equal(existsSync(join(out, 'checkout')), false);
+});
+
+test('refuses an empty overlay path list without creating out', () => {
+  assertRefusal(join(root, 'empty-overlays'), { overlayPaths: [] }, /overlayPaths.*empty/);
+});
+
+test('refuses an absolute overlay path without creating out', () => {
+  assertRefusal(
+    join(root, 'absolute-overlay'),
+    { overlayPaths: [join(root, 'overlay')] },
+    /overlay path.*absolute/,
+  );
+});
+
+test('refuses an overlay path with a parent-directory segment without creating out', () => {
+  assertRefusal(
+    join(root, 'parent-overlay'),
+    { overlayPaths: ['overlay/../solution'] },
+    /overlay path.*\.\. segment/,
+  );
+});
+
+test('refuses an overlay path beginning with a dash without creating out', () => {
+  assertRefusal(
+    join(root, 'dash-overlay'),
+    { overlayPaths: ['-overlay'] },
+    /overlay path.*starts with -/,
+  );
+});
+
+test('refuses an overlay path equal to a file changed by the merge without creating out', () => {
+  assertRefusal(
+    join(root, 'equal-overlay'),
+    { overlayPaths: ['solution.txt'] },
+    /overlay.*solution\.txt.*changed/,
+  );
+});
+
+test('refuses an overlay directory containing a file changed by the merge without creating out', () => {
+  assertRefusal(
+    join(root, 'containing-overlay'),
+    { overlayPaths: ['src'] },
+    /overlay.*src\/secret\.txt.*changed/,
+  );
+});
+
+test('a failure after the refusals removes out', () => {
+  const out = join(root, 'failed');
+  assert.throws(() => prepare(out, { overlayFrom: 'does-not-exist' }));
+  assert.equal(existsSync(out), false);
+});
+
+test('an overlay that changes nothing makes no commit', () => {
+  const result = prepare(join(root, 'unchanged'), { overlayFrom: entry.parent });
+
+  assert.equal(result.base, entry.parent);
+  assert.equal(git(['rev-list', '--count', 'master'], result.checkout), '1');
+});
