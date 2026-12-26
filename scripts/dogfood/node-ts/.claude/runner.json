@@ -6,7 +6,7 @@
   "opencodeKeyFile": "/Users/Shared/rig/opencode-key",
   "timeoutS": 1800,
   "items": {
-    "RP-692": {
+    "RP-693": {
       "scope": [
         "tools/experiments/rp610/**"
       ]
