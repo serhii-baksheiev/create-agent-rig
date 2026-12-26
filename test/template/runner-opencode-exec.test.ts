@@ -205,7 +205,7 @@ const FAKE_OPENCODE = [
   // actually passed, not what this fake child's own Node runtime adds.
   "        names: Object.keys(process.env).filter((name) => name !== '__CF_USER_TEXT_ENCODING').sort(),",
   '        cwd: process.cwd(),',
-  '        HOME: process.env.HOME ?? null,',
+  '        PATH: process.env.PATH, HOME: process.env.HOME ?? null,',
   '        homeMode,',
   "        model: args[args.indexOf('--model') + 1] ?? null,",
   '      }),',
@@ -536,7 +536,10 @@ const buildFixture = async (scenario: Scenario) => {
   };
 };
 
-const invokeExec = (fx: Awaited<ReturnType<typeof buildFixture>>): Promise<Run> =>
+const invokeExec = (
+  fx: Awaited<ReturnType<typeof buildFixture>>,
+  envOverrides: Record<string, string> = {},
+): Promise<Run> =>
   new Promise((resolve) => {
     execFile(
       process.execPath,
@@ -550,12 +553,35 @@ const invokeExec = (fx: Awaited<ReturnType<typeof buildFixture>>): Promise<Run> 
         '--prompt-file',
         fx.promptFile,
       ],
-      { cwd: fx.worktreeDir, env: fx.env, maxBuffer: 256 * 1024, timeout: 20_000 },
+      {
+        cwd: fx.worktreeDir,
+        env: { ...fx.env, ...envOverrides },
+        maxBuffer: 256 * 1024,
+        timeout: 20_000,
+      },
       (error, stdout, stderr) => {
         resolve({ code: error ? ((error as { code?: number }).code ?? 1) : 0, stdout, stderr });
       },
     );
   });
+
+// `/bin/sh`, not `env node`: the stub must be able to run with no real PATH entry.
+const writeWorktreeStubOpencode = async (
+  fx: Awaited<ReturnType<typeof buildFixture>>,
+  binDirName: string,
+  markerFile: string,
+): Promise<string> => {
+  const binDir = path.join(fx.worktreeDir, binDirName);
+  await mkdir(binDir, { recursive: true });
+  const stubPath = path.join(binDir, 'opencode');
+  await writeFile(
+    stubPath,
+    ['#!/bin/sh', `echo invoked > ${JSON.stringify(markerFile)}`, 'exit 1', ''].join('\n'),
+    'utf8',
+  );
+  await chmod(stubPath, 0o755);
+  return binDir;
+};
 
 // Literal, independent of the production module's own export (which this
 // file never imports) — Decision 8's closed, twelve-name session
@@ -1600,5 +1626,57 @@ describe('RP-689 — holdOutputLines: the stderr lines for any dispatcher hold r
       'opencode-Some_Thing',
       'opencode-hold-unnamed',
     ]);
+  });
+});
+
+describe('RP-689 — the PATH every child of the dispatcher gets', () => {
+  const kinds = ['relative', 'empty', 'in the worktree', 'a symlink into the worktree'] as const;
+  it.for(kinds.flatMap((kind) => [[kind, 'first'] as const, [kind, 'last'] as const]))(
+    'drops an entry that is %s, placed %s, and never runs an opencode it reaches',
+    async ([kind, place], ctx) => {
+      skipUnless(ctx, onlyOnDarwinArm64().ok, onlyOnDarwinArm64().reason);
+      const fx = await buildFixture('clean');
+      const marker = path.join(fx.root, 'stub-invoked');
+      const inWorktree = await writeWorktreeStubOpencode(fx, 'stub-bin', marker);
+      await writeWorktreeStubOpencode(fx, '.', marker);
+      const link = path.join(fx.root, 'stub-link');
+      await symlink(inWorktree, link);
+      const bad = {
+        relative: 'stub-bin',
+        empty: '',
+        'in the worktree': inWorktree,
+        'a symlink into the worktree': link,
+      }[kind];
+      const good = String(fx.env.PATH);
+
+      const result = await invokeExec(fx, {
+        PATH: (place === 'first' ? [bad, good] : [good, bad]).join(path.delimiter),
+      });
+
+      expect(await readIfWritten(marker)).toBe(NOT_WRITTEN);
+      expect(result.code, result.stderr).toBe(0);
+      const dumped = JSON.parse(await readFile(fx.envDumpFile, 'utf8')) as { PATH: string };
+      expect(dumped.PATH.split(path.delimiter)).toEqual(
+        good.split(path.delimiter).filter((entry) => entry !== '' && existsSync(entry)),
+      );
+    },
+  );
+
+  // An empty PATH makes the OS look in the current directory, the worktree.
+  it('holds before any opencode start when no entry is left', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwinArm64().ok, onlyOnDarwinArm64().reason);
+    const fx = await buildFixture('clean');
+    const marker = path.join(fx.root, 'stub-invoked');
+    const inWorktree = await writeWorktreeStubOpencode(fx, 'stub-bin', marker);
+    await writeWorktreeStubOpencode(fx, '.', marker);
+
+    const result = await invokeExec(fx, {
+      PATH: ['stub-bin', '', inWorktree].join(path.delimiter),
+    });
+
+    expect(result.code).toBe(3);
+    expect(lastNonEmptyLine(result.stderr)).toBe('opencode-path-empty');
+    expect(await readIfWritten(marker)).toBe(NOT_WRITTEN);
+    expect(await readIfWritten(fx.callLogFile)).toBe(NOT_WRITTEN);
   });
 });
