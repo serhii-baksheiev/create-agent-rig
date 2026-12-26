@@ -59,6 +59,7 @@ type Options = {
   role?: string;
   roleText?: string;
   tokenFile?: boolean;
+  missingClaude?: boolean;
 };
 
 const setup = async ({
@@ -69,6 +70,7 @@ const setup = async ({
   role = 'code-reviewer',
   roleText = `---\nname: code-reviewer\nmodel: ${PIN}\neffort: high\n---\n\nmodel: body-text\n`,
   tokenFile = true,
+  missingClaude = false,
 }: Options = {}) => {
   const dir = await mkdtemp(path.join(tmpdir(), 'reviewer-dispatch-'));
   roots.push(dir);
@@ -110,7 +112,7 @@ ${hold ? 'setInterval(() => {}, 1000);' : ''}
 const cp = createRequire(import.meta.url)('node:child_process');
 const spawn = cp.spawn;
 cp.spawn = (command, args, options) => command === 'claude'
-  ? spawn(process.execPath, [${JSON.stringify(at('fake.mjs'))}, ...args], options)
+  ? spawn(${missingClaude ? "'/no/such/claude'" : 'process.execPath'}, [${JSON.stringify(at('fake.mjs'))}, ...args], options)
   : spawn(command, args, options);
 syncBuiltinESMExports();
 `,
@@ -208,6 +210,7 @@ describe('RP-620 — a reviewer is refused before it starts', () => {
     ['a role with a path separator', { role: 'x/../code-reviewer' }, 'role'],
     ['a role named ..', { role: '..' }, 'role'],
     ['a role read as a flag', { role: '--resume' }, 'role'],
+    ['a role with an unclosed header', { roleText: `---\nname: x\n\nmodel: ${PIN}\n` }, 'model'],
     ['a role with no model pin', { roleText: '---\nname: x\n---\nmodel: body\n' }, 'model'],
     ['an invalid config', { config: { maxTurns: 0 } }, 'invalid-max-turns'],
     ['a missing token file', { config: { gate: { claudeTokenFile: '/no/such' } } }, 'gate.claude'],
@@ -231,27 +234,52 @@ describe('RP-620 — a reviewer is refused before it starts', () => {
   });
 });
 
+const spent = { input: 11, output: 22, cacheRead: 3, cacheCreation: 4 };
+const step = (id: string, output: number) => ({
+  type: 'assistant',
+  message: { id, usage: { input_tokens: 1, output_tokens: output } },
+});
+
 describe('RP-620 — anything but a clean answer from the pinned model is incomplete', () => {
-  it.each<[string, Options, string]>([
-    ['another model', { events: [init('claude-sonnet-5'), answer('ok')] }, 'model-mismatch'],
+  it.each<[string, Options, string, unknown]>([
+    ['another model', { events: [init('claude-sonnet-5'), answer('ok')] }, 'model-mismatch', spent],
     [
       'another model in a second init',
       { events: [init(), init('claude-sonnet-5'), answer('ok')] },
       'model-mismatch',
+      spent,
     ],
-    ['no init event', { events: [answer('ok')] }, 'no-init'],
-    ['an MCP server', { events: [init(PIN, [{ name: 'x' }]), answer('ok')] }, 'untrusted-init'],
-    ['a non-zero exit', { exitCode: 1 }, 'claude-exit'],
-    ['no result', { events: [init()] }, 'no-answer'],
-    ['a blank result', { events: [init(), answer(' \n')] }, 'no-answer'],
+    ['no init event', { events: [answer('ok')] }, 'no-init', spent],
+    [
+      'an MCP server',
+      { events: [init(PIN, [{ name: 'x' }]), answer('ok')] },
+      'untrusted-init',
+      spent,
+    ],
+    ['a non-zero exit', { exitCode: 1 }, 'claude-exit', spent],
+    ['a claude that does not start', { missingClaude: true }, 'claude-not-started', null],
+    ['no result and no steps', { events: [init()] }, 'no-answer', null],
+    [
+      'no result after two steps',
+      { events: [init(), step('a', 5), step('a', 6), step('b', 7)] },
+      'no-answer',
+      { input: 2, output: 13, cacheRead: 0, cacheCreation: 0, partial: true },
+    ],
+    ['a blank result', { events: [init(), answer(' \n')] }, 'no-answer', spent],
     [
       'an error result',
       { events: [init(), answer('ok', { subtype: 'error_max_turns' })] },
       'no-answer',
+      spent,
     ],
-    ['is_error', { events: [init(), answer('ok', { is_error: true })] }, 'no-answer'],
-    ['the token in the text', { events: [init(), answer(`x ${fileValue} y`)] }, 'token-in-answer'],
-  ])('%s', async (_name, options, reason) => {
+    ['is_error', { events: [init(), answer('ok', { is_error: true })] }, 'no-answer', spent],
+    [
+      'the token in the text',
+      { events: [init(), answer(`x ${fileValue} y`)] },
+      'token-in-answer',
+      spent,
+    ],
+  ])('%s, with the usage seen', async (_name, options, reason, usage) => {
     const f = await setup(options);
     expect((await f.run()).code).toBe(0);
     expect(await f.json('out.json')).toEqual({
@@ -259,6 +287,7 @@ describe('RP-620 — anything but a clean answer from the pinned model is incomp
       headSha: HEAD,
       result: 'incomplete',
       reason,
+      usage,
     });
   });
 
@@ -269,7 +298,7 @@ describe('RP-620 — anything but a clean answer from the pinned model is incomp
     expect((await f.json('out.json')).text).toBe('ok');
   });
 
-  it('a reviewer killed on its time limit leaves an incomplete record', async () => {
+  it('a reviewer killed on its time limit leaves an incomplete record with no usage', async () => {
     const f = await setup({ hold: true });
     await mkdir(f.at('gate-run'));
     await f.run([
@@ -279,6 +308,12 @@ describe('RP-620 — anything but a clean answer from the pinned model is incomp
       ...f.reviewArgs,
     ]);
     expect(existsSync(f.at('seen.json'))).toBe(true);
-    expect(await f.json('out.json')).toMatchObject({ result: 'incomplete', reason: 'no-answer' });
+    expect(await f.json('out.json')).toEqual({
+      role: 'code-reviewer',
+      headSha: HEAD,
+      result: 'incomplete',
+      reason: 'no-answer',
+      usage: null,
+    });
   });
 });

@@ -6,15 +6,14 @@
  *   node reviewer-dispatch.mjs review --role <role> --agents-dir <dir>
  *     --config <runner.json> --prompt-file <file> --head <sha> --out <file>
  *
- * Exit 2: refused before the reviewer started, nothing written. Exit 0: the
- * record in --out holds the answer, or `result: 'incomplete'` and a reason.
+ * Exit 2: refused, no answer recorded. Exit 0: the record in --out holds the
+ * answer, or `result: 'incomplete'` with a reason and the usage seen.
  *
  * Limits: it sets no time limit of its own; the caller wraps it in
- * check-run.mjs. Claude loads the role definition from the current directory,
+ * check-run.mjs, and see › "a reviewer killed on its time limit leaves an
+ * incomplete record with no usage". Claude loads the role definition from the current directory,
  * while the pin is read from --agents-dir; it does not compare the two files.
- * Run it in a clean checkout: on a dirty one the stop gate can answer the
- * reviewer's report with a failing check, and the recorded text is then the
- * reply to that.
+ * Run it in a clean checkout.
  */
 
 import { spawn } from 'node:child_process';
@@ -44,7 +43,7 @@ const readPin = async (agentsDir, role) => {
   }
   const lines = text.split(/\r?\n/);
   const end = lines.indexOf('---', 1);
-  const line = lines[0] === '---' ? lines.slice(1, end).find((l) => l.startsWith('model:')) : null;
+  const line = lines[0] === '---' && end !== -1 ? lines.slice(1, end).find((l) => l.startsWith('model:')) : null;
   const model = line?.slice('model:'.length).trim();
   if (!model) throw new Error(`role ${role} pins no model`);
   return model;
@@ -99,6 +98,14 @@ const readEvents = (stream, onEvent) => {
   stream.on('end', flush);
 };
 
+/** The tokens the stream reported; `partial` when no result event came. */
+const usageSeen = (events) => {
+  const { source, input, output, cacheRead, cacheCreation } = usageOf(events);
+  if (source === 'none') return null;
+  const usage = { input, output, cacheRead, cacheCreation };
+  return source === 'result' ? usage : { ...usage, partial: true };
+};
+
 const review = async ({ role, agentsDir, configPath, promptFile, headSha, out }) => {
   const loaded = loadRunnerConfig(await readFile(configPath, 'utf8'));
   if (!loaded.ok) throw new Error(loaded.reason);
@@ -108,7 +115,14 @@ const review = async ({ role, agentsDir, configPath, promptFile, headSha, out })
   const tokenFile = config.gate?.claudeTokenFile;
   const token = tokenFile === undefined ? null : await readGateToken(tokenFile);
 
-  const incomplete = (reason) => ({ role, headSha, result: 'incomplete', reason });
+  const spending = [];
+  const incomplete = (reason) => ({
+    role,
+    headSha,
+    result: 'incomplete',
+    reason,
+    usage: usageSeen(spending),
+  });
   const write = (record) => writeFile(out, `${JSON.stringify(record)}\n`, 'utf8');
   // Written first, so a killed reviewer leaves "no answer".
   await write(incomplete('no-answer'));
@@ -128,25 +142,30 @@ const review = async ({ role, agentsDir, configPath, promptFile, headSha, out })
       if (!inspectInit(event, config.allowedMcpServers).trusted) refusal ??= 'untrusted-init';
       else if (event.model !== pin) refusal ??= 'model-mismatch';
       if (refusal) child.kill();
-    } else if (event?.type === 'result') result = event;
+    } else if (event?.type === 'result') {
+      result = event;
+      spending.push(event);
+    } else if (event?.type === 'assistant') {
+      const { id, usage } = event.message ?? {};
+      spending.push({ type: 'assistant', message: { id, usage } });
+    }
   });
   // A child that exits before reading its prompt closes the pipe.
   child.stdin.on('error', () => {});
   child.stdin.end(prompt);
   const code = await new Promise((resolve) => {
-    child.once('error', () => resolve(null));
+    child.once('error', () => resolve('not-started'));
     child.once('close', resolve);
   });
 
   const text = result?.subtype === 'success' && result.is_error !== true ? result.result : null;
   if (refusal) return write(incomplete(refusal));
+  if (code === 'not-started') return write(incomplete('claude-not-started'));
   if (code !== 0) return write(incomplete('claude-exit'));
   if (!started) return write(incomplete('no-init'));
   if (typeof text !== 'string' || text.trim() === '') return write(incomplete('no-answer'));
   if (token !== null && text.includes(token)) return write(incomplete('token-in-answer'));
-  const { input, output, cacheRead, cacheCreation } = usageOf([result]);
-  const usage = { input, output, cacheRead, cacheCreation };
-  return write({ role, headSha, text, model: pin, usage });
+  return write({ role, headSha, text, model: pin, usage: usageSeen(spending) });
 };
 
 const FLAGS = {
