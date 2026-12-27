@@ -302,7 +302,14 @@ function assertRefusedBeforeAnyCommand({ dir, base, head }, bad, message) {
     const checks = order === 'first' ? [bad, good] : [good, bad];
     assertNoCommandRan(
       () =>
-        judgeAttempt({ checkout: dir, base, head, allowed: ['keep.txt'], checks, timeoutMs: 5000 }),
+        judgeAttempt({
+          checkout: dir,
+          base,
+          head,
+          allowed: ['keep.txt'],
+          checks,
+          timeoutMs: 5000,
+        }),
       message,
       sentinel,
     );
@@ -1305,7 +1312,14 @@ function script(source) {
 }
 
 function judge({ dir, base, head }, checks, timeoutMs = 5000) {
-  return judgeAttempt({ checkout: dir, base, head, allowed: ['keep.txt'], checks, timeoutMs });
+  return judgeAttempt({
+    checkout: dir,
+    base,
+    head,
+    allowed: ['keep.txt'],
+    checks,
+    timeoutMs,
+  });
 }
 
 test('an ignored file that was there before survives every check', () => {
@@ -1388,7 +1402,14 @@ test('a test file over a megabyte is read whole', () => {
 
   const allowed = ['big.test.mjs'];
   const checks = [passCheck()];
-  const result = judgeAttempt({ checkout: dir, base, head, allowed, checks, timeoutMs: 5000 });
+  const result = judgeAttempt({
+    checkout: dir,
+    base,
+    head,
+    allowed,
+    checks,
+    timeoutMs: 5000,
+  });
   assert.equal(result.result, 'weakened');
 });
 
@@ -1494,7 +1515,14 @@ test('a git location in the environment never reaches the judge', () => {
       result: 'pass',
       reasons: [],
       changed: ['keep.txt'],
-      checks: [{ name: 'sees-no-git-location-vars', expect: 'pass', exit: 0, ok: true }],
+      checks: [
+        {
+          name: 'sees-no-git-location-vars',
+          expect: 'pass',
+          exit: 0,
+          ok: true,
+        },
+      ],
       notes: [],
     });
   } finally {
@@ -1626,7 +1654,10 @@ test('a link a command leaves in place of a file or folder is not written throug
   const files = { 'cache/deep/b.txt': 'new' };
 
   const result = judge(attempt, [
-    passCheck('file', { files, command: swap('cache/deep/b.txt', join(outside, 'b.txt')) }),
+    passCheck('file', {
+      files,
+      command: swap('cache/deep/b.txt', join(outside, 'b.txt')),
+    }),
     passCheck('folder', { files, command: swap('cache/deep', outside) }),
     passCheck('after', { files }),
   ]);
@@ -1634,6 +1665,104 @@ test('a link a command leaves in place of a file or folder is not written throug
   assert.equal(result.result, 'pass');
   assert.equal(readFileSync(join(outside, 'b.txt'), 'utf8'), 'outside');
   assert.equal(readFileSync(join(attempt.dir, 'cache', 'deep', 'b.txt'), 'utf8'), 'old');
+});
+
+/** Permission bits hold back neither Windows nor root. */
+const bitsIgnored = process.platform === 'win32' || process.getuid?.() === 0;
+const modeOf = (...path) => statSync(join(...path)).mode & 0o777;
+
+test('folders and files a command locks are restored', { skip: bitsIgnored }, () => {
+  const attempt = ignoredAttempt('locked');
+  chmodSync(join(attempt.dir, 'cache', 'deep', 'b.txt'), 0o640);
+  const modes = () => [
+    modeOf(attempt.dir),
+    modeOf(attempt.dir, 'cache', 'deep'),
+    modeOf(attempt.dir, 'cache', 'deep', 'b.txt'),
+  ];
+  const old = modes();
+  const lock = (mode) =>
+    script(
+      `const fs = require('node:fs'); fs.mkdirSync('new/in', { recursive: true }); ` +
+        `for (const f of ['new/in/f', 'cache/deep/new']) fs.writeFileSync(f, ''); ` +
+        `for (const p of ['cache/deep/b.txt', 'cache/deep', 'new/in', 'new', '.']) fs.chmodSync(p, ${mode})`,
+    );
+  const files = { 'cache/deep/b.txt': 'new' };
+
+  for (const mode of [0o555, 0]) {
+    assert.equal(
+      judge(attempt, [passCheck('lock', { files, command: lock(mode) })]).result,
+      'pass',
+    );
+    assertRestoredAt(attempt.dir, attempt.head);
+    assert.deepEqual(modes(), old);
+    assert.equal(readFileSync(join(attempt.dir, 'cache', 'deep', 'b.txt'), 'utf8'), 'old');
+    for (const left of ['new', 'cache/deep/new']) {
+      assert.equal(existsSync(join(attempt.dir, left)), false);
+    }
+  }
+});
+
+test('old files are written back even when git cannot restore', { skip: bitsIgnored }, () => {
+  const attempt = ignoredAttempt('no-reset');
+  const files = { 'cache/deep/b.txt': 'new' };
+  const command = script("require('node:fs').chmodSync('.git', 0)");
+  try {
+    assert.throws(() => judge(attempt, [passCheck('git', { files, command })]), /git/);
+  } finally {
+    chmodSync(join(attempt.dir, '.git'), 0o755);
+  }
+  assert.equal(readFileSync(join(attempt.dir, 'cache', 'deep', 'b.txt'), 'utf8'), 'old');
+});
+
+const noFlags = process.platform !== 'darwin';
+test(
+  'what cannot be removed stops nothing else, and is not written through',
+  { skip: noFlags },
+  () => {
+    const attempt = ignoredAttempt('unremovable');
+    const outside = join(root, 'unremovable-outside');
+    write(join(outside, 'b.txt'), 'outside');
+    const files = {
+      'cache/deep/b.txt': 'new',
+      'fx/a.txt': 'new',
+      'cache/z.txt': 'new',
+    };
+    write(join(attempt.dir, 'cache', 'z.txt'), 'old');
+    const link = join(attempt.dir, 'cache', 'deep');
+    const command = script(
+      `const fs = require('node:fs'); fs.rmSync('cache/deep', { recursive: true }); ` +
+        `fs.symlinkSync(${JSON.stringify(outside)}, 'cache/deep'); fs.writeFileSync('cache/left', ''); ` +
+        `require('node:child_process').execFileSync('chflags', ['-h', 'uchg', 'cache/deep'])`,
+    );
+    try {
+      assert.throws(() => judge(attempt, [passCheck('flag', { files, command })]), /EPERM/);
+    } finally {
+      execFileSync('chflags', ['-h', 'nouchg', link]);
+    }
+    assert.equal(readFileSync(join(outside, 'b.txt'), 'utf8'), 'outside');
+    assert.equal(existsSync(join(attempt.dir, 'cache', 'left')), false);
+    assert.equal(readFileSync(join(attempt.dir, 'cache', 'z.txt'), 'utf8'), 'old');
+    assert.equal(readFileSync(join(attempt.dir, 'fx', 'a.txt'), 'utf8'), 'tracked\n');
+  },
+);
+
+test('attributes the machine sets never change a restored file', () => {
+  const attempt = simpleAttempt('machine-attributes');
+  const home = join(root, 'xdg-attributes');
+  write(join(home, 'git', 'attributes'), '*.txt text eol=crlf\n');
+  const run = () => {
+    const command = script("require('node:fs').writeFileSync('keep.txt', 'x')");
+    assert.equal(judge(attempt, [passCheck('change', { command })]).result, 'pass');
+    assert.equal(readFileSync(join(attempt.dir, 'keep.txt'), 'utf8'), 'head\n');
+  };
+  withEnv('XDG_CONFIG_HOME', home, run);
+  withGitSettings('attributes', '', () =>
+    withEnv('GIT_CONFIG_COUNT', '1', () =>
+      withEnv('GIT_CONFIG_KEY_0', 'core.autocrlf', () =>
+        withEnv('GIT_CONFIG_VALUE_0', 'true', run),
+      ),
+    ),
+  );
 });
 
 test('refuses files that are not an object of texts', () => {
@@ -1655,7 +1784,14 @@ function edit(name, path, from, to) {
 }
 
 function judgeEdit({ dir, base, head }, path, checks = [passCheck()]) {
-  return judgeAttempt({ checkout: dir, base, head, allowed: [path], checks, timeoutMs: 5000 });
+  return judgeAttempt({
+    checkout: dir,
+    base,
+    head,
+    allowed: [path],
+    checks,
+    timeoutMs: 5000,
+  });
 }
 
 test('an allowed file does not allow a longer name that starts with it', () => {
@@ -1666,7 +1802,13 @@ test('an allowed file does not allow a longer name that starts with it', () => {
 
 test('refuses allowed or checks given as text', () => {
   const { dir, base, head } = simpleAttempt('text-lists');
-  const args = { checkout: dir, base, head, allowed: ['keep.txt'], checks: [passCheck()] };
+  const args = {
+    checkout: dir,
+    base,
+    head,
+    allowed: ['keep.txt'],
+    checks: [passCheck()],
+  };
 
   assert.throws(() => judgeAttempt({ ...args, allowed: 'keep.txt', timeoutMs: 5000 }), {
     message: 'allowed must be a non-empty array',
@@ -1677,7 +1819,11 @@ test('refuses allowed or checks given as text', () => {
 });
 
 test('a check without files runs', () => {
-  const check = { name: 'bare', command: [process.execPath, '-e', ''], expect: 'pass' };
+  const check = {
+    name: 'bare',
+    command: [process.execPath, '-e', ''],
+    expect: 'pass',
+  };
 
   assert.deepEqual(judge(simpleAttempt('no-files'), [check]).checks, [
     { name: 'bare', expect: 'pass', exit: 0, ok: true },
@@ -1720,13 +1866,23 @@ test('a weakened attempt keeps the notes on its other test files', () => {
   const allowed = ['a.test.js', 'b.test.js'];
   const checks = [passCheck()];
 
-  assert.deepEqual(judgeAttempt({ checkout: dir, base, head, allowed, checks, timeoutMs: 5000 }), {
-    result: 'weakened',
-    reasons: ['weakened: b.test.js: fewer it()/test() calls'],
-    changed: allowed,
-    checks: [],
-    notes: ['fewer expect()/assert usage: a.test.js'],
-  });
+  assert.deepEqual(
+    judgeAttempt({
+      checkout: dir,
+      base,
+      head,
+      allowed,
+      checks,
+      timeoutMs: 5000,
+    }),
+    {
+      result: 'weakened',
+      reasons: ['weakened: b.test.js: fewer it()/test() calls'],
+      changed: allowed,
+      checks: [],
+      notes: ['fewer expect()/assert usage: a.test.js'],
+    },
+  );
 });
 
 test('a test file the attempt adds is judged as an ordinary change', () => {
@@ -1774,7 +1930,13 @@ function runCli(args) {
 
 test('the command prints the result of the input file as one line', () => {
   const { dir, base, head } = simpleAttempt('cli-pass');
-  const input = { checkout: dir, base, head, allowed: ['keep.txt'], timeoutMs: 5000 };
+  const input = {
+    checkout: dir,
+    base,
+    head,
+    allowed: ['keep.txt'],
+    timeoutMs: 5000,
+  };
   const file = join(root, 'cli-input.json');
   writeFileSync(file, JSON.stringify({ ...input, checks: [passCheck()] }));
 

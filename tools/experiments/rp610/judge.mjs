@@ -1,5 +1,13 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { devNull } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -23,11 +31,18 @@ function oneLine(error) {
   return detail.replace(/\s*\n\s*/g, ' ');
 }
 
-/** Reads no git setting or ignore list of the machine, only the checkout's own. */
+/** Settings, ignore lists and attributes come from the checkout, never from the machine. */
 function git(repo, args) {
-  return execFileSync('git', ['-C', repo, '-c', 'core.excludesFile=', ...args], {
+  const env = Object.entries(process.env).filter(([name]) => !/^GIT_/i.test(name));
+  const own = ['-c', 'core.excludesFile=', '-c', 'core.attributesFile='];
+  return execFileSync('git', ['-C', repo, ...own, ...args], {
     encoding: 'utf8',
-    env: { ...withoutGitLocation(), GIT_CONFIG_GLOBAL: devNull, GIT_CONFIG_NOSYSTEM: '1' },
+    env: {
+      ...Object.fromEntries(env),
+      GIT_CONFIG_GLOBAL: devNull,
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_ATTR_NOSYSTEM: '1',
+    },
     shell: false,
     stdio: ['ignore', 'pipe', 'pipe'],
     timeout: GIT_TIMEOUT_MS,
@@ -213,17 +228,24 @@ function evaluateTestFile(path, baseText, headText) {
 const kindOf = (entry) =>
   entry.isDirectory() ? 'folder' : entry.isSymbolicLink() ? 'link' : 'file';
 
-/** Path to kind, for everything below the checkout except its own `.git`; links are not followed. */
-function entriesOf(checkout) {
+/**
+ * Path to kind, and to permission bits for a folder, for everything below the
+ * checkout except its own `.git`; links are not followed. With `before`, each
+ * folder first gets its old bits back, or full access when it is new.
+ */
+function entriesOf(checkout, before) {
   const found = new Map();
   const pending = [''];
   while (pending.length > 0) {
     const folder = pending.pop();
-    for (const entry of readdirSync(join(checkout, folder), { withFileTypes: true })) {
-      const path = join(folder, entry.name);
-      if (path === '.git') continue;
-      found.set(path, kindOf(entry));
-      if (entry.isDirectory()) pending.push(path);
+    const path = join(checkout, folder);
+    if (before) chmodSync(path, before.get(folder)?.mode ?? 0o700);
+    found.set(folder, { kind: 'folder', mode: lstatSync(path).mode });
+    for (const entry of readdirSync(path, { withFileTypes: true })) {
+      const child = join(folder, entry.name);
+      if (child === '.git') continue;
+      if (entry.isDirectory()) pending.push(child);
+      else found.set(child, { kind: kindOf(entry) });
     }
   }
   return found;
@@ -231,20 +253,36 @@ function entriesOf(checkout) {
 
 /**
  * Ignored files that were there before, such as installed dependencies, stay;
- * a change a command made inside one of them is not undone.
+ * a change a command made inside one of them is not undone. A step that fails
+ * does not stop the others; the first failure is thrown at the end.
  */
 function restoreCheckout(checkout, head, before, overwritten) {
-  try {
-    for (const [path, kind] of entriesOf(checkout)) {
-      if (before.get(path) !== kind) rmSync(join(checkout, path), { recursive: true, force: true });
+  const failures = [];
+  const step = (run) => {
+    try {
+      run();
+    } catch (error) {
+      failures.push(error);
     }
-  } finally {
-    git(checkout, ['reset', '--hard', head]);
+  };
+  step(() => {
+    for (const [path, { kind }] of entriesOf(checkout, before)) {
+      if (before.get(path)?.kind === kind) continue;
+      step(() => rmSync(join(checkout, path), { recursive: true, force: true }));
+    }
+  });
+  step(() => git(checkout, ['reset', '--hard', head]));
+  for (const [path, { contents, mode }] of overwritten) {
+    step(() => {
+      assertFilesPath(checkout, path);
+      const target = join(checkout, path);
+      rmSync(target, { force: true });
+      mkdirSync(dirname(target), { recursive: true });
+      writeFileSync(target, contents);
+      chmodSync(target, mode);
+    });
   }
-  for (const [target, contents] of overwritten) {
-    mkdirSync(dirname(target), { recursive: true });
-    writeFileSync(target, contents);
-  }
+  if (failures.length > 0) throw failures[0];
 }
 
 function runCheck(checkout, check, head, timeoutMs) {
@@ -253,7 +291,8 @@ function runCheck(checkout, check, head, timeoutMs) {
   try {
     for (const [path, contents] of Object.entries(check.files ?? {})) {
       const target = join(checkout, path);
-      if (lstatOrNull(target)?.isFile()) overwritten.set(target, readFileSync(target));
+      const old = lstatOrNull(target);
+      if (old?.isFile()) overwritten.set(path, { contents: readFileSync(target), mode: old.mode });
       mkdirSync(dirname(target), { recursive: true });
       writeFileSync(target, contents);
     }
