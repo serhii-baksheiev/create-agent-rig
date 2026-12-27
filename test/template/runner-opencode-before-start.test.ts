@@ -946,3 +946,140 @@ describe('RP-680 — runOpencodeBeforeStartChecks holds on each check failing al
     expect(calls.some((call) => call[0] === 'opencode' && call[1] === 'run')).toBe(false);
   });
 });
+
+/**
+ * RP-689 — item-RP-689.md bullet: "SIGTERM at entry and before a failed step
+ * returns" (open as of 2026-12-26). The existing, already-closed half of
+ * this rule — a signal observed while a PASSING blocking (exec-based) step
+ * is running stops the NEXT step from ever starting — is pinned by
+ * `runner-opencode-session.test.ts` › "RP-689 — a SIGTERM observed during
+ * one before-start step must stop the NEXT one, not only the final
+ * pre-spawn check" › "a signal flipped from inside the first exec call never
+ * reaches a later before-start port, and spawn is never called"; nothing new
+ * is written for that case here.
+ *
+ * What stays open, and what each test below pins:
+ *   - "at entry": `signal.terminated` is already true before the very FIRST
+ *     check (`host`) ever runs — today only the exec-based (BLOCKING_STEPS)
+ *     checks ever consult `signal` at all, and only AFTER they already ran,
+ *     so an entry-time signal is not noticed until the first blocking step
+ *     has already executed a real `opencode` call.
+ *   - "has just failed": a step's own result is `{ ok: false }` at the exact
+ *     moment `signal.terminated` is already true — today
+ *     `runOpencodeBeforeStartChecks` returns a FAILING step's own reason
+ *     immediately, without ever consulting `signal`, for both a blocking and
+ *     a non-blocking step.
+ *   - a non-blocking (no-exec) step that itself PASSES while the signal
+ *     flips true inside its own port callback — today non-blocking steps
+ *     never consult `signal` at all, pass or fail, so the NEXT step still
+ *     runs.
+ */
+describe('RP-689 — a SIGTERM always outranks the before-start check it meets, whatever that check decides', () => {
+  it('signal.terminated already true at entry holds before the FIRST check (host) ever runs, even though host itself would otherwise fail with its own distinct reason', async () => {
+    const { runOpencodeBeforeStartChecks } = await load();
+    const base = passingPorts();
+    const execCalls: string[] = [];
+    const ports = {
+      ...base,
+      // Deliberately a FAILING host, so "the sigterm reason wins" and "host
+      // never even ran" are both provable from one assertion: today's code
+      // (with no entry-time signal check at all) reports
+      // 'opencode-host-unsupported' here instead.
+      host: { platform: 'linux', arch: 'arm64' },
+      exec: (argv: string[]) => {
+        execCalls.push(argv.join(' '));
+        return base.exec(argv);
+      },
+      signal: { terminated: true },
+    };
+
+    const result = await runOpencodeBeforeStartChecks(ports);
+
+    expect(result).toEqual({ ok: false, reason: 'opencode-sigterm-before-run' });
+    // No later step ran either — not even the first real exec call.
+    expect(execCalls).toEqual([]);
+  });
+
+  it('a SIGTERM observed exactly when a BLOCKING step fails overrides that step\u2019s own failure reason', async () => {
+    const { runOpencodeBeforeStartChecks } = await load();
+    const base = passingPorts();
+    const signal: { terminated: boolean } = { terminated: false };
+    const execCalls: string[] = [];
+    const ports = {
+      ...base,
+      signal,
+      exec: (argv: string[]) => {
+        const joined = argv.join(' ');
+        execCalls.push(joined);
+        if (joined === 'opencode --version --standalone') {
+          // The signal becomes true as part of THIS call failing — never
+          // before it, and never through a later, separate check.
+          signal.terminated = true;
+          return { status: 1, stdout: '' };
+        }
+        return base.exec(argv);
+      },
+    };
+
+    const result = await runOpencodeBeforeStartChecks(ports);
+
+    expect(result).toEqual({ ok: false, reason: 'opencode-sigterm-before-run' });
+    // No later check (auth, models, config-sources) ever ran.
+    expect(execCalls).toEqual(['opencode --version --standalone']);
+  });
+
+  it('a SIGTERM observed exactly when a NON-blocking step fails (system-wide-paths) overrides that step\u2019s own failure reason, and no exec call ever happens', async () => {
+    const { runOpencodeBeforeStartChecks, opencodeSystemWidePaths } = await load();
+    const base = passingPorts();
+    const signal: { terminated: boolean } = { terminated: false };
+    const firstSystemPath = opencodeSystemWidePaths(base.accountName)[0];
+    const execCalls: string[] = [];
+    const ports = {
+      ...base,
+      signal,
+      exists: (p: string) => {
+        if (p === firstSystemPath) {
+          signal.terminated = true;
+          return true; // this path "exists" — checkSystemWidePaths would fail on it alone.
+        }
+        return false;
+      },
+      exec: (argv: string[]) => {
+        execCalls.push(argv.join(' '));
+        return base.exec(argv);
+      },
+    };
+
+    const result = await runOpencodeBeforeStartChecks(ports);
+
+    expect(result).toEqual({ ok: false, reason: 'opencode-sigterm-before-run' });
+    // checkout-opencode-tree/worktree-match/session-env-names have no exec
+    // call of their own; this proves none of the exec-based checks further
+    // down the list ever ran either.
+    expect(execCalls).toEqual([]);
+  });
+
+  it('a SIGTERM flipped during a NON-blocking step that itself PASSES still stops the next check from running', async () => {
+    const { runOpencodeBeforeStartChecks, opencodeSystemWidePaths } = await load();
+    const base = passingPorts();
+    const signal: { terminated: boolean } = { terminated: false };
+    const lastSystemPath = opencodeSystemWidePaths(base.accountName).slice(-1)[0];
+    const ports = {
+      ...base,
+      signal,
+      // Every path "does not exist" — checkSystemWidePaths itself PASSES —
+      // but the LAST path checked flips the signal as a side effect.
+      exists: (p: string) => {
+        if (p === lastSystemPath) signal.terminated = true;
+        return false;
+      },
+      // If the NEXT check (checkout-opencode-tree) were wrongly allowed to
+      // run, it would fail with its OWN distinct reason, proving it ran.
+      checkoutActual: { ...base.checkoutActual, '.opencode/tool/custom.js': 'zzz' },
+    };
+
+    const result = await runOpencodeBeforeStartChecks(ports);
+
+    expect(result).toEqual({ ok: false, reason: 'opencode-sigterm-before-run' });
+  });
+});

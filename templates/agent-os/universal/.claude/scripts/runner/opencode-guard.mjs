@@ -298,8 +298,15 @@ function realPathOrNull(candidate) {
 /** Keeps only absolute PATH entries whose real path is neither the worktree nor inside it. */
 export function filterGuardPath(rawPath, worktreeDir) {
   const realWorktree = realPathOrNull(worktreeDir) ?? path.resolve(worktreeDir);
-  return rawPath
-    .split(path.delimiter, MAX_PATH_ENTRIES)
+  const allEntries = rawPath.split(path.delimiter);
+  if (allEntries.length > MAX_PATH_ENTRIES) {
+    const cutCount = allEntries.length - MAX_PATH_ENTRIES;
+    process.stderr.write(
+      `opencode-guard: PATH carried more than ${MAX_PATH_ENTRIES} entries; ${cutCount} cut\n`,
+    );
+  }
+  return allEntries
+    .slice(0, MAX_PATH_ENTRIES)
     .filter((entry) => {
       if (!entry || !path.isAbsolute(entry)) return false;
       const realEntry = realPathOrNull(entry);

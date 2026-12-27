@@ -229,6 +229,13 @@ const FAKE_OPENCODE = [
   '      mkdirSync(path.dirname(info.lateFileCheckoutPath), { recursive: true });',
   "      writeFileSync(info.lateFileCheckoutPath, '// written during the session, after the load record');",
   '    }',
+  // RP-689 — overwrites an EXISTING checkout file (never a new one), after
+  // the load record, so this exercises the post-session DRIFT comparison on
+  // an already-guarded-or-not path, never the separate "a file was added
+  // under .opencode/" check `lateFileCheckoutPath` above exercises.
+  '    if (info.lateMutateFile) {',
+  "      writeFileSync(info.lateMutateFile, info.lateMutateContent ?? 'mutated-during-session');",
+  '    }',
   '    if (info.postSessionFifoDir) {',
   '      mkdirSync(info.postSessionFifoDir, { recursive: true });',
   "      execFileSync('mkfifo', [path.join(info.postSessionFifoDir, 'pipe')]);",
@@ -294,10 +301,24 @@ type Scenario =
   | 'checkout-fifo'
   | 'corrupted-manifest'
   | 'post-session-checkout-fifo'
-  | 'checkout-git-identity-name-missing';
+  | 'checkout-git-identity-name-missing'
+  | 'worktree-probity-declaration-diff'
+  | 'worktree-probity-launcher-diff'
+  | 'worktree-without-node-modules'
+  | 'late-mutated-probity-declaration'
+  | 'late-mutated-probity-launcher';
 
 const PLUGIN_REL_PATH = '.opencode/plugins/rig-guard/index.js';
 const GUARD_SCRIPT_REL_PATH = '.claude/hooks/guard-bash.mjs';
+// RP-689 — the Probity declaration `probity-gate.mjs` reads
+// (`.rig/integrations.json`) and the launcher it resolves and spawns
+// (`node_modules/@nizos/probity/dist/bin.js`, per that hook's own header) —
+// neither is a static import of an already-wired guard script, so
+// `resolveGuardedPaths`'s transitive-import scan never reaches them on its
+// own. Fixture-only stand-ins: content never has to be a real Probity
+// declaration or a real launcher binary for the drift check under test here.
+const PROBITY_DECLARATION_REL_PATH = '.rig/integrations.json';
+const PROBITY_LAUNCHER_REL_PATH = 'node_modules/@nizos/probity/dist/bin.js';
 
 const buildFixture = async (scenario: Scenario) => {
   const root = await mkdtemp(path.join(tmpdir(), 'runner-opencode-exec-'));
@@ -337,6 +358,22 @@ const buildFixture = async (scenario: Scenario) => {
     await writeFile(settingsPath, JSON.stringify(settings, null, 2), 'utf8');
   }
 
+  // Present, and identical on both sides once the worktree is created below,
+  // for every scenario — only the scenario-specific mutations further down
+  // ever make them differ.
+  await mkdir(path.join(checkoutDir, '.rig'), { recursive: true });
+  await writeFile(
+    path.join(checkoutDir, PROBITY_DECLARATION_REL_PATH),
+    JSON.stringify({ 'claude-code': { probity: false } }),
+    'utf8',
+  );
+  await mkdir(path.dirname(path.join(checkoutDir, PROBITY_LAUNCHER_REL_PATH)), { recursive: true });
+  await writeFile(
+    path.join(checkoutDir, PROBITY_LAUNCHER_REL_PATH),
+    '#!/usr/bin/env node\n// fixture-only Probity launcher stand-in\n',
+    'utf8',
+  );
+
   await git(['init', '-q', checkoutDir], checkoutDir);
   await git(['config', 'user.name', 'Opencode Exec Fixture'], checkoutDir);
   await git(['config', 'user.email', 'opencode-exec-fixture@example.invalid'], checkoutDir);
@@ -367,6 +404,25 @@ const buildFixture = async (scenario: Scenario) => {
     const worktreeGuard = path.join(worktreeDir, GUARD_SCRIPT_REL_PATH);
     const original = await readFile(worktreeGuard, 'utf8');
     await writeFile(worktreeGuard, `${original}\n// test-mutated-in-worktree-only\n`, 'utf8');
+  }
+
+  // RP-689 — mutate ONLY the worktree's own copy, after both start
+  // byte-identical (committed together above).
+  if (scenario === 'worktree-probity-declaration-diff') {
+    const worktreeDeclaration = path.join(worktreeDir, PROBITY_DECLARATION_REL_PATH);
+    await writeFile(
+      worktreeDeclaration,
+      JSON.stringify({ 'claude-code': { probity: true } }),
+      'utf8',
+    );
+  }
+  if (scenario === 'worktree-without-node-modules') {
+    await removeFixture(path.join(worktreeDir, 'node_modules'));
+  }
+  if (scenario === 'worktree-probity-launcher-diff') {
+    const worktreeLauncher = path.join(worktreeDir, PROBITY_LAUNCHER_REL_PATH);
+    const original = await readFile(worktreeLauncher, 'utf8');
+    await writeFile(worktreeLauncher, `${original}// test-mutated-in-worktree-only\n`, 'utf8');
   }
 
   if (scenario === 'no-manifest-extra-file') {
@@ -467,6 +523,12 @@ const buildFixture = async (scenario: Scenario) => {
     scenario === 'post-session-checkout-fifo'
       ? path.join(checkoutDir, '.opencode', 'plugins', 'post-session-fifo')
       : null;
+  const lateMutateFile =
+    scenario === 'late-mutated-probity-declaration'
+      ? path.join(checkoutDir, PROBITY_DECLARATION_REL_PATH)
+      : scenario === 'late-mutated-probity-launcher'
+        ? path.join(checkoutDir, PROBITY_LAUNCHER_REL_PATH)
+        : null;
 
   const fixtureInfo = {
     checkoutDir,
@@ -485,6 +547,10 @@ const buildFixture = async (scenario: Scenario) => {
     exitImmediately: scenario === 'epipe-immediate-exit',
     lateFileCheckoutPath,
     postSessionFifoDir,
+    lateMutateFile,
+    lateMutateContent: lateMutateFile
+      ? '// mutated during the session, after the load record'
+      : null,
     modelsSleepMs: scenario === 'timeout-exhausted-by-slow-before-start' ? 2000 : null,
   };
   await writeFile(path.join(attemptDir, '.fixture-info.json'), JSON.stringify(fixtureInfo), 'utf8');
@@ -854,6 +920,76 @@ describe('RP-680 — the checkout/worktree guarded-path comparison covers every 
     expect(result.code).toBe(3);
     expect(result.stderr).toContain('opencode-worktree-mismatch');
     expect(await readIfWritten(fx.runInvokedMarker)).toBe(NOT_WRITTEN);
+  });
+});
+
+// probity-gate.mjs reads both files through plain fs calls, which the import scan cannot see.
+describe('RP-689 — the Probity declaration and launcher belong to the guarded set, same as any other guard-read file', () => {
+  it('the Probity declaration (.rig/integrations.json) differing between checkout and worktree holds before run', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwinArm64().ok, onlyOnDarwinArm64().reason);
+    const fx = await buildFixture('worktree-probity-declaration-diff');
+
+    const result = await invokeExec(fx);
+
+    expect(result.code).toBe(3);
+    expect(result.stderr).toContain('opencode-worktree-mismatch');
+    expect(await readIfWritten(fx.runInvokedMarker)).toBe(NOT_WRITTEN);
+  });
+
+  it('the Probity launcher (node_modules/@nizos/probity/dist/bin.js) differing between checkout and worktree holds before run', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwinArm64().ok, onlyOnDarwinArm64().reason);
+    const fx = await buildFixture('worktree-probity-launcher-diff');
+
+    const result = await invokeExec(fx);
+
+    expect(result.code).toBe(3);
+    expect(result.stderr).toContain('opencode-worktree-mismatch');
+    expect(await readIfWritten(fx.runInvokedMarker)).toBe(NOT_WRITTEN);
+  });
+
+  it('a fresh worktree without node_modules still runs when the checkout has the launcher', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwinArm64().ok, onlyOnDarwinArm64().reason);
+    const fx = await buildFixture('worktree-without-node-modules');
+
+    const result = await invokeExec(fx);
+
+    expect(result.stderr).not.toContain('opencode-worktree-mismatch');
+    expect(result.code).toBe(0);
+  });
+
+  it('names the same two paths probity-gate.mjs joins', async () => {
+    const dir = path.join(universal, '.claude');
+    const gate = await readFile(path.join(dir, 'hooks/probity-gate.mjs'), 'utf8');
+    const dispatch = await readFile(path.join(dir, 'scripts/runner/opencode-dispatch.mjs'), 'utf8');
+    const joined = [...gate.matchAll(/path\.join\(root, ('[^)]+')\)/g)].map((match) =>
+      match[1]!.replaceAll("'", '').split(', ').join('/'),
+    );
+    expect(joined.sort()).toEqual([PROBITY_DECLARATION_REL_PATH, PROBITY_LAUNCHER_REL_PATH].sort());
+    for (const rel of joined) expect(dispatch).toContain(`'${rel}'`);
+  });
+
+  it('the checkout Probity declaration changed during the session (after acceptance) holds, same as any other guarded-path drift', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwinArm64().ok, onlyOnDarwinArm64().reason);
+    const fx = await buildFixture('late-mutated-probity-declaration');
+
+    const result = await invokeExec(fx);
+
+    expect(result.code).toBe(3);
+    expect(result.stderr).toContain('opencode-guard-files-changed');
+    // The run DID start (the mutation happens after the load record is
+    // accepted) — this is a post-session drift hold, never a before-start one.
+    expect(await readIfWritten(fx.runInvokedMarker)).not.toBe(NOT_WRITTEN);
+  });
+
+  it('the checkout Probity launcher changed during the session (after acceptance) holds, same as any other guarded-path drift', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwinArm64().ok, onlyOnDarwinArm64().reason);
+    const fx = await buildFixture('late-mutated-probity-launcher');
+
+    const result = await invokeExec(fx);
+
+    expect(result.code).toBe(3);
+    expect(result.stderr).toContain('opencode-guard-files-changed');
+    expect(await readIfWritten(fx.runInvokedMarker)).not.toBe(NOT_WRITTEN);
   });
 });
 
@@ -1635,7 +1771,19 @@ describe('RP-689 — holdOutputLines: the stderr lines for any dispatcher hold r
 });
 
 describe('RP-689 — the PATH every child of the dispatcher gets', () => {
-  const kinds = ['relative', 'empty', 'in the worktree', 'a symlink into the worktree'] as const;
+  // RP-689 — "a directory that does not exist" is the one kind this table
+  // never had a dedicated case for (item-RP-689.md, 2026-12-26: "no dedicated
+  // test for a missing directory") — every other kind above is bad for a
+  // reason OTHER than non-existence (relative, empty, inside the worktree, a
+  // symlink into the worktree); this one is an ordinary absolute path,
+  // outside the worktree, that simply is not there.
+  const kinds = [
+    'relative',
+    'empty',
+    'in the worktree',
+    'a symlink into the worktree',
+    'a directory that does not exist',
+  ] as const;
   it.for(kinds.flatMap((kind) => [[kind, 'first'] as const, [kind, 'last'] as const]))(
     'drops an entry that is %s, placed %s, and never runs an opencode it reaches',
     async ([kind, place], ctx) => {
@@ -1651,6 +1799,7 @@ describe('RP-689 — the PATH every child of the dispatcher gets', () => {
         empty: '',
         'in the worktree': inWorktree,
         'a symlink into the worktree': link,
+        'a directory that does not exist': path.join(fx.root, 'no-such-path-entry-at-all'),
       }[kind];
       const good = String(fx.env.PATH);
 
@@ -1683,5 +1832,35 @@ describe('RP-689 — the PATH every child of the dispatcher gets', () => {
     expect(lastNonEmptyLine(result.stderr)).toBe('opencode-path-empty');
     expect(await readIfWritten(marker)).toBe(NOT_WRITTEN);
     expect(await readIfWritten(fx.callLogFile)).toBe(NOT_WRITTEN);
+  });
+
+  // RP-689 — item-RP-689.md, 2026-12-26: "entries past 256 are cut without a
+  // notice" (still open). `filterGuardPath`'s own
+  // `rawPath.split(path.delimiter, MAX_PATH_ENTRIES)` silently discards every
+  // raw segment past the 256th — before any of them is even looked at — so
+  // today nothing on stderr ever says so. Every genuinely USABLE entry stays
+  // first, well inside the 256-entry window, so this is never about the
+  // dispatcher losing a PATH it needs: it still exits 0 and still runs the
+  // fake opencode child exactly as the clean-attempt test above does. Only
+  // the notice itself is under test here.
+  it('more than 256 raw PATH entries still succeeds, but names on stderr how many were cut', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwinArm64().ok, onlyOnDarwinArm64().reason);
+    const fx = await buildFixture('clean');
+    const good = String(fx.env.PATH);
+    const goodCount = good.split(path.delimiter).length;
+    const paddingCount = 300;
+    const padding = Array.from(
+      { length: paddingCount },
+      (_, i) => `/rig-fixture-path-padding-entry-${i}`,
+    );
+    const totalCount = goodCount + paddingCount;
+    const cutCount = totalCount - 256;
+
+    const result = await invokeExec(fx, { PATH: [good, ...padding].join(path.delimiter) });
+
+    expect(result.code, result.stderr).toBe(0);
+    expect(result.stderr.toLowerCase()).toContain('cut');
+    expect(result.stderr).toContain(String(cutCount));
+    expect(await readIfWritten(fx.runInvokedMarker)).not.toBe(NOT_WRITTEN);
   });
 });
