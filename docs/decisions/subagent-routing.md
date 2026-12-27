@@ -133,7 +133,11 @@ difference from a literal reading is deliberate:
   "replaces an untouched pre-pin agent with the pinned one" and ›
   "reports a pre-pin agent the user edited as a conflict and leaves its bytes alone".
 - **A project may also hold `.claude/subagent-routing.json`** (owner decision
-  2026-12-26, RP-603). `runner/role-routing.mjs` reads it; nothing applies it yet.
+  2026-12-26, RP-603). `init` and `upgrade` put its models into the agent files
+  nobody edited — `packages/cli/test/role-routing-projection.test.ts` (absent in a
+  generated rig) › "removing a role from the file restores the release pins on an
+  untouched agent file" and › "upgrade keeps the hand-edited file even though the
+  routing file names a different model for it".
   Rows nothing would enforce are refused as `not-supported` —
   `test/template/role-routing.test.ts` (absent in a generated rig) › "RP-603
   slice 1 — parseRoleRouting: not-supported rows, naming the row".
