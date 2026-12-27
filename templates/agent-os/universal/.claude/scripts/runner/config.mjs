@@ -154,7 +154,7 @@ const CLOSED_KEYS = Object.freeze([
 // `test/template/runner-opencode-config.test.ts` (absent in a generated
 // rig) › "a model string containing a space, a newline, or any other
 // character outside that set is refused".
-const OPENCODE_MODEL_CHARSET = /^[A-Za-z0-9._/-]+$/;
+export const OPENCODE_MODEL_CHARSET = /^[A-Za-z0-9._/-]+$/;
 
 // RP-680: `opencodeModel` must be a non-empty `provider/model` string whose
 // provider is exactly `opencode`, and whose model name never contains

@@ -111,6 +111,9 @@ export const RULEBOOK_PREFIXES = Object.freeze([
   '.claude/.rig-manifest.json',
   '.claude/doctor-exemptions.json',
   '.claude/runner.json',
+  // RP-603 slice 1: the project's optional role-routing file — protected
+  // the same way `.claude/runner.json` is, before anything reads it.
+  '.claude/subagent-routing.json',
   '.claude/agents/',
   // RP-256 slice 1: the nested Rig shim a CLAUDE.md-coexistence install
   // writes at `.claude/CLAUDE.md` decides which rulebook Claude Code reads,

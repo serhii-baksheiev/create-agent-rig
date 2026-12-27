@@ -132,6 +132,11 @@ difference from a literal reading is deliberate:
   `subagent-routing-install.test.ts` (absent in a generated rig) ›
   "replaces an untouched pre-pin agent with the pinned one" and ›
   "reports a pre-pin agent the user edited as a conflict and leaves its bytes alone".
+- **A project may also hold `.claude/subagent-routing.json`** (owner decision
+  2026-12-26, RP-603). `runner/role-routing.mjs` reads it; nothing applies it yet.
+  Rows nothing would enforce are refused as `not-supported` —
+  `test/template/role-routing.test.ts` (absent in a generated rig) › "RP-603
+  slice 1 — parseRoleRouting: not-supported rows, naming the row".
 
 ## In the generator
 

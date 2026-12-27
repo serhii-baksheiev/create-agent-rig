@@ -185,6 +185,7 @@ describe('layers.json — the core/workflow split (RP-180)', () => {
       '.claude/scripts/runner/stop-class.mjs',
       '.claude/scripts/runner/verify.mjs',
       '.claude/scripts/runner/opencode-guard.mjs',
+      '.claude/scripts/runner/role-routing.mjs',
       '.opencode/plugins/rig-guard/index.js',
       '.claude/runner.json',
       'docs/decisions/runner-layer.md',
