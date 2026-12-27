@@ -17,6 +17,8 @@ import { removeFixture } from '../helpers/remove-fixture.js';
 import { GIT_CHILD_TIMEOUT_MS } from '../../templates/agent-os/universal/.claude/scripts/git-env.mjs';
 // @ts-expect-error — plain .mjs script, no type declarations
 import { BLOCKING_VERDICTS } from '../../templates/agent-os/universal/.claude/scripts/lib/verdict.mjs';
+// @ts-expect-error — plain .mjs script, no type declarations
+import { recordEvent } from '../../templates/agent-os/universal/.claude/scripts/run-journal.mjs';
 import {
   gateRoundsFor,
   gateRoundsPathFor,
@@ -106,6 +108,7 @@ const classifyCall = (file: string, args: string[]): string => {
     if (sub[0] === 'ls-remote') return 'git-ls-remote';
     if (sub[0] === 'diff') return 'git-diff';
     if (sub[0] === 'rev-parse' && sub[1] === 'HEAD') return 'git-rev-parse-head';
+    if (sub[0] === 'status') return 'git-status';
     return `git-other:${sub[0] ?? ''}`;
   }
   return `unknown:${file}`;
@@ -118,6 +121,7 @@ const GIT_LABELS = [
   'git-ls-remote',
   'git-diff',
   'git-rev-parse-head',
+  'git-status',
 ];
 
 const makeFakeRun = (handlers: Record<string, Handler>) => {
@@ -168,13 +172,36 @@ type ReviewerPlan = {
 const DEFAULT_USAGE = { input: 11, output: 22, cacheRead: 3, cacheCreation: 4 };
 
 /**
+ * The clean `survivors` shape the real `check-run.mjs` writes for an
+ * ordinary launch: no pid proven alive, the process group positively
+ * confirmed empty, the output scan positively confirmed complete.
+ * `stop-class.mjs`'s own ALLOW-list reads this as `clean-unknown` — continue.
+ */
+const CLEAN_SURVIVORS = {
+  status: 'unknown',
+  remaining: [],
+  processGroupEmpty: true,
+  outputFileScan: 'complete',
+};
+
+const recordCleanCheckResult = (call: RunCall, now: string) => {
+  const runDir = call.env?.RIG_RUN_DIR;
+  if (!runDir) return;
+  recordEvent({ runDir, kind: 'check-result', data: { survivors: CLEAN_SURVIVORS }, now });
+};
+
+/**
  * The fake reviewer launch: writes the `--out` record `reviewer-dispatch.mjs`
  * would have written, from `planFor(role, attempt)`. `dirExistedBeforeWrite`
  * records whether the `--out` directory already existed when the handler ran
  * — i.e., whether the MODULE created it — before this fake writes into it.
+ * It also writes a clean `check-result` event into the launch's own
+ * `RIG_RUN_DIR`, as the real `check-run.mjs` does for a normal pass — point
+ * 1: without this, every ship test below ran through the `no-report` class
+ * instead of `clean-unknown`, and pinned the wrong class as "clean".
  */
 const makeReviewerHandler = (
-  fixture: { head: string },
+  fixture: { head: string; now: () => string },
   planFor: (role: string, attempt: number) => ReviewerPlan = () => ({ kind: 'ship' }),
 ) => {
   const attempts = new Map<string, number>();
@@ -227,6 +254,7 @@ const makeReviewerHandler = (
         }),
       );
     }
+    recordCleanCheckResult(call, fixture.now());
     return { code: 0, stdout: '', stderr: '' };
   };
   return { handler, outPaths, dirExistedBeforeWrite };
@@ -313,6 +341,8 @@ const defaultHandlers = (
       stdout: (opts.gitDiffChangedPaths ?? []).map((p) => `${p}\0`).join(''),
       stderr: '',
     }),
+    // A clean checkout by default (point 6): empty porcelain output.
+    'git-status': async () => ({ code: 0, stdout: '', stderr: '' }),
     'gate-round-reserve': async () => ({
       code: 0,
       stdout: 'gate round reservation TKN-1 created.\n',
@@ -519,6 +549,36 @@ describe('RP-620 gate-round: order', () => {
     const reviewerVerdict = decisions.find((d) => d.gate === 'code-reviewer');
     expect(reviewerVerdict).toBeDefined();
     expect(reviewerVerdict).toMatchObject({ verdict: 'SHIP', headSha: fixture.head });
+  });
+});
+
+// =============================================================================
+// 1a. point 1 — the default fake launcher writes a clean check-result
+// =============================================================================
+
+describe('RP-620 gate-round: the default fake launcher writes a clean check-result, like the real check-run', () => {
+  it("writes a clean check-result event into the launch's own RIG_RUN_DIR before resolving", async () => {
+    const fixture = await baseParams();
+    const { handlers } = defaultHandlers(fixture);
+    const { run, calls } = makeFakeRun(handlers);
+
+    const result = await runGateRound({ ...fixture, run });
+    expect(result.result).toBe('ship');
+
+    const launch = calls.find((c) => c.label === 'reviewer-launch')!;
+    const launchRunDir = launch.env?.RIG_RUN_DIR;
+    expect(launchRunDir).toBeDefined();
+    const { events } = await readJournal(launchRunDir!);
+    const checkResult = events.find((e) => e.kind === 'check-result');
+    expect(checkResult).toBeDefined();
+    expect((checkResult as { data: unknown }).data).toEqual({
+      survivors: {
+        status: 'unknown',
+        remaining: [],
+        processGroupEmpty: true,
+        outputFileScan: 'complete',
+      },
+    });
   });
 });
 
@@ -767,6 +827,156 @@ describe('RP-620 gate-round: a changed gate configuration refuses before reserva
 });
 
 // =============================================================================
+// 4b. point 6 — the checkout must be clean before any rig script runs
+// =============================================================================
+
+describe('RP-620 gate-round: the checkout must be clean before any rig script runs', () => {
+  it('a modified tracked .claude/scripts file holds as checkout-dirty, with no rig script spawned (real git)', async () => {
+    const fixture = await baseParams();
+    const dir = fixture.repoRoot;
+    await mkdir(dir, { recursive: true });
+    const realGit = (args: string[]) =>
+      execFileSync(
+        'git',
+        [
+          '-c',
+          'user.email=t@example.invalid',
+          '-c',
+          'user.name=t',
+          '-c',
+          'commit.gpgsign=false',
+          ...args,
+        ],
+        { cwd: dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+      ).trim();
+    realGit(['init', '-q', '-b', 'master']);
+    await mkdir(path.join(dir, '.claude', 'scripts'), { recursive: true });
+    await writeFile(path.join(dir, '.claude', 'scripts', 'queue-index.mjs'), 'export default 1;\n');
+    realGit(['add', '-A']);
+    realGit(['commit', '-q', '-m', 'seed']);
+    const head = realGit(['rev-parse', 'HEAD']);
+    // Dirty a tracked rig script, without committing.
+    await writeFile(path.join(dir, '.claude', 'scripts', 'queue-index.mjs'), 'export default 2;\n');
+
+    const { handlers } = defaultHandlers({ ...fixture, head, base: head });
+    const fake = makeFakeRun(handlers);
+    // Only the checks this test actually needs real git for (diff,
+    // rev-parse, status) go to real git; every other call — including
+    // ls-remote and worktree-add, for which this scratch repo has no
+    // remote and no second commit — stays faked, same as every other test
+    // in this file.
+    const REAL_GIT_LABELS = new Set(['git-diff', 'git-rev-parse-head', 'git-status']);
+    const run: RunFn = async (file, args, opts = {}) => {
+      if (file === 'git' && REAL_GIT_LABELS.has(classifyCall(file, args))) {
+        try {
+          const stdout = execFileSync(file, args, {
+            cwd: opts.cwd,
+            env: opts.env,
+            encoding: 'utf8',
+            stdio: ['ignore', 'pipe', 'pipe'],
+          });
+          return { code: 0, stdout, stderr: '' };
+        } catch (error) {
+          const err = error as {
+            status?: number | null;
+            stdout?: Buffer | string;
+            stderr?: Buffer | string;
+          };
+          return {
+            code: err.status ?? 1,
+            stdout: (err.stdout ?? '').toString(),
+            stderr: (err.stderr ?? '').toString(),
+          };
+        }
+      }
+      return fake.run(file, args, opts);
+    };
+
+    const result = await runGateRound({ ...fixture, head, base: head, run });
+
+    expect(result.result).toBe('hold');
+    expect(result.reason).toBe('checkout-dirty');
+    expect(fake.countOf('gate-round-check')).toBe(0);
+    expect(fake.countOf('duplicate-work')).toBe(0);
+    expect(fake.countOf('decision-router')).toBe(0);
+    expect(fake.countOf('reviewer-launch')).toBe(0);
+  });
+
+  it('a new untracked file under .claude/scripts holds as checkout-dirty, with no rig script spawned', async () => {
+    const fixture = await baseParams();
+    const { handlers } = defaultHandlers(fixture);
+    handlers['git-status'] = async () => ({
+      code: 0,
+      stdout: '?? .claude/scripts/new.mjs\0',
+      stderr: '',
+    });
+    const { run, countOf } = makeFakeRun(handlers);
+
+    const result = await runGateRound({ ...fixture, run });
+
+    expect(result.result).toBe('hold');
+    expect(result.reason).toBe('checkout-dirty');
+    expect(countOf('gate-round-check')).toBe(0);
+    expect(countOf('reviewer-launch')).toBe(0);
+  });
+
+  it('a modified ordinary (non-script) tracked file also holds as checkout-dirty — not scoped to gate-config paths', async () => {
+    const fixture = await baseParams();
+    const { handlers } = defaultHandlers(fixture);
+    handlers['git-status'] = async () => ({ code: 0, stdout: ' M src/app.js\0', stderr: '' });
+    const { run, countOf } = makeFakeRun(handlers);
+
+    const result = await runGateRound({ ...fixture, run });
+
+    expect(result.result).toBe('hold');
+    expect(result.reason).toBe('checkout-dirty');
+    expect(countOf('gate-round-check')).toBe(0);
+  });
+
+  it('a failed git status holds as checkout-dirty, naming what it printed', async () => {
+    const fixture = await baseParams();
+    const { handlers } = defaultHandlers(fixture);
+    const message = 'fatal: not a git repository';
+    handlers['git-status'] = async () => ({ code: 128, stdout: '', stderr: `${message}\n` });
+    const { run, countOf } = makeFakeRun(handlers);
+
+    const result = await runGateRound({ ...fixture, run });
+
+    expect(result.result).toBe('hold');
+    expect(result.reason).toBe('checkout-dirty');
+    expect(JSON.stringify(result.blockers)).toContain(message);
+    expect(countOf('gate-round-check')).toBe(0);
+  });
+
+  it('a timed-out git status holds as checkout-dirty too', async () => {
+    const fixture = await baseParams();
+    const { handlers } = defaultHandlers(fixture);
+    handlers['git-status'] = async () => ({ code: 0, stdout: '', stderr: '', timedOut: true });
+    const { run, countOf } = makeFakeRun(handlers);
+
+    const result = await runGateRound({ ...fixture, run });
+
+    expect(result.result).toBe('hold');
+    expect(result.reason).toBe('checkout-dirty');
+    expect(countOf('gate-round-check')).toBe(0);
+  });
+
+  it('reads the status NUL-separated, every tracked and untracked change', async () => {
+    const fixture = await baseParams();
+    const { handlers } = defaultHandlers(fixture);
+    const { run, calls } = makeFakeRun(handlers);
+
+    await runGateRound({ ...fixture, run });
+
+    const status = calls.find((c) => c.label === 'git-status');
+    expect(status).toBeDefined();
+    expect(status!.args).toContain('--porcelain=v1');
+    expect(status!.args).toContain('-z');
+    expect(status!.args).toContain('--untracked-files=all');
+  });
+});
+
+// =============================================================================
 // 5. the detached review worktree
 // =============================================================================
 
@@ -993,10 +1203,154 @@ describe('RP-620 gate-round: an incomplete reviewer answer is relaunched once', 
 });
 
 // =============================================================================
+// 8b. points 2–3 — an unclean check-result holds, even beside a complete SHIP
+// =============================================================================
+
+/** Writes the `--out` SHIP record `reviewer-dispatch.mjs` would, with no
+ * `check-result` write of its own — the caller decides what (if anything)
+ * check-run reports for this launch. */
+const writeShipRecordOnly = async (fixture: Fixture, call: RunCall) => {
+  const role = flagValue(call.args, '--role')!;
+  const outPath = flagValue(call.args, '--out')!;
+  await mkdir(path.dirname(outPath), { recursive: true });
+  const verdict = {
+    gate: role,
+    verdict: 'SHIP',
+    blockers: [],
+    advisories: [],
+    evidence: [],
+    headSha: fixture.head,
+  };
+  const text = `prose for a human\n\n\`\`\`json\n${JSON.stringify(verdict)}\n\`\`\`\n`;
+  await writeFile(
+    outPath,
+    JSON.stringify({
+      role,
+      headSha: fixture.head,
+      text,
+      model: 'fixture-model',
+      usage: DEFAULT_USAGE,
+    }),
+  );
+};
+
+describe('RP-620 gate-round: an unclean check-result holds, even beside a complete SHIP', () => {
+  it('no check-result at all holds as reviewer-unclean, naming no-report — with no retry and no later reviewer', async () => {
+    const fixture = await baseParams();
+    const { handlers } = defaultHandlers(fixture, {
+      reviewers: ['code-reviewer', 'prose-reviewer'],
+    });
+    handlers['reviewer-launch'] = async (call) => {
+      await writeShipRecordOnly(fixture, call);
+      // Deliberately no check-result event: simulates check-run writing none.
+      return { code: 0, stdout: '', stderr: '' };
+    };
+    const { run, countOf } = makeFakeRun(handlers);
+
+    const result = await runGateRound({ ...fixture, run });
+
+    expect(result.result).toBe('hold');
+    expect(result.reason).toBe('reviewer-unclean');
+    expect(result.stop).not.toBe(true);
+    expect(result.blockers).toHaveLength(1);
+    expect(result.blockers[0]).toMatchObject({ rule: 'reviewer', role: 'code-reviewer' });
+    expect(result.blockers[0].note).toMatch(/no-report/);
+    expect(countOf('reviewer-launch')).toBe(1); // no retry, no second reviewer
+    expect(result.usage).toHaveLength(1);
+    expect(result.usage[0]).toMatchObject({ role: 'code-reviewer' });
+  });
+
+  it('a found-reaped check-result holds as reviewer-unclean too, naming found-reaped', async () => {
+    const fixture = await baseParams();
+    const { handlers } = defaultHandlers(fixture, {
+      reviewers: ['code-reviewer', 'prose-reviewer'],
+    });
+    handlers['reviewer-launch'] = async (call) => {
+      await writeShipRecordOnly(fixture, call);
+      const runDir = call.env?.RIG_RUN_DIR;
+      if (!runDir) throw new Error('fixture: this test needs a launch-private RIG_RUN_DIR');
+      recordEvent({
+        runDir,
+        kind: 'check-result',
+        data: {
+          survivors: {
+            status: 'found',
+            pids: ['123'],
+            reaped: ['123'],
+            remaining: [],
+            processGroupEmpty: true,
+            outputFileScan: 'complete',
+          },
+        },
+        now: fixture.now(),
+      });
+      return { code: 0, stdout: '', stderr: '' };
+    };
+    const { run, countOf } = makeFakeRun(handlers);
+
+    const result = await runGateRound({ ...fixture, run });
+
+    expect(result.result).toBe('hold');
+    expect(result.reason).toBe('reviewer-unclean');
+    expect(result.stop).not.toBe(true);
+    expect(result.blockers).toHaveLength(1);
+    expect(result.blockers[0]).toMatchObject({ rule: 'reviewer', role: 'code-reviewer' });
+    expect(result.blockers[0].note).toMatch(/found-reaped/);
+    expect(countOf('reviewer-launch')).toBe(1);
+  });
+});
+
+// =============================================================================
+// 8c. point 5 — a clean check-result but a non-zero check-run exit is incomplete
+// =============================================================================
+
+describe('RP-620 gate-round: a non-zero check-run exit is incomplete, even beside a complete SHIP', () => {
+  it('retries once, and ships when the retry exits 0', async () => {
+    const fixture = await baseParams();
+    const { handlers } = defaultHandlers(fixture, { reviewerPlan: () => ({ kind: 'ship' }) });
+    const base = handlers['reviewer-launch']!;
+    handlers['reviewer-launch'] = async (call, occurrence) => {
+      const result = await base(call, occurrence);
+      return occurrence === 1
+        ? { ...result, code: 1, stderr: 'check-run: child exited 1\n' }
+        : result;
+    };
+    const { run, countOf } = makeFakeRun(handlers);
+
+    const result = await runGateRound({ ...fixture, run });
+
+    expect(result.result).toBe('ship');
+    expect(countOf('reviewer-launch')).toBe(2);
+  });
+
+  it('is terminal when both attempts exit non-zero: result incomplete, naming launch-exit', async () => {
+    const fixture = await baseParams();
+    const { handlers } = defaultHandlers(fixture, { reviewerPlan: () => ({ kind: 'ship' }) });
+    const base = handlers['reviewer-launch']!;
+    handlers['reviewer-launch'] = async (call, occurrence) => {
+      const result = await base(call, occurrence);
+      return { ...result, code: 1, stderr: 'check-run: child exited 1\n' };
+    };
+    const { run, countOf } = makeFakeRun(handlers);
+
+    const result = await runGateRound({ ...fixture, run });
+
+    expect(result.result).toBe('incomplete');
+    expect(result.reason).toBe('reviewer-incomplete');
+    expect(JSON.stringify(result.blockers)).toMatch(/launch-exit/);
+    expect(countOf('reviewer-launch')).toBe(2); // never a third attempt
+  });
+});
+
+// =============================================================================
 // 9. the remote head is re-read after each reviewer
 // =============================================================================
 
 describe('RP-620 gate-round: the remote head is checked after every reviewer', () => {
+  // Point 7 adds a THIRD, earlier ls-remote check, before the reservation
+  // (its own describe block below). Occurrence 1 here is that pre-reservation
+  // check, so it is given a match — this block pins the per-reviewer checks
+  // that come after it, unchanged in kind, just shifted by one occurrence.
   it("holds as head-moved once the second reviewer's post-check sees a different head, after both reviewers ran", async () => {
     const fixture = await baseParams();
     let lsRemoteCalls = 0;
@@ -1008,7 +1362,7 @@ describe('RP-620 gate-round: the remote head is checked after every reviewer', (
       return {
         code: 0,
         stdout:
-          lsRemoteCalls === 1
+          lsRemoteCalls <= 2
             ? `${fixture.head}\trefs/heads/${fixture.branch}\n`
             : `${'d'.repeat(40)}\trefs/heads/${fixture.branch}\n`,
         stderr: '',
@@ -1021,12 +1375,13 @@ describe('RP-620 gate-round: the remote head is checked after every reviewer', (
     expect(result.result).toBe('hold');
     expect(result.reason).toBe('head-moved');
     expect(countOf('reviewer-launch')).toBe(2);
-    expect(countOf('git-ls-remote')).toBe(2);
+    expect(countOf('git-ls-remote')).toBe(3);
 
     const relevant = calls
       .map((c) => c.label)
       .filter((label) => label === 'reviewer-launch' || label === 'git-ls-remote');
     expect(relevant).toEqual([
+      'git-ls-remote', // point 7: before the reservation
       'reviewer-launch',
       'git-ls-remote',
       'reviewer-launch',
@@ -1036,14 +1391,21 @@ describe('RP-620 gate-round: the remote head is checked after every reviewer', (
 
   it('stopping on head-moved before a later reviewer starts leaves no usage entry for it, and the result is never ship', async () => {
     const fixture = await baseParams();
+    let lsRemoteCalls = 0;
     const { handlers } = defaultHandlers(fixture, {
       reviewers: ['code-reviewer', 'prose-reviewer'],
     });
-    handlers['git-ls-remote'] = async () => ({
-      code: 0,
-      stdout: `${'d'.repeat(40)}\trefs/heads/${fixture.branch}\n`,
-      stderr: '',
-    });
+    handlers['git-ls-remote'] = async () => {
+      lsRemoteCalls += 1;
+      return {
+        code: 0,
+        stdout:
+          lsRemoteCalls === 1
+            ? `${fixture.head}\trefs/heads/${fixture.branch}\n` // point 7's pre-reservation check
+            : `${'d'.repeat(40)}\trefs/heads/${fixture.branch}\n`,
+        stderr: '',
+      };
+    };
     const { run, countOf } = makeFakeRun(handlers);
 
     const result = await runGateRound({ ...fixture, run });
@@ -1054,6 +1416,44 @@ describe('RP-620 gate-round: the remote head is checked after every reviewer', (
     expect(countOf('reviewer-launch')).toBe(1);
     expect(result.usage).toHaveLength(1);
     expect(result.usage.some((u: { role: string }) => u.role === 'prose-reviewer')).toBe(false);
+  });
+});
+
+// =============================================================================
+// 8d. point 7 — the remote head is also checked before the reservation
+// =============================================================================
+
+describe('RP-620 gate-round: the remote head is checked before the reservation too', () => {
+  it('a remote head that has already moved holds as head-moved, before --reserve and before any launch', async () => {
+    const fixture = await baseParams();
+    const { handlers } = defaultHandlers(fixture);
+    handlers['git-ls-remote'] = async () => ({
+      code: 0,
+      stdout: `${'d'.repeat(40)}\trefs/heads/${fixture.branch}\n`,
+      stderr: '',
+    });
+    const { run, countOf } = makeFakeRun(handlers);
+
+    const result = await runGateRound({ ...fixture, run });
+
+    expect(result.result).toBe('hold');
+    expect(result.reason).toBe('head-moved');
+    expect(countOf('gate-round-reserve')).toBe(0);
+    expect(countOf('reviewer-launch')).toBe(0);
+  });
+
+  it('an unreadable remote head holds as head-unreadable, before --reserve and before any launch', async () => {
+    const fixture = await baseParams();
+    const { handlers } = defaultHandlers(fixture);
+    handlers['git-ls-remote'] = async () => ({ code: 128, stdout: '', stderr: 'no remote\n' });
+    const { run, countOf } = makeFakeRun(handlers);
+
+    const result = await runGateRound({ ...fixture, run });
+
+    expect(result.result).toBe('hold');
+    expect(result.reason).toBe('head-unreadable');
+    expect(countOf('gate-round-reserve')).toBe(0);
+    expect(countOf('reviewer-launch')).toBe(0);
   });
 });
 
@@ -1302,6 +1702,46 @@ describe('RP-620 gate-round: one reviewer cannot affect the next', () => {
     expect(countOf('reviewer-launch')).toBe(0);
   });
 
+  // Point 8: when the release that follows a lost first worktree itself
+  // fails, the hold must say the reservation may still be held — today it
+  // is a silent `.catch(() => {})`, so neither blocker exists.
+  it('a non-zero --release after a lost first worktree also says the reservation may still be held', async () => {
+    const fixture = await baseParams();
+    const { handlers } = defaultHandlers(fixture);
+    handlers['git-worktree-add'] = async () => ({ code: 128, stdout: '', stderr: 'no space\n' });
+    handlers['gate-round-release'] = async () => ({
+      code: 1,
+      stdout: '',
+      stderr: 'release failed\n',
+    });
+    const { run } = makeFakeRun(handlers);
+
+    const result = await runGateRound({ ...fixture, run });
+
+    expect(result).toMatchObject({ result: 'hold', reason: 'worktree-failed' });
+    const text = JSON.stringify(result.blockers);
+    expect(text).toContain('review worktree');
+    expect(text).toMatch(/reservation/i);
+    expect(text).toMatch(/held/i);
+  });
+
+  it('a --release that rejects after a lost first worktree also says the reservation may still be held', async () => {
+    const fixture = await baseParams();
+    const { handlers } = defaultHandlers(fixture);
+    handlers['git-worktree-add'] = async () => ({ code: 128, stdout: '', stderr: 'no space\n' });
+    handlers['gate-round-release'] = async () => {
+      throw new Error('release: ECONNRESET');
+    };
+    const { run } = makeFakeRun(handlers);
+
+    const result = await runGateRound({ ...fixture, run });
+
+    expect(result).toMatchObject({ result: 'hold', reason: 'worktree-failed' });
+    const text = JSON.stringify(result.blockers);
+    expect(text).toMatch(/reservation/i);
+    expect(text).toMatch(/held/i);
+  });
+
   it('keeps the blockers already found when a later reviewer never answers', async () => {
     const fixture = await baseParams();
     const { handlers } = defaultHandlers(fixture, {
@@ -1362,6 +1802,7 @@ describe('RP-620 gate-round: a stale or unattributed verdict is reviewer-stale, 
       const text = `prose\n\n\`\`\`json\n${JSON.stringify(verdict)}\n\`\`\`\n`;
       await mkdir(path.dirname(outPath), { recursive: true });
       await writeFile(outPath, JSON.stringify({ role, headSha: fixture.head, text, usage: null }));
+      recordCleanCheckResult(call, fixture.now());
       return { code: 0, stdout: '', stderr: '' };
     };
     const { run, countOf } = makeFakeRun(handlers);
@@ -1391,6 +1832,7 @@ describe('RP-620 gate-round: a stale or unattributed verdict is reviewer-stale, 
         flagValue(call.args, '--out')!,
         JSON.stringify({ role: 'code-reviewer', headSha: fixture.head, text, usage: null }),
       );
+      recordCleanCheckResult(call, fixture.now());
       return { code: 0, stdout: '', stderr: '' };
     };
     const { run } = makeFakeRun(handlers);

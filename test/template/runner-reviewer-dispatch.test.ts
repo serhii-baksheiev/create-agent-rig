@@ -1,12 +1,12 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { chmod, mkdir, mkdtemp, readdir, readFile, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readdir, readFile, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { skipUnless } from '../helpers/env.js';
+import { skipUnless, symlinksAvailable } from '../helpers/env.js';
 import { removeFixture } from '../helpers/remove-fixture.js';
 
 /** RP-620 slice 1 — `runner/reviewer-dispatch.mjs`, against a fake `claude`. */
@@ -325,5 +325,33 @@ describe('RP-620 — anything but a clean answer from the pinned model is incomp
       usage: spent,
     });
     expect(existsSync(f.at('out.json.tmp'))).toBe(false);
+  });
+});
+
+describe('RP-620 — starts correctly when the path to it crosses a symlinked directory', () => {
+  it('still runs its CLI through a symlink this test creates itself, independent of the host tmpdir', async (ctx) => {
+    skipUnless(ctx, symlinksAvailable().ok, symlinksAvailable().reason);
+    const f = await setup();
+    const linkDir = f.at('scripts-link');
+    await symlink(scripts, linkDir, 'dir');
+    const reviewerViaSymlink = path.join(linkDir, 'runner', 'reviewer-dispatch.mjs');
+    const args = [
+      reviewerViaSymlink,
+      'review',
+      ...[
+        '--role',
+        'code-reviewer',
+        '--agents-dir',
+        f.at('agents'),
+        '--config',
+        f.at('runner.json'),
+      ],
+      ...['--prompt-file', f.at('prompt.txt'), '--head', HEAD, '--out', f.at('out.json')],
+    ];
+
+    expect(await f.run(args)).toEqual({ code: 0, output: '' });
+
+    expect(existsSync(f.at('seen.json'))).toBe(true);
+    expect(await f.json('out.json')).toMatchObject({ role: 'code-reviewer', headSha: HEAD });
   });
 });
