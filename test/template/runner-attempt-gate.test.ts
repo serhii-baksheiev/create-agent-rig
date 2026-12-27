@@ -107,7 +107,12 @@ describe('gateAttempt', () => {
     expect(JSON.parse(readFileSync(path.join(gateRunDir, 'result.json'), 'utf8'))).toEqual(ship);
     // Rule A.1: a running marker, recorded before `runGateRound` is ever
     // called, naming the round's own directory and no reviewer yet.
-    const running = { running: true, runDir: gateRunDir, reviewerPid: null };
+    const running = {
+      running: true,
+      runDir: gateRunDir,
+      runnerPid: process.pid,
+      reviewerPid: null,
+    };
     const gate = { round: 1, head: HEAD, result: 'ship', reason: 'ship', runDir: gateRunDir };
     expect(recorded).toEqual([running, gate]);
     expect(events).toEqual([{ kind: 'gate-terminal', data: { item: 'RP-1', ...gate } }]);
@@ -238,10 +243,10 @@ describe('gateAttempt', () => {
       };
       await gateAttempt(input(), ports({ runGateRound }));
       expect(recorded).toEqual([
-        { running: true, runDir: gateRunDir, reviewerPid: null },
-        { running: true, runDir: gateRunDir, reviewerPid: 'starting' },
-        { running: true, runDir: gateRunDir, reviewerPid: 4321 },
-        { running: true, runDir: gateRunDir, reviewerPid: null },
+        { running: true, runDir: gateRunDir, runnerPid: process.pid, reviewerPid: null },
+        { running: true, runDir: gateRunDir, runnerPid: process.pid, reviewerPid: 'starting' },
+        { running: true, runDir: gateRunDir, runnerPid: process.pid, reviewerPid: 4321 },
+        { running: true, runDir: gateRunDir, runnerPid: process.pid, reviewerPid: null },
         { round: 1, head: HEAD, result: 'ship', reason: 'ship', runDir: gateRunDir },
       ]);
     });

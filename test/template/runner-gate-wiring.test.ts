@@ -962,7 +962,10 @@ const DEAD_PID = 2147483647;
 const craftInterruptedGate = async (root: string) => {
   const before = await readAttemptRecord(root);
   const runDir = (before!.gate as Record<string, unknown>).runDir as string;
-  const crafted = { ...before, gate: { running: true, runDir, reviewerPid: DEAD_PID } };
+  const crafted = {
+    ...before,
+    gate: { running: true, runDir, runnerPid: DEAD_PID, reviewerPid: DEAD_PID },
+  };
   await writeFile(attemptRecordPath(root), JSON.stringify(crafted), 'utf8');
   return { before, runDir };
 };
@@ -989,21 +992,18 @@ describe('RP-620 — a runner that died during a gate round', () => {
     const result = await invokeWithGh(rig.root, rig.env, rig.bin);
     expect(result.code, `${result.stdout}\n${result.stderr}`).toBe(0);
 
-    const { before } = await craftInterruptedGate(rig.root);
-    const craftedText = await fileText(attemptRecordPath(rig.root));
-
+    await craftInterruptedGate(rig.root);
+    const running = await readAttemptRecord(rig.root);
     const handBackRunDir = path.join(rig.root, '.claude', 'runs', 'hand-back-refused');
     await mkdir(handBackRunDir, { recursive: true });
-    const handBackResult = await runHandBack(rig.root, rig.env, handBackRunDir);
-
-    expect(handBackResult.code).not.toBe(0);
-    expect(`${handBackResult.stdout}${handBackResult.stderr}`.toLowerCase()).toContain(
-      'gate round',
-    );
-    // Nothing changed: the crafted record is still exactly what was written,
-    // never released, never rewritten.
-    expect(await fileText(attemptRecordPath(rig.root))).toBe(craftedText);
-    void before;
+    for (const gate of [running!.gate, null, [], 'running', { running: false }]) {
+      const crafted = JSON.stringify({ ...running, gate });
+      await writeFile(attemptRecordPath(rig.root), crafted, 'utf8');
+      const refused = await runHandBack(rig.root, rig.env, handBackRunDir);
+      expect(refused.code, crafted).not.toBe(0);
+      expect(refused.stderr).toContain(`the gate round of ${ITEM_ID} has not been closed`);
+      expect(await fileText(attemptRecordPath(rig.root))).toBe(crafted);
+    }
   });
 
   it('a completed record with a dead reviewer pid makes the next start stop, leaving the reason in the record and journal', async (ctx) => {

@@ -742,15 +742,17 @@ export const runLoop = async ({ adapter, selectNext, selectOptions, runAttempt, 
   return { attempted, stop };
 };
 
-/** `unclear`: a reviewer of that round may still run, or the record does not say. */
+const isPid = (value) => Number.isInteger(value) && value > 0;
+
+/** `unclear`: the round's runner or reviewer may still run, or the record does not say. */
 const gateRoundOf = (gate, isAlive) => {
   if (gate === undefined) return 'none';
   if (gate === null || typeof gate !== 'object' || Array.isArray(gate)) return 'unclear';
   if (!Object.hasOwn(gate, 'running')) return 'none';
-  const pid = gate.reviewerPid;
-  if (gate.running !== true || (pid !== null && !(Number.isInteger(pid) && pid > 0))) return 'unclear';
+  const { runnerPid, reviewerPid } = gate;
+  if (gate.running !== true || !isPid(runnerPid) || (reviewerPid !== null && !isPid(reviewerPid))) return 'unclear';
   try {
-    return pid !== null && isAlive(pid) ? 'unclear' : 'interrupted';
+    return isAlive(runnerPid) || (reviewerPid !== null && isAlive(reviewerPid)) ? 'unclear' : 'interrupted';
   } catch {
     return 'unclear';
   }
@@ -802,10 +804,10 @@ export const reconcileRunner = async (
         if (gateRound === 'interrupted') {
           acted = true;
           const answer = { result: 'hold', reason: 'gate-interrupted', runDir: record.gate.runDir };
-          await journal.recordEvent({ kind: 'gate-terminal', data: { item: record.item, token: record.token, ...answer } });
           attempts.recordGate({
             commonDir, item: record.item, token: record.token, gate: { round: null, head: null, ...answer },
           });
+          await journal.recordEvent({ kind: 'gate-terminal', data: { item: record.item, token: record.token, ...answer } });
         }
         retainedTerminal = true;
         continue;
@@ -1047,7 +1049,7 @@ const nativeHandBackProof = async (record, commonDir, { root, ticket, adapterNam
 const handBackNativeAttempt = async ({ root, commonDir, item, journal, queueAdapter, queueOptions }) => {
   const record = attempts.listRecords({ commonDir }).find((candidate) => candidate.item === item);
   if (!record) throw new Error(`hand-back refused: no attempt record for ${item}`);
-  if (record.gate?.running) throw new Error(`hand-back refused: the gate round of ${item} has not been closed`);
+  if (gateRoundOf(record.gate, () => true) !== 'none') throw new Error(`hand-back refused: the gate round of ${item} has not been closed`);
   const ticket = await queueAdapter.find(item, queueOptions);
   const proof = await nativeHandBackProof(record, commonDir, {
     root,

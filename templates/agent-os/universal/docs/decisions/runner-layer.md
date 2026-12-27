@@ -228,13 +228,24 @@ from the finished branch — the same file ›
 "a PLAN.md item holds with a named reason before any reviewer starts".
 
 If the runner dies during that round, its next start closes the round as
-`gate-interrupted` and stops once. While a reviewer of that round may still
-run, or the record does not say, every start stops and changes nothing, and
-`hand-back` is refused until the round is closed —
+`gate-interrupted` and stops once. While the runner or the reviewer process of
+that round may still run, or the record does not say, every start stops and
+leaves that record as it is —
+`test/template/runner-reconcile-gate.test.ts` (absent in a generated rig) ›
+"a round of a runner that still lives, %s, is left alone". `hand-back` is
+refused until the round is closed —
 `test/template/runner-gate-wiring.test.ts` (absent in a generated rig) ›
 "hand-back refuses while gate.running is true, naming the gate round, and changes nothing".
+
+Two limits. The reviewer process on record is its `check-run` wrapper, so a
+reviewer that outlives a killed wrapper is not seen —
+`test/template/runner-reconcile-gate.test.ts` (absent in a generated rig) ›
+"a dead reviewer (%s) records gate-interrupted once and is retained as an ordinary completed record".
 A record that says `starting` is never closed by itself: the runner died
-before it knew the process. The operator checks that no reviewer runs.
+before it knew the process — the same file ›
+"a reviewerPid of 'starting' stops, writing and journalling nothing". The
+operator checks that no reviewer runs, then deletes `gate` from the attempt
+record.
 
 ## Decision 7 — stop conditions for the runner itself (RP-403)
 

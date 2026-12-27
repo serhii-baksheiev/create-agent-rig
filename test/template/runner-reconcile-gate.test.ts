@@ -35,6 +35,9 @@ const attemptsUrl = pathToFileURL(
 const loadRunner = () => import(runnerUrl);
 const loadAttempts = () => import(attemptsUrl);
 
+/** The runner that recorded a round; dead unless a test says otherwise. */
+const RUNNER = 77;
+
 type Attempts = Awaited<ReturnType<typeof loadAttempts>>;
 
 /** Only ever called with a numeric reviewerPid — throws otherwise, so a stray
@@ -101,7 +104,7 @@ describe('RP-620 — reconcileRunner and a completed record left with gate.runni
         commonDir,
         item,
         token: 'g1',
-        gate: { running: true, runDir, reviewerPid: 'starting' },
+        gate: { running: true, runDir, runnerPid: RUNNER, reviewerPid: 'starting' },
       });
       const journaled: unknown[] = [];
       const result = await reconcileRunner(
@@ -143,7 +146,7 @@ describe('RP-620 — reconcileRunner and a completed record left with gate.runni
           commonDir,
           item,
           token: 'g1',
-          gate: { running: true, runDir, reviewerPid: pid },
+          gate: { running: true, runDir, runnerPid: RUNNER, reviewerPid: pid },
         });
         const journaled: unknown[] = [];
         const isAlive = throwing
@@ -175,6 +178,67 @@ describe('RP-620 — reconcileRunner and a completed record left with gate.runni
   );
 
   it.each([
+    ['between reviewers', null, () => true],
+    ['whose reviewer has ended', 4321, (pid: number) => pid === RUNNER],
+    [
+      'when liveness cannot be told',
+      null,
+      () => {
+        throw new Error('cannot tell');
+      },
+    ],
+  ])(
+    'a round of a runner that still lives, %s, is left alone',
+    async (_name, reviewerPid, isAlive) => {
+      const [{ reconcileRunner }, attempts] = await Promise.all([loadRunner(), loadAttempts()]);
+      const commonDir = await newCommonDir('live-runner');
+      try {
+        const before = await acquireCompletedWithGate({
+          attempts,
+          commonDir,
+          item: 'RP-620-live-runner',
+          token: 'g1',
+          gate: { running: true, runDir: '/r', runnerPid: RUNNER, reviewerPid },
+        });
+        const journaled: unknown[] = [];
+        const journal = { recordEvent: async (event: unknown) => journaled.push(event) };
+
+        expect(await reconcileRunner({ commonDir }, { attempts, journal, isAlive })).toEqual({
+          stop: true,
+        });
+        expect(journaled).toEqual([]);
+        expect(attempts.listRecords({ commonDir })).toEqual([before]);
+      } finally {
+        await removeFixture(commonDir);
+      }
+    },
+  );
+
+  it('the record is closed before the event is journalled, so a repeat never journals twice', async () => {
+    const [{ reconcileRunner }, attempts] = await Promise.all([loadRunner(), loadAttempts()]);
+    const commonDir = await newCommonDir('order');
+    try {
+      await acquireCompletedWithGate({
+        attempts,
+        commonDir,
+        item: 'RP-620-order',
+        token: 'g1',
+        gate: { running: true, runDir: '/r', runnerPid: RUNNER, reviewerPid: null },
+      });
+      const seen: unknown[] = [];
+      const journal = {
+        recordEvent: async () => {
+          seen.push(attempts.listRecords({ commonDir })[0].gate.reason);
+        },
+      };
+      await reconcileRunner({ commonDir }, { attempts, journal, isAlive: () => false });
+      expect(seen).toEqual(['gate-interrupted']);
+    } finally {
+      await removeFixture(commonDir);
+    }
+  });
+
+  it.each([
     ['reviewerPid is null', null],
     ['reviewerPid is a dead number', 4321],
   ])(
@@ -191,7 +255,7 @@ describe('RP-620 — reconcileRunner and a completed record left with gate.runni
           commonDir,
           item,
           token,
-          gate: { running: true, runDir, reviewerPid },
+          gate: { running: true, runDir, runnerPid: RUNNER, reviewerPid },
         });
         const journaled: unknown[] = [];
         const journal = {
@@ -268,14 +332,14 @@ describe('RP-620 — reconcileRunner and a completed record left with gate.runni
         commonDir,
         item: aliveItem,
         token: 'alive-tok',
-        gate: { running: true, runDir: aliveRunDir, reviewerPid: alivePid },
+        gate: { running: true, runDir: aliveRunDir, runnerPid: RUNNER, reviewerPid: alivePid },
       });
       const deadBefore = await acquireCompletedWithGate({
         attempts,
         commonDir,
         item: deadItem,
         token: 'dead-tok',
-        gate: { running: true, runDir: deadRunDir, reviewerPid: deadPid },
+        gate: { running: true, runDir: deadRunDir, runnerPid: RUNNER, reviewerPid: deadPid },
       });
       return {
         aliveItem,
@@ -364,7 +428,7 @@ describe('RP-620 — reconcileRunner and a completed record left with gate.runni
           commonDir,
           item: 'RP-620-A-dead',
           token: 'a-tok',
-          gate: { running: true, runDir: '/fake/gate-run-a', reviewerPid: 111 },
+          gate: { running: true, runDir: '/fake/gate-run-a', runnerPid: RUNNER, reviewerPid: 111 },
         });
 
         attempts.acquire({
@@ -393,7 +457,7 @@ describe('RP-620 — reconcileRunner and a completed record left with gate.runni
           commonDir,
           item: 'RP-620-B-dead',
           token: 'b-tok',
-          gate: { running: true, runDir: '/fake/gate-run-b', reviewerPid: null },
+          gate: { running: true, runDir: '/fake/gate-run-b', runnerPid: RUNNER, reviewerPid: null },
         });
 
         const journaled: unknown[] = [];
@@ -429,21 +493,29 @@ describe('RP-620 — reconcileRunner and a completed record left with gate.runni
   describe('an unreadable gate value never fires the interrupted-gate recovery; it just stops', () => {
     it.each([
       ['a string instead of an object', 'not-an-object'],
+      ['null', null],
+      ['a list', []],
+      ['running:false', { running: false, runDir: '/r', runnerPid: RUNNER, reviewerPid: null }],
+      ["running:'true'", { running: 'true', runDir: '/r', runnerPid: RUNNER, reviewerPid: null }],
+      ['no runnerPid', { running: true, runDir: '/r', reviewerPid: null }],
+      ['runnerPid 0', { running: true, runDir: '/r', runnerPid: 0, reviewerPid: null }],
+      ['runnerPid 1.5', { running: true, runDir: '/r', runnerPid: 1.5, reviewerPid: null }],
+      ['no reviewerPid', { running: true, runDir: '/r', runnerPid: RUNNER }],
       [
         'running:true with reviewerPid 0',
-        { running: true, runDir: '/fake/gate-run', reviewerPid: 0 },
+        { running: true, runDir: '/fake/gate-run', runnerPid: RUNNER, reviewerPid: 0 },
       ],
       [
         'running:true with reviewerPid -1',
-        { running: true, runDir: '/fake/gate-run', reviewerPid: -1 },
+        { running: true, runDir: '/fake/gate-run', runnerPid: RUNNER, reviewerPid: -1 },
       ],
       [
         'running:true with reviewerPid 1.5',
-        { running: true, runDir: '/fake/gate-run', reviewerPid: 1.5 },
+        { running: true, runDir: '/fake/gate-run', runnerPid: RUNNER, reviewerPid: 1.5 },
       ],
       [
         'running:true with an unrecognised reviewerPid string',
-        { running: true, runDir: '/fake/gate-run', reviewerPid: 'reviewing' },
+        { running: true, runDir: '/fake/gate-run', runnerPid: RUNNER, reviewerPid: 'reviewing' },
       ],
     ])('%s: stop, nothing written', async (_name, gate) => {
       const [{ reconcileRunner }, attempts] = await Promise.all([loadRunner(), loadAttempts()]);
@@ -467,9 +539,8 @@ describe('RP-620 — reconcileRunner and a completed record left with gate.runni
               appendTerminal: () => {},
               recordEvent: async (event: unknown) => journaled.push(event),
             },
-            isAlive: () => {
-              throw new Error('an unreadable gate must never reach a liveness check');
-            },
+            // A throw here would read as unclear too and hide the refusal.
+            isAlive: () => false,
             now: () => '2026-12-27T00:02:00.000Z',
           },
         );

@@ -57,7 +57,7 @@ export const gateAttempt = async (
     return finish(roundError(error));
   }
   // What a later start reads if this process dies during the round.
-  const running = (reviewerPid) => recordGate({ running: true, runDir, reviewerPid });
+  const running = (reviewerPid) => recordGate({ running: true, runDir, runnerPid: process.pid, reviewerPid });
   try {
     running(null);
   } catch {
