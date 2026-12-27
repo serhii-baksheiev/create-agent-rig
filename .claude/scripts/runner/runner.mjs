@@ -58,6 +58,7 @@ import { outcomeOf } from './observer.mjs';
 import { compileScope } from './scope.mjs';
 import { release } from './attempts.mjs';
 import { RULEBOOK_PREFIXES, clearUnattended, readUnattended, writeUnattended } from '../unattended-flag.mjs';
+import { lsofPath } from '../lib/lsof.mjs';
 import { sweepVariants } from '../lib/secrets.mjs';
 import { stopClassOf } from './stop-class.mjs';
 import { verifyAttemptDiff } from './verify.mjs';
@@ -225,7 +226,7 @@ export const preAttemptStop = async ({ candidates }, { brakeIsOn, readRunState, 
   });
 };
 
-export const main = async (_argv, { platform = process.platform, print } = {}) => {
+export const main = async (_argv, { platform = process.platform, lsof = lsofPath(), print } = {}) => {
   // RP-619 S7 (owner decision c25903): the runner supports macOS only. See
   // test/template/runner-selection.test.ts › "refuses linux the same way
   // win32 is refused, naming macOS as the only supported platform (RP-619 S7)".
@@ -238,6 +239,11 @@ export const main = async (_argv, { platform = process.platform, print } = {}) =
     const result = { ok: false, reason: 'platform-unsupported' };
     print?.(`runner is supported on macOS only, not ${platform}\n`);
     return result;
+  }
+  // Without it every attempt would end in a runner stop, after the money is spent.
+  if (lsof === null) {
+    print?.('runner needs lsof to prove that no session process is left; install it\n');
+    return { ok: false, reason: 'lsof-missing' };
   }
   return { ok: true };
 };

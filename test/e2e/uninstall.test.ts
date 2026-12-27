@@ -528,6 +528,7 @@ describe('create-agent-rig uninstall', () => {
   // RP-423: `gate-stop-dod.mjs`, a direct hook, now imports
   // `.claude/scripts/lib/dod-checks.mjs`, so the trace reaches one more
   // owned file (17→18); the precaution-only count stays 13.
+  // RP-694: `lib/lsof.mjs`, imported by no wired hook, joins it (13→14).
   it('a run with a symlinked, single-seeded hook dependency rolls up the EXACT genuinely-traced versus precaution-only counts', async (ctx) => {
     skipUnless(ctx, symlinksAvailable().ok, symlinksAvailable().reason);
     await writeFile(path.join(repo, 'package.json'), '{"name":"host"}');
@@ -549,7 +550,7 @@ describe('create-agent-rig uninstall', () => {
       const result = await runCli(['uninstall', '--yes']);
       expect(result.code, result.stderr).toBe(0);
       expect(result.stdout).toContain(
-        '(18 genuinely referenced or imported; 13 kept only as a precaution',
+        '(18 genuinely referenced or imported; 14 kept only as a precaution',
       );
       expect(result.stdout).toContain(
         'protected because .claude/hooks/guard-secret-file.mjs could not be read',
