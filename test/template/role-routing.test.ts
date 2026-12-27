@@ -731,9 +731,22 @@ describe('parseRoleRouting: malformed values are refused, never ignored', () => 
 
   it('reports at most fifty problems, then says there are more', () => {
     const roles = Object.fromEntries(Array.from({ length: 80 }, (_, i) => [`r${i}`, {}]));
-    const codes = codesOf(parse(JSON.stringify({ roles })));
-    expect(codes).toHaveLength(51);
-    expect(codes.at(-1)).toBe('too-many-problems');
+    const { problems } = parse(JSON.stringify({ roles })) as { problems: unknown[] };
+    expect(problems).toHaveLength(51);
+    expect(problems.at(-1)).toEqual({
+      code: 'too-many-problems',
+      path: '',
+      message: 'more than 50 problems were found; only the first 50 are reported',
+    });
+  });
+
+  it.each([
+    [5, 'not-text', 'the file content is not text'],
+    [' '.repeat(64 * 1024 + 1), 'too-large', 'the file exceeds 64 KiB'],
+    ['[]', 'not-an-object', 'the file is not a JSON object'],
+    ['{', 'not-json', expect.any(String)],
+  ])('the whole file refused as %#: one problem with an empty path', (text, code, message) => {
+    expect(parse(text as string)).toEqual({ ok: false, problems: [{ code, path: '', message }] });
   });
 
   it('refuses a value that is not text, as not-text', () => {
