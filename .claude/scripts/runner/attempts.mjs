@@ -285,6 +285,13 @@ export const recordTerminal = ({ commonDir, item, token, outcome, now }) => {
   return record;
 };
 
+export const recordGate = ({ commonDir, item, token, gate }) => {
+  const read = readRecord(commonDir, item);
+  if (read.status !== 'ok') throw new Error(`cannot record gate for ${item}`);
+  if (read.record.token !== token) throw new Error(`cannot record gate for ${item}: token mismatch`);
+  writeRecordSync(commonDir, item, { ...read.record, gate });
+};
+
 export const TERMINAL_STEPS = ['store', 'journal', 'release'];
 
 export const reconcileTerminal = async ({ commonDir, item, journal, afterStep }) => {

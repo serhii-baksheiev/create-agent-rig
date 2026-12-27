@@ -2537,13 +2537,18 @@ provider ownership`); the only delivery path this contract covers is a
   characters is refused naming opencodeKeyFile, never claudeTokenFile, and
   never invokes opencode". The dispatcher passes the value to the
   session as `OPENCODE_API_KEY`.
-  `gate` (RP-620), valid under either harness, is an object with one optional
-  key, `claudeTokenFile`, an absolute path read under the `claudeTokenFile`
-  content rules for reviewer processes only — `invalid-gate`,
-  `unknown-gate-key` or `invalid-gate-claude-token-file` otherwise
+  `gate` (RP-620), valid under either harness, is an object of optional keys:
+  `claudeTokenFile`, an absolute path read under the `claudeTokenFile` content
+  rules for reviewer processes only; `enabled` (default `false`), which starts
+  one gate round after a completed attempt; `requiredChecks`, a list of
+  distinct check names (default empty), and `checkWaitS`, a positive integer
+  (default 3600), which nothing reads yet. Refusals:
+  `invalid-gate`, `unknown-gate-key`, `invalid-gate-claude-token-file`,
+  `invalid-gate-enabled`, `invalid-gate-required-checks` and
+  `invalid-gate-check-wait-s`
   (`test/template/runner-config.test.ts` › "refuses an unknown key inside gate";
   `test/template/runner-reviewer-dispatch.test.ts` › "gives the Claude executor
-  no gate token"). The runner does not start reviewers yet.
+  no gate token").
   `maxBudgetUsd` together with `harness: "opencode"` is refused
   `opencode-budget-unsupported`: the measured session there reported a cost of 0 (`runner-opencode-config.test.ts` › "a maxBudgetUsd alongside the
   opencode harness is refused, though the value itself is valid").

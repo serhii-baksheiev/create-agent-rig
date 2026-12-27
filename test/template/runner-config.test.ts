@@ -337,6 +337,147 @@ describe('RP-620 — loadRunnerConfig validates the optional gate object', () =>
   });
 });
 
+describe('RP-620 — loadRunnerConfig reads gate.enabled, gate.requiredChecks, gate.checkWaitS', () => {
+  const VALID_GATE = { enabled: true, requiredChecks: ['ci', 'e2e'], checkWaitS: 1800 };
+  const gateTokenPath = ['', 'abs', 'path', 'to', 'gate', 'token'].join('/');
+
+  it('refuses a non-boolean gate.enabled, while true and false both pass this one rule', async () => {
+    const { loadRunnerConfig } = await load();
+
+    for (const enabled of ['true', 1, 0, null, [], {}]) {
+      const result = loadRunnerConfig(
+        JSON.stringify({ ...MINIMAL, gate: { ...VALID_GATE, enabled } }),
+      );
+      expect(result, `gate.enabled: ${JSON.stringify(enabled)}`).toEqual({
+        ok: false,
+        reason: 'invalid-gate-enabled',
+      });
+    }
+
+    for (const enabled of [true, false]) {
+      const result = loadRunnerConfig(
+        JSON.stringify({ ...MINIMAL, gate: { ...VALID_GATE, enabled } }),
+      );
+      expect(result, `gate.enabled: ${enabled}`).toMatchObject({
+        ok: true,
+        config: { gate: { enabled } },
+      });
+    }
+  });
+
+  it('refuses a gate.requiredChecks that is not an array of non-empty strings', async () => {
+    const { loadRunnerConfig } = await load();
+
+    for (const requiredChecks of ['ci', 1, null, {}, [1], [''], ['ci', '']]) {
+      const result = loadRunnerConfig(
+        JSON.stringify({ ...MINIMAL, gate: { ...VALID_GATE, requiredChecks } }),
+      );
+      expect(result, `gate.requiredChecks: ${JSON.stringify(requiredChecks)}`).toEqual({
+        ok: false,
+        reason: 'invalid-gate-required-checks',
+      });
+    }
+  });
+
+  it('refuses a duplicate entry in gate.requiredChecks, case-sensitively distinct names passing', async () => {
+    const { loadRunnerConfig } = await load();
+
+    const duplicate = loadRunnerConfig(
+      JSON.stringify({ ...MINIMAL, gate: { ...VALID_GATE, requiredChecks: ['ci', 'ci'] } }),
+    );
+    expect(duplicate).toEqual({ ok: false, reason: 'invalid-gate-required-checks' });
+
+    const distinct = loadRunnerConfig(
+      JSON.stringify({ ...MINIMAL, gate: { ...VALID_GATE, requiredChecks: ['ci', 'CI'] } }),
+    );
+    expect(distinct).toMatchObject({
+      ok: true,
+      config: { gate: { requiredChecks: ['ci', 'CI'] } },
+    });
+  });
+
+  it('defaults gate.requiredChecks to [] when gate.enabled is set and the key is absent', async () => {
+    const { loadRunnerConfig } = await load();
+
+    const withoutRequiredChecks = {
+      enabled: VALID_GATE.enabled,
+      checkWaitS: VALID_GATE.checkWaitS,
+    };
+    const result = loadRunnerConfig(JSON.stringify({ ...MINIMAL, gate: withoutRequiredChecks }));
+    expect(result).toMatchObject({ ok: true, config: { gate: { requiredChecks: [] } } });
+  });
+
+  it('refuses a non-positive-integer gate.checkWaitS, while a positive integer passes', async () => {
+    const { loadRunnerConfig } = await load();
+
+    for (const checkWaitS of [0, -1, 1.5, '3600', null, []]) {
+      const result = loadRunnerConfig(
+        JSON.stringify({ ...MINIMAL, gate: { ...VALID_GATE, checkWaitS } }),
+      );
+      expect(result, `gate.checkWaitS: ${JSON.stringify(checkWaitS)}`).toEqual({
+        ok: false,
+        reason: 'invalid-gate-check-wait-s',
+      });
+    }
+
+    const valid = loadRunnerConfig(
+      JSON.stringify({ ...MINIMAL, gate: { ...VALID_GATE, checkWaitS: 7200 } }),
+    );
+    expect(valid).toMatchObject({ ok: true, config: { gate: { checkWaitS: 7200 } } });
+  });
+
+  it('defaults gate.checkWaitS to 3600 when gate.enabled is set and the key is absent', async () => {
+    const { loadRunnerConfig } = await load();
+
+    const withoutCheckWaitS = {
+      enabled: VALID_GATE.enabled,
+      requiredChecks: VALID_GATE.requiredChecks,
+    };
+    const result = loadRunnerConfig(JSON.stringify({ ...MINIMAL, gate: withoutCheckWaitS }));
+    expect(result).toMatchObject({ ok: true, config: { gate: { checkWaitS: 3600 } } });
+  });
+
+  it('refuses an unknown key inside gate even when every other gate key is valid', async () => {
+    const { loadRunnerConfig } = await load();
+
+    const result = loadRunnerConfig(
+      JSON.stringify({ ...MINIMAL, gate: { ...VALID_GATE, somethingElse: 1 } }),
+    );
+    expect(result).toEqual({ ok: false, reason: 'unknown-gate-key' });
+  });
+
+  it('gate.claudeTokenFile alone — no enabled, no requiredChecks, no checkWaitS — stays valid and means enabled: false', async () => {
+    const { loadRunnerConfig } = await load();
+
+    const result = loadRunnerConfig(
+      JSON.stringify({ ...MINIMAL, gate: { claudeTokenFile: gateTokenPath } }),
+    );
+    expect(result).toMatchObject({
+      ok: true,
+      config: {
+        gate: {
+          claudeTokenFile: gateTokenPath,
+          enabled: false,
+          requiredChecks: [],
+          checkWaitS: 3600,
+        },
+      },
+    });
+  });
+
+  it('gate.claudeTokenFile may still be combined with enabled, requiredChecks and checkWaitS', async () => {
+    const { loadRunnerConfig } = await load();
+
+    const result = loadRunnerConfig(
+      JSON.stringify({ ...MINIMAL, gate: { ...VALID_GATE, claudeTokenFile: gateTokenPath } }),
+    );
+    expect(result).toMatchObject({
+      ok: true,
+      config: { gate: { ...VALID_GATE, claudeTokenFile: gateTokenPath } },
+    });
+  });
+});
+
 describe('RP-619 G1 — loadRunnerConfig refuses text that is not a JSON object', () => {
   it('refuses invalid JSON and every valid-JSON shape that is not a plain object', async () => {
     const { loadRunnerConfig } = await load();

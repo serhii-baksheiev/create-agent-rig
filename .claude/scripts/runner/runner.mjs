@@ -30,7 +30,7 @@ import {
 } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { SESSION_SAFE_GIT_FLAGS, withoutGitLocation } from '../git-env.mjs';
+import { GIT_CHILD_TIMEOUT_MS, SESSION_SAFE_GIT_FLAGS, withoutGitLocation } from '../git-env.mjs';
 import { openScopeFingerprintOf } from '../lib/claim-records.mjs';
 import { recordEvent, readRun, endRun } from '../run-journal.mjs';
 import { brakeIsOn } from '../stop-flag.mjs';
@@ -62,6 +62,8 @@ import { lsofPath } from '../lib/lsof.mjs';
 import { sweepVariants } from '../lib/secrets.mjs';
 import { stopClassOf } from './stop-class.mjs';
 import { verifyAttemptDiff } from './verify.mjs';
+import { gateAttempt } from './attempt-gate.mjs';
+import { runGateRound } from './gate-round.mjs';
 
 /** Explicit opt-in to runner mode (design note v2, item c). */
 export const RUNNER_OWNED_LABEL = 'runner-owned';
@@ -700,7 +702,7 @@ export const runAttempt = async (ctx, ports) => {
       journal: ports.journal,
       afterStep: () => {},
     });
-    return { outcome: outcome.outcome, stop: false };
+    return { outcome: outcome.outcome, stop: false, ...(verifiedHead === null ? {} : { verifiedHead }) };
   } catch {
     return { outcome: outcome.outcome, stop: true };
   }
@@ -828,7 +830,7 @@ export const reconcileRunner = async (
   return { stop: acted || !retainedTerminal };
 };
 
-const gitResult = (args, cwd) => {
+const gitResult = (args, cwd, { timeoutMs } = {}) => {
   try {
     return {
       status: 0,
@@ -842,6 +844,7 @@ const gitResult = (args, cwd) => {
         // on top, though the allowlist never carries one of those names.
         // `GIT_NO_REPLACE_OBJECTS` — see the doc comment above this function.
         env: withoutGitLocation(minimalChildEnv({ GIT_NO_REPLACE_OBJECTS: '1' })),
+        ...(timeoutMs ? { timeout: timeoutMs } : {}),
       }),
     };
   } catch (error) {
@@ -1730,7 +1733,22 @@ const runCliAttempt = async ({
     now: () => new Date().toISOString(),
     env: withoutGitLocation(),
   });
-  return result;
+
+  if (config.gate?.enabled !== true || result.outcome !== 'completed' || result.stop) return result;
+  const gated = await gateAttempt(
+    {
+      item: ticket.id, itemText: ticket.body ?? ticket.title, branch, worktree, attemptDir,
+      defaultBranch, configPath, config, head: result.verifiedHead,
+    },
+    {
+      brakeIsOn,
+      git: (args, cwd) => gitResult(args, cwd, { timeoutMs: GIT_CHILD_TIMEOUT_MS }),
+      runGateRound,
+      recordGate: (gate) => attempts.recordGate({ commonDir, item: ticket.id, token, gate }),
+      recordEvent: ({ kind, data }) => journal.recordEvent({ kind, data: { token, ...data } }),
+    },
+  );
+  return { ...result, stop: gated.stop };
 };
 
 const runCli = async () => {

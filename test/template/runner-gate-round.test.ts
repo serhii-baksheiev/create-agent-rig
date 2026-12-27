@@ -2141,6 +2141,10 @@ describe('RP-620 gate-round: a refused step ends the round with exactly this res
     ['gate-round-consume', 'gate-round-failed', 'gate-round', ROUTED, null],
   ];
 
+  const HELD = { rule: 'gate-round', note: 'reservation TKN-1 may still be held' };
+  const withHeld = (label: string, blockers: object[]) =>
+    label === 'gate-round-consume' ? [...blockers, HELD] : blockers;
+
   const roundWith = async (label: string, change: (usual: RunResult) => RunResult) => {
     const fixture = await baseParams();
     const { handlers } = defaultHandlers(fixture);
@@ -2150,18 +2154,32 @@ describe('RP-620 gate-round: a refused step ends the round with exactly this res
     return runGateRound({ ...fixture, run });
   };
 
+  it('the consume step cannot be started: the whole answer', async () => {
+    const result = await roundWith('gate-round-consume', () => {
+      throw new Error('spawn failed');
+    });
+    expect(result).toEqual({
+      result: 'hold',
+      reason: 'gate-round-failed',
+      blockers: [{ rule: 'gate-round', note: 'spawn failed' }, HELD],
+      reviewers: ['code-reviewer'],
+      usage: [],
+      round: null,
+    });
+  });
+
   it.each(steps)('%s exits non-zero', async (label, reason, rule, reviewers, round) => {
-    const blockers = rule === null ? [] : [{ rule, note: 'why' }];
+    const blockers = rule === null ? [] : withHeld(label, [{ rule, note: 'why' }]);
     const expected = { result: 'hold', reason, blockers, reviewers, usage: [], round };
     expect(await roundWith(label, () => FAILED)).toEqual(expected);
     if (rule === null) return;
     expect(await roundWith(label, () => ({ ...FAILED, stderr: '' }))).toEqual({
       ...expected,
-      blockers: [{ rule, note: 'printed' }],
+      blockers: withHeld(label, [{ rule, note: 'printed' }]),
     });
     expect(await roundWith(label, () => ({ ...FAILED, stdout: '', stderr: '' }))).toEqual({
       ...expected,
-      blockers: [{ rule, note: '' }],
+      blockers: withHeld(label, [{ rule, note: '' }]),
     });
   });
 
@@ -2182,10 +2200,15 @@ describe('RP-620 gate-round: a refused step ends the round with exactly this res
         round,
       });
       expect(result.blockers.map((b: { rule: string }) => b.rule)).toEqual(
-        rule === null ? [] : [rule],
+        rule === null ? [] : withHeld(label, [{ rule }]).map((b) => (b as { rule: string }).rule),
       );
     },
   );
+
+  it.each(steps)('%s exits non-zero, though it printed a good answer', async (label, reason) => {
+    const result = await roundWith(label, (usual) => ({ ...usual, code: 3 }));
+    expect(result).toMatchObject({ result: 'hold', reason, usage: [] });
+  });
 
   it.each([
     ['exits non-zero', FAILED],
@@ -2393,6 +2416,8 @@ describe('RP-620 gate-round: exactly these calls', () => {
       ],
       ['verdict-check', [`${S}/verdict.mjs`, 'check', 'LAUNCH/report.txt', 'code-reviewer']],
       ['git-ls-remote', ['ls-remote', 'origin', `refs/heads/${B}`]],
+      ['git-rev-parse-head', ['rev-parse', 'HEAD']],
+      ['git-status', ['status', '--porcelain=v1', '-z', '--untracked-files=all']],
       ['verdict-coverage', [`${S}/verdict.mjs`, 'coverage', HEAD]],
       ['git-worktree-remove', ['worktree', 'remove', '--force', 'REVIEW']],
     ]);
@@ -2575,7 +2600,7 @@ describe('RP-620 gate-round: every other ending, exactly', () => {
       handlers['git-ls-remote'] = async (call, n) =>
         n === 1
           ? usual(call, n)
-          : { code: 0, stdout: `${'e'.repeat(40)}\trefs/heads/b\n`, stderr: '' };
+          : { code: 0, stdout: `${'e'.repeat(40)}\trefs/heads/runner/RP-1-abc\n`, stderr: '' };
     });
     expect(result).toEqual({
       result: 'hold',
@@ -2618,7 +2643,13 @@ describe('RP-620 gate-round: every other ending, exactly', () => {
     const result = await roundOfTwo((handlers) => {
       handlers[label] = async () => answer;
     });
-    expect(result).toEqual(beforeAnyLaunch([{ rule: 'gate-round', note }]));
+    const held = { rule: 'gate-round', note: 'reservation TKN-1 may still be held' };
+    expect(result).toEqual(
+      beforeAnyLaunch([
+        { rule: 'gate-round', note },
+        ...(label === 'gate-round-consume' ? [held] : []),
+      ]),
+    );
   });
 
   it.each([
@@ -2677,6 +2708,329 @@ describe('RP-620 gate-round: every other ending, exactly', () => {
       'found',
       'prose-reviewer answered with no headSha',
     ]);
+  });
+});
+
+// =============================================================================
+// RP-620 — a consume that fails, times out, or prints no
+// round number says the reservation may still be held, naming its token
+// =============================================================================
+
+describe('RP-620 gate-round: a consume that fails, times out, or has no round number says the reservation may still be held, naming its token', () => {
+  it.each<[string, RunResult]>([
+    [
+      'exits non-zero',
+      { code: 1, stdout: '', stderr: 'the reservation vanished underneath this run\n' },
+    ],
+    ['times out', { code: 0, stdout: '', stderr: '', timedOut: true }],
+    [
+      'prints no round number',
+      { code: 0, stdout: 'consumed, but nothing else was printed\n', stderr: '' },
+    ],
+  ])(
+    'a consume that %s names the reservation held and its token, with no reviewer started',
+    async (_name, answer) => {
+      const fixture = await baseParams();
+      const { handlers } = defaultHandlers(fixture);
+      handlers['gate-round-consume'] = async () => answer;
+      const { run, countOf } = makeFakeRun(handlers);
+
+      const result = await runGateRound({ ...fixture, run });
+
+      expect(result.result).toBe('hold');
+      expect(result.reason).toBe('gate-round-failed');
+      expect(countOf('reviewer-launch')).toBe(0);
+      const text = JSON.stringify(result.blockers);
+      expect(text).toMatch(/gate-round/);
+      expect(text).toMatch(/reservation/i);
+      expect(text).toMatch(/held/i);
+      expect(text).toContain('TKN-1');
+    },
+  );
+});
+
+// =============================================================================
+// RP-620 — a throw after the reservation exists and before
+// it is consumed never escapes: it holds as gate-round-failed with the same
+// held-reservation blocker, and no reviewer starts
+// =============================================================================
+
+describe('RP-620 gate-round: a throw after the reservation exists and before it is consumed holds, it never escapes', () => {
+  it('the fan-out cannot be journaled (its run directory is gone) holds as gate-round-failed, naming the held reservation, with no reviewer started', async () => {
+    const fixture = await baseParams();
+    await removeFixture(fixture.gateRunDir);
+    const { handlers } = defaultHandlers(fixture);
+    const { run, countOf } = makeFakeRun(handlers);
+
+    const result = await runGateRound({ ...fixture, run });
+
+    expect(result.result).toBe('hold');
+    expect(result.reason).toBe('gate-round-failed');
+    expect(countOf('reviewer-launch')).toBe(0);
+    const text = JSON.stringify(result.blockers);
+    expect(text).toMatch(/reservation/i);
+    expect(text).toMatch(/held/i);
+    expect(text).toContain('TKN-1');
+  });
+
+  it('the temporary review folder cannot be made (no writable TMPDIR) holds as gate-round-failed, naming the held reservation, with no reviewer started', async (ctx) => {
+    skipUnless(
+      ctx,
+      process.platform !== 'win32',
+      'TMPDIR only drives node:os tmpdir() on POSIX; Windows reads TEMP/TMP instead',
+    );
+    const fixture = await baseParams();
+    const { handlers } = defaultHandlers(fixture);
+    const { run, countOf } = makeFakeRun(handlers);
+    // A guaranteed-nonexistent path: made, then removed, under the real OS
+    // temp dir, so the module's own `mkdtemp(path.join(tmpdir(), ...))` finds
+    // no parent directory to create its own folder inside.
+    const probe = await mkdtemp(path.join(tmpdir(), 'gate-round-rule2-'));
+    await removeFixture(probe);
+    const saved = process.env.TMPDIR;
+    process.env.TMPDIR = probe;
+    try {
+      const result = await runGateRound({ ...fixture, run });
+
+      expect(result.result).toBe('hold');
+      expect(result.reason).toBe('gate-round-failed');
+      expect(countOf('reviewer-launch')).toBe(0);
+      const text = JSON.stringify(result.blockers);
+      expect(text).toMatch(/reservation/i);
+      expect(text).toMatch(/held/i);
+      expect(text).toContain('TKN-1');
+    } finally {
+      if (saved === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = saved;
+    }
+  });
+});
+
+// =============================================================================
+// RP-620 — a review worktree that cannot be removed is named
+// as leftWorktrees; the result and reason stay what they were, and the key is
+// absent once every worktree is removed
+// =============================================================================
+
+describe('RP-620 gate-round: a review worktree that cannot be removed is named as leftWorktrees, never changing the result or reason', () => {
+  it('a worktree-remove that exits non-zero on the ship path still ships, naming the path in leftWorktrees', async () => {
+    const fixture = await baseParams();
+    const { handlers } = defaultHandlers(fixture);
+    handlers['git-worktree-remove'] = async () => ({ code: 128, stdout: '', stderr: 'in use\n' });
+    const { run, calls } = makeFakeRun(handlers);
+
+    const result = await runGateRound({ ...fixture, run });
+
+    expect(result.result).toBe('ship');
+    expect(result.reason).toBe('ship');
+    const add = calls.find((c) => c.label === 'git-worktree-add')!;
+    const addedPath = add.args[add.args.indexOf('--detach') + 1];
+    expect(result.leftWorktrees).toEqual([addedPath]);
+  });
+
+  it('a worktree-remove that rejects also still ships, naming the path in leftWorktrees', async () => {
+    const fixture = await baseParams();
+    const { handlers } = defaultHandlers(fixture);
+    handlers['git-worktree-remove'] = async () => {
+      throw new Error('ENOENT: worktree gone already');
+    };
+    const { run, calls } = makeFakeRun(handlers);
+
+    const result = await runGateRound({ ...fixture, run });
+
+    expect(result.result).toBe('ship');
+    const add = calls.find((c) => c.label === 'git-worktree-add')!;
+    const addedPath = add.args[add.args.indexOf('--detach') + 1];
+    expect(result.leftWorktrees).toEqual([addedPath]);
+  });
+
+  it('keeps an unrelated hold reason unchanged, still naming the left worktree', async () => {
+    const fixture = await baseParams();
+    const { handlers } = defaultHandlers(fixture, { reviewerPlan: () => ({ kind: 'hold' }) });
+    handlers['git-worktree-remove'] = async () => ({ code: 1, stdout: '', stderr: 'busy\n' });
+    const { run, calls } = makeFakeRun(handlers);
+
+    const result = await runGateRound({ ...fixture, run });
+
+    expect(result.result).toBe('hold');
+    expect(result.reason).toBe('reviewer-hold');
+    const add = calls.find((c) => c.label === 'git-worktree-add')!;
+    const addedPath = add.args[add.args.indexOf('--detach') + 1];
+    expect(result.leftWorktrees).toEqual([addedPath]);
+  });
+
+  it.each([
+    ['refused', {}, 0],
+    ['timed out', { timedOut: true }, 1],
+  ])('a worktree whose creation was %s and cannot be removed: %#', async (_name, extra, left) => {
+    const fixture = await baseParams();
+    const { handlers } = defaultHandlers(fixture);
+    handlers['git-worktree-add'] = async () => ({ code: 1, stdout: '', stderr: 'no', ...extra });
+    handlers['git-worktree-remove'] = async () => ({ code: 128, stdout: '', stderr: 'no' });
+    const result = await runGateRound({ ...fixture, run: makeFakeRun(handlers).run });
+    expect(result.reason).toBe('worktree-failed');
+    expect(result.leftWorktrees ?? []).toHaveLength(left);
+  });
+
+  it('is absent entirely once every worktree is removed', async () => {
+    const fixture = await baseParams();
+    const { handlers } = defaultHandlers(fixture);
+    const { run } = makeFakeRun(handlers);
+
+    const result = await runGateRound({ ...fixture, run });
+
+    expect(result.result).toBe('ship');
+    expect('leftWorktrees' in result).toBe(false);
+  });
+});
+
+// =============================================================================
+// RP-620 — ls-remote counts only exactly one line naming this
+// branch's full ref; another ref name or a second line is head-unreadable
+// =============================================================================
+
+describe("RP-620 gate-round: ls-remote counts only exactly one line naming this branch's full ref", () => {
+  it('a second line, even beside a correct first line, is head-unreadable before any reservation', async () => {
+    const fixture = await baseParams();
+    const { handlers } = defaultHandlers(fixture);
+    handlers['git-ls-remote'] = async () => ({
+      code: 0,
+      stdout: `${fixture.head}\trefs/heads/${fixture.branch}\n${fixture.head}\trefs/heads/${fixture.branch}\n`,
+      stderr: '',
+    });
+    const { run, countOf } = makeFakeRun(handlers);
+
+    const result = await runGateRound({ ...fixture, run });
+
+    expect(result.result).toBe('hold');
+    expect(result.reason).toBe('head-unreadable');
+    expect(countOf('gate-round-reserve')).toBe(0);
+  });
+
+  it('a line naming another ref for the very same commit is head-unreadable, not a ship', async () => {
+    const fixture = await baseParams();
+    const { handlers } = defaultHandlers(fixture);
+    handlers['git-ls-remote'] = async () => ({
+      code: 0,
+      stdout: `${fixture.head}\trefs/heads/some-other-branch\n`,
+      stderr: '',
+    });
+    const { run, countOf } = makeFakeRun(handlers);
+
+    const result = await runGateRound({ ...fixture, run });
+
+    expect(result.result).toBe('hold');
+    expect(result.reason).toBe('head-unreadable');
+    expect(countOf('gate-round-reserve')).toBe(0);
+  });
+});
+
+// =============================================================================
+// RP-620 — an answer record that is not incomplete but whose
+// text is not a string is reviewer-incomplete, naming no-text; never a throw
+// =============================================================================
+
+describe('RP-620 gate-round: an answer record whose text is not a string is reviewer-incomplete, naming no-text, never a throw', () => {
+  const writeNonTextRecord =
+    (fixture: Fixture, extra: Record<string, unknown>): Handler =>
+    async (call) => {
+      const outPath = flagValue(call.args, '--out')!;
+      await mkdir(path.dirname(outPath), { recursive: true });
+      await writeFile(
+        outPath,
+        JSON.stringify({
+          role: flagValue(call.args, '--role'),
+          headSha: fixture.head,
+          usage: null,
+          ...extra,
+        }),
+      );
+      recordCleanCheckResult(call, fixture.now());
+      return { code: 0, stdout: '', stderr: '' };
+    };
+
+  it.each<[string, Record<string, unknown>]>([
+    ['text is missing entirely', {}],
+    ['text is a number', { text: 42 }],
+    ['text is null', { text: null }],
+    ['text is an object', { text: { not: 'a string' } }],
+  ])('%s never throws, and is reviewer-incomplete naming no-text', async (_name, extra) => {
+    const fixture = await baseParams();
+    const { handlers } = defaultHandlers(fixture);
+    handlers['reviewer-launch'] = writeNonTextRecord(fixture, extra);
+    const { run, countOf } = makeFakeRun(handlers);
+
+    const result = await runGateRound({ ...fixture, run });
+
+    expect(result).toEqual({
+      result: 'incomplete',
+      reason: 'reviewer-incomplete',
+      blockers: [{ rule: 'reviewer', note: 'no-text', role: 'code-reviewer' }],
+      reviewers: ['code-reviewer'],
+      usage: [1, 2].map((attempt) => ({ role: 'code-reviewer', attempt, usage: null })),
+      round: { number: 1, max: null },
+    });
+    expect(countOf('reviewer-launch')).toBe(2);
+  });
+});
+
+// =============================================================================
+// RP-620 — after each reviewer, next to the remote head
+// check, the reviewed checkout is checked again: a moved HEAD is
+// checkout-mismatch, a dirty status is checkout-dirty, and the round stops
+// there, keeping whatever verdict was already journaled
+// =============================================================================
+
+describe('RP-620 gate-round: the reviewed checkout is rechecked after every reviewer, next to the remote head check', () => {
+  it("HEAD moving away from head after a reviewer answers holds as checkout-mismatch, stopping before a second reviewer, and keeps that reviewer's verdict journaled", async () => {
+    const fixture = await baseParams();
+    const { handlers } = defaultHandlers(fixture, {
+      reviewers: ['code-reviewer', 'prose-reviewer'],
+    });
+    const usual = handlers['git-rev-parse-head']!;
+    handlers['git-rev-parse-head'] = async (call, occurrence) =>
+      occurrence === 1
+        ? usual(call, occurrence)
+        : { code: 0, stdout: `${'d'.repeat(40)}\n`, stderr: '' };
+    const { run, countOf } = makeFakeRun(handlers);
+
+    const result = await runGateRound({ ...fixture, run });
+
+    expect(result.result).toBe('hold');
+    expect(result.reason).toBe('checkout-mismatch');
+    expect(countOf('reviewer-launch')).toBe(1);
+    expect(countOf('verdict-coverage')).toBe(0);
+    const { decisions } = await readJournal(fixture.gateRunDir);
+    expect(decisions.find((d) => d.gate === 'code-reviewer')).toMatchObject({
+      verdict: 'SHIP',
+      headSha: fixture.head,
+    });
+  });
+
+  it("a dirty checkout after a reviewer answers holds as checkout-dirty, stopping before a second reviewer, and keeps that reviewer's verdict journaled", async () => {
+    const fixture = await baseParams();
+    const { handlers } = defaultHandlers(fixture, {
+      reviewers: ['code-reviewer', 'prose-reviewer'],
+    });
+    const usual = handlers['git-status']!;
+    handlers['git-status'] = async (call, occurrence) =>
+      occurrence === 1
+        ? usual(call, occurrence)
+        : { code: 0, stdout: ' M src/app.js\0', stderr: '' };
+    const { run, countOf } = makeFakeRun(handlers);
+
+    const result = await runGateRound({ ...fixture, run });
+
+    expect(result.result).toBe('hold');
+    expect(result.reason).toBe('checkout-dirty');
+    expect(JSON.stringify(result.blockers)).toContain('src/app.js');
+    expect(countOf('reviewer-launch')).toBe(1);
+    expect(countOf('verdict-coverage')).toBe(0);
+    const { decisions } = await readJournal(fixture.gateRunDir);
+    expect(decisions.find((d) => d.gate === 'code-reviewer')).toMatchObject({
+      verdict: 'SHIP',
+      headSha: fixture.head,
+    });
   });
 });
 
