@@ -910,3 +910,209 @@ describe('parseRoleRouting: malformed values are refused, never ignored', () => 
     expect(codesOf(parse(file.padEnd(64 * 1024 + 1)))).toEqual(['too-large']);
   });
 });
+
+describe('parseRoleRouting: every refusal in full', () => {
+  const claude = { model: 'm', effort: 'high' };
+  const role = (entry: object) => ({ roles: { 'code-reviewer': entry } });
+  const executor = (entry: object) => ({ schemaVersion: 2, roles: { executor: entry } });
+  const pair = { reviewer: 'code-reviewer', from: 'executor', differsBy: 'model' };
+  const pairs = (second: unknown) => ({
+    ...executor({ opencode: { model: 'p/m' } }),
+    independence: [pair, second],
+  });
+  const release =
+    'the project file does not carry the release default; edit the release table instead';
+  const claudeModel = 'claude model must be a non-empty string with no whitespace or quotes';
+  const claudeEffort = 'claude effort must be one of low, medium, high, xhigh, max';
+  const effortList = 'efforts must be a list from low, medium, high, xhigh, max';
+  const executorModel = 'executor model must be a well-formed provider/model string';
+  const inExecutor = 'roles.executor.opencode';
+
+  it.each<[object, string, string, string]>([
+    [{ ...role({ claude }), extra: 1 }, 'unknown-key', 'extra', 'unknown top-level key: extra'],
+    [{ ...role({ claude }), unnamed: {} }, 'not-supported', 'unnamed', release],
+    [
+      { ...role({ claude }), schemaVersion: 1 },
+      'unsupported-version',
+      'schemaVersion',
+      'schemaVersion must be 2 or omitted, for version 1',
+    ],
+    [
+      { ...role({ claude }), claudeModels: [] },
+      'invalid-model',
+      'claudeModels',
+      'claudeModels must be an object of model name to effort list',
+    ],
+    [
+      { ...role({ claude }), claudeModels: { 'a b': ['low'] } },
+      'invalid-model',
+      'claudeModels.a b',
+      'a claudeModels name has no whitespace or quotes',
+    ],
+    [
+      { ...role({ claude }), claudeModels: { x: ['huge'] } },
+      'invalid-effort',
+      'claudeModels.x',
+      effortList,
+    ],
+    [{ roles: {} }, 'empty', 'roles', 'the file declares no roles'],
+    [
+      { roles: { advisor: { claude } } },
+      'not-supported',
+      'roles.advisor',
+      'role advisor is not supported',
+    ],
+    [role({}), 'empty', 'roles.code-reviewer', 'role code-reviewer configures nothing'],
+    [
+      { roles: { nobody: { claude } } },
+      'unknown-role',
+      'roles.nobody',
+      'role nobody is not a routed role',
+    ],
+    [
+      role({ claude, opencode: {} }),
+      'not-supported',
+      'roles.code-reviewer.opencode',
+      'role code-reviewer does not support a opencode column',
+    ],
+    [
+      role({ claude: { ...claude, x: 1 } }),
+      'unknown-key',
+      'roles.code-reviewer.claude.x',
+      'unknown field on a claude column: x',
+    ],
+    [
+      role({ claude: { effort: 'high' } }),
+      'invalid-model',
+      'roles.code-reviewer.claude.model',
+      claudeModel,
+    ],
+    [
+      role({ claude: { model: 'm', effort: 'huge' } }),
+      'invalid-effort',
+      'roles.code-reviewer.claude.effort',
+      claudeEffort,
+    ],
+    [
+      { ...role({ claude }), claudeModels: { m: ['low'] } },
+      'invalid-effort',
+      'roles.code-reviewer.claude.effort',
+      'model m does not support effort high',
+    ],
+    [
+      role({ codex: { ...claude, x: 1 } }),
+      'unknown-key',
+      'roles.code-reviewer.codex.x',
+      'unknown field on a codex column: x',
+    ],
+    [
+      role({ codex: { effort: 'high' } }),
+      'invalid-model',
+      'roles.code-reviewer.codex.model',
+      'codex model must be a non-empty string with no whitespace or quotes',
+    ],
+    [
+      role({ codex: { model: 'm', effort: 'High' } }),
+      'invalid-effort',
+      'roles.code-reviewer.codex.effort',
+      'codex effort must be a plain lowercase word',
+    ],
+    [
+      { roles: { executor: { opencode: { model: 'p/m' } } } },
+      'not-supported',
+      'roles.executor',
+      'executor requires schemaVersion 2',
+    ],
+    [
+      executor({ opencode: { model: 'p/m' }, codex: {} }),
+      'not-supported',
+      'roles.executor.codex',
+      'executor supports only an opencode column',
+    ],
+    [
+      executor({ opencode: null }),
+      'invalid-model',
+      `${inExecutor}.model`,
+      'executor requires an opencode column with a model',
+    ],
+    [
+      executor({ opencode: { model: 'p/m', x: 1 } }),
+      'unknown-key',
+      `${inExecutor}.x`,
+      'unknown field on the executor opencode column: x',
+    ],
+    [
+      executor({ opencode: { model: 'pm' } }),
+      'invalid-model',
+      `${inExecutor}.model`,
+      executorModel,
+    ],
+    [
+      executor({ opencode: { model: 'p/m', vendor: 'V' } }),
+      'invalid-vendor',
+      `${inExecutor}.vendor`,
+      'vendor must be a short lowercase token',
+    ],
+    [
+      { ...role({ claude }), independence: [] },
+      'not-supported',
+      'independence',
+      'independence requires schemaVersion 2',
+    ],
+    [
+      { ...executor({ opencode: { model: 'p/m' } }), independence: {} },
+      'invalid-independence',
+      'independence',
+      'independence must be an array',
+    ],
+    [
+      pairs('x'),
+      'invalid-independence',
+      'independence.1',
+      'each independence entry must be an object',
+    ],
+    [
+      pairs({ ...pair, x: 1 }),
+      'unknown-key',
+      'independence.1.x',
+      'unknown field on an independence entry: x',
+    ],
+    [
+      pairs({ ...pair, reviewer: 'x' }),
+      'invalid-independence',
+      'independence.1.reviewer',
+      'reviewer must be one of the six routed roles',
+    ],
+    [
+      pairs({ ...pair, from: 'x' }),
+      'invalid-independence',
+      'independence.1.from',
+      'from must be a routed role or executor',
+    ],
+    [
+      pairs({ ...pair, differsBy: 'x' }),
+      'invalid-independence',
+      'independence.1.differsBy',
+      'differsBy must be model or vendor',
+    ],
+    [
+      pairs({ ...pair, from: 'code-reviewer' }),
+      'invalid-independence',
+      'independence.1',
+      'reviewer and from must not name the same role',
+    ],
+  ])('%j gives only %s at %s', (file, code, at, message) => {
+    expect(parse(JSON.stringify(file))).toEqual({
+      ok: false,
+      problems: [{ code, path: at, message }],
+    });
+  });
+
+  it.each([
+    ['a/b', true],
+    ['/b', false],
+    ['a/', false],
+  ])('executor model %j is accepted: %s', (model, ok) => {
+    expect(parse(JSON.stringify(executor({ opencode: { model } }))).ok).toBe(ok);
+  });
+});
