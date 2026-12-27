@@ -6,6 +6,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -1533,7 +1534,6 @@ test('a git location in the environment never reaches the judge', () => {
   }
 });
 
-/** Two commits of one file, `from` then `to`. */
 function withEnv(name, value, run) {
   const saved = process.env[name];
   process.env[name] = value;
@@ -1688,7 +1688,7 @@ test('folders and files a command locks are restored', { skip: bitsIgnored }, ()
     );
   const files = { 'cache/deep/b.txt': 'new' };
 
-  for (const mode of [0o555, 0]) {
+  for (const mode of [0o555, 0o200, 0]) {
     assert.equal(
       judge(attempt, [passCheck('lock', { files, command: lock(mode) })]).result,
       'pass',
@@ -1722,6 +1722,7 @@ test(
     const attempt = ignoredAttempt('unremovable');
     const outside = join(root, 'unremovable-outside');
     write(join(outside, 'b.txt'), 'outside');
+    chmodSync(outside, 0o700);
     const files = {
       'cache/deep/b.txt': 'new',
       'fx/a.txt': 'new',
@@ -1740,9 +1741,90 @@ test(
       execFileSync('chflags', ['-h', 'nouchg', link]);
     }
     assert.equal(readFileSync(join(outside, 'b.txt'), 'utf8'), 'outside');
+    assert.equal(modeOf(outside), 0o700);
     assert.equal(existsSync(join(attempt.dir, 'cache', 'left')), false);
     assert.equal(readFileSync(join(attempt.dir, 'cache', 'z.txt'), 'utf8'), 'old');
     assert.equal(readFileSync(join(attempt.dir, 'fx', 'a.txt'), 'utf8'), 'tracked\n');
+  },
+);
+
+test('a folder that refuses new access keeps no other new file alive', { skip: noFlags }, () => {
+  for (const [name, when] of [
+    ['made by the command', 'during'],
+    ['there before', 'before'],
+    ['closed by the command', 'closed'],
+  ]) {
+    const attempt = ignoredAttempt(`refuses-${when}`);
+    const flagged = join(attempt.dir, 'cache', 'z-flagged');
+    const flag = (value) => execFileSync('chflags', [value, flagged]);
+    const make = when === 'during' ? `fs.mkdirSync('cache/z-flagged'); ` : '';
+    const close =
+      `fs.chmodSync('cache/z-flagged', 0o500); ` +
+      `require('node:child_process').execFileSync('chflags', ['uchg', 'cache/z-flagged'])`;
+    const deep = modeOf(attempt.dir, 'cache', 'deep');
+    if (when !== 'during') mkdirSync(flagged);
+    if (when === 'before') {
+      chmodSync(flagged, 0o500);
+      flag('uchg');
+    }
+    const command = script(
+      `const fs = require('node:fs'); fs.writeFileSync('cache/left', ''); fs.mkdirSync('cache/zz'); ` +
+        `fs.chmodSync('cache/deep', 0o711); ` +
+        (when === 'before' ? '' : make + close),
+    );
+    try {
+      assert.throws(() => judge(attempt, [passCheck('flag', { command })]), /EPERM/, name);
+    } finally {
+      flag('nouchg');
+    }
+    assert.equal(existsSync(join(attempt.dir, 'cache', 'left')), false, name);
+    assert.equal(existsSync(join(attempt.dir, 'cache', 'zz')), false, name);
+    assert.equal(modeOf(attempt.dir, 'cache', 'deep'), deep, name);
+  }
+});
+
+test('an ignored folder a command removes is not brought back, and is no failure', () => {
+  const attempt = ignoredAttempt('removed');
+  const command = script("require('node:fs').rmSync('cache/deep', { recursive: true })");
+  assert.equal(judge(attempt, [passCheck('rm', { command })]).result, 'pass');
+  assert.equal(existsSync(join(attempt.dir, 'cache', 'deep')), false);
+});
+
+test('a flagged folder with full access is no obstacle', { skip: noFlags }, () => {
+  const attempt = ignoredAttempt('flagged-open');
+  const flagged = join(attempt.dir, 'cache', 'open');
+  mkdirSync(flagged);
+  execFileSync('chflags', ['uchg', flagged]);
+  const command = script("require('node:fs').writeFileSync('cache/left', '')");
+  try {
+    assert.equal(judge(attempt, [passCheck('plain', { command })]).result, 'pass');
+  } finally {
+    execFileSync('chflags', ['nouchg', flagged]);
+  }
+  assert.equal(existsSync(join(attempt.dir, 'cache', 'left')), false);
+});
+
+test(
+  'a folder that was locked before loses what was added and is locked again',
+  { skip: bitsIgnored },
+  () => {
+    const attempt = ignoredAttempt('locked-before');
+    const outer = join(attempt.dir, 'cache', 'outer');
+    mkdirSync(join(outer, 'inner'), { recursive: true });
+    chmodSync(join(outer, 'inner'), 0o500);
+    chmodSync(outer, 0o500);
+    const command = script(
+      `const fs = require('node:fs'); for (const f of ['cache/outer', 'cache/outer/inner']) ` +
+        `{ fs.chmodSync(f, 0o755); fs.writeFileSync(f + '/new', ''); }`,
+    );
+    try {
+      assert.equal(judge(attempt, [passCheck('open', { command })]).result, 'pass');
+      assert.deepEqual([modeOf(outer), modeOf(outer, 'inner')], [0o500, 0o500]);
+      assert.deepEqual([readdirSync(outer), readdirSync(join(outer, 'inner'))], [['inner'], []]);
+    } finally {
+      chmodSync(outer, 0o700);
+      chmodSync(join(outer, 'inner'), 0o700);
+    }
   },
 );
 

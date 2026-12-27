@@ -230,23 +230,28 @@ const kindOf = (entry) =>
 
 /**
  * Path to kind, and to permission bits for a folder, for everything below the
- * checkout except its own `.git`; links are not followed. With `before`, each
- * folder first gets its old bits back, or full access when it is new.
+ * checkout except its own `.git`; links are not followed. With `step`, a folder
+ * its owner cannot fully use is opened first, and a failure skips only itself.
  */
-function entriesOf(checkout, before) {
+function entriesOf(checkout, step) {
   const found = new Map();
   const pending = [''];
   while (pending.length > 0) {
     const folder = pending.pop();
     const path = join(checkout, folder);
-    if (before) chmodSync(path, before.get(folder)?.mode ?? 0o700);
-    found.set(folder, { kind: 'folder', mode: lstatSync(path).mode });
-    for (const entry of readdirSync(path, { withFileTypes: true })) {
-      const child = join(folder, entry.name);
-      if (child === '.git') continue;
-      if (entry.isDirectory()) pending.push(child);
-      else found.set(child, { kind: kindOf(entry) });
-    }
+    const list = () => {
+      const { mode } = lstatSync(path);
+      found.set(folder, { kind: 'folder', mode });
+      if (step && (mode & 0o700) !== 0o700) chmodSync(path, 0o700);
+      for (const entry of readdirSync(path, { withFileTypes: true })) {
+        const child = join(folder, entry.name);
+        if (child === '.git') continue;
+        if (entry.isDirectory()) pending.push(child);
+        else found.set(child, { kind: kindOf(entry) });
+      }
+    };
+    if (step) step(list);
+    else list();
   }
   return found;
 }
@@ -265,12 +270,10 @@ function restoreCheckout(checkout, head, before, overwritten) {
       failures.push(error);
     }
   };
-  step(() => {
-    for (const [path, { kind }] of entriesOf(checkout, before)) {
-      if (before.get(path)?.kind === kind) continue;
-      step(() => rmSync(join(checkout, path), { recursive: true, force: true }));
-    }
-  });
+  for (const [path, { kind }] of entriesOf(checkout, step)) {
+    if (before.get(path)?.kind === kind) continue;
+    step(() => rmSync(join(checkout, path), { recursive: true, force: true }));
+  }
   step(() => git(checkout, ['reset', '--hard', head]));
   for (const [path, { contents, mode }] of overwritten) {
     step(() => {
@@ -280,6 +283,15 @@ function restoreCheckout(checkout, head, before, overwritten) {
       mkdirSync(dirname(target), { recursive: true });
       writeFileSync(target, contents);
       chmodSync(target, mode);
+    });
+  }
+  // Folders get their old access back last.
+  for (const [path, { kind, mode }] of before) {
+    if (kind !== 'folder') continue;
+    step(() => {
+      const target = join(checkout, path);
+      const now = lstatOrNull(target);
+      if (now?.isDirectory() && now.mode !== mode) chmodSync(target, mode);
     });
   }
   if (failures.length > 0) throw failures[0];
