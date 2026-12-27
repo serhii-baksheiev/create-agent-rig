@@ -17,7 +17,7 @@
  */
 
 import { spawn } from 'node:child_process';
-import { renameSync, writeFileSync } from 'node:fs';
+import { realpathSync, renameSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -204,7 +204,20 @@ const parseArgs = ([command, ...rest]) => {
   return options;
 };
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+// By realpath: node resolves `import.meta.url` through symlinks, not `argv[1]`.
+const invokedDirectly = () => {
+  if (!process.argv[1]) return false;
+  const real = (p) => {
+    try {
+      return realpathSync(p);
+    } catch {
+      return p;
+    }
+  };
+  return real(fileURLToPath(import.meta.url)) === real(process.argv[1]);
+};
+
+if (invokedDirectly()) {
   try {
     await review(parseArgs(process.argv.slice(2)));
   } catch (error) {
