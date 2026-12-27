@@ -652,6 +652,7 @@ describe('parseRoleRouting: malformed values are refused, never ignored', () => 
     ['efforts that are not a list', { 'claude-x': 'high' }, 'invalid-effort'],
     ['an empty effort list', { 'claude-x': [] }, 'invalid-effort'],
     ['an unknown effort', { 'claude-x': ['huge'] }, 'invalid-effort'],
+    ['an unknown effort after a known one', { 'claude-x': ['high', 'huge'] }, 'invalid-effort'],
     ['a model name with a newline', { 'claude\nx': ['high'] }, 'invalid-model'],
   ])('refuses claudeModels given as %s', (_name, claudeModels, code) => {
     const file = clone(V1_BASE);
@@ -1112,7 +1113,32 @@ describe('parseRoleRouting: every refusal in full', () => {
     ['a/b', true],
     ['/b', false],
     ['a/', false],
+    ['a/b/', true],
   ])('executor model %j is accepted: %s', (model, ok) => {
     expect(parse(JSON.stringify(executor({ opencode: { model } }))).ok).toBe(ok);
+  });
+
+  it.each([
+    ['az', true],
+    ['', false],
+    ['a1', false],
+    ['aA', false],
+    ['Aa', false],
+  ])('codex effort %j is accepted: %s', (effort, ok) => {
+    expect(parse(JSON.stringify(role({ codex: { model: 'm', effort } }))).ok).toBe(ok);
+  });
+
+  it.each([
+    ['az', true],
+    ['09', true],
+    ['.', true],
+    ['-', true],
+    ['', false],
+    ['aA', false],
+    ['Aa', false],
+    ['a_b', false],
+  ])('executor vendor %j is accepted: %s', (vendor, ok) => {
+    const result = parse(JSON.stringify(executor({ opencode: { model: 'p/m', vendor } })));
+    expect(result.ok).toBe(ok);
   });
 });
