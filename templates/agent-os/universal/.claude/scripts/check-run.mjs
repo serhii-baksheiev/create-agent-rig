@@ -401,6 +401,7 @@ import { randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
 import { recordEvent } from './run-journal.mjs';
+import { lsofPath } from './lib/lsof.mjs';
 import { findSecretValues, SECRET_VALUE_PATTERNS } from './lib/secrets.mjs';
 
 const REDACTED_LINE = '[redacted]';
@@ -1410,11 +1411,6 @@ const gracefulStop = (child, graceSeconds, isChildClosed) =>
     ? gracefulStopWindows(child, graceSeconds, isChildClosed)
     : gracefulStopPosix(child, graceSeconds);
 
-// Resolved by ABSOLUTE path, never a bare PATH lookup of `lsof` — see
-// `TASKKILL_PATH`'s own comment for why. Empty on win32, which has no `lsof`
-// build to find.
-const LSOF_CANDIDATES = WIN32 ? [] : ['/usr/sbin/lsof', '/usr/bin/lsof', '/sbin/lsof', '/bin/lsof'];
-
 const PID_LINE_PATTERN = /^\d+$/;
 const DEVICE_FIELD_PATTERN = /^0x[0-9a-fA-F]+$/;
 
@@ -1442,8 +1438,8 @@ const inodeMatches = (filePath, fd) => {
  * reports for that very descriptor equal the identity of one of `fds`.
  * Exported as a test seam.
  */
-export const findOutputHolders = ({ paths, fds, candidates = LSOF_CANDIDATES }) => {
-  const lsof = candidates.find((candidate) => existsSync(candidate)) ?? null;
+export const findOutputHolders = ({ paths, fds, candidates }) => {
+  const lsof = lsofPath(candidates);
   if (!lsof) return { scan: 'unavailable', pids: [] };
 
   if (!paths.every((filePath, index) => inodeMatches(filePath, fds[index]))) {

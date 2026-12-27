@@ -72,7 +72,7 @@ import { removeFixture } from '../helpers/remove-fixture.js';
 //     stdout/stderr is indistinguishable from the run's own descendant, and
 //     is treated as the run's (reported `'found'`, reaped).
 //   - `findOutputHolders` is an exported test seam,
-//     `({ paths, fds, candidates = LSOF_CANDIDATES }) => { scan, pids }`.
+//     `({ paths, fds, candidates }) => { scan, pids }`.
 //     Importing `check-run.mjs` never runs its CLI — `main` stays guarded by
 //     `invokedDirectly()`. Bounds: `lsof` gets a 5s timeout and a 64 KiB
 //     `maxBuffer`; either one hit gives `'failed'`, never a truncated

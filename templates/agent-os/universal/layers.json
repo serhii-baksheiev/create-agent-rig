@@ -52,6 +52,7 @@
     ".claude/scripts/lib/verdict.mjs",
     ".claude/scripts/lib/secrets.mjs",
     ".claude/scripts/lib/shell-tools.mjs",
+    ".claude/scripts/lib/lsof.mjs",
     ".claude/scripts/lib/posture.mjs",
     ".claude/scripts/lib/dod-checks.mjs",
     ".claude/scripts/lib/authority.mjs",

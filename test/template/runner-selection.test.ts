@@ -209,7 +209,29 @@ describe('RP-619 G13 — runner selection', () => {
     // Contrast: darwin is the one platform this gate lets through — proves
     // the refusal above is "not darwin", not "not win32" repeated under a
     // new name.
-    const darwinResult = await main([], { platform: 'darwin' });
+    const darwinResult = await main([], { platform: 'darwin', lsof: '/usr/sbin/lsof' });
     expect(darwinResult.ok).toBe(true);
+  });
+
+  it('refuses a host without lsof, naming it, before any attempt can start', async () => {
+    const { main } = await loadRunner();
+    let printed = '';
+    const result = await main([], {
+      platform: 'darwin',
+      lsof: null,
+      print: (line: string) => {
+        printed += line;
+      },
+    });
+    expect(result).toEqual({ ok: false, reason: 'lsof-missing' });
+    expect(printed).toContain('lsof');
+  });
+
+  it('finds lsof only at an absolute path that exists', async () => {
+    const { lsofPath } = await import(pathToFileURL(path.join(scriptsDir, 'lib', 'lsof.mjs')).href);
+    expect(lsofPath([path.join(repoRoot, 'no-such-lsof')])).toBeNull();
+    expect(lsofPath([path.join(repoRoot, 'no-such-lsof'), process.execPath])).toBe(
+      process.execPath,
+    );
   });
 });

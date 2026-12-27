@@ -2184,13 +2184,14 @@ describe('upgrade and the opt-in workflow layer (RP-180)', () => {
   // library, both WORKFLOW-only (127→129); the core-only figure stays 70
   // because reducing to Core must remove both while preserving the Windows
   // convergence decision and its unchanged 70-entry Core payload.
-  it('a clean workflow-layer install hand-edited down to a core-only layers array goes from 129 manifest entries to 70', async () => {
+  // RP-694 adds lib/lsof.mjs to Core: both move by one (129→130, 70→71).
+  it('a clean workflow-layer install hand-edited down to a core-only layers array goes from 130 manifest entries to 71', async () => {
     const WINDOWS_CI_CONVERGENCE = 'docs/decisions/windows-ci-convergence.md';
     const CLAIM_ADMISSION = '.claude/scripts/lib/claim-admission.mjs';
     await initProject(repo, { withWorkflow: true });
     const before = await readManifest(repo);
     expect(before, 'fixture: no manifest').not.toBeNull();
-    expect(Object.keys(before!.files).length).toBe(129);
+    expect(Object.keys(before!.files).length).toBe(130);
     expect(before!.files).toHaveProperty(WINDOWS_CI_CONVERGENCE);
     expect(before!.files).toHaveProperty(CLAIM_ADMISSION);
 
@@ -2199,7 +2200,7 @@ describe('upgrade and the opt-in workflow layer (RP-180)', () => {
     await applyUpgrade(repo, plan);
 
     const after = await readManifest(repo);
-    expect(Object.keys(after!.files).length).toBe(70);
+    expect(Object.keys(after!.files).length).toBe(71);
     expect(after!.files).toHaveProperty(WINDOWS_CI_CONVERGENCE);
     expect(after!.files).not.toHaveProperty(CLAIM_ADMISSION);
   });
