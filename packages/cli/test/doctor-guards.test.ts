@@ -202,6 +202,13 @@ describe('doctor guard inspection', () => {
     expect(result).toEqual({ status: 'fail', reason: 'hook-wiring-invalid' });
   });
 
+  it('verifies the guards beside a role routing file that cannot be read', async () => {
+    await writeFile(path.join(repo, '.claude', 'subagent-routing.json'), '{');
+    expect(
+      await inspectGuards({ repoDir: repo, runner: async () => batchResult('ok', 0) }),
+    ).toEqual({ status: 'pass', reason: 'guards-verified' });
+  });
+
   it('preserves additional foreign hook entries without executing them', async () => {
     const settings = JSON.parse(await readFile(claudeSettings(), 'utf8'));
     settings.hooks.PreToolUse.push({

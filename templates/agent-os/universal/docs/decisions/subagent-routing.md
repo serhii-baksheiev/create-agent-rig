@@ -123,8 +123,8 @@ difference from a literal reading is deliberate:
   forbids ("one mechanism, one implementation"), and the Codex half already shipped
   that way.
 - **To move a role**, edit `model:` / `effort:` in `.claude/agents/<role>.md` and the
-  matching `.codex/agents/<role>.toml` in one reviewed change; both trees are
-  elevated paths.
+  matching `.codex/agents/<role>.toml` in one reviewed change, or name the role in
+  the project file below; all three are elevated paths.
 - **The test that follows the table lives in the generator**, where the expected
   values are read from the table rather than restated.
 - **`upgrade` reports the edited agent file as yours and leaves it alone**, while an
@@ -133,8 +133,8 @@ difference from a literal reading is deliberate:
   "replaces an untouched pre-pin agent with the pinned one" and ›
   "reports a pre-pin agent the user edited as a conflict and leaves its bytes alone".
 - **A project may also hold `.claude/subagent-routing.json`** (owner decision
-  2026-12-26, RP-603). `init` and `upgrade` put its models into the agent files
-  nobody edited — `packages/cli/test/role-routing-projection.test.ts` (absent in a
+  2026-12-26, RP-603). A first `init` and every `upgrade` put its models into the agent
+  files nobody edited — `packages/cli/test/role-routing-projection.test.ts` (absent in a
   generated rig) › "removing a role from the file restores the release pins on an
   untouched agent file" and › "upgrade keeps the hand-edited file even though the
   routing file names a different model for it".
