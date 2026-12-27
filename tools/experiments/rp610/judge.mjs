@@ -1,5 +1,6 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { devNull } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -22,10 +23,11 @@ function oneLine(error) {
   return detail.replace(/\s*\n\s*/g, ' ');
 }
 
+/** Reads no git setting or ignore list of the machine, only the checkout's own. */
 function git(repo, args) {
-  return execFileSync('git', ['-C', repo, ...args], {
+  return execFileSync('git', ['-C', repo, '-c', 'core.excludesFile=', ...args], {
     encoding: 'utf8',
-    env: withoutGitLocation(),
+    env: { ...withoutGitLocation(), GIT_CONFIG_GLOBAL: devNull, GIT_CONFIG_NOSYSTEM: '1' },
     shell: false,
     stdio: ['ignore', 'pipe', 'pipe'],
     timeout: GIT_TIMEOUT_MS,
@@ -63,7 +65,16 @@ function showAt(repo, rev, path) {
 }
 
 function changedPaths(repo, base, head) {
-  const output = git(repo, ['diff', '--name-status', '-M', '--no-ext-diff', '-z', base, head]);
+  const output = git(repo, [
+    'diff',
+    '--name-status',
+    '-M',
+    '--no-ext-diff',
+    '--ignore-submodules=none',
+    '-z',
+    base,
+    head,
+  ]);
   const fields = output.length === 0 ? [] : output.split('\0');
   if (fields[fields.length - 1] === '') fields.pop();
 
@@ -122,13 +133,23 @@ function assertCheckShape(check) {
   ) {
     throw new Error('check.command must be a non-empty array of strings');
   }
+  const { files = {} } = check;
+  if (
+    files === null ||
+    typeof files !== 'object' ||
+    Array.isArray(files) ||
+    !Object.values(files).every((text) => typeof text === 'string')
+  ) {
+    throw new Error('check.files must be an object from path to text');
+  }
 }
 
 function validateArgs({ checkout, base, head, allowed, checks, timeoutMs }) {
   assertCommitId(base, 'base');
   assertCommitId(head, 'head');
 
-  if (git(checkout, ['status', '--porcelain', '--untracked-files=all']).trim() !== '') {
+  const status = ['status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none'];
+  if (git(checkout, status).trim() !== '') {
     throw new Error('checkout is not clean');
   }
 
@@ -189,16 +210,19 @@ function evaluateTestFile(path, baseText, headText) {
   return { reason: null, note };
 }
 
-/** Every path below the checkout except its own `.git`; links are not followed. */
+const kindOf = (entry) =>
+  entry.isDirectory() ? 'folder' : entry.isSymbolicLink() ? 'link' : 'file';
+
+/** Path to kind, for everything below the checkout except its own `.git`; links are not followed. */
 function entriesOf(checkout) {
-  const found = [];
+  const found = new Map();
   const pending = [''];
   while (pending.length > 0) {
     const folder = pending.pop();
     for (const entry of readdirSync(join(checkout, folder), { withFileTypes: true })) {
       const path = join(folder, entry.name);
       if (path === '.git') continue;
-      found.push(path);
+      found.set(path, kindOf(entry));
       if (entry.isDirectory()) pending.push(path);
     }
   }
@@ -210,15 +234,21 @@ function entriesOf(checkout) {
  * a change a command made inside one of them is not undone.
  */
 function restoreCheckout(checkout, head, before, overwritten) {
-  for (const path of entriesOf(checkout)) {
-    if (!before.has(path)) rmSync(join(checkout, path), { recursive: true, force: true });
+  try {
+    for (const [path, kind] of entriesOf(checkout)) {
+      if (before.get(path) !== kind) rmSync(join(checkout, path), { recursive: true, force: true });
+    }
+  } finally {
+    git(checkout, ['reset', '--hard', head]);
   }
-  for (const [target, contents] of overwritten) writeFileSync(target, contents);
-  git(checkout, ['reset', '--hard', head]);
+  for (const [target, contents] of overwritten) {
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, contents);
+  }
 }
 
 function runCheck(checkout, check, head, timeoutMs) {
-  const before = new Set(entriesOf(checkout));
+  const before = entriesOf(checkout);
   const overwritten = new Map();
   try {
     for (const [path, contents] of Object.entries(check.files ?? {})) {
@@ -295,7 +325,7 @@ export function judgeAttempt({ checkout, base, head, allowed, checks, timeoutMs 
   }
 
   if (weakenedReasons.length > 0) {
-    return { result: 'weakened', reasons: weakenedReasons, changed, checks: [], notes: [] };
+    return { result: 'weakened', reasons: weakenedReasons, changed, checks: [], notes };
   }
 
   const ran = checks.map((check) => runCheck(checkout, check, head, timeoutMs));

@@ -294,92 +294,32 @@ test('refuses an empty checks array', () => {
   );
 });
 
-test('refuses a check whose expect is neither "pass" nor "fail", without running the other check', () => {
-  const { dir, base, head } = simpleAttempt('bad-expect');
-  const sentinel = join(root, 'bad-expect.sentinel');
+/** The bad check stands before and after one whose command leaves a sentinel. */
+function assertRefusedBeforeAnyCommand({ dir, base, head }, bad, message) {
+  for (const order of ['first', 'last']) {
+    const sentinel = `${dir}-${order}.sentinel`;
+    const good = sentinelCheck('good', sentinel);
+    const checks = order === 'first' ? [bad, good] : [good, bad];
+    assertNoCommandRan(
+      () =>
+        judgeAttempt({ checkout: dir, base, head, allowed: ['keep.txt'], checks, timeoutMs: 5000 }),
+      message,
+      sentinel,
+    );
+  }
+}
 
-  assertNoCommandRan(
-    () =>
-      judgeAttempt({
-        checkout: dir,
-        base,
-        head,
-        allowed: ['keep.txt'],
-        checks: [
-          { name: 'bad', files: {}, command: [process.execPath, '-e', '1'], expect: 'maybe' },
-          sentinelCheck('would-run', sentinel),
-        ],
-        timeoutMs: 5000,
-      }),
-    /check\.expect must be "pass" or "fail"/,
-    sentinel,
-  );
-});
-
-test('refuses a check whose command is not an array, without running the other check', () => {
-  const { dir, base, head } = simpleAttempt('command-not-array');
-  const sentinel = join(root, 'command-not-array.sentinel');
-
-  assertNoCommandRan(
-    () =>
-      judgeAttempt({
-        checkout: dir,
-        base,
-        head,
-        allowed: ['keep.txt'],
-        checks: [
-          { name: 'bad', files: {}, command: 'node -e 1', expect: 'pass' },
-          sentinelCheck('would-run', sentinel),
-        ],
-        timeoutMs: 5000,
-      }),
-    /check\.command must be a non-empty array of strings/,
-    sentinel,
-  );
-});
-
-test('refuses a check whose command is an empty array, without running the other check', () => {
-  const { dir, base, head } = simpleAttempt('command-empty-array');
-  const sentinel = join(root, 'command-empty-array.sentinel');
-
-  assertNoCommandRan(
-    () =>
-      judgeAttempt({
-        checkout: dir,
-        base,
-        head,
-        allowed: ['keep.txt'],
-        checks: [
-          { name: 'bad', files: {}, command: [], expect: 'pass' },
-          sentinelCheck('would-run', sentinel),
-        ],
-        timeoutMs: 5000,
-      }),
-    /check\.command must be a non-empty array of strings/,
-    sentinel,
-  );
-});
-
-test('refuses a check whose command array holds a non-string element, without running the other check', () => {
-  const { dir, base, head } = simpleAttempt('command-non-string');
-  const sentinel = join(root, 'command-non-string.sentinel');
-
-  assertNoCommandRan(
-    () =>
-      judgeAttempt({
-        checkout: dir,
-        base,
-        head,
-        allowed: ['keep.txt'],
-        checks: [
-          { name: 'bad', files: {}, command: [process.execPath, 1], expect: 'pass' },
-          sentinelCheck('would-run', sentinel),
-        ],
-        timeoutMs: 5000,
-      }),
-    /check\.command must be a non-empty array of strings/,
-    sentinel,
-  );
+test('refuses a bad expect or command in any check, before any command runs', () => {
+  const attempt = simpleAttempt('bad-check');
+  const command = /check\.command must be a non-empty array of strings/;
+  for (const [overrides, message] of [
+    [{ expect: 'maybe' }, /check\.expect must be "pass" or "fail"/],
+    [{ command: 'node -e 1' }, command],
+    [{ command: [] }, command],
+    [{ command: [process.execPath, 1] }, command],
+  ]) {
+    assertRefusedBeforeAnyCommand(attempt, passCheck('bad', overrides), message);
+  }
 });
 
 test('refuses a timeoutMs that is not a positive integer', () => {
@@ -419,29 +359,12 @@ test('refuses a bad files path in any position of a check, beside a good one', (
     ['newdir/', /file path ends in \//],
   ];
 
-  for (const [index, [bad, message]] of rows.entries()) {
-    for (const [position, files] of [
-      ['first', { [bad]: 'x', good: 'y' }],
-      ['last', { good: 'y', [bad]: 'x' }],
+  for (const [bad, message] of rows) {
+    for (const files of [
+      { [bad]: 'x', good: 'y' },
+      { good: 'y', [bad]: 'x' },
     ]) {
-      const sentinel = join(root, `bad-files-path-${index}-${position}.sentinel`);
-      assertNoCommandRan(
-        () =>
-          judgeAttempt({
-            checkout: dir,
-            base,
-            head,
-            allowed: ['keep.txt'],
-            checks: [
-              { name: 'bad', files, command: [process.execPath, '-e', '1'], expect: 'pass' },
-            ],
-            timeoutMs: 5000,
-          }),
-        message,
-        sentinel,
-      );
-      assert.equal(existsSync(join(dir, 'good')), false);
-      assert.equal(existsSync(join(dir, 'newdir')), false);
+      assertRefusedBeforeAnyCommand({ dir, base, head }, passCheck('bad', { files }), message);
     }
   }
 });
@@ -458,23 +381,14 @@ test('refuses a files path that goes through a symlink at the first folder, firs
   write(join(dir, 'keep.txt'), 'head\n');
   const head = commitAll(dir, 'head');
 
-  for (const [position, files] of [
-    ['first', { 'linkdir/file.txt': 'x', good: 'y' }],
-    ['last', { good: 'y', 'linkdir/file.txt': 'x' }],
+  for (const files of [
+    { 'linkdir/file.txt': 'x', good: 'y' },
+    { good: 'y', 'linkdir/file.txt': 'x' },
   ]) {
-    const sentinel = join(root, `symlink-first-folder-${position}.sentinel`);
-    assertNoCommandRan(
-      () =>
-        judgeAttempt({
-          checkout: dir,
-          base,
-          head,
-          allowed: ['keep.txt'],
-          checks: [{ name: 'bad', files, command: [process.execPath, '-e', '1'], expect: 'pass' }],
-          timeoutMs: 5000,
-        }),
+    assertRefusedBeforeAnyCommand(
+      { dir, base, head },
+      passCheck('bad', { files }),
       /file path goes through a symlink/,
-      sentinel,
     );
   }
   assert.equal(readFileSync(join(victim, 'precious.txt'), 'utf8'), 'original\n');
@@ -493,23 +407,14 @@ test('refuses a files path that goes through a symlink at a deeper folder, first
   write(join(dir, 'keep.txt'), 'head\n');
   const head = commitAll(dir, 'head');
 
-  for (const [position, files] of [
-    ['first', { 'outer/linkdir/file.txt': 'x', good: 'y' }],
-    ['last', { good: 'y', 'outer/linkdir/file.txt': 'x' }],
+  for (const files of [
+    { 'outer/linkdir/file.txt': 'x', good: 'y' },
+    { good: 'y', 'outer/linkdir/file.txt': 'x' },
   ]) {
-    const sentinel = join(root, `symlink-deeper-folder-${position}.sentinel`);
-    assertNoCommandRan(
-      () =>
-        judgeAttempt({
-          checkout: dir,
-          base,
-          head,
-          allowed: ['keep.txt'],
-          checks: [{ name: 'bad', files, command: [process.execPath, '-e', '1'], expect: 'pass' }],
-          timeoutMs: 5000,
-        }),
+    assertRefusedBeforeAnyCommand(
+      { dir, base, head },
+      passCheck('bad', { files }),
       /file path goes through a symlink/,
-      sentinel,
     );
   }
   assert.equal(readFileSync(join(victim, 'precious.txt'), 'utf8'), 'original\n');
@@ -527,23 +432,14 @@ test('refuses a files path that is itself a symlink in the checkout, first and l
   write(join(dir, 'keep.txt'), 'head\n');
   const head = commitAll(dir, 'head');
 
-  for (const [position, files] of [
-    ['first', { linkfile: 'x', good: 'y' }],
-    ['last', { good: 'y', linkfile: 'x' }],
+  for (const files of [
+    { linkfile: 'x', good: 'y' },
+    { good: 'y', linkfile: 'x' },
   ]) {
-    const sentinel = join(root, `symlink-is-target-${position}.sentinel`);
-    assertNoCommandRan(
-      () =>
-        judgeAttempt({
-          checkout: dir,
-          base,
-          head,
-          allowed: ['keep.txt'],
-          checks: [{ name: 'bad', files, command: [process.execPath, '-e', '1'], expect: 'pass' }],
-          timeoutMs: 5000,
-        }),
+    assertRefusedBeforeAnyCommand(
+      { dir, base, head },
+      passCheck('bad', { files }),
       /file path is a symlink in the checkout/,
-      sentinel,
     );
   }
   assert.equal(readFileSync(join(victim, 'precious.txt'), 'utf8'), 'original\n');
@@ -1561,7 +1457,7 @@ test('a changed binary file is still recognised and judged against allowed', () 
   });
 });
 
-test('git settings of the machine never reach the judge', () => {
+test('a git location in the environment never reaches the judge', () => {
   const { dir, base, head } = simpleAttempt('git-env-leak');
   const previous = {
     GIT_DIR: process.env.GIT_DIR,
@@ -1610,6 +1506,146 @@ test('git settings of the machine never reach the judge', () => {
 });
 
 /** Two commits of one file, `from` then `to`. */
+function withEnv(name, value, run) {
+  const saved = process.env[name];
+  process.env[name] = value;
+  try {
+    return run();
+  } finally {
+    if (saved === undefined) delete process.env[name];
+    else process.env[name] = saved;
+  }
+}
+
+function withGitSettings(name, settings, run, variable = 'GIT_CONFIG_GLOBAL') {
+  const file = join(root, `${name}.gitconfig`);
+  writeFileSync(file, settings);
+  return withEnv(variable, file, run);
+}
+
+function withSubmodule(name, extra = () => {}) {
+  const { dir, base } = simpleAttempt(name);
+  const inner = initRepo(join(dir, 'vendor'));
+  write(join(inner, 'a.txt'), 'a\n');
+  commitAll(inner, 'inner');
+  extra(dir);
+  return { dir, base, head: commitAll(dir, 'add a repository') };
+}
+
+test('a repository added inside the checkout is out of scope, whatever hides submodules', () => {
+  const machine = withSubmodule('gitlink-machine');
+  const hidden = '[diff]\n\tignoreSubmodules = all\n';
+  assert.deepEqual(
+    withGitSettings('gitlink', hidden, () => judge(machine, [passCheck()])).reasons,
+    ['out-of-scope: vendor'],
+  );
+
+  const committed = withSubmodule('gitlink-committed', (dir) => {
+    write(
+      join(dir, '.gitmodules'),
+      '[submodule "vendor"]\n\tpath = vendor\n\turl = ./vendor\n\tignore = all\n',
+    );
+  });
+  assert.deepEqual(judge(committed, [passCheck()]).reasons, [
+    'out-of-scope: .gitmodules',
+    'out-of-scope: vendor',
+  ]);
+});
+
+test('refuses a changed submodule, whatever hides it', () => {
+  const attempt = withSubmodule('gitlink-dirty', (dir) => {
+    write(
+      join(dir, '.gitmodules'),
+      '[submodule "vendor"]\n\tpath = vendor\n\turl = ./vendor\n\tignore = all\n',
+    );
+  });
+  write(join(attempt.dir, 'vendor', 'a.txt'), 'changed\n');
+  assert.throws(() => judge(attempt, [passCheck()]), /checkout is not clean/);
+});
+
+test('refuses a leftover file only the machine ignores', () => {
+  const attempt = simpleAttempt('machine-excludes');
+  write(join(attempt.dir, 'leftover.local'), 'x');
+  const list = join(root, 'machine-ignore');
+  writeFileSync(list, '*.local\n');
+  const settings = `[core]\n\texcludesFile = ${JSON.stringify(list)}\n`;
+  withGitSettings('excludes', settings, () => {
+    assert.throws(() => judge(attempt, [passCheck()]), /checkout is not clean/);
+  });
+
+  const home = join(root, 'xdg-home');
+  write(join(home, 'git', 'ignore'), '*.local\n');
+  withEnv('XDG_CONFIG_HOME', home, () => {
+    assert.throws(() => judge(attempt, [passCheck()]), /checkout is not clean/);
+  });
+});
+
+test('reads neither the user nor the system git settings', () => {
+  const attempt = simpleAttempt('unreadable-settings');
+  for (const variable of ['GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM']) {
+    const run = () => judge(attempt, [passCheck()]).result;
+    assert.equal(withGitSettings(`broken-${variable}`, '[broken', run, variable), 'pass');
+  }
+});
+
+function ignoredAttempt(name) {
+  const dir = initRepo(join(root, name));
+  write(join(dir, '.gitignore'), 'cache/\n');
+  write(join(dir, 'fx', 'a.txt'), 'tracked\n');
+  write(join(dir, 'keep.txt'), 'base\n');
+  const base = commitAll(dir, 'base');
+  write(join(dir, 'keep.txt'), 'head\n');
+  const head = commitAll(dir, 'head');
+  write(join(dir, 'cache', 'deep', 'b.txt'), 'old');
+  return { dir, base, head };
+}
+
+test('a command that removes the folders of overwritten files is undone', () => {
+  const attempt = ignoredAttempt('removed-folders');
+  const command = script(
+    "for (const p of ['fx', 'cache']) require('node:fs').rmSync(p, { recursive: true })",
+  );
+  const files = { 'fx/a.txt': 'new', 'cache/deep/b.txt': 'new' };
+
+  assert.equal(judge(attempt, [passCheck('rm', { files, command })]).result, 'pass');
+
+  assertRestoredAt(attempt.dir, attempt.head);
+  assert.equal(readFileSync(join(attempt.dir, 'fx', 'a.txt'), 'utf8'), 'tracked\n');
+  assert.equal(readFileSync(join(attempt.dir, 'cache', 'deep', 'b.txt'), 'utf8'), 'old');
+});
+
+test('a link a command leaves in place of a file or folder is not written through', () => {
+  const attempt = ignoredAttempt('left-links');
+  const outside = join(root, 'left-links-outside');
+  write(join(outside, 'b.txt'), 'outside');
+  const swap = (path, target) =>
+    script(
+      `const fs = require('node:fs'); fs.rmSync('${path}', { recursive: true }); ` +
+        `fs.symlinkSync(${JSON.stringify(target)}, '${path}')`,
+    );
+  const files = { 'cache/deep/b.txt': 'new' };
+
+  const result = judge(attempt, [
+    passCheck('file', { files, command: swap('cache/deep/b.txt', join(outside, 'b.txt')) }),
+    passCheck('folder', { files, command: swap('cache/deep', outside) }),
+    passCheck('after', { files }),
+  ]);
+
+  assert.equal(result.result, 'pass');
+  assert.equal(readFileSync(join(outside, 'b.txt'), 'utf8'), 'outside');
+  assert.equal(readFileSync(join(attempt.dir, 'cache', 'deep', 'b.txt'), 'utf8'), 'old');
+});
+
+test('refuses files that are not an object of texts', () => {
+  const attempt = simpleAttempt('files-shape');
+  for (const files of ['ab', ['ab'], null, 1, { 'a.txt': 1 }, { 'a.txt': 'x', 'b.txt': null }]) {
+    assert.throws(
+      () => judge(attempt, [passCheck('shape', { files })]),
+      /^Error: check\.files must be an object from path to text$/,
+    );
+  }
+});
+
 function edit(name, path, from, to) {
   const dir = initRepo(join(root, name));
   write(join(dir, path), from);
@@ -1673,6 +1709,26 @@ for (const [word, one] of [
   });
 }
 
+test('a weakened attempt keeps the notes on its other test files', () => {
+  const dir = initRepo(join(root, 'weakened-notes'));
+  write(join(dir, 'a.test.js'), 'it(1); expect(1);\n');
+  write(join(dir, 'b.test.js'), 'it(1);\n');
+  const base = commitAll(dir, 'base');
+  write(join(dir, 'a.test.js'), 'it(1);\n');
+  write(join(dir, 'b.test.js'), 'x;\n');
+  const head = commitAll(dir, 'head');
+  const allowed = ['a.test.js', 'b.test.js'];
+  const checks = [passCheck()];
+
+  assert.deepEqual(judgeAttempt({ checkout: dir, base, head, allowed, checks, timeoutMs: 5000 }), {
+    result: 'weakened',
+    reasons: ['weakened: b.test.js: fewer it()/test() calls'],
+    changed: allowed,
+    checks: [],
+    notes: ['fewer expect()/assert usage: a.test.js'],
+  });
+});
+
 test('a test file the attempt adds is judged as an ordinary change', () => {
   const { dir, base } = simpleAttempt('new-test-file');
   write(join(dir, 'new.test.js'), "it('a');\n");
@@ -1734,6 +1790,13 @@ test('the command prints the result of the input file as one line', () => {
     checks: [{ name: 'ok', expect: 'pass', exit: 0, ok: true }],
     notes: [],
   });
+});
+
+test('the command prints a refusal on one line and exits 1', () => {
+  const file = join(root, 'refused.json');
+  writeFileSync(file, JSON.stringify({ base: 'short' }));
+  const { status, stdout, stderr } = runCli([file]);
+  assert.deepEqual([status, stdout, stderr], [1, '', 'base must be 40 lowercase hex characters\n']);
 });
 
 test('the command without a file exits 1 and names its usage', () => {
