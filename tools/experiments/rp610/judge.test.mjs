@@ -1722,7 +1722,10 @@ test(
     const attempt = ignoredAttempt('unremovable');
     const outside = join(root, 'unremovable-outside');
     write(join(outside, 'b.txt'), 'outside');
+    write(join(outside, 'sub', 'c.txt'), 'outside');
+    chmodSync(join(outside, 'sub'), 0o700);
     chmodSync(outside, 0o700);
+    write(join(attempt.dir, 'cache', 'deep', 'sub', 'c.txt'), 'old');
     const files = {
       'cache/deep/b.txt': 'new',
       'fx/a.txt': 'new',
@@ -1742,6 +1745,7 @@ test(
     }
     assert.equal(readFileSync(join(outside, 'b.txt'), 'utf8'), 'outside');
     assert.equal(modeOf(outside), 0o700);
+    assert.equal(modeOf(join(outside, 'sub')), 0o700);
     assert.equal(existsSync(join(attempt.dir, 'cache', 'left')), false);
     assert.equal(readFileSync(join(attempt.dir, 'cache', 'z.txt'), 'utf8'), 'old');
     assert.equal(readFileSync(join(attempt.dir, 'fx', 'a.txt'), 'utf8'), 'tracked\n');

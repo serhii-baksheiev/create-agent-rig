@@ -285,13 +285,17 @@ function restoreCheckout(checkout, head, before, overwritten) {
       chmodSync(target, mode);
     });
   }
-  // Folders get their old access back last.
+  // Folders get their old access back last. `before` names a folder ahead of
+  // what is in it, so nothing below a link is reached.
+  const folders = new Set(['.']);
   for (const [path, { kind, mode }] of before) {
-    if (kind !== 'folder') continue;
+    if (kind !== 'folder' || !folders.has(dirname(path))) continue;
     step(() => {
       const target = join(checkout, path);
       const now = lstatOrNull(target);
-      if (now?.isDirectory() && now.mode !== mode) chmodSync(target, mode);
+      if (!now?.isDirectory()) return;
+      folders.add(path);
+      if (now.mode !== mode) chmodSync(target, mode);
     });
   }
   if (failures.length > 0) throw failures[0];
