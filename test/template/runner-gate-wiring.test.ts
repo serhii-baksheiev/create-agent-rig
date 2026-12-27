@@ -954,3 +954,106 @@ describe('RP-620 — gate wiring, one round after a completed attempt', () => {
     ).toBeLessThan(15_000);
   }, 30_000);
 });
+
+/** A clearly-invalid pid on every platform this suite runs on. */
+const DEAD_PID = 2147483647;
+
+/** The record as a runner leaves it when it dies during the round. */
+const craftInterruptedGate = async (root: string) => {
+  const before = await readAttemptRecord(root);
+  const runDir = (before!.gate as Record<string, unknown>).runDir as string;
+  const crafted = {
+    ...before,
+    gate: { running: true, runDir, runnerPid: DEAD_PID, reviewerPid: DEAD_PID },
+  };
+  await writeFile(attemptRecordPath(root), JSON.stringify(crafted), 'utf8');
+  return { before, runDir };
+};
+
+const runHandBack = (root: string, env: NodeJS.ProcessEnv, runDir: string): Promise<Result> =>
+  new Promise((resolve) => {
+    execFile(
+      process.execPath,
+      ['.claude/scripts/runner/runner.mjs', 'hand-back', ITEM_ID],
+      { cwd: root, env: { ...env, RIG_RUN_DIR: runDir }, maxBuffer: 256 * 1024 },
+      (error, stdout, stderr) =>
+        resolve({ code: error ? ((error as { code?: number }).code ?? 1) : 0, stdout, stderr }),
+    );
+  });
+
+describe('RP-620 — a runner that died during a gate round', () => {
+  it('hand-back refuses while gate.running is true, naming the gate round, and changes nothing', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    const rig = await fixture({ gate: { enabled: true }, stubRevalidate: true });
+    const controlFile = path.join(rig.root, 'gate-control.json');
+    await writeFile(controlFile, JSON.stringify({ verdict: 'SHIP' }), 'utf8');
+    await installClaude(rig.bin, claudeScriptSource({ marker: rig.marker, controlFile }));
+
+    const result = await invokeWithGh(rig.root, rig.env, rig.bin);
+    expect(result.code, `${result.stdout}\n${result.stderr}`).toBe(0);
+
+    await craftInterruptedGate(rig.root);
+    const running = await readAttemptRecord(rig.root);
+    const handBackRunDir = path.join(rig.root, '.claude', 'runs', 'hand-back-refused');
+    await mkdir(handBackRunDir, { recursive: true });
+    for (const gate of [running!.gate, null, [], 'running', { running: false }]) {
+      const crafted = JSON.stringify({ ...running, gate });
+      await writeFile(attemptRecordPath(rig.root), crafted, 'utf8');
+      const refused = await runHandBack(rig.root, rig.env, handBackRunDir);
+      expect(refused.code, crafted).not.toBe(0);
+      expect(refused.stderr).toContain(`the gate round of ${ITEM_ID} has not been closed`);
+      expect(await fileText(attemptRecordPath(rig.root))).toBe(crafted);
+    }
+  });
+
+  it('a completed record with a dead reviewer pid makes the next start stop, leaving the reason in the record and journal', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    const rig = await fixture({ gate: { enabled: true }, stubRevalidate: true });
+    const controlFile = path.join(rig.root, 'gate-control.json');
+    await writeFile(controlFile, JSON.stringify({ verdict: 'SHIP' }), 'utf8');
+    await installClaude(rig.bin, claudeScriptSource({ marker: rig.marker, controlFile }));
+
+    const first = await invokeWithGh(rig.root, rig.env, rig.bin);
+    expect(first.code, `${first.stdout}\n${first.stderr}`).toBe(0);
+
+    const { before, runDir } = await craftInterruptedGate(rig.root);
+    const token = (before as { token: string }).token;
+
+    // A fresh run directory for the second start — the first run's own
+    // already carries its end marker, which refuses a second record.
+    const secondRunDir = path.join(rig.root, '.claude', 'runs', 'cli-2');
+    await mkdir(secondRunDir, { recursive: true });
+    const second = await invokeWithGh(rig.root, { ...rig.env, RIG_RUN_DIR: secondRunDir }, rig.bin);
+    expect(second.code, `${second.stdout}\n${second.stderr}`).toBe(0);
+
+    const record = await readAttemptRecord(rig.root);
+    expect(record).not.toBeNull();
+    expect(record!.gate).toEqual({
+      round: null,
+      head: null,
+      result: 'hold',
+      reason: 'gate-interrupted',
+      runDir,
+    });
+    expect(record!.terminal).toEqual(before!.terminal);
+
+    const allEvents = await journalEventsBelow(secondRunDir);
+    const gateTerminal = allEvents.find(({ event }) => event.kind === 'gate-terminal');
+    expect(gateTerminal, 'expected a gate-terminal event recording the interruption').toBeDefined();
+    expect(gateTerminal!.event.data).toMatchObject({
+      item: ITEM_ID,
+      token,
+      result: 'hold',
+      reason: 'gate-interrupted',
+      runDir,
+    });
+
+    // Rule 12's last sentence: once this has run, hand-back is accepted as
+    // today — the same path the existing "a hold..." test already proves.
+    const handBackRunDir = path.join(rig.root, '.claude', 'runs', 'hand-back-after-interrupt');
+    await mkdir(handBackRunDir, { recursive: true });
+    const handBackResult = await runHandBack(rig.root, rig.env, handBackRunDir);
+    expect(handBackResult.code, `${handBackResult.stdout}\n${handBackResult.stderr}`).toBe(0);
+    expect(await readAttemptRecord(rig.root)).toBeNull();
+  });
+});

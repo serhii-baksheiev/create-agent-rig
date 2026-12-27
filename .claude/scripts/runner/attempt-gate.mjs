@@ -9,6 +9,9 @@ import { sanitizeDiagnostic } from '../reconcile-external-prs.mjs';
 
 const COMMIT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const isCommitId = (value) => COMMIT_ID.test(value);
+const roundError = (error) => ({
+  result: 'hold', reason: 'gate-round-error', message: sanitizeDiagnostic(error?.message),
+});
 
 export const gateAttempt = async (
   { item, itemText, branch, worktree, attemptDir, defaultBranch, configPath, config, head },
@@ -47,17 +50,27 @@ export const gateAttempt = async (
   const base = fetched.stdout.trim();
   if (fetched.status !== 0 || !isCommitId(base)) return hold('gate-base-unreadable');
 
-  let runDir = null;
+  const runDir = join(attemptDir, 'gate', `round-${randomUUID()}`);
+  try {
+    mkdirSync(runDir, { recursive: true });
+  } catch (error) {
+    return finish(roundError(error));
+  }
+  // What a later start reads if this process dies during the round.
+  const running = (reviewerPid) => recordGate({ running: true, runDir, runnerPid: process.pid, reviewerPid });
+  try {
+    running(null);
+  } catch {
+    return { stop: true };
+  }
   let answer;
   try {
-    const dir = join(attemptDir, 'gate', `round-${randomUUID()}`);
-    mkdirSync(dir, { recursive: true });
-    runDir = dir;
     answer = await runGateRound({
       repoRoot: worktree, item, itemText, branch, base, head, gateRunDir: runDir, config, configPath,
+      onReviewer: running,
     });
   } catch (error) {
-    answer = { result: 'hold', reason: 'gate-round-error', message: sanitizeDiagnostic(error?.message) };
+    answer = roundError(error);
   }
   return finish(answer, runDir);
 };
