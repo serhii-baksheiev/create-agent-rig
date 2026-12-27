@@ -204,20 +204,28 @@ multi-host).
 
 The runner launches, observes and stops sessions. It does not decide verdicts,
 coverage or freshness, which remain with the existing governance contracts.
-The preview therefore does not open a PR or run a gate.
+The preview therefore does not open a PR.
 
 **RP-620, first slice.** `runner/reviewer-dispatch.mjs` runs one reviewer role
-as its own Claude process and records its answer. The runner does not call it
-yet. The token comes from `gate.claudeTokenFile` (owner decision,
-2026-12-26) — `test/template/runner-reviewer-dispatch.test.ts` (absent in a
-generated rig) › "gives the Claude executor no gate token".
+as its own Claude process and records its answer. The token comes from
+`gate.claudeTokenFile` (owner decision, 2026-12-26) —
+`test/template/runner-reviewer-dispatch.test.ts` (absent in a generated rig) ›
+"gives the Claude executor no gate token".
 
 **RP-620, gate round.** `runner/gate-round.mjs` runs one round over an
-attempt's branch with the scripts `pr-ship` uses. The runner does not call it
-yet. It launches only the reviewers the path router names. A branch that
-changes the hooks, settings, scripts or agent files a reviewer would load gets
-no round — `test/template/runner-gate-round.test.ts` (absent in a generated
+attempt's branch with the scripts `pr-ship` uses. It launches only the
+reviewers the path router names. A branch that changes the hooks, settings,
+scripts or agent files a reviewer would load gets no round — `test/template/runner-gate-round.test.ts` (absent in a generated
 rig) › "holds as gate-config-changed before any rig script starts".
+
+With `gate.enabled`, off by default, the runner starts that round after an
+attempt that completed, in the attempt's worktree. The result goes into the
+attempt record and the journal; no pull request is opened —
+`test/template/runner-gate-wiring.test.ts` (absent in a generated rig) ›
+"a ship is recorded the same way, with no pull request opened and no merge call made".
+An item from `PLAN.md` never gets past revalidation, because its line is gone
+from the finished branch — the same file ›
+"a PLAN.md item holds with a named reason before any reviewer starts".
 
 ## Decision 7 — stop conditions for the runner itself (RP-403)
 

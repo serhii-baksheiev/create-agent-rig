@@ -1,0 +1,939 @@
+import { execFile } from 'node:child_process';
+import { chmod, cp, mkdir, mkdtemp, readFile, readdir, writeFile } from 'node:fs/promises';
+import { realpathSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { afterEach, describe, expect, it } from 'vitest';
+import { gitEnv } from '../../packages/cli/src/lib/git-env.js';
+import { onlyOnDarwin, skipUnless } from '../helpers/env.js';
+import { removeFixture } from '../helpers/remove-fixture.js';
+import { stubCommand } from '../helpers/stub-command.js';
+
+/**
+ * RP-620 — with `gate.enabled`, one gate round after a completed attempt,
+ * driven through the real `runner.mjs`. A finished PLAN.md item always holds
+ * at revalidation, so the tests that need a reviewer replace that one script.
+ */
+
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+const universal = path.join(repoRoot, 'templates', 'agent-os', 'universal');
+
+const roots: string[] = [];
+afterEach(async () => {
+  while (roots.length > 0) {
+    const root = roots.pop();
+    if (root) await removeFixture(root);
+  }
+});
+
+type Result = { code: number; stdout: string; stderr: string };
+const run = promisify(execFile);
+const invoke = (cwd: string, env: NodeJS.ProcessEnv): Promise<Result> =>
+  new Promise((resolve) => {
+    execFile(
+      process.execPath,
+      ['.claude/scripts/runner/runner.mjs'],
+      { cwd, env, maxBuffer: 256 * 1024 },
+      (error, stdout, stderr) =>
+        resolve({ code: error ? ((error as { code?: number }).code ?? 1) : 0, stdout, stderr }),
+    );
+  });
+
+const fileText = async (file: string): Promise<string | null> => {
+  try {
+    return await readFile(file, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  }
+};
+
+const DOD_COMMAND = 'node -e "process.exit(0)"';
+const FAKE_INIT = { type: 'system', subtype: 'init', mcp_servers: [], tools: [] };
+const FAKE_RESULT = {
+  type: 'result',
+  subtype: 'success',
+  usage: { input_tokens: 1, output_tokens: 1 },
+  num_turns: 1,
+};
+const FAKE_CLAUDE_STREAM = `${JSON.stringify(FAKE_INIT)}\n${JSON.stringify(FAKE_RESULT)}\n`;
+
+// The one plan-md item id every fixture below uses — the first (and only)
+// `[runner-owned]` line in `PLAN.md`, which `plan-md.mjs`'s own position-based
+// id always assigns "1" (confirmed by `runner-cli.test.ts`'s own
+// `runner\/1-([0-9a-f]{8})` branch-name assertion, which this file reuses
+// rather than re-deriving a different id scheme).
+const ITEM_ID = '1';
+
+const attemptRecordPath = (root: string) =>
+  path.join(root, '.git', 'rig-runner', 'attempts', `${ITEM_ID}.json`);
+
+const readAttemptRecord = async (root: string): Promise<Record<string, unknown> | null> => {
+  const text = await fileText(attemptRecordPath(root));
+  return text === null ? null : (JSON.parse(text) as Record<string, unknown>);
+};
+
+const attemptTokenDirs = async (root: string, runDir: string): Promise<string[]> => {
+  try {
+    return await readdir(path.join(runDir, 'attempts'));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw error;
+  }
+};
+
+type JournalEvent = { kind: string; data?: Record<string, unknown>; stop?: string };
+const journalEventsBelow = async (
+  dir: string,
+): Promise<Array<{ file: string; event: JournalEvent }>> => {
+  let entries;
+  try {
+    entries = await readdir(dir, { withFileTypes: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw error;
+  }
+  const found = await Promise.all(
+    entries.map(async (entry) => {
+      const child = path.join(dir, entry.name);
+      if (entry.isDirectory()) return journalEventsBelow(child);
+      if (entry.name !== 'events.jsonl') return [];
+      const text = await readFile(child, 'utf8');
+      return text
+        .trim()
+        .split('\n')
+        .filter(Boolean)
+        .map((line) => ({ file: child, event: JSON.parse(line) as JournalEvent }));
+    }),
+  );
+  return found.flat();
+};
+
+/**
+ * The one existing, readable directory under `attemptDir` that holds `file`'s
+ * own `events.jsonl` — "a new run directory of its own under the attempt
+ * directory" (claim B6), read back rather than assumed. Throws if `attemptDir`
+ * itself is the only directory found (nothing new was created).
+ */
+const gateRunDirOf = (attemptDir: string, file: string): string => {
+  const dir = path.dirname(file);
+  if (dir === attemptDir) {
+    throw new Error(
+      `events.jsonl at ${file} sits directly in the attempt directory, not a round's own subdirectory`,
+    );
+  }
+  expect(dir.startsWith(`${attemptDir}${path.sep}`)).toBe(true);
+  // Throws if unreadable/nonexistent — the one check this helper exists for.
+  realpathSync(dir);
+  return dir;
+};
+
+/**
+ * The lines of the fake `claude` binary every gate-wiring fixture writes.
+ * `--agent <role>` on argv is a reviewer session; its absence is the attempt
+ * session (unchanged from `runner-cli.test.ts`'s own fixture). Both branches
+ * read from, or write to, only FIXED ABSOLUTE paths this function embeds as
+ * literals — never an environment variable — because `minimalChildEnv`
+ * strips everything but `PATH`/`HOME`/`TMPDIR`/`LANG`/`USER` before either
+ * child ever starts (`claude-dispatch.mjs`'s `MINIMAL_CHILD_ENV_ALLOWLIST`).
+ *
+ * `controlFile` (reviewer mode): a JSON object read fresh on every reviewer
+ * launch — `{ verdict?: 'SHIP' | 'HOLD', blockers?: object[], hang?: true }`.
+ * Absent or unreadable defaults to a clean SHIP. `hang: true` skips writing
+ * any answer at all, deletes check-run's own stdout/stderr capture files out
+ * from under its still-open fd (see the inline comment at the `hang` branch
+ * for why this is check-run's own `outputFileScan: 'failed'`, never a crash),
+ * and then hangs itself — the fixture `B9` needs to produce the unclean exit
+ * `stopClassOf` treats as `stop-runner`.
+ *
+ * `promptSeenFile` (reviewer mode, optional): the raw prompt text received on
+ * stdin, written verbatim — `B5` recovers the `base` the round used from it,
+ * since nothing else journals that value.
+ *
+ * `B5` advances the default branch from an independent clone of `origin`,
+ * never from inside the attempt's own worktree: `attribution.mjs`'s
+ * `attributeDefaultMove` reads the ATTEMPT WORKTREE's own reflog to decide
+ * whether a default-branch move is the attempt's own (→ a hold the observer
+ * never lets reach `completed`) or external (→ merely recorded). A move made
+ * from a second clone never appears in the attempt worktree's reflog, so it
+ * reads as external and the attempt still reaches `completed` — which is
+ * what `B5` needs to reach the gate round at all.
+ */
+const claudeScriptSource = ({
+  marker,
+  controlFile,
+  promptSeenFile,
+}: {
+  marker: string;
+  controlFile?: string;
+  promptSeenFile?: string;
+}): string => {
+  const lines: string[] = [];
+  lines.push(`#!${process.execPath}`);
+  lines.push("import { execFileSync } from 'node:child_process';");
+  lines.push(
+    "import { readFileSync, writeFileSync, readdirSync, statSync, renameSync, mkdirSync } from 'node:fs';",
+  );
+  lines.push("import { tmpdir } from 'node:os';");
+  lines.push("import path from 'node:path';");
+  lines.push('const argv = process.argv.slice(2);');
+  lines.push("const agentIdx = argv.indexOf('--agent');");
+  lines.push('if (agentIdx !== -1) {');
+  lines.push('  const role = argv[agentIdx + 1];');
+  lines.push('  let control = {};');
+  if (controlFile) {
+    lines.push(
+      `  try { control = JSON.parse(readFileSync(${JSON.stringify(controlFile)}, 'utf8')); } catch {}`,
+    );
+  }
+  if (promptSeenFile) {
+    lines.push("  let prompt = '';");
+    lines.push("  try { prompt = readFileSync(0, 'utf8'); } catch {}");
+    lines.push(`  try { writeFileSync(${JSON.stringify(promptSeenFile)}, prompt); } catch {}`);
+  }
+  lines.push('  if (control.hang) {');
+  // `check-run.mjs` captures its DIRECT child's stdout/stderr to two files
+  // under `os.tmpdir()`, named `check-run-<pid>-<rand>-std{out,err}.tmp`.
+  // Its own survivor scan (`findOutputHolders`) first re-`lstat`s each
+  // capture path and compares `dev`/`ino` against the still-open fd
+  // (`inodeMatches`) before ever running `lsof` — a real "process left a
+  // survivor holding the file" is only ONE way to fail that; this fixture
+  // uses a far more reliable one the same code path treats identically:
+  // atomically replacing the capture file's directory entry with a
+  // DIFFERENT file at the same path, out from under check-run's still-open
+  // fd. `rename` is atomic, so the path never goes missing — a plain
+  // `unlink` was tried first and discarded: it made check-run's OWN later
+  // cleanup unlink of that now-gone path throw uncaught (crashing the
+  // check before it could even write the record this fixture needs). After
+  // the swap, `inodeMatches` sees a real file at the path whose `dev`/`ino`
+  // no longer match the fd's — a clean mismatch, not a thrown exception —
+  // so `findOutputHolders` reports `scan: 'failed'`. That alone makes
+  // `outputFileScan !== 'complete'`, which `stopClassOf` (by its own
+  // ALLOW-list, not deny-list, design: "anything missing, malformed or
+  // merely unrecognised stops the runner") reads as `action: 'stop-runner'`
+  // on its own — without needing any process to out-survive check-run's
+  // own grace-then-SIGKILL reap, which succeeds against an ordinary child
+  // regardless of how it is spawned and would otherwise race this fixture
+  // against that 1-second reap loop every run.
+  lines.push('    try {');
+  lines.push('      const dir = tmpdir();');
+  lines.push(
+    '      const names = readdirSync(dir).filter((n) => /^check-run-\\d+-[0-9a-f]+-std(out|err)\\.tmp$/.test(n));',
+  );
+  lines.push('      const newest = names');
+  lines.push('        .map((n) => ({ n, mtime: statSync(path.join(dir, n)).mtimeMs }))');
+  lines.push('        .sort((a, b) => b.mtime - a.mtime);');
+  lines.push('      for (const { n } of newest.slice(0, 2)) {');
+  lines.push('        const target = path.join(dir, n);');
+  lines.push("        const swap = target + '.swap';");
+  lines.push("        writeFileSync(swap, 'swapped');");
+  lines.push('        renameSync(swap, target);');
+  lines.push('      }');
+  lines.push('    } catch {}');
+  lines.push('    setInterval(function () {}, 1000);');
+  lines.push('  } else {');
+  lines.push("    const roleText = readFileSync('.claude/agents/' + role + '.md', 'utf8');");
+  lines.push('    const modelMatch = /model:\\s*(\\S+)/.exec(roleText);');
+  lines.push("    const model = modelMatch ? modelMatch[1] : 'unknown';");
+  lines.push(
+    "    const head = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();",
+  );
+  lines.push("    const verdict = control.verdict === undefined ? 'SHIP' : control.verdict;");
+  lines.push('    const blockers = control.blockers === undefined ? [] : control.blockers;');
+  lines.push(
+    '    const verdictBlock = { gate: role, verdict: verdict, blockers: blockers, advisories: [], evidence: [], headSha: head };',
+  );
+  lines.push('    const fence = String.fromCharCode(96, 96, 96);');
+  lines.push(
+    "    const text = 'Reviewed.\\n' + fence + 'json\\n' + JSON.stringify(verdictBlock) + '\\n' + fence + '\\n';",
+  );
+  lines.push(
+    '    const init = { type: "system", subtype: "init", mcp_servers: [], tools: [], model: model };',
+  );
+  lines.push(
+    '    const resultEvt = { type: "result", subtype: "success", is_error: false, result: text, usage: { input_tokens: 1, output_tokens: 1 } };',
+  );
+  lines.push(
+    '    process.stdout.write(JSON.stringify(init) + "\\n" + JSON.stringify(resultEvt) + "\\n");',
+  );
+  lines.push('  }');
+  lines.push('} else {');
+  lines.push(`  writeFileSync(${JSON.stringify(marker)}, 'called');`);
+  lines.push(`  process.stdout.write(${JSON.stringify(FAKE_CLAUDE_STREAM)});`);
+  lines.push("  const plan = readFileSync('PLAN.md', 'utf8').split('\\n');");
+  lines.push('  const selected = plan.findIndex((line) => /\\[runner-owned\\]/i.test(line));');
+  lines.push('  if (selected >= 0) plan.splice(selected, 1);');
+  lines.push("  writeFileSync('PLAN.md', plan.join('\\n'));");
+  lines.push("  writeFileSync('runner-change.txt', 'completed\\n');");
+  lines.push("  execFileSync('git', ['add', 'PLAN.md', 'runner-change.txt']);");
+  lines.push("  execFileSync('git', ['commit', '-m', 'runner fixture']);");
+  lines.push("  execFileSync('git', ['push', 'origin', 'HEAD']);");
+  lines.push('}');
+  lines.push('');
+  return lines.join('\n');
+};
+
+const STUB_REVALIDATE_SOURCE = [
+  `#!${process.execPath}`,
+  "process.stdout.write('revalidate BEFORE_PR: stub continue\\n');",
+  'process.exit(0);',
+  '',
+].join('\n');
+
+type FixtureOptions = {
+  gate?: Record<string, unknown>;
+  dodCommands?: string[];
+  stubRevalidate?: boolean;
+  directoryPrefix?: string;
+};
+
+/**
+ * One disposable git fixture: `root` is the main checkout, pushed to a bare
+ * `origin`, with a single `[runner-owned]` plan item. `gate` is merged into
+ * `.claude/runner.json` as the `gate` key (omit for a gate-disabled fixture).
+ */
+const fixture = async ({
+  gate,
+  dodCommands = [DOD_COMMAND],
+  stubRevalidate = false,
+  directoryPrefix = 'runner-gate-wiring-',
+}: FixtureOptions = {}) => {
+  const root = await mkdtemp(path.join(tmpdir(), directoryPrefix));
+  roots.push(root);
+  await run('git', ['init', '-q', root], { env: gitEnv() });
+  await cp(path.join(universal, '.claude'), path.join(root, '.claude'), { recursive: true });
+  await writeFile(
+    path.join(root, 'PLAN.md'),
+    '## Agent queue\n- ship runner fixture [runner-owned]\n\n## Operator queue\n',
+    'utf8',
+  );
+  // decision-router.mjs refuses to route at all without a declared
+  // `elevated-paths` block somewhere it reads (AGENTS.md or a rule file) —
+  // same fixture convention runner-gate-round.test.ts uses.
+  await writeFile(
+    path.join(root, 'AGENTS.md'),
+    '# fixture\n\n```elevated-paths\ninfra/\n```\n',
+    'utf8',
+  );
+  // `timeoutS`/`graceS` bound the reviewer launch `check-run.mjs` wraps
+  // (gate-round.mjs reads them flat, off this same runner config — not
+  // nested under `gate`); without them `check-run.mjs`'s own `Number(...)`
+  // parse of an absent flag value fails and it enforces no timeout at all,
+  // which is fatal to B9's hanging-reviewer fixture.
+  const runnerConfig: Record<string, unknown> = {
+    permissionMode: 'auto',
+    maxTurns: 1,
+    timeoutS: 5,
+    graceS: 2,
+  };
+  if (gate !== undefined) runnerConfig.gate = gate;
+  await writeFile(path.join(root, '.claude', 'runner.json'), JSON.stringify(runnerConfig), 'utf8');
+  // `items` scope — P8 refuses dispatch without one for a `[runner-owned]`
+  // item; `**` matches every path, exactly as `runner-cli.test.ts`'s own
+  // fixture defaults to.
+  const configured = JSON.parse(
+    await readFile(path.join(root, '.claude', 'runner.json'), 'utf8'),
+  ) as Record<string, unknown>;
+  configured.items = { 'ship runner fixture': { scope: ['**'] } };
+  await writeFile(path.join(root, '.claude', 'runner.json'), JSON.stringify(configured), 'utf8');
+
+  if (stubRevalidate) {
+    await writeFile(
+      path.join(root, '.claude', 'scripts', 'revalidate.mjs'),
+      STUB_REVALIDATE_SOURCE,
+      'utf8',
+    );
+  }
+
+  await writeFile(
+    path.join(root, '.claude', 'hooks', 'dod-checks.json'),
+    `${JSON.stringify(dodCommands)}\n`,
+  );
+  await writeFile(path.join(root, 'baseline.txt'), 'baseline\n', 'utf8');
+  await run('git', ['-C', root, 'config', 'user.name', 'Gate wiring fixture'], { env: gitEnv() });
+  await run('git', ['-C', root, 'config', 'user.email', 'gate-wiring-fixture@example.invalid'], {
+    env: gitEnv(),
+  });
+  await run('git', ['-C', root, 'add', '.'], { env: gitEnv() });
+  await run('git', ['-C', root, 'commit', '-qm', 'baseline'], { env: gitEnv() });
+  const origin = path.join(root, 'origin.git');
+  await run('git', ['init', '--bare', '-q', origin], { env: gitEnv() });
+  await run('git', ['-C', root, 'remote', 'add', 'origin', origin], { env: gitEnv() });
+  await run('git', ['-C', root, 'push', '-u', 'origin', 'HEAD'], { env: gitEnv() });
+  const originDefault = (
+    await run('git', ['--git-dir', origin, 'symbolic-ref', '--short', 'HEAD'], { env: gitEnv() })
+  ).stdout.trim();
+
+  const runDir = path.join(root, '.claude', 'runs', 'cli');
+  await mkdir(runDir, { recursive: true });
+  const marker = path.join(root, 'claude-invoked');
+  const bin = path.join(root, 'bin');
+  await mkdir(bin);
+
+  return {
+    root,
+    runDir,
+    marker,
+    origin,
+    originDefault,
+    bin,
+    env: {
+      ...process.env,
+      HOME: path.join(root, 'home'),
+      USERPROFILE: path.join(root, 'home'),
+      PATH: `${bin}${path.delimiter}${process.env.PATH ?? ''}`,
+      RIG_RUN_DIR: runDir,
+    },
+  };
+};
+
+/** Writes `source` as the fixture's `claude` binary. */
+const installClaude = async (bin: string, source: string) => {
+  const file = path.join(bin, 'claude');
+  await writeFile(file, source, 'utf8');
+  await chmod(file, 0o755);
+};
+
+/** A `gh` stub reporting no known GitHub host — reused verbatim from `runner-cli.test.ts`'s own fixture, which already proves it lets `duplicate-work.mjs` answer clean. */
+const noGithubHostStub = () =>
+  stubCommand(
+    'gh',
+    "process.stderr.write('none of the git remotes configured for this repository point to a known GitHub host\\n'); return { exitCode: 1 };",
+  );
+
+const invokeWithGh = async (root: string, env: NodeJS.ProcessEnv, bin: string): Promise<Result> => {
+  const gh = await noGithubHostStub();
+  try {
+    return await invoke(root, {
+      ...env,
+      ...gh.env,
+      PATH: `${bin}${path.delimiter}${gh.bin}${path.delimiter}${process.env.PATH ?? ''}`,
+    });
+  } finally {
+    gh.restore();
+  }
+};
+
+const theOneAttemptTokenDir = async (root: string, runDir: string): Promise<string> => {
+  const dirs = await attemptTokenDirs(root, runDir);
+  expect(dirs, 'expected exactly one attempt directory').toHaveLength(1);
+  return path.join(runDir, 'attempts', dirs[0]!);
+};
+
+describe('RP-620 — gate wiring, one round after a completed attempt', () => {
+  it('without gate.enabled, no gate process starts; the record and journal are exactly as today', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    const rig = await fixture();
+    await installClaude(rig.bin, claudeScriptSource({ marker: rig.marker }));
+
+    const result = await invokeWithGh(rig.root, rig.env, rig.bin);
+    expect(result.code, `${result.stdout}\n${result.stderr}`).toBe(0);
+    expect(await fileText(rig.marker)).toBe('called');
+
+    const record = await readAttemptRecord(rig.root);
+    expect(record).not.toBeNull();
+    expect(record!.terminal).toMatchObject({ outcome: { outcome: 'completed' } });
+    expect(record).not.toHaveProperty('gate');
+
+    const allEvents = await journalEventsBelow(rig.runDir);
+    expect(allEvents.some(({ event }) => event.kind.startsWith('gate'))).toBe(false);
+    expect(allEvents.some(({ event }) => event.kind === 'reviewer-fan-out')).toBe(false);
+    // No reviewer agent directory was ever read — the attempt worktree never
+    // needed one, and no review worktree exists anywhere under the root's
+    // own worktrees directory beyond the attempt's own.
+    const worktreeNames = await readdir(path.join(rig.root, '.claude', 'worktrees'));
+    expect(worktreeNames).toHaveLength(1);
+  });
+
+  it('a completed attempt with gate.enabled:true starts one round for the head the observer verified', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    const rig = await fixture({ gate: { enabled: true } });
+    await installClaude(rig.bin, claudeScriptSource({ marker: rig.marker }));
+
+    const result = await invokeWithGh(rig.root, rig.env, rig.bin);
+    expect(result.code, `${result.stdout}\n${result.stderr}`).toBe(0);
+
+    const record = await readAttemptRecord(rig.root);
+    expect(record).not.toBeNull();
+    expect(record!.terminal).toMatchObject({ outcome: { outcome: 'completed' } });
+    expect(record).toHaveProperty('gate');
+    const gate = record!.gate as Record<string, unknown>;
+    expect(gate).toHaveProperty('head');
+    expect(gate).toHaveProperty('result');
+    expect(gate).toHaveProperty('reason');
+
+    const attemptDir = await theOneAttemptTokenDir(rig.root, rig.runDir);
+    const allEvents = await journalEventsBelow(attemptDir);
+    expect(
+      allEvents.some(({ event }) => event.kind === 'revalidation'),
+      'the round reached its revalidation step at all',
+    ).toBe(true);
+  });
+
+  it('an attempt that does not complete starts no round', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    const rig = await fixture({ gate: { enabled: true } });
+    // A failing DoD check keeps the outcome from ever being 'completed'.
+    await writeFile(
+      path.join(rig.root, '.claude', 'hooks', 'dod-checks.json'),
+      `${JSON.stringify(['node -e "process.exit(1)"'])}\n`,
+    );
+    await run('git', ['-C', rig.root, 'add', '.claude/hooks/dod-checks.json'], { env: gitEnv() });
+    await run('git', ['-C', rig.root, 'commit', '-qm', 'failing dod'], { env: gitEnv() });
+    await run('git', ['-C', rig.root, 'push', 'origin', 'HEAD'], { env: gitEnv() });
+    await installClaude(rig.bin, claudeScriptSource({ marker: rig.marker }));
+
+    const result = await invokeWithGh(rig.root, rig.env, rig.bin);
+    expect(result.code, `${result.stdout}\n${result.stderr}`).toBe(0);
+
+    // A `checks-failed` outcome already releases the attempt record today
+    // (so the item can be retried) — this fixture pins that existing
+    // behaviour rather than assuming the record survives. Either way, no
+    // `gate` field and no gate-only journal event may appear: a round never
+    // starts for an attempt that never reached `completed`.
+    const record = await readAttemptRecord(rig.root);
+    if (record !== null) {
+      expect(record.terminal).not.toMatchObject({ outcome: { outcome: 'completed' } });
+      expect(record).not.toHaveProperty('gate');
+    }
+    const attemptDir = await theOneAttemptTokenDir(rig.root, rig.runDir);
+    const allEvents = await journalEventsBelow(attemptDir);
+    expect(allEvents.some(({ event }) => event.kind === 'revalidation')).toBe(false);
+    expect(allEvents.some(({ event }) => event.kind === 'gate-terminal')).toBe(false);
+  });
+
+  it('the branch, pushed without -u, gets its upstream set before the round reaches its own checkout checks', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    const rig = await fixture({ gate: { enabled: true } });
+    // The fixture's own attempt-branch push carries no `-u` — matching
+    // `runCliAttempt`'s real push. Confirmed
+    // below by reading `branch.<name>.remote` AFTER the run, which an
+    // unpushed-upstream branch never has to begin with.
+    await installClaude(rig.bin, claudeScriptSource({ marker: rig.marker }));
+
+    const result = await invokeWithGh(rig.root, rig.env, rig.bin);
+    expect(result.code, `${result.stdout}\n${result.stderr}`).toBe(0);
+
+    const record = await readAttemptRecord(rig.root);
+    const branch = record!.branch as string;
+    const attemptDir = await theOneAttemptTokenDir(rig.root, rig.runDir);
+    const worktree = path.join(
+      rig.root,
+      '.claude',
+      'worktrees',
+      path.basename(record!.worktree as string),
+    );
+
+    const upstream = await run('git', ['-C', worktree, 'config', `branch.${branch}.remote`], {
+      env: gitEnv(),
+    }).catch((error: { stdout?: string }) => ({ stdout: error.stdout ?? '' }));
+    expect(upstream.stdout.trim(), 'the round wiring must set the branch upstream to origin').toBe(
+      'origin',
+    );
+
+    // Reaching the revalidation hold rather than holding at
+    // gate-round's own `--check` step is itself proof the upstream-missing
+    // failure `checkoutIsShippable` would otherwise report never happened.
+    const allEvents = await journalEventsBelow(attemptDir);
+    expect(allEvents.some(({ event }) => event.kind === 'revalidation')).toBe(true);
+    const gate = (record as Record<string, unknown>).gate as Record<string, unknown> | undefined;
+    expect(gate?.reason).not.toBe('gate-round-failed');
+  });
+
+  it('a worktree dirtied by a DoD check after the outside checks holds the round, without being cleaned', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    const rig = await fixture({
+      gate: { enabled: true },
+      dodCommands: [
+        DOD_COMMAND,
+        "node -e \"require('fs').writeFileSync('dirty-marker.txt', 'dirty')\"",
+      ],
+    });
+    await installClaude(rig.bin, claudeScriptSource({ marker: rig.marker }));
+
+    const result = await invokeWithGh(rig.root, rig.env, rig.bin);
+    expect(result.code, `${result.stdout}\n${result.stderr}`).toBe(0);
+
+    const record = await readAttemptRecord(rig.root);
+    expect(record!.terminal).toMatchObject({ outcome: { outcome: 'completed' } });
+    const worktree = path.join(
+      rig.root,
+      '.claude',
+      'worktrees',
+      path.basename(record!.worktree as string),
+    );
+    // Never cleaned or reset: the file the DoD check left behind is still
+    // there, untracked, exactly as the check left it.
+    expect(await fileText(path.join(worktree, 'dirty-marker.txt'))).toBe('dirty');
+    const status = await run('git', ['-C', worktree, 'status', '--porcelain'], { env: gitEnv() });
+    expect(status.stdout).toContain('dirty-marker.txt');
+
+    const gate = record!.gate as Record<string, unknown>;
+    expect(['checkout-dirty', 'gate-worktree-dirty']).toContain(gate.reason);
+  });
+
+  it('a head moved by a DoD check after the outside checks holds the round, without being reset', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    const rig = await fixture({
+      gate: { enabled: true },
+      dodCommands: [DOD_COMMAND, "git commit --allow-empty -m 'moved by a dod check'"],
+    });
+    await installClaude(rig.bin, claudeScriptSource({ marker: rig.marker }));
+
+    const result = await invokeWithGh(rig.root, rig.env, rig.bin);
+    expect(result.code, `${result.stdout}\n${result.stderr}`).toBe(0);
+
+    const record = await readAttemptRecord(rig.root);
+    expect(record!.terminal).toMatchObject({ outcome: { outcome: 'completed' } });
+    const worktree = path.join(
+      rig.root,
+      '.claude',
+      'worktrees',
+      path.basename(record!.worktree as string),
+    );
+    const currentHead = (
+      await run('git', ['-C', worktree, 'rev-parse', 'HEAD'], { env: gitEnv() })
+    ).stdout.trim();
+    const pushedHead = (
+      await run('git', ['--git-dir', rig.origin, 'rev-parse', `refs/heads/${record!.branch}`], {
+        env: gitEnv(),
+      })
+    ).stdout.trim();
+    // Never reset: the local worktree's HEAD is still the moved commit, not
+    // the pushed head the round was asked to review.
+    expect(currentHead).not.toBe(pushedHead);
+
+    const gate = record!.gate as Record<string, unknown>;
+    expect(['checkout-mismatch', 'gate-head-moved']).toContain(gate.reason);
+  });
+
+  it('the round gets its own, existing, readable run directory under the attempt directory', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    const rig = await fixture({ gate: { enabled: true } });
+    await installClaude(rig.bin, claudeScriptSource({ marker: rig.marker }));
+
+    const result = await invokeWithGh(rig.root, rig.env, rig.bin);
+    expect(result.code, `${result.stdout}\n${result.stderr}`).toBe(0);
+
+    const attemptDir = await theOneAttemptTokenDir(rig.root, rig.runDir);
+    const found = await journalEventsBelow(attemptDir);
+    const revalidationEntry = found.find(({ event }) => event.kind === 'revalidation');
+    expect(
+      revalidationEntry,
+      'expected a revalidation event under the attempt directory',
+    ).toBeDefined();
+    const gateRunDir = gateRunDirOf(attemptDir, revalidationEntry!.file);
+    expect(gateRunDir).not.toBe(attemptDir);
+  });
+
+  it('a hold keeps the attempt terminal completed, journals a gate-terminal event, keeps the record, and still allows hand-back', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    const rig = await fixture({ gate: { enabled: true } });
+    await installClaude(rig.bin, claudeScriptSource({ marker: rig.marker }));
+
+    const result = await invokeWithGh(rig.root, rig.env, rig.bin);
+    expect(result.code, `${result.stdout}\n${result.stderr}`).toBe(0);
+
+    const record = await readAttemptRecord(rig.root);
+    expect(record!.terminal).toMatchObject({ outcome: { outcome: 'completed' } });
+    const gate = record!.gate as Record<string, unknown>;
+    expect(gate.result).toBe('hold');
+
+    const allEvents = await journalEventsBelow(rig.runDir);
+    expect(
+      allEvents.some(({ event }) => event.kind === 'gate-terminal'),
+      'expected a separate gate-terminal journal event, never folded into attempt-terminal',
+    ).toBe(true);
+
+    // The record is retained — not released — by the hold.
+    expect(await readAttemptRecord(rig.root)).not.toBeNull();
+
+    // A fresh run directory: hand-back writes its own native journal, never
+    // the loop's own run-dir (already carries that run's end marker).
+    const handBackRunDir = path.join(rig.root, '.claude', 'runs', 'hand-back');
+    await mkdir(handBackRunDir, { recursive: true });
+    const handBackResult = await new Promise<Result>((resolve) => {
+      execFile(
+        process.execPath,
+        ['.claude/scripts/runner/runner.mjs', 'hand-back', ITEM_ID],
+        { cwd: rig.root, env: { ...rig.env, RIG_RUN_DIR: handBackRunDir }, maxBuffer: 256 * 1024 },
+        (error, stdout, stderr) =>
+          resolve({ code: error ? ((error as { code?: number }).code ?? 1) : 0, stdout, stderr }),
+      );
+    });
+    expect(handBackResult.code, `${handBackResult.stdout}\n${handBackResult.stderr}`).toBe(0);
+    expect(await readAttemptRecord(rig.root)).toBeNull();
+  });
+
+  it('a ship is recorded the same way, with no pull request opened and no merge call made', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    const rig = await fixture({ gate: { enabled: true }, stubRevalidate: true });
+    const controlFile = path.join(rig.root, 'gate-control.json');
+    await writeFile(controlFile, JSON.stringify({ verdict: 'SHIP' }), 'utf8');
+    await installClaude(rig.bin, claudeScriptSource({ marker: rig.marker, controlFile }));
+
+    const prMarker = path.join(rig.root, 'gh-pr-create-called');
+    const gh = await stubCommand(
+      'gh',
+      `if (args[1] === 'create') { require('fs').writeFileSync(${JSON.stringify(prMarker)}, 'called'); return { exitCode: 0, stdout: 'https://example.invalid/pr/1\\n' }; } ` +
+        "process.stderr.write('none of the git remotes configured for this repository point to a known GitHub host\\n'); return { exitCode: 1 };",
+    );
+    let result: Result;
+    try {
+      result = await invoke(rig.root, {
+        ...rig.env,
+        ...gh.env,
+        PATH: `${rig.bin}${path.delimiter}${gh.bin}${path.delimiter}${process.env.PATH ?? ''}`,
+      });
+    } finally {
+      gh.restore();
+    }
+    expect(result.code, `${result.stdout}\n${result.stderr}`).toBe(0);
+
+    const record = await readAttemptRecord(rig.root);
+    expect(record!.terminal).toMatchObject({ outcome: { outcome: 'completed' } });
+    const gate = record!.gate as Record<string, unknown>;
+    expect(gate.result, JSON.stringify(gate)).toBe('ship');
+
+    expect(await fileText(prMarker)).toBeNull();
+  });
+
+  it("the round's base is the default branch's freshly fetched origin head, not the attempt's starting commit", async (ctx) => {
+    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    const rig = await fixture({ gate: { enabled: true }, stubRevalidate: true });
+    const controlFile = path.join(rig.root, 'gate-control.json');
+    const promptSeenFile = path.join(rig.root, 'reviewer-prompt-seen.txt');
+    await writeFile(controlFile, JSON.stringify({ verdict: 'SHIP' }), 'utf8');
+    await installClaude(
+      rig.bin,
+      claudeScriptSource({ marker: rig.marker, controlFile, promptSeenFile }),
+    );
+
+    const startingHead = (
+      await run('git', ['-C', rig.root, 'rev-parse', 'HEAD'], { env: gitEnv() })
+    ).stdout.trim();
+
+    // Advance the default branch from an INDEPENDENT clone of `origin` —
+    // never the main checkout and never the attempt's own worktree — so
+    // `attribution.mjs` reads this move as external (not the attempt's own,
+    // which would hold) and `rig.root`'s own local ref to the default
+    // branch is left exactly where it was at acquire time. Only the gate
+    // round's own fresh fetch, done later from the attempt's worktree,
+    // ever learns about this move.
+    const otherClone = await mkdtemp(path.join(tmpdir(), 'runner-gate-wiring-other-clone-'));
+    roots.push(otherClone);
+    await run('git', ['clone', '-q', rig.origin, otherClone], { env: gitEnv() });
+    await run('git', ['-C', otherClone, 'config', 'user.name', 'Other clone'], { env: gitEnv() });
+    await run('git', ['-C', otherClone, 'config', 'user.email', 'other-clone@example.invalid'], {
+      env: gitEnv(),
+    });
+    await writeFile(path.join(otherClone, 'main-advance.txt'), 'advanced\n', 'utf8');
+    await run('git', ['-C', otherClone, 'add', 'main-advance.txt'], { env: gitEnv() });
+    await run('git', ['-C', otherClone, 'commit', '-qm', 'advance main'], { env: gitEnv() });
+    await run('git', ['-C', otherClone, 'push', 'origin', `HEAD:${rig.originDefault}`], {
+      env: gitEnv(),
+    });
+
+    const result = await invokeWithGh(rig.root, rig.env, rig.bin);
+    expect(result.code, `${result.stdout}\n${result.stderr}`).toBe(0);
+
+    const advancedDefaultHead = (
+      await run('git', ['--git-dir', rig.origin, 'rev-parse', `refs/heads/${rig.originDefault}`], {
+        env: gitEnv(),
+      })
+    ).stdout.trim();
+    expect(advancedDefaultHead).not.toBe(startingHead);
+
+    const prompt = await fileText(promptSeenFile);
+    expect(prompt, 'expected the reviewer to have been launched at all').not.toBeNull();
+    const match = /merge base with (\S+) in this checkout/.exec(prompt!);
+    expect(match, prompt!).not.toBeNull();
+    const seenBase = match![1];
+    expect(seenBase).toMatch(/^[0-9a-f]{40}$/);
+    expect(seenBase).toBe(advancedDefaultHead);
+    expect(seenBase).not.toBe(startingHead);
+  });
+
+  it('a round that answers stop (reviewer processes left behind) stops the runner before the next item', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    const rig = await fixture({ gate: { enabled: true }, stubRevalidate: true });
+    // Two runner-owned items, so "stops before the next item" is observable.
+    await writeFile(
+      path.join(rig.root, 'PLAN.md'),
+      '## Agent queue\n- ship runner fixture [runner-owned]\n' +
+        '- a second runner-owned item [runner-owned]\n\n## Operator queue\n',
+      'utf8',
+    );
+    const configured = JSON.parse(
+      await readFile(path.join(rig.root, '.claude', 'runner.json'), 'utf8'),
+    ) as Record<string, unknown>;
+    (configured as { items: Record<string, unknown> }).items = {
+      'ship runner fixture': { scope: ['**'] },
+      'a second runner-owned item': { scope: ['**'] },
+    };
+    configured.maxAttemptsPerRun = 2;
+    await writeFile(
+      path.join(rig.root, '.claude', 'runner.json'),
+      JSON.stringify(configured),
+      'utf8',
+    );
+    await run('git', ['-C', rig.root, 'add', '.'], { env: gitEnv() });
+    await run('git', ['-C', rig.root, 'commit', '-qm', 'two items'], { env: gitEnv() });
+    await run('git', ['-C', rig.root, 'push', 'origin', 'HEAD'], { env: gitEnv() });
+
+    const controlFile = path.join(rig.root, 'gate-control.json');
+    await writeFile(controlFile, JSON.stringify({ hang: true }), 'utf8');
+    await installClaude(rig.bin, claudeScriptSource({ marker: rig.marker, controlFile }));
+
+    const result = await invokeWithGh(rig.root, rig.env, rig.bin);
+    expect(result.code, `${result.stdout}\n${result.stderr}`).toBe(0);
+
+    const record = await readAttemptRecord(rig.root);
+    expect(record!.terminal).toMatchObject({ outcome: { outcome: 'completed' } });
+    const gate = record!.gate as Record<string, unknown>;
+    expect(gate.result).toBe('hold');
+    expect(String(gate.reason)).toMatch(/survivor/);
+
+    // The second item was never attempted: its plan-md line is still there,
+    // and no second attempt record exists.
+    const plan = await fileText(path.join(rig.root, 'PLAN.md'));
+    expect(plan).toContain('a second runner-owned item');
+    const secondRecord = await fileText(
+      path.join(rig.root, '.git', 'rig-runner', 'attempts', '2.json'),
+    );
+    expect(secondRecord).toBeNull();
+  }, 30_000);
+
+  it('a PLAN.md item holds with a named reason before any reviewer starts', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    const rig = await fixture({ gate: { enabled: true } });
+    await installClaude(rig.bin, claudeScriptSource({ marker: rig.marker }));
+
+    const result = await invokeWithGh(rig.root, rig.env, rig.bin);
+    expect(result.code, `${result.stdout}\n${result.stderr}`).toBe(0);
+
+    const record = await readAttemptRecord(rig.root);
+    const gate = record!.gate as Record<string, unknown>;
+    expect(gate.result).toBe('hold');
+    expect(typeof gate.reason).toBe('string');
+    expect((gate.reason as string).length).toBeGreaterThan(0);
+
+    // No reviewer ever ran: no `.claude/agents` directory was read from a
+    // review worktree, and no `reviewer-fan-out` decision was journalled.
+    const attemptDir = await theOneAttemptTokenDir(rig.root, rig.runDir);
+    const allEvents = await journalEventsBelow(attemptDir);
+    expect(allEvents.some(({ event }) => event.kind === 'reviewer-fan-out')).toBe(false);
+    const worktreeNames = await readdir(path.join(rig.root, '.claude', 'worktrees'));
+    // Only the attempt's own worktree — no review worktree was ever added.
+    expect(worktreeNames).toHaveLength(1);
+  });
+
+  it('the kill switch stops the runner before the round starts', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    const rig = await fixture({ gate: { enabled: true } });
+    await writeFile(
+      path.join(rig.root, 'PLAN.md'),
+      '## Agent queue\n- ship runner fixture [runner-owned]\n' +
+        '- a second runner-owned item [runner-owned]\n\n## Operator queue\n',
+      'utf8',
+    );
+    const configured = JSON.parse(
+      await readFile(path.join(rig.root, '.claude', 'runner.json'), 'utf8'),
+    ) as Record<string, unknown>;
+    configured.items = {
+      'ship runner fixture': { scope: ['**'] },
+      'a second runner-owned item': { scope: ['**'] },
+    };
+    configured.maxAttemptsPerRun = 2;
+    await writeFile(
+      path.join(rig.root, '.claude', 'runner.json'),
+      JSON.stringify(configured),
+      'utf8',
+    );
+    await run('git', ['-C', rig.root, 'add', '.'], { env: gitEnv() });
+    await run('git', ['-C', rig.root, 'commit', '-qm', 'two items'], { env: gitEnv() });
+    await run('git', ['-C', rig.root, 'push', 'origin', 'HEAD'], { env: gitEnv() });
+
+    // The brake, armed as part of the attempt session's own last act — so it
+    // is in place by the time the wiring checks it, right after the
+    // attempt completes, before it would start the round.
+    const stopFlagDir = path.join(rig.root, 'home', '.claude');
+    const stopFlagPath = path.join(stopFlagDir, '__PROJECT_NAME__-loop-STOP');
+    const source = claudeScriptSource({ marker: rig.marker }).split('\n');
+    const armIndex = source.findIndex((line) =>
+      line.includes('writeFileSync(' + JSON.stringify(rig.marker)),
+    );
+    source.splice(
+      armIndex,
+      0,
+      `  mkdirSync(${JSON.stringify(stopFlagDir)}, { recursive: true });`,
+      `  writeFileSync(${JSON.stringify(stopFlagPath)}, '');`,
+    );
+    await installClaude(rig.bin, source.join('\n'));
+
+    const result = await invokeWithGh(rig.root, rig.env, rig.bin);
+    expect(result.code, `${result.stdout}\n${result.stderr}`).toBe(0);
+
+    const record = await readAttemptRecord(rig.root);
+    expect(record!.terminal).toMatchObject({ outcome: { outcome: 'completed' } });
+    // No round ran at all: the kill switch, checked before the round starts,
+    // never let the wiring reach `runGateRound`.
+    expect(record).not.toHaveProperty('gate');
+
+    const plan = await fileText(path.join(rig.root, 'PLAN.md'));
+    expect(plan).toContain('a second runner-owned item');
+    const secondRecord = await fileText(
+      path.join(rig.root, '.git', 'rig-runner', 'attempts', '2.json'),
+    );
+    expect(secondRecord).toBeNull();
+  });
+
+  it("the upstream-setting git call the round's wiring adds is bounded by the shared git timeout constant", async (ctx) => {
+    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    const rig = await fixture({ gate: { enabled: true } });
+    await installClaude(rig.bin, claudeScriptSource({ marker: rig.marker }));
+
+    const realGit = (await run('which', ['git'])).stdout.trim();
+    const gitBinDir = path.join(rig.root, 'git-bin');
+    await mkdir(gitBinDir);
+    // Passes every call through to the real git unchanged, except a
+    // `branch --set-upstream-to=...` call, which this slice's own wiring is
+    // the only call site that can ever make (no other existing git call in
+    // runner.mjs sets an upstream) — that one hangs forever, so the test can
+    // tell a bounded timeout from an unbounded wait.
+    await writeFile(
+      path.join(gitBinDir, 'git'),
+      `#!${process.execPath}\n` +
+        `import { spawnSync } from 'node:child_process';\n` +
+        `const argv = process.argv.slice(2);\n` +
+        `const isSetUpstream = argv.some((a) => a.startsWith('--set-upstream-to'));\n` +
+        `if (isSetUpstream) {\n` +
+        `  setTimeout(() => {}, 60000);\n` +
+        `} else {\n` +
+        `  const result = spawnSync(${JSON.stringify(realGit)}, argv, { stdio: 'inherit' });\n` +
+        `  process.exit(result.status ?? 1);\n` +
+        `}\n`,
+      'utf8',
+    );
+    await chmod(path.join(gitBinDir, 'git'), 0o755);
+
+    const started = Date.now();
+    const result = await invokeWithGh(
+      rig.root,
+      { ...rig.env, RIG_GIT_CHILD_TIMEOUT_MS: '3000' },
+      `${gitBinDir}${path.delimiter}${rig.bin}`,
+    );
+    const elapsedMs = Date.now() - started;
+    // The same signal every other gate test in this file uses: the CLI
+    // completes, even though one attempt's own gate round hit a bounded,
+    // failed git call — it must never be what makes the WHOLE invocation
+    // hang or exit abnormally.
+    expect(result.code, `${result.stdout}\n${result.stderr}`).toBe(0);
+    expect(
+      elapsedMs,
+      'a bounded git call should fail within a few seconds, not hang for the full 60s the stub sleeps',
+    ).toBeLessThan(15_000);
+  }, 30_000);
+});

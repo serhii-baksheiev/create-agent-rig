@@ -672,3 +672,42 @@ describe('RP-619 r4 S3 — the attempt store never follows a symlinked ancestor'
     expect.soft(existsSync(realRecordPath)).toBe(true);
   });
 });
+
+describe('recordGate', () => {
+  const first = {
+    item: 'IT-9',
+    token: 'winner-token',
+    baseSha: 'x',
+    branch: 'runner/x',
+    worktree: '/tmp/x',
+    now: '2026-01-01T00:00:00.000Z',
+  };
+
+  it('adds the round result and keeps the rest of the record', async () => {
+    const { acquire, readRecord, recordGate } = await load();
+    const commonDir = await newStore();
+    acquire({ commonDir, ...first });
+    const before = readRecord(commonDir, 'IT-9').record;
+    const gate = { round: 1, result: 'ship' };
+    recordGate({ commonDir, item: 'IT-9', token: 'winner-token', gate });
+    expect(readRecord(commonDir, 'IT-9').record).toEqual({ ...before, gate });
+  });
+
+  it('refuses another token and leaves the record as it was', async () => {
+    const { acquire, readRecord, recordGate } = await load();
+    const commonDir = await newStore();
+    acquire({ commonDir, ...first });
+    const before = readRecord(commonDir, 'IT-9').record;
+    expect(() => recordGate({ commonDir, item: 'IT-9', token: 'loser-token', gate: {} })).toThrow(
+      /token mismatch/,
+    );
+    expect(readRecord(commonDir, 'IT-9').record).toEqual(before);
+  });
+
+  it('refuses a missing record and creates none', async () => {
+    const { readRecord, recordGate } = await load();
+    const commonDir = await newStore();
+    expect(() => recordGate({ commonDir, item: 'IT-9', token: 't', gate: {} })).toThrow();
+    expect(readRecord(commonDir, 'IT-9').status).not.toBe('ok');
+  });
+});

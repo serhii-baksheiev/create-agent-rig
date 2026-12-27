@@ -14,6 +14,7 @@ import path from 'node:path';
 import { GIT_CHILD_TIMEOUT_MS, SESSION_SAFE_GIT_FLAGS, withoutGitLocation } from '../git-env.mjs';
 import { sameCommit } from '../lib/gate-coverage.mjs';
 import { BLOCKING_VERDICTS } from '../lib/verdict.mjs';
+import { sanitizeDiagnostic } from '../reconcile-external-prs.mjs';
 import { readRun, recordDecision } from '../run-journal.mjs';
 import { stopClassOf } from './stop-class.mjs';
 
@@ -181,6 +182,7 @@ const launchOnce = async ({ role, attempt, repoRoot, worktreeDir, agentsDir, con
   if (record === null || record.result === 'incomplete') {
     return { usageEntry, incomplete: record?.reason ?? 'no-record' };
   }
+  if (typeof record.text !== 'string') return { usageEntry, incomplete: 'no-text' };
 
   const reportPath = path.join(launchDir, 'report.txt');
   await writeFile(reportPath, record.text);
@@ -195,10 +197,24 @@ const launchOnce = async ({ role, attempt, repoRoot, worktreeDir, agentsDir, con
 
 /** `null` while the remote branch is at `head`; else `head-moved` or `head-unreadable`. */
 const remoteHeadIssue = async (run, repoRoot, branch, head) => {
-  const lsRemote = await gitRun(run, ['ls-remote', 'origin', `refs/heads/${branch}`], repoRoot);
-  const remoteHead = (lsRemote.stdout.split('\n')[0] ?? '').split('\t')[0] ?? '';
-  if (lsRemote.code !== 0 || lsRemote.timedOut || remoteHead === '') return 'head-unreadable';
+  const ref = `refs/heads/${branch}`;
+  const lsRemote = await gitRun(run, ['ls-remote', 'origin', ref], repoRoot);
+  const lines = lsRemote.stdout.split('\n').filter(Boolean);
+  const [remoteHead, remoteRef] = (lines[0] ?? '').split('\t');
+  if (lsRemote.code !== 0 || lsRemote.timedOut || lines.length !== 1 || remoteRef !== ref) return 'head-unreadable';
   return sameCommit(remoteHead, head) ? null : 'head-moved';
+};
+
+/** `null` while the reviewed checkout is clean at `head`; the scripts run from its files. */
+const checkoutIssue = async (run, repoRoot, head) => {
+  const at = await gitRun(run, ['rev-parse', 'HEAD'], repoRoot);
+  if (at.code !== 0 || at.timedOut || !sameCommit(at.stdout.trim(), head)) {
+    return { reason: 'checkout-mismatch', blockers: [] };
+  }
+  const status = await gitRun(run, ['status', '--porcelain=v1', '-z', '--untracked-files=all'], repoRoot);
+  return status.code !== 0 || status.timedOut || status.stdout !== ''
+    ? { reason: 'checkout-dirty', blockers: failureBlockers(status, 'checkout') }
+    : null;
 };
 
 /** Reviewers in order, each launch in a worktree and a run directory no earlier reviewer could have touched. */
@@ -258,7 +274,7 @@ const runReviewers = async (ctx) => {
       held ||= !stale;
       heldBlockers.push(...verdict.blockers.map((b) => ({ ...b, role })));
     }
-    headIssue = await remoteHeadIssue(run, repoRoot, branch, head);
+    headIssue = (await remoteHeadIssue(run, repoRoot, branch, head)) ?? (await checkoutIssue(run, repoRoot, head))?.reason ?? null;
     if (headIssue) break;
   }
   return answer();
@@ -277,15 +293,8 @@ export async function runGateRound(params) {
   const changedPaths = diff.stdout.split('\0').filter(Boolean);
   if (changedPaths.some(isGateConfigPath)) return hold('gate-config-changed');
 
-  const headCheck = await gitRun(run, ['rev-parse', 'HEAD'], repoRoot);
-  if (headCheck.code !== 0 || headCheck.timedOut || !sameCommit(headCheck.stdout.trim(), head)) {
-    return hold('checkout-mismatch');
-  }
-  // The diff sees commits; the scripts run from the files on disk.
-  const status = await gitRun(run, ['status', '--porcelain=v1', '-z', '--untracked-files=all'], repoRoot);
-  if (status.code !== 0 || status.timedOut || status.stdout !== '') {
-    return hold('checkout-dirty', { blockers: failureBlockers(status, 'checkout') });
-  }
+  const checkout = await checkoutIssue(run, repoRoot, head);
+  if (checkout) return hold(checkout.reason, { blockers: checkout.blockers });
 
   const checkResult = await runBounded(run, config, process.execPath, gateRoundArgs(paths.queueIndex, branch, ['--check']), {
     cwd: repoRoot,
@@ -337,16 +346,21 @@ export async function runGateRound(params) {
   const token = tokenMatch ? tokenMatch[1] : null;
   if (!token) return hold('gate-round-failed', { reviewers, blockers: [{ rule: 'gate-round', note: 'no reservation token in output' }] });
 
-  const tmpParent = await mkdtemp(path.join(tmpdir(), 'gate-round-'));
+  const maybeHeld = { rule: 'gate-round', note: `reservation ${token} may still be held` };
+  let tmpParent = null;
   const worktrees = [];
   const addWorktree = async () => {
     const dir = path.join(tmpParent, `review-${worktrees.length + 1}`);
-    worktrees.push(dir);
+    const entry = { dir, added: true };
+    worktrees.push(entry);
     const add = await gitRun(run, ['worktree', 'add', '--detach', dir, head], repoRoot);
+    entry.added = add.code === 0 || add.timedOut === true;
     return add.code === 0 && !add.timedOut ? { dir } : { dir: null, why: (add.stderr || '').trim() };
   };
   const worktreeFailed = (why) => [{ rule: 'gate-round', note: `review worktree: ${why}` }];
-  try {
+  let consumed = false;
+  const reviewed = async () => {
+    tmpParent = await mkdtemp(path.join(tmpdir(), 'gate-round-'));
     const first = await addWorktree();
     if (first.dir === null) {
       const release = await runBounded(run, config, process.execPath, gateRoundArgs(paths.queueIndex, branch, ['--release', '--reservation', token]), { cwd: repoRoot, env: runDirEnv() }).catch(() => null);
@@ -371,13 +385,14 @@ export async function runGateRound(params) {
       env: runDirEnv(),
     });
     if (consume.code !== 0 || consume.timedOut) {
-      return { result: 'hold', reason: 'gate-round-failed', blockers: failureBlockers(consume), reviewers, usage: [], round };
+      return hold('gate-round-failed', { reviewers, blockers: [...failureBlockers(consume), maybeHeld] });
     }
+    consumed = true;
     round = roundOf(consume.stdout);
     if (round === null) {
       return {
         result: 'hold', reason: 'gate-round-failed', reviewers, usage: [], round: null,
-        blockers: [{ rule: 'gate-round', note: 'could not read the consumed round number from queue/index.mjs output' }],
+        blockers: [{ rule: 'gate-round', note: 'could not read the consumed round number from queue/index.mjs output' }, maybeHeld],
       };
     }
 
@@ -410,11 +425,24 @@ export async function runGateRound(params) {
     if (coverage.code !== 0 || coverage.timedOut) return { result: 'hold', reason: 'not-covered', blockers: failureBlockers(coverage), reviewers, usage, round };
 
     return { result: 'ship', reason: 'ship', blockers: [], reviewers, usage, round };
+  };
+
+  const leftWorktrees = [];
+  let outcome;
+  try {
+    outcome = await reviewed();
+  } catch (error) {
+    if (consumed) throw error;
+    outcome = hold('gate-round-failed', {
+      reviewers, blockers: [{ rule: 'gate-round', note: sanitizeDiagnostic(error?.message) }, maybeHeld],
+    });
   } finally {
-    // Best effort, both of them: cleanup must never replace the round's own result or error.
-    for (const dir of worktrees) {
-      await gitRun(run, ['worktree', 'remove', '--force', dir], repoRoot).catch(() => {});
+    // Best effort: cleanup must never replace the round's own result or error.
+    for (const { dir, added } of worktrees) {
+      const removed = await gitRun(run, ['worktree', 'remove', '--force', dir], repoRoot).catch(() => null);
+      if (added && (removed === null || removed.code !== 0 || removed.timedOut)) leftWorktrees.push(dir);
     }
-    await rm(tmpParent, { recursive: true, force: true }).catch(() => {});
+    if (tmpParent !== null) await rm(tmpParent, { recursive: true, force: true }).catch(() => {});
   }
+  return leftWorktrees.length > 0 ? { ...outcome, leftWorktrees } : outcome;
 }

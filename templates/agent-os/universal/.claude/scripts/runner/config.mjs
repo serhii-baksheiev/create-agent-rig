@@ -265,6 +265,12 @@ const isNonNegativeInteger = (value) =>
 
 const isStringList = (value) => Array.isArray(value) && value.every((entry) => typeof entry === 'string');
 
+const GATE_KEYS = Object.freeze(['claudeTokenFile', 'enabled', 'requiredChecks', 'checkWaitS']);
+const DEFAULT_GATE_CHECK_WAIT_S = 3600;
+const isNonEmptyStringList = (value) =>
+  isStringList(value) && value.every((entry) => entry !== '');
+const hasDuplicate = (value) => new Set(value).size !== value.length;
+
 /** Shape-only check for the optional `items` map — see this file's header. */
 const isValidItems = (value) => {
   if (value === undefined) return true;
@@ -358,18 +364,40 @@ export function loadRunnerConfig(text) {
   }
 
   // RP-620: settings for reviewer processes only, under either harness.
+  let gate;
   if (Object.hasOwn(parsed, 'gate')) {
     if (!isPlainObject(parsed.gate)) return { ok: false, reason: 'invalid-gate' };
-    if (Object.keys(parsed.gate).some((key) => key !== 'claudeTokenFile')) {
+    if (Object.keys(parsed.gate).some((key) => !GATE_KEYS.includes(key))) {
       return { ok: false, reason: 'unknown-gate-key' };
     }
     const file = parsed.gate.claudeTokenFile;
     if (file !== undefined && (typeof file !== 'string' || !isAbsolute(file))) {
       return { ok: false, reason: 'invalid-gate-claude-token-file' };
     }
+    const enabled = parsed.gate.enabled;
+    if (enabled !== undefined && typeof enabled !== 'boolean') {
+      return { ok: false, reason: 'invalid-gate-enabled' };
+    }
+    const requiredChecks = parsed.gate.requiredChecks;
+    if (
+      requiredChecks !== undefined &&
+      (!isNonEmptyStringList(requiredChecks) || hasDuplicate(requiredChecks))
+    ) {
+      return { ok: false, reason: 'invalid-gate-required-checks' };
+    }
+    const checkWaitS = parsed.gate.checkWaitS;
+    if (checkWaitS !== undefined && !isPositiveInteger(checkWaitS)) {
+      return { ok: false, reason: 'invalid-gate-check-wait-s' };
+    }
+    gate = {
+      ...(file !== undefined ? { claudeTokenFile: file } : {}),
+      enabled: enabled ?? false,
+      requiredChecks: requiredChecks ?? [],
+      checkWaitS: checkWaitS ?? DEFAULT_GATE_CHECK_WAIT_S,
+    };
   }
 
-  const config = { ...RUNNER_CONFIG_DEFAULTS, ...parsed };
+  const config = { ...RUNNER_CONFIG_DEFAULTS, ...parsed, ...(gate !== undefined ? { gate } : {}) };
 
   if (!isPositiveInteger(config.timeoutS)) {
     return { ok: false, reason: 'invalid-timeout-s' };
