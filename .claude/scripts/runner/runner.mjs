@@ -30,7 +30,7 @@ import {
 } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { withoutGitLocation } from '../git-env.mjs';
+import { SESSION_SAFE_GIT_FLAGS, withoutGitLocation } from '../git-env.mjs';
 import { openScopeFingerprintOf } from '../lib/claim-records.mjs';
 import { recordEvent, readRun, endRun } from '../run-journal.mjs';
 import { brakeIsOn } from '../stop-flag.mjs';
@@ -821,48 +821,6 @@ export const reconcileRunner = async (
   }
   return { stop: acted || !retainedTerminal };
 };
-
-// `access('/dev/null/<hook-name>')` answers ENOTDIR, so git treats every
-// hook as absent rather than erroring (RP-619 r4 S2). Per the spec's own
-// `-c core.hooksPath=/dev/null`.
-const NO_SESSION_HOOKS_DIR = '/dev/null';
-
-/**
- * Minimal decision (RP-619 r4 S2, narrowed by r5 K1/decision D1, Jira
- * c25792): every `gitResult` call below disables a session-planted
- * `core.fsmonitor` and hooks outright (`-c core.fsmonitor=false -c
- * core.hooksPath=/dev/null`) — env-only, no config snapshot/diff needed,
- * since a hook is a path a session could plant and this runner never needs
- * to run.
- *
- * It does NOT reset `credential.helper`/`core.sshCommand`: those stay
- * whatever the shared git config (repository, global, or system) says,
- * because `ls-remote` to a real `origin` legitimately needs them (K1(b) —
- * a GLOBAL `credential.helper` is honoured through this same flag/env
- * path), and this runner has no way to tell a legitimate one from a
- * session-planted one without the config snapshot/diff decision D1
- * explicitly deferred. The secret exposure that mattered (S1) is closed by
- * the minimal env below, not by resetting these two.
- *
- * `GIT_NO_REPLACE_OBJECTS=1` (c25903) closes the matching read-substitution
- * path: without it, a session-planted `refs/replace/<object-id>` swaps the
- * content any `gitResult` call sees for that object — including the base
- * `dod-checks.json` blob the outside check reads via `git show
- * <baseSha>:...` — for one the session chose, even though the ref/commit it
- * names is never touched. `test/template/runner-cli.test.ts` › "a
- * refs/replace planted for the base dod-checks.json blob does not change
- * the commands the outside checks run" (absent in a generated rig).
- *
- * Limit: this covers only `gitResult`'s own calls — `queue/checkout.mjs`'s
- * `commonDirOf` and its `check-ref-format` call run their own git
- * invocations outside this list.
- */
-const SESSION_SAFE_GIT_FLAGS = [
-  '-c',
-  'core.fsmonitor=false',
-  '-c',
-  `core.hooksPath=${NO_SESSION_HOOKS_DIR}`,
-];
 
 const gitResult = (args, cwd) => {
   try {
