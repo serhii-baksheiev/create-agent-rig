@@ -705,7 +705,9 @@ describe('parseRoleRouting: malformed values are refused, never ignored', () => 
   });
 
   it('refuses a value that is not text, as not-text', () => {
-    expect(codesOf(parse(Buffer.from('{}') as unknown as string))).toEqual(['not-text']);
+    const result = parse(Buffer.from('{}') as unknown as string);
+    expect(result.ok).toBe(false);
+    expect(codesOf(result)).toEqual(['not-text']);
   });
 
   it.each([
@@ -731,5 +733,133 @@ describe('parseRoleRouting: malformed values are refused, never ignored', () => 
       releaseClaudeModels?: Record<string, string[]>;
     };
     expect(parse(JSON.stringify(V1_BASE), options)).toEqual(parse(JSON.stringify(V1_BASE)));
+  });
+
+  it('returns every accepted value, and nothing else', () => {
+    const claude = { model: 'claude-a', effort: 'high' };
+    const codex = { model: 'gpt-x', effort: 'medium' };
+    const opencode = { model: 'opencode/kimi-k3', vendor: 'moonshot' };
+    const independence = [
+      { reviewer: 'code-reviewer', from: 'executor', differsBy: 'vendor' },
+      { reviewer: 'prose-reviewer', from: 'code-reviewer', differsBy: 'model' },
+    ];
+    const roles = {
+      'code-reviewer': { claude, codex },
+      'prose-reviewer': { codex },
+      executor: { opencode },
+    };
+    expect(parse(JSON.stringify({ schemaVersion: 2, roles, independence }))).toEqual({
+      ok: true,
+      routing: { roles, independence },
+      unknownModels: null,
+    });
+  });
+
+  it('returns an executor without a vendor as written', () => {
+    const roles = { executor: { opencode: { model: 'opencode/kimi-k3' } } };
+    expect(parse(JSON.stringify({ schemaVersion: 2, roles }))).toStrictEqual({
+      ok: true,
+      routing: { roles },
+      unknownModels: null,
+    });
+  });
+
+  it('knows a model from the file alone and from the release alone', () => {
+    const file = {
+      claudeModels: { 'claude-file': ['high'] },
+      roles: {
+        'code-reviewer': { claude: { model: 'claude-file', effort: 'high' } },
+        'prose-reviewer': { claude: { model: 'claude-release', effort: 'high' } },
+        'test-writer': { claude: { model: 'claude-neither', effort: 'high' } },
+      },
+    };
+    const result = parse(JSON.stringify(file), {
+      releaseClaudeModels: { 'claude-release': ['high'] },
+    });
+    expect(result).toMatchObject({
+      ok: true,
+      unknownModels: [{ role: 'test-writer', model: 'claude-neither' }],
+    });
+  });
+
+  it('prints no control byte of a file that is not JSON', () => {
+    const result = parse('x\u001b[31mRED\u0007');
+    expect(codesOf(result)).toEqual(['not-json']);
+    const message = (result as { problems: { message: string }[] }).problems[0]?.message ?? '';
+    expect(message).toContain('RED');
+    expect([...message].every((char) => char >= ' ')).toBe(true);
+  });
+
+  it('refuses the number 1 as a schemaVersion', () => {
+    expect(codesOf(parse(JSON.stringify({ ...V1_BASE, schemaVersion: 1 })))).toEqual([
+      'unsupported-version',
+    ]);
+  });
+
+  const claude = { model: 'claude-a', effort: 'high' };
+  const v2 = (rest: object) => ({
+    schemaVersion: 2,
+    roles: { 'code-reviewer': { claude } },
+    ...rest,
+  });
+  const executor = (opencode: unknown) => ({ schemaVersion: 2, roles: { executor: { opencode } } });
+  const reviewer = (entry: object) => ({ roles: { 'code-reviewer': entry } });
+  it.each<[string, object, string[]]>([
+    ['a null claude column', reviewer({ claude: null }), ['invalid-model', 'invalid-effort']],
+    ['a null codex column', reviewer({ codex: null }), ['invalid-model', 'invalid-effort']],
+    [
+      'a codex column without an effort',
+      reviewer({ codex: { model: 'gpt-x' } }),
+      ['invalid-effort'],
+    ],
+    [
+      'a codex effort that is a boolean',
+      reviewer({ codex: { model: 'gpt-x', effort: true } }),
+      ['invalid-effort'],
+    ],
+    [
+      'an effort list that is an object',
+      { claudeModels: { 'claude-a': {} }, ...reviewer({ claude }) },
+      ['invalid-effort'],
+    ],
+    [
+      'a badly named model used by a role',
+      {
+        claudeModels: { 'a b': ['low'] },
+        ...reviewer({ claude: { model: 'a b', effort: 'high' } }),
+      },
+      ['invalid-model', 'invalid-model'],
+    ],
+    ['an executor model that is a number', executor({ model: 5 }), ['invalid-model']],
+    ['an executor column that is a string', executor('x'), ['invalid-model']],
+    ['an executor column that is null', executor(null), ['invalid-model']],
+    ['a null vendor', executor({ model: 'opencode/x', vendor: null }), ['invalid-vendor']],
+    ['a controller role', { roles: { controller: {} } }, ['not-supported']],
+    ['an unknown role with nothing in it', { roles: { stranger: {} } }, ['empty']],
+    [
+      'an unknown role with a bad column',
+      { roles: { stranger: { claude: {} } } },
+      ['unknown-role'],
+    ],
+    [
+      'a version 1 executor with a bad model',
+      { roles: { executor: { opencode: { model: 'kimi' } } } },
+      ['not-supported'],
+    ],
+    ['a null independence entry', v2({ independence: [null] }), ['invalid-independence']],
+    ['a numeric independence entry', v2({ independence: [5] }), ['invalid-independence']],
+    [
+      'an empty independence entry',
+      v2({ independence: [{}] }),
+      ['invalid-independence', 'invalid-independence', 'invalid-independence'],
+    ],
+  ])('reports exactly the problems of %s', (_name, file, codes) => {
+    expect(codesOf(parse(JSON.stringify(file)))).toEqual(codes);
+  });
+
+  it('accepts a file of exactly 64 KiB and a vendor of exactly 32 characters', () => {
+    const file = JSON.stringify(executor({ model: 'opencode/x', vendor: 'v'.repeat(32) }));
+    expect(parse(file.padEnd(64 * 1024))).toMatchObject({ ok: true });
+    expect(codesOf(parse(file.padEnd(64 * 1024 + 1)))).toEqual(['too-large']);
   });
 });
