@@ -1562,6 +1562,33 @@ describe('RP-689 — a SIGTERM observed during one before-start step must stop t
   });
 });
 
+describe('RP-689 — a SIGTERM already set before runOpencodeExec is ever called', () => {
+  it('never execs the real opencode binary even once, and never spawns a session', async () => {
+    const { runOpencodeExec } = await load();
+    const fixture = await buildFixture();
+    const spawnCalls: unknown[] = [];
+    const execCalls: string[] = [];
+    const ports = basePorts(fixture, (...args) => {
+      spawnCalls.push(args);
+      return startFixtureChild([]);
+    });
+    const baseExec = ports.exec;
+    ports.exec = (argv: string[]) => {
+      execCalls.push(argv.join(' '));
+      return baseExec(argv);
+    };
+
+    const result = await runOpencodeExec({
+      ...baseOptions(fixture, ports),
+      signal: { terminated: true, stop: null },
+    });
+
+    expect(result).toEqual({ ok: false, reason: 'opencode-sigterm-before-run' });
+    expect(execCalls).toEqual([]);
+    expect(spawnCalls).toEqual([]);
+  });
+});
+
 // Keep a reference so an unused-import lint rule never flags a fixture
 // helper that a future edit might trim from the active test list.
 void readFileSync;

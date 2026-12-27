@@ -403,6 +403,11 @@ export function readRigManifestHashes({ manifestPath, prefix }) {
  */
 export const OPENCODE_SHIPPED_FILES = Object.freeze(['.opencode/plugins/rig-guard/index.js']);
 
+// probity-gate.mjs reads both through plain fs calls, which the import scan
+// in `resolveGuardedPaths` cannot see.
+const PROBITY_LAUNCHER = 'node_modules/@nizos/probity/dist/bin.js';
+const PROBITY_GUARDED_PATHS = Object.freeze(['.rig/integrations.json', PROBITY_LAUNCHER]);
+
 // A bound on the number of files `listFilesUnder` will ever return, and
 // independently on the number of directories it will ever recurse into —
 // the shipped `.opencode/` tree is a handful of files; a tree with more
@@ -897,6 +902,11 @@ export function checkSessionEnvNames(env, { hasKey = false } = {}) {
  * unaffected worktree. See `test/template/runner-opencode-exec.test.ts`
  * (absent in a generated rig) › "a worktree-only extra plugin file holds
  * with the fake opencode binary never invoked at all".
+ *
+ * A SIGTERM outranks every step's own result. See
+ * `test/template/runner-opencode-before-start.test.ts` (absent in a
+ * generated rig) › "RP-689 — a SIGTERM always outranks the before-start
+ * check it meets, whatever that check decides".
  * @param {{
  *   host: { platform: string, arch: string },
  *   exec: (argv: string[]) => { status: number, stdout: string },
@@ -945,18 +955,13 @@ export async function runOpencodeBeforeStartChecks(ports, trace) {
     ['opencode-models', () => checkOpencodeModels({ exec: ports.exec, hasKey: ports.hasKey })],
     ['config-sources', () => checkConfigSources({ exec: ports.exec, expectedDirs: ports.expectedConfigDirs })],
   ];
-  // The four steps that exec the real `opencode` binary, and so can block —
-  // checked for a SIGTERM right after each one, never only once at the end.
-  const BLOCKING_STEPS = new Set(['opencode-version', 'opencode-auth', 'opencode-models', 'config-sources']);
 
   for (const [name, step] of steps) {
     const result = step();
+    const held = await sigtermHoldIfTerminated(ports.signal);
+    if (held) return held;
     if (!result.ok) return result;
     if (Array.isArray(trace)) trace.push(name);
-    if (BLOCKING_STEPS.has(name)) {
-      const held = await sigtermHoldIfTerminated(ports.signal);
-      if (held) return held;
-    }
   }
   return { ok: true };
 }
@@ -1642,7 +1647,9 @@ export async function runOpencodeExec({
         !afterOpencodeFiles.every((relPath) => expectedOpencodeFiles.has(relPath));
 
       const drift = guardedPathsChanged(checkoutBefore, ports.checkoutSnapshot());
-      if (drift.changed || opencodeTreeChanged) {
+      // Probity reads its two files from the worktree, so that side is compared too.
+      const worktreeDrift = guardedPathsChanged(worktreeSnap, ports.worktreeSnapshot());
+      if (drift.changed || worktreeDrift.changed || opencodeTreeChanged) {
         finish({ ok: false, reason: 'opencode-guard-files-changed' });
         return settleValue;
       }
@@ -1876,11 +1883,12 @@ async function runOpencodeExecCliBody({
   // hard-coded list — every guard script wired for Bash/Write/Edit, plus
   // every module each one loads by a relative path. `null` holds before any
   // spawn, the same as every other before-start refusal.
-  const guardedPaths = resolveGuardedPaths(checkoutDir);
-  if (guardedPaths === null) {
+  const resolvedGuardedPaths = resolveGuardedPaths(checkoutDir);
+  if (resolvedGuardedPaths === null) {
     printHold('opencode-guarded-paths-unresolved');
     return 3;
   }
+  const guardedPaths = [...resolvedGuardedPaths, ...PROBITY_GUARDED_PATHS];
 
   // The attempt's own config-source entry can only be known once
   // `runOpencodeExec` has created its random `homeRoot` and built the
@@ -1926,8 +1934,11 @@ async function runOpencodeExecCliBody({
       expectedConfigDirs,
       checkoutSnapshot: () =>
         snapshotFileHashes({ root: checkoutDir, paths: [...guardedPaths, ...checkoutOpencodeFiles] }),
-      worktreeSnapshot: () =>
-        snapshotFileHashes({ root: worktree, paths: [...guardedPaths, ...worktreeOpencodeFiles] }),
+      // A fresh worktree has no node_modules, so a launcher missing there is no mismatch.
+      worktreeSnapshot: () => ({
+        ...snapshotFileHashes({ root: checkoutDir, paths: [PROBITY_LAUNCHER] }),
+        ...snapshotFileHashes({ root: worktree, paths: [...guardedPaths, ...worktreeOpencodeFiles] }),
+      }),
       git: (args, options) => gitInCheckoutPort(args, options),
       spawn: (argv, options) => spawn('opencode', argv, { ...options, stdio: ['pipe', 'pipe', 'ignore'] }),
       hasKey,
