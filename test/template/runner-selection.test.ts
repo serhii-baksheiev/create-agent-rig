@@ -1,6 +1,10 @@
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { removeFixture } from '../helpers/remove-fixture.js';
 
 /**
  * RP-619 G12–G13 — runner-owned PLAN entries, runner selection and stops.
@@ -233,5 +237,35 @@ describe('RP-619 G13 — runner selection', () => {
     expect(lsofPath([path.join(repoRoot, 'no-such-lsof'), process.execPath])).toBe(
       process.execPath,
     );
+    expect(existsSync('package.json')).toBe(true); // the test's own working directory
+    expect(lsofPath(['package.json'])).toBeNull();
+  });
+
+  it.each([
+    ['is refused when no lsof path exists', false],
+    ['goes on when one does', true],
+  ])('the command itself %s', async (_name, found) => {
+    const preload = `import fs from 'node:fs'; import { syncBuiltinESMExports } from 'node:module';
+      Object.defineProperty(process, 'platform', { value: 'darwin' });
+      const real = fs.existsSync;
+      fs.existsSync = (p) => (/lsof$/.test(p) ? ${found} : real(p));
+      syncBuiltinESMExports();`;
+    const cwd = mkdtempSync(path.join(tmpdir(), 'rp694-')); // no repository, so it ends either way
+    try {
+      const result = spawnSync(
+        process.execPath,
+        [
+          '--import',
+          `data:text/javascript,${encodeURIComponent(preload)}`,
+          path.join(scriptsDir, 'runner', 'runner.mjs'),
+        ],
+        { cwd, encoding: 'utf8' },
+      );
+      expect(result.status).toBe(1);
+      expect(result.stderr.includes('rig runner: not a sandbox')).toBe(found);
+      expect(result.stderr.startsWith('runner needs lsof')).toBe(!found);
+    } finally {
+      await removeFixture(cwd);
+    }
   });
 });
