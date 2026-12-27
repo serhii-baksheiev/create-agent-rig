@@ -14,8 +14,7 @@ import {
 } from '../../templates/agent-os/universal/.claude/scripts/runner/role-routing.mjs';
 
 /**
- * RP-603 slice 1 — the role routing reader. What it reads and refuses:
- * docs/decisions/subagent-routing.md.
+ * RP-603 — the role routing reader.
  *
  * `parseRoleRouting(text, { releaseClaudeModels }?)` ->
  *   `{ ok: true, routing, unknownModels }` | `{ ok: false, problems }`
@@ -154,6 +153,13 @@ describe('RP-603 slice 1 — parseRoleRouting: sparse roles and columns', () => 
     const result = parse(JSON.stringify({ claudeModels: V1_BASE.claudeModels }));
     expect(result.ok).toBe(false);
     expect(codesOf(result)).toContain('empty');
+  });
+
+  it.each([[null], ['ab'], [['test-writer']], [3]])('refuses roles %j as empty', (roles) => {
+    expect(parse(JSON.stringify({ roles }))).toEqual({
+      ok: false,
+      problems: [{ code: 'empty', path: 'roles', message: 'the file declares no roles' }],
+    });
   });
 
   it('refuses a file whose roles object is present but empty, as empty', () => {
@@ -366,6 +372,17 @@ describe('RP-603 slice 1 — parseRoleRouting: Claude and Codex columns', () => 
     expect(codesOf(result)).toContain('invalid-effort');
   });
 
+  it.each([['critical'], [''], [3], [null]])(
+    'refuses effort %j even for a model no table defines',
+    (effort) => {
+      const result = parse(
+        JSON.stringify({ roles: { 'code-reviewer': { claude: { model: 'm', effort } } } }),
+      );
+      expect(result.ok).toBe(false);
+      expect(codesOf(result)).toEqual(['invalid-effort']);
+    },
+  );
+
   it('lets a project add a model, never widen one the release defines', () => {
     const file = clone(V1_BASE);
     const reviewer = file.roles['code-reviewer'];
@@ -480,6 +497,21 @@ describe('RP-603 slice 1 — parseRoleRouting: independence (shape only)', () =>
     const result = parse(JSON.stringify(file));
     expect(result.ok).toBe(false);
     expect(codesOf(result)).toContain('invalid-independence');
+  });
+
+  it('reports executor as its own reviewer once, as a wrong reviewer', () => {
+    const file = clone(V2_BASE);
+    file.independence = [{ reviewer: 'executor', from: 'executor', differsBy: 'model' }];
+    expect(parse(JSON.stringify(file))).toEqual({
+      ok: false,
+      problems: [
+        {
+          code: 'invalid-independence',
+          path: 'independence.0.reviewer',
+          message: 'reviewer must be one of the six routed roles',
+        },
+      ],
+    });
   });
 
   it('accepts from naming another routed role, not only executor', () => {
@@ -783,11 +815,13 @@ describe('parseRoleRouting: malformed values are refused, never ignored', () => 
   });
 
   it('prints no control byte of a file that is not JSON', () => {
-    const result = parse('x\u001b[31mRED\u0007');
+    const result = parse('x\u001b[31mRED\u0007\u007f\u009b');
     expect(codesOf(result)).toEqual(['not-json']);
     const message = (result as { problems: { message: string }[] }).problems[0]?.message ?? '';
     expect(message).toContain('RED');
-    expect([...message].every((char) => char >= ' ')).toBe(true);
+    expect(
+      [...message].filter((char) => char < ' ' || (char >= '\u007f' && char <= '\u009f')),
+    ).toEqual([]);
   });
 
   it('refuses the number 1 as a schemaVersion', () => {
