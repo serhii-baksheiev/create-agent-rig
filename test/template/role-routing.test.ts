@@ -14,11 +14,8 @@ import {
 } from '../../templates/agent-os/universal/.claude/scripts/runner/role-routing.mjs';
 
 /**
- * RP-603 slice 1 — the role routing reader. Design:
- * design-603.md (owner-accepted 2026-12-26): a project may hold
- * `.claude/subagent-routing.json`, the runner's executor moves there, and
- * `controller`/`decider`/`advisor`/OpenCode reviewers are refused as
- * `not-supported`.
+ * RP-603 slice 1 — the role routing reader. What it reads and refuses:
+ * docs/decisions/subagent-routing.md.
  *
  * `parseRoleRouting(text, { releaseClaudeModels }?)` ->
  *   `{ ok: true, routing, unknownModels }` | `{ ok: false, problems }`
@@ -717,5 +714,22 @@ describe('parseRoleRouting: malformed values are refused, never ignored', () => 
   ])('refuses a codex column with %s, as invalid-model', (_name, codex) => {
     const roles = { 'code-reviewer': { codex } };
     expect(codesOf(parse(JSON.stringify({ roles })))).toContain('invalid-model');
+  });
+
+  it.each(['kimi', '/m', 'p/'])('refuses the executor model %j, as invalid-model', (model) => {
+    expect(codesOf(parse(JSON.stringify(withExecutor({}, { model }))))).toContain('invalid-model');
+  });
+
+  it('counts the size in bytes, not characters, as too-large', () => {
+    const text = JSON.stringify({ roles: {}, pad: '\u00e9'.repeat(40_000) });
+    expect(text.length).toBeLessThan(64 * 1024);
+    expect(codesOf(parse(text))).toEqual(['too-large']);
+  });
+
+  it('treats a null release table as absent', () => {
+    const options = { releaseClaudeModels: null } as unknown as {
+      releaseClaudeModels?: Record<string, string[]>;
+    };
+    expect(parse(JSON.stringify(V1_BASE), options)).toEqual(parse(JSON.stringify(V1_BASE)));
   });
 });

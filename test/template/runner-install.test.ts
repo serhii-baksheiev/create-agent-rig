@@ -73,7 +73,7 @@ describe('RP-619 G20 — shipped runner configuration', () => {
 });
 
 /**
- * RP-603 slice 1 (case 10, design-603.md): the project role-routing file
+ * RP-603 slice 1: the project role-routing file
  * joins the protected rulebook paths the same way `.claude/runner.json`
  * does above, and its reader ships only with the opt-in runner layer, the
  * same way `.claude/scripts/runner/config.mjs` does.
