@@ -165,7 +165,7 @@ describe('layers.json — the core/workflow split (RP-180)', () => {
   // pure decision module behind the OpenCode executor) and the thin plugin
   // shell that delegates to it, `.opencode/plugins/rig-guard/index.js`,
   // and `opencode-dispatch.mjs` (the executor's pure/injectable core,
-  // Decision 8).
+  // Decision 8), and `session.mjs` (one runner session).
   it('ships `runner` as exactly its own files, overlapping neither other layer', async () => {
     const manifest = await layers();
     expect(manifest.runner).toEqual([
@@ -181,6 +181,7 @@ describe('layers.json — the core/workflow split (RP-180)', () => {
       '.claude/scripts/runner/opencode-dispatch.mjs',
       '.claude/scripts/runner/reviewer-dispatch.mjs',
       '.claude/scripts/runner/runner.mjs',
+      '.claude/scripts/runner/session.mjs',
       '.claude/scripts/runner/scope.mjs',
       '.claude/scripts/runner/stop-class.mjs',
       '.claude/scripts/runner/verify.mjs',
