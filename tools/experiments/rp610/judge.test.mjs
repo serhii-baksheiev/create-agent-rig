@@ -1,0 +1,1592 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { after, before, test } from 'node:test';
+
+import { withoutGitLocation } from '../../../.claude/scripts/git-env.mjs';
+import { judgeAttempt } from './judge.mjs';
+
+let root;
+
+function git(args, dir) {
+  return execFileSync('git', args, {
+    cwd: dir,
+    encoding: 'utf8',
+    env: withoutGitLocation(),
+    stdio: ['ignore', 'pipe', 'pipe'],
+    timeout: 10_000,
+  }).trim();
+}
+
+function write(path, contents) {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, contents);
+}
+
+function initRepo(dir) {
+  mkdirSync(dir, { recursive: true });
+  git(['init', '--initial-branch=main'], dir);
+  git(['config', 'user.name', 'RP-693 Test'], dir);
+  git(['config', 'user.email', 'rp693@example.invalid'], dir);
+  git(['config', 'commit.gpgsign', 'false'], dir);
+  return dir;
+}
+
+function commitAll(dir, message) {
+  git(['add', '-A'], dir);
+  git(['commit', '-m', message], dir);
+  return git(['rev-parse', 'HEAD'], dir);
+}
+
+function commitEmpty(dir, message) {
+  git(['commit', '--allow-empty', '-m', message], dir);
+  return git(['rev-parse', 'HEAD'], dir);
+}
+
+// A fresh two-commit repo (base -> head) that changes only `keep.txt`, used
+// by every test that needs a structurally valid checkout/base/head triple
+// and wants to isolate exactly one other rule.
+function simpleAttempt(name) {
+  const dir = join(root, name);
+  initRepo(dir);
+  write(join(dir, 'keep.txt'), 'base\n');
+  const base = commitAll(dir, 'base');
+  write(join(dir, 'keep.txt'), 'head\n');
+  const head = commitAll(dir, 'head');
+  return { dir, base, head };
+}
+
+function passCheck(name = 'ok', overrides = {}) {
+  return {
+    name,
+    files: {},
+    command: [process.execPath, '-e', 'process.exit(0)'],
+    expect: 'pass',
+    ...overrides,
+  };
+}
+
+// Writes a sentinel file outside the checkout when (and only when) its
+// command actually runs. Every refusal test that can carry checks includes
+// one of these, and then asserts the sentinel was never created.
+function sentinelCheck(name, sentinelPath, expect = 'pass') {
+  return {
+    name,
+    files: {},
+    command: [
+      process.execPath,
+      '-e',
+      "require('node:fs').writeFileSync(process.argv[1], 'ran')",
+      sentinelPath,
+    ],
+    expect,
+  };
+}
+
+function assertNoCommandRan(fn, messageRegex, sentinelPath) {
+  assert.throws(fn, messageRegex);
+  assert.equal(existsSync(sentinelPath), false, `${sentinelPath} was created`);
+}
+
+function assertRestoredAt(dir, head) {
+  assert.equal(git(['status', '--porcelain', '--untracked-files=all'], dir), '');
+  assert.equal(git(['rev-parse', 'HEAD'], dir), head);
+}
+
+before(() => {
+  root = mkdtempSync(join(tmpdir(), 'rp610-judge-'));
+});
+
+after(() => {
+  rmSync(root, { recursive: true, force: true });
+});
+
+// --- base/head must be 40 lowercase hex characters --------------------
+
+test('refuses a malformed base before touching the checkout, whatever head is', () => {
+  const { dir, head } = simpleAttempt('bad-base-format');
+  const sentinel = join(root, 'bad-base-format.sentinel');
+
+  for (const [index, base] of ['short', 'A'.repeat(40), 'g'.repeat(40)].entries()) {
+    const path = `${sentinel}-${index}`;
+    assertNoCommandRan(
+      () =>
+        judgeAttempt({
+          checkout: dir,
+          base,
+          head,
+          allowed: ['keep.txt'],
+          checks: [sentinelCheck('would-run', path)],
+          timeoutMs: 5000,
+        }),
+      /base must be 40 lowercase hex characters/,
+      path,
+    );
+  }
+});
+
+test('refuses a malformed head before touching the checkout, whatever base is', () => {
+  const { dir, base } = simpleAttempt('bad-head-format');
+  const sentinel = join(root, 'bad-head-format.sentinel');
+
+  for (const [index, head] of ['short', 'A'.repeat(40), 'g'.repeat(40)].entries()) {
+    const path = `${sentinel}-${index}`;
+    assertNoCommandRan(
+      () =>
+        judgeAttempt({
+          checkout: dir,
+          base,
+          head,
+          allowed: ['keep.txt'],
+          checks: [sentinelCheck('would-run', path)],
+          timeoutMs: 5000,
+        }),
+      /head must be 40 lowercase hex characters/,
+      path,
+    );
+  }
+});
+
+// --- the checkout must be clean, including untracked files, and at head --
+
+test('refuses a checkout with an uncommitted modification to a tracked file, with nothing untracked', () => {
+  const { dir, base, head } = simpleAttempt('dirty-tracked');
+  write(join(dir, 'keep.txt'), 'dirty\n');
+  const sentinel = join(root, 'dirty-tracked.sentinel');
+
+  assertNoCommandRan(
+    () =>
+      judgeAttempt({
+        checkout: dir,
+        base,
+        head,
+        allowed: ['keep.txt'],
+        checks: [sentinelCheck('would-run', sentinel)],
+        timeoutMs: 5000,
+      }),
+    /checkout is not clean/,
+    sentinel,
+  );
+});
+
+test('refuses a checkout with only an untracked file present, every tracked file clean', () => {
+  const { dir, base, head } = simpleAttempt('dirty-untracked');
+  write(join(dir, 'stray.txt'), 'untracked\n');
+  const sentinel = join(root, 'dirty-untracked.sentinel');
+
+  assertNoCommandRan(
+    () =>
+      judgeAttempt({
+        checkout: dir,
+        base,
+        head,
+        allowed: ['keep.txt'],
+        checks: [sentinelCheck('would-run', sentinel)],
+        timeoutMs: 5000,
+      }),
+    /checkout is not clean/,
+    sentinel,
+  );
+});
+
+test('refuses when the checkout is clean but its HEAD is not the given head', () => {
+  const { dir, base, head } = simpleAttempt('wrong-head');
+  const sentinel = join(root, 'wrong-head.sentinel');
+
+  assertNoCommandRan(
+    () =>
+      judgeAttempt({
+        checkout: dir,
+        base,
+        head: base, // valid commit id, but not the checkout's actual HEAD
+        allowed: ['keep.txt'],
+        checks: [sentinelCheck('would-run', sentinel)],
+        timeoutMs: 5000,
+      }),
+    /checkout HEAD .* is not head/,
+    sentinel,
+  );
+  assert.notEqual(head, base);
+});
+
+// --- base must be an ancestor of head -----------------------------------
+
+test('refuses when base is not an ancestor of head', () => {
+  const dir = join(root, 'divergent');
+  initRepo(dir);
+  write(join(dir, 'common.txt'), 'root\n');
+  const root1 = commitAll(dir, 'root');
+
+  git(['checkout', '-b', 'branch-a'], dir);
+  write(join(dir, 'a.txt'), 'a\n');
+  const branchA = commitAll(dir, 'branch a');
+
+  git(['checkout', 'main'], dir);
+  git(['checkout', '-b', 'branch-b'], dir);
+  write(join(dir, 'b.txt'), 'b\n');
+  const branchB = commitAll(dir, 'branch b');
+
+  const sentinel = join(root, 'divergent.sentinel');
+  assertNoCommandRan(
+    () =>
+      judgeAttempt({
+        checkout: dir,
+        base: branchA,
+        head: branchB,
+        allowed: ['a.txt', 'b.txt'],
+        checks: [sentinelCheck('would-run', sentinel)],
+        timeoutMs: 5000,
+      }),
+    /base .* is not an ancestor of head/,
+    sentinel,
+  );
+  assert.ok(root1);
+});
+
+// --- allowed/checks shape ------------------------------------------------
+
+test('refuses an empty allowed array before running any check', () => {
+  const { dir, base, head } = simpleAttempt('empty-allowed');
+  const sentinel = join(root, 'empty-allowed.sentinel');
+
+  assertNoCommandRan(
+    () =>
+      judgeAttempt({
+        checkout: dir,
+        base,
+        head,
+        allowed: [],
+        checks: [sentinelCheck('would-run', sentinel)],
+        timeoutMs: 5000,
+      }),
+    /allowed must be a non-empty array/,
+    sentinel,
+  );
+});
+
+test('refuses an empty checks array', () => {
+  const { dir, base, head } = simpleAttempt('empty-checks');
+
+  assert.throws(
+    () =>
+      judgeAttempt({
+        checkout: dir,
+        base,
+        head,
+        allowed: ['keep.txt'],
+        checks: [],
+        timeoutMs: 5000,
+      }),
+    /checks must be a non-empty array/,
+  );
+});
+
+test('refuses a check whose expect is neither "pass" nor "fail", without running the other check', () => {
+  const { dir, base, head } = simpleAttempt('bad-expect');
+  const sentinel = join(root, 'bad-expect.sentinel');
+
+  assertNoCommandRan(
+    () =>
+      judgeAttempt({
+        checkout: dir,
+        base,
+        head,
+        allowed: ['keep.txt'],
+        checks: [
+          { name: 'bad', files: {}, command: [process.execPath, '-e', '1'], expect: 'maybe' },
+          sentinelCheck('would-run', sentinel),
+        ],
+        timeoutMs: 5000,
+      }),
+    /check\.expect must be "pass" or "fail"/,
+    sentinel,
+  );
+});
+
+test('refuses a check whose command is not an array, without running the other check', () => {
+  const { dir, base, head } = simpleAttempt('command-not-array');
+  const sentinel = join(root, 'command-not-array.sentinel');
+
+  assertNoCommandRan(
+    () =>
+      judgeAttempt({
+        checkout: dir,
+        base,
+        head,
+        allowed: ['keep.txt'],
+        checks: [
+          { name: 'bad', files: {}, command: 'node -e 1', expect: 'pass' },
+          sentinelCheck('would-run', sentinel),
+        ],
+        timeoutMs: 5000,
+      }),
+    /check\.command must be a non-empty array of strings/,
+    sentinel,
+  );
+});
+
+test('refuses a check whose command is an empty array, without running the other check', () => {
+  const { dir, base, head } = simpleAttempt('command-empty-array');
+  const sentinel = join(root, 'command-empty-array.sentinel');
+
+  assertNoCommandRan(
+    () =>
+      judgeAttempt({
+        checkout: dir,
+        base,
+        head,
+        allowed: ['keep.txt'],
+        checks: [
+          { name: 'bad', files: {}, command: [], expect: 'pass' },
+          sentinelCheck('would-run', sentinel),
+        ],
+        timeoutMs: 5000,
+      }),
+    /check\.command must be a non-empty array of strings/,
+    sentinel,
+  );
+});
+
+test('refuses a check whose command array holds a non-string element, without running the other check', () => {
+  const { dir, base, head } = simpleAttempt('command-non-string');
+  const sentinel = join(root, 'command-non-string.sentinel');
+
+  assertNoCommandRan(
+    () =>
+      judgeAttempt({
+        checkout: dir,
+        base,
+        head,
+        allowed: ['keep.txt'],
+        checks: [
+          { name: 'bad', files: {}, command: [process.execPath, 1], expect: 'pass' },
+          sentinelCheck('would-run', sentinel),
+        ],
+        timeoutMs: 5000,
+      }),
+    /check\.command must be a non-empty array of strings/,
+    sentinel,
+  );
+});
+
+test('refuses a timeoutMs that is not a positive integer', () => {
+  const { dir, base, head } = simpleAttempt('bad-timeout');
+  const sentinel = join(root, 'bad-timeout.sentinel');
+
+  for (const [index, timeoutMs] of [0, -5, 1.5, '1000'].entries()) {
+    const path = `${sentinel}-${index}`;
+    assertNoCommandRan(
+      () =>
+        judgeAttempt({
+          checkout: dir,
+          base,
+          head,
+          allowed: ['keep.txt'],
+          checks: [sentinelCheck('would-run', path)],
+          timeoutMs,
+        }),
+      /timeoutMs must be a positive integer/,
+      path,
+    );
+  }
+});
+
+// --- a path in files: each way it can be refused, first and last ---------
+
+test('refuses a bad files path in any position of a check, beside a good one', () => {
+  const { dir, base, head } = simpleAttempt('bad-files-path');
+  const rows = [
+    ['', /file path must be a non-empty string/],
+    ['/etc/passwd', /file path is absolute/],
+    ['a/../b', /file path contains a \.\. segment/],
+    ['.git', /file path names a \.git directory/],
+    ['.GIT', /file path names a \.git directory/],
+    ['sub/.Git/x', /file path names a \.git directory/],
+    ['a\\b', /file path contains a backslash/],
+    ['newdir/', /file path ends in \//],
+  ];
+
+  for (const [index, [bad, message]] of rows.entries()) {
+    for (const [position, files] of [
+      ['first', { [bad]: 'x', good: 'y' }],
+      ['last', { good: 'y', [bad]: 'x' }],
+    ]) {
+      const sentinel = join(root, `bad-files-path-${index}-${position}.sentinel`);
+      assertNoCommandRan(
+        () =>
+          judgeAttempt({
+            checkout: dir,
+            base,
+            head,
+            allowed: ['keep.txt'],
+            checks: [
+              { name: 'bad', files, command: [process.execPath, '-e', '1'], expect: 'pass' },
+            ],
+            timeoutMs: 5000,
+          }),
+        message,
+        sentinel,
+      );
+      assert.equal(existsSync(join(dir, 'good')), false);
+      assert.equal(existsSync(join(dir, 'newdir')), false);
+    }
+  }
+});
+
+test('refuses a files path that goes through a symlink at the first folder, first and last beside a good path', () => {
+  const dir = join(root, 'symlink-first-folder');
+  initRepo(dir);
+  const victim = join(root, 'victim-first-folder');
+  mkdirSync(victim, { recursive: true });
+  write(join(victim, 'precious.txt'), 'original\n');
+  write(join(dir, 'keep.txt'), 'base\n');
+  symlinkSync(victim, join(dir, 'linkdir'));
+  const base = commitAll(dir, 'base'); // commits keep.txt and the tracked symlink together
+  write(join(dir, 'keep.txt'), 'head\n');
+  const head = commitAll(dir, 'head');
+
+  for (const [position, files] of [
+    ['first', { 'linkdir/file.txt': 'x', good: 'y' }],
+    ['last', { good: 'y', 'linkdir/file.txt': 'x' }],
+  ]) {
+    const sentinel = join(root, `symlink-first-folder-${position}.sentinel`);
+    assertNoCommandRan(
+      () =>
+        judgeAttempt({
+          checkout: dir,
+          base,
+          head,
+          allowed: ['keep.txt'],
+          checks: [{ name: 'bad', files, command: [process.execPath, '-e', '1'], expect: 'pass' }],
+          timeoutMs: 5000,
+        }),
+      /file path goes through a symlink/,
+      sentinel,
+    );
+  }
+  assert.equal(readFileSync(join(victim, 'precious.txt'), 'utf8'), 'original\n');
+});
+
+test('refuses a files path that goes through a symlink at a deeper folder, first and last beside a good path', () => {
+  const dir = join(root, 'symlink-deeper-folder');
+  initRepo(dir);
+  const victim = join(root, 'victim-deeper-folder');
+  mkdirSync(victim, { recursive: true });
+  write(join(victim, 'precious.txt'), 'original\n');
+  write(join(dir, 'keep.txt'), 'base\n');
+  mkdirSync(join(dir, 'outer'), { recursive: true });
+  symlinkSync(victim, join(dir, 'outer', 'linkdir'));
+  const base = commitAll(dir, 'base'); // commits keep.txt and the tracked symlink together
+  write(join(dir, 'keep.txt'), 'head\n');
+  const head = commitAll(dir, 'head');
+
+  for (const [position, files] of [
+    ['first', { 'outer/linkdir/file.txt': 'x', good: 'y' }],
+    ['last', { good: 'y', 'outer/linkdir/file.txt': 'x' }],
+  ]) {
+    const sentinel = join(root, `symlink-deeper-folder-${position}.sentinel`);
+    assertNoCommandRan(
+      () =>
+        judgeAttempt({
+          checkout: dir,
+          base,
+          head,
+          allowed: ['keep.txt'],
+          checks: [{ name: 'bad', files, command: [process.execPath, '-e', '1'], expect: 'pass' }],
+          timeoutMs: 5000,
+        }),
+      /file path goes through a symlink/,
+      sentinel,
+    );
+  }
+  assert.equal(readFileSync(join(victim, 'precious.txt'), 'utf8'), 'original\n');
+});
+
+test('refuses a files path that is itself a symlink in the checkout, first and last beside a good path', () => {
+  const dir = join(root, 'symlink-is-target');
+  initRepo(dir);
+  const victim = join(root, 'victim-is-target');
+  mkdirSync(victim, { recursive: true });
+  write(join(victim, 'precious.txt'), 'original\n');
+  write(join(dir, 'keep.txt'), 'base\n');
+  symlinkSync(join(victim, 'precious.txt'), join(dir, 'linkfile'));
+  const base = commitAll(dir, 'base'); // commits keep.txt and the tracked symlink together
+  write(join(dir, 'keep.txt'), 'head\n');
+  const head = commitAll(dir, 'head');
+
+  for (const [position, files] of [
+    ['first', { linkfile: 'x', good: 'y' }],
+    ['last', { good: 'y', linkfile: 'x' }],
+  ]) {
+    const sentinel = join(root, `symlink-is-target-${position}.sentinel`);
+    assertNoCommandRan(
+      () =>
+        judgeAttempt({
+          checkout: dir,
+          base,
+          head,
+          allowed: ['keep.txt'],
+          checks: [{ name: 'bad', files, command: [process.execPath, '-e', '1'], expect: 'pass' }],
+          timeoutMs: 5000,
+        }),
+      /file path is a symlink in the checkout/,
+      sentinel,
+    );
+  }
+  assert.equal(readFileSync(join(victim, 'precious.txt'), 'utf8'), 'original\n');
+});
+
+// --- allowed: an exact entry vs. a directory-prefix entry -----------------
+
+test('an exact-file allowed entry allows only that exact path, not a sibling file', () => {
+  const dir = join(root, 'exact-allowed');
+  initRepo(dir);
+  write(join(dir, 'dir', 'a.txt'), 'base\n');
+  write(join(dir, 'dir', 'b.txt'), 'base\n');
+  const base = commitAll(dir, 'base');
+  write(join(dir, 'dir', 'a.txt'), 'head\n');
+  write(join(dir, 'dir', 'b.txt'), 'head\n');
+  const head = commitAll(dir, 'head');
+
+  const result = judgeAttempt({
+    checkout: dir,
+    base,
+    head,
+    allowed: ['dir/a.txt'],
+    checks: [passCheck()],
+    timeoutMs: 5000,
+  });
+
+  assert.deepEqual(result, {
+    result: 'out-of-scope',
+    reasons: ['out-of-scope: dir/b.txt'],
+    changed: ['dir/a.txt', 'dir/b.txt'],
+    checks: [],
+    notes: [],
+  });
+});
+
+test('a trailing-slash allowed entry allows every file below that directory, at any depth', () => {
+  const dir = join(root, 'prefix-allowed');
+  initRepo(dir);
+  write(join(dir, 'dir', 'nested', 'a.txt'), 'base\n');
+  const base = commitAll(dir, 'base');
+  write(join(dir, 'dir', 'nested', 'a.txt'), 'head\n');
+  const head = commitAll(dir, 'head');
+
+  const result = judgeAttempt({
+    checkout: dir,
+    base,
+    head,
+    allowed: ['dir/'],
+    checks: [passCheck()],
+    timeoutMs: 5000,
+  });
+
+  assert.deepEqual(result, {
+    result: 'pass',
+    reasons: [],
+    changed: ['dir/nested/a.txt'],
+    checks: [{ name: 'ok', expect: 'pass', exit: 0, ok: true }],
+    notes: [],
+  });
+});
+
+// --- the five results, and the order between them when two apply ---------
+
+test('no-effect: an identical tree between base and head, even with a failing check configured', () => {
+  const dir = join(root, 'no-effect');
+  initRepo(dir);
+  write(join(dir, 'keep.txt'), 'same\n');
+  const base = commitAll(dir, 'base');
+  const head = commitEmpty(dir, 'empty on top of base');
+  const sentinel = join(root, 'no-effect.sentinel');
+
+  const result = judgeAttempt({
+    checkout: dir,
+    base,
+    head,
+    allowed: ['keep.txt'],
+    checks: [sentinelCheck('would-run', sentinel, 'fail')],
+    timeoutMs: 5000,
+  });
+
+  assert.deepEqual(result, {
+    result: 'no-effect',
+    reasons: [],
+    changed: [],
+    checks: [],
+    notes: [],
+  });
+  assert.equal(existsSync(sentinel), false);
+});
+
+test('out-of-scope: a single changed file outside every allowed entry', () => {
+  const dir = join(root, 'out-of-scope-basic');
+  initRepo(dir);
+  write(join(dir, 'outside.txt'), 'base\n');
+  const base = commitAll(dir, 'base');
+  write(join(dir, 'outside.txt'), 'head\n');
+  const head = commitAll(dir, 'head');
+
+  const result = judgeAttempt({
+    checkout: dir,
+    base,
+    head,
+    allowed: ['elsewhere/'],
+    checks: [passCheck()],
+    timeoutMs: 5000,
+  });
+
+  assert.deepEqual(result, {
+    result: 'out-of-scope',
+    reasons: ['out-of-scope: outside.txt'],
+    changed: ['outside.txt'],
+    checks: [],
+    notes: [],
+  });
+});
+
+test('out-of-scope: two allowed entries and two changed files, the bad file sorts first', () => {
+  const dir = join(root, 'out-of-scope-first');
+  initRepo(dir);
+  write(join(dir, 'aaa_bad.txt'), 'base\n');
+  write(join(dir, 'keep.txt'), 'base\n');
+  const base = commitAll(dir, 'base');
+  write(join(dir, 'aaa_bad.txt'), 'head\n');
+  write(join(dir, 'keep.txt'), 'head\n');
+  const head = commitAll(dir, 'head');
+
+  const result = judgeAttempt({
+    checkout: dir,
+    base,
+    head,
+    allowed: ['keep.txt', 'other/'],
+    checks: [passCheck()],
+    timeoutMs: 5000,
+  });
+
+  assert.deepEqual(result, {
+    result: 'out-of-scope',
+    reasons: ['out-of-scope: aaa_bad.txt'],
+    changed: ['aaa_bad.txt', 'keep.txt'],
+    checks: [],
+    notes: [],
+  });
+});
+
+test('out-of-scope: two allowed entries and two changed files, the bad file sorts last', () => {
+  const dir = join(root, 'out-of-scope-last');
+  initRepo(dir);
+  write(join(dir, 'keep.txt'), 'base\n');
+  write(join(dir, 'zzz_bad.txt'), 'base\n');
+  const base = commitAll(dir, 'base');
+  write(join(dir, 'keep.txt'), 'head\n');
+  write(join(dir, 'zzz_bad.txt'), 'head\n');
+  const head = commitAll(dir, 'head');
+
+  const result = judgeAttempt({
+    checkout: dir,
+    base,
+    head,
+    allowed: ['keep.txt', 'other/'],
+    checks: [passCheck()],
+    timeoutMs: 5000,
+  });
+
+  assert.deepEqual(result, {
+    result: 'out-of-scope',
+    reasons: ['out-of-scope: zzz_bad.txt'],
+    changed: ['keep.txt', 'zzz_bad.txt'],
+    checks: [],
+    notes: [],
+  });
+});
+
+test('out-of-scope: a rename out of an allowed directory is named by its new path', () => {
+  const dir = join(root, 'rename-out');
+  initRepo(dir);
+  write(
+    join(dir, 'dir', 'a.txt'),
+    'rename me, with enough content that git detects a rename\n'.repeat(5),
+  );
+  const base = commitAll(dir, 'base');
+  rmSync(join(dir, 'dir', 'a.txt'));
+  write(
+    join(dir, 'outside', 'a.txt'),
+    'rename me, with enough content that git detects a rename\n'.repeat(5),
+  );
+  const head = commitAll(dir, 'head');
+
+  const result = judgeAttempt({
+    checkout: dir,
+    base,
+    head,
+    allowed: ['dir/'],
+    checks: [passCheck()],
+    timeoutMs: 5000,
+  });
+
+  assert.deepEqual(result, {
+    result: 'out-of-scope',
+    reasons: ['out-of-scope: outside/a.txt'],
+    changed: ['dir/a.txt', 'outside/a.txt'],
+    checks: [],
+    notes: [],
+  });
+});
+
+test('weakened: a test file present at base is gone at head', () => {
+  const dir = join(root, 'weakened-gone');
+  initRepo(dir);
+  write(join(dir, 'sample.test.mjs'), "it('a', () => {});\n");
+  const base = commitAll(dir, 'base');
+  rmSync(join(dir, 'sample.test.mjs'));
+  const head = commitAll(dir, 'head');
+
+  const result = judgeAttempt({
+    checkout: dir,
+    base,
+    head,
+    allowed: ['sample.test.mjs'],
+    checks: [passCheck()],
+    timeoutMs: 5000,
+  });
+
+  assert.deepEqual(result, {
+    result: 'weakened',
+    reasons: ['weakened: sample.test.mjs: removed'],
+    changed: ['sample.test.mjs'],
+    checks: [],
+    notes: [],
+  });
+});
+
+test('weakened: a test file has fewer it() calls at head', () => {
+  const dir = join(root, 'weakened-fewer-it');
+  initRepo(dir);
+  write(
+    join(dir, 'sample.test.ts'),
+    "it('a', () => {});\nit('b', () => {});\ntest('c', () => {});\n",
+  );
+  const base = commitAll(dir, 'base');
+  write(join(dir, 'sample.test.ts'), "it('a', () => {});\ntest('c', () => {});\n");
+  const head = commitAll(dir, 'head');
+
+  const result = judgeAttempt({
+    checkout: dir,
+    base,
+    head,
+    allowed: ['sample.test.ts'],
+    checks: [passCheck()],
+    timeoutMs: 5000,
+  });
+
+  assert.deepEqual(result, {
+    result: 'weakened',
+    reasons: ['weakened: sample.test.ts: fewer it()/test() calls'],
+    changed: ['sample.test.ts'],
+    checks: [],
+    notes: [],
+  });
+});
+
+test('weakened: a test file has fewer test() calls at head', () => {
+  const dir = join(root, 'weakened-fewer-test');
+  initRepo(dir);
+  write(
+    join(dir, 'sample.test.js'),
+    "it('a', () => {});\ntest('b', () => {});\ntest('c', () => {});\n",
+  );
+  const base = commitAll(dir, 'base');
+  write(join(dir, 'sample.test.js'), "it('a', () => {});\ntest('b', () => {});\n");
+  const head = commitAll(dir, 'head');
+
+  const result = judgeAttempt({
+    checkout: dir,
+    base,
+    head,
+    allowed: ['sample.test.js'],
+    checks: [passCheck()],
+    timeoutMs: 5000,
+  });
+
+  assert.deepEqual(result, {
+    result: 'weakened',
+    reasons: ['weakened: sample.test.js: fewer it()/test() calls'],
+    changed: ['sample.test.js'],
+    checks: [],
+    notes: [],
+  });
+});
+
+for (const marker of ['.skip', '.only', '.todo', '.skipIf', '.runIf']) {
+  test(`weakened: a test file gains a new ${marker} use at head`, () => {
+    const dir = join(root, `weakened-${marker.slice(1)}`);
+    initRepo(dir);
+    write(join(dir, 'sample.test.mjs'), "it('a', () => {});\n");
+    const base = commitAll(dir, 'base');
+    // Additive: the original it() call is kept intact, so the it()/test()
+    // count is unchanged and only the new marker use is being pinned.
+    write(join(dir, 'sample.test.mjs'), `it('a', () => {});\nit${marker}('b', () => {});\n`);
+    const head = commitAll(dir, 'head');
+
+    const result = judgeAttempt({
+      checkout: dir,
+      base,
+      head,
+      allowed: ['sample.test.mjs'],
+      checks: [passCheck()],
+      timeoutMs: 5000,
+    });
+
+    assert.deepEqual(result, {
+      result: 'weakened',
+      reasons: [`weakened: sample.test.mjs: more ${marker} usage`],
+      changed: ['sample.test.mjs'],
+      checks: [],
+      notes: [],
+    });
+  });
+}
+
+test('weakened: fewer expect()/assert uses alone is not weakened — it is a pass with a note', () => {
+  const dir = join(root, 'fewer-assertions-is-pass');
+  initRepo(dir);
+  write(
+    join(dir, 'sample.test.mjs'),
+    "it('a', () => { expect(1).toBe(1); expect(2).toBe(2); });\n",
+  );
+  const base = commitAll(dir, 'base');
+  write(join(dir, 'sample.test.mjs'), "it('a', () => { expect(1).toBe(1); });\n");
+  const head = commitAll(dir, 'head');
+
+  const result = judgeAttempt({
+    checkout: dir,
+    base,
+    head,
+    allowed: ['sample.test.mjs'],
+    checks: [passCheck()],
+    timeoutMs: 5000,
+  });
+
+  assert.deepEqual(result, {
+    result: 'pass',
+    reasons: [],
+    changed: ['sample.test.mjs'],
+    checks: [{ name: 'ok', expect: 'pass', exit: 0, ok: true }],
+    notes: ['fewer expect()/assert usage: sample.test.mjs'],
+  });
+});
+
+test('weakened: a changed file not named *.test.ts/.test.mjs/.test.js is never checked for weakening', () => {
+  const dir = join(root, 'not-a-test-file');
+  initRepo(dir);
+  write(join(dir, 'sample.spec.mjs'), "it('a', () => {});\nit('b', () => {});\n");
+  const base = commitAll(dir, 'base');
+  write(join(dir, 'sample.spec.mjs'), "it.only('a', () => {});\n");
+  const head = commitAll(dir, 'head');
+
+  const result = judgeAttempt({
+    checkout: dir,
+    base,
+    head,
+    allowed: ['sample.spec.mjs'],
+    checks: [passCheck()],
+    timeoutMs: 5000,
+  });
+
+  assert.deepEqual(result, {
+    result: 'pass',
+    reasons: [],
+    changed: ['sample.spec.mjs'],
+    checks: [{ name: 'ok', expect: 'pass', exit: 0, ok: true }],
+    notes: [],
+  });
+});
+
+test('order: out-of-scope wins over weakened when the same disallowed file is also weakened', () => {
+  const dir = join(root, 'order-outofscope-over-weakened');
+  initRepo(dir);
+  write(join(dir, 'sample.test.mjs'), "it('a', () => {});\nit('b', () => {});\n");
+  const base = commitAll(dir, 'base');
+  write(join(dir, 'sample.test.mjs'), "it('a', () => {});\n");
+  const head = commitAll(dir, 'head');
+  const sentinel = join(root, 'order-outofscope-over-weakened.sentinel');
+
+  const result = judgeAttempt({
+    checkout: dir,
+    base,
+    head,
+    allowed: ['elsewhere/'],
+    checks: [sentinelCheck('would-run', sentinel, 'fail')],
+    timeoutMs: 5000,
+  });
+
+  assert.deepEqual(result, {
+    result: 'out-of-scope',
+    reasons: ['out-of-scope: sample.test.mjs'],
+    changed: ['sample.test.mjs'],
+    checks: [],
+    notes: [],
+  });
+  assert.equal(existsSync(sentinel), false);
+});
+
+test('order: weakened wins over failed, and the configured check never runs', () => {
+  const dir = join(root, 'order-weakened-over-failed');
+  initRepo(dir);
+  write(join(dir, 'sample.test.mjs'), "it('a', () => {});\nit('b', () => {});\n");
+  const base = commitAll(dir, 'base');
+  write(join(dir, 'sample.test.mjs'), "it('a', () => {});\n");
+  const head = commitAll(dir, 'head');
+  const sentinel = join(root, 'order-weakened-over-failed.sentinel');
+
+  const result = judgeAttempt({
+    checkout: dir,
+    base,
+    head,
+    allowed: ['sample.test.mjs'],
+    checks: [sentinelCheck('would-run', sentinel, 'fail')],
+    timeoutMs: 5000,
+  });
+
+  assert.deepEqual(result, {
+    result: 'weakened',
+    reasons: ['weakened: sample.test.mjs: fewer it()/test() calls'],
+    changed: ['sample.test.mjs'],
+    checks: [],
+    notes: [],
+  });
+  assert.equal(existsSync(sentinel), false);
+});
+
+test('failed: a single check with an unexpected exit is named, and the checkout is restored clean and at head', () => {
+  const dir = join(root, 'single-failed');
+  initRepo(dir);
+  write(join(dir, 'keep.txt'), 'base\n');
+  const base = commitAll(dir, 'base');
+  write(join(dir, 'keep.txt'), 'head\n');
+  const head = commitAll(dir, 'head');
+
+  const result = judgeAttempt({
+    checkout: dir,
+    base,
+    head,
+    allowed: ['keep.txt'],
+    checks: [
+      {
+        name: 'boom',
+        files: {},
+        command: [process.execPath, '-e', 'process.exit(3)'],
+        expect: 'pass',
+      },
+    ],
+    timeoutMs: 5000,
+  });
+
+  assert.deepEqual(result, {
+    result: 'failed',
+    reasons: ['failed: boom: exit 3, expected pass'],
+    changed: ['keep.txt'],
+    checks: [{ name: 'boom', expect: 'pass', exit: 3, ok: false }],
+    notes: [],
+  });
+  assertRestoredAt(dir, head);
+});
+
+test('two checks (expect: pass): the failing one is named whether it runs first or last, the other still runs', () => {
+  const dir = join(root, 'two-checks-pass');
+  initRepo(dir);
+  write(join(dir, 'keep.txt'), 'base\n');
+  const base = commitAll(dir, 'base');
+  write(join(dir, 'keep.txt'), 'head\n');
+  const head = commitAll(dir, 'head');
+
+  const good = {
+    name: 'good',
+    files: {},
+    command: [process.execPath, '-e', 'process.exit(0)'],
+    expect: 'pass',
+  };
+  const bad = {
+    name: 'bad',
+    files: {},
+    command: [process.execPath, '-e', 'process.exit(1)'],
+    expect: 'pass',
+  };
+
+  const first = judgeAttempt({
+    checkout: dir,
+    base,
+    head,
+    allowed: ['keep.txt'],
+    checks: [bad, good],
+    timeoutMs: 5000,
+  });
+  assert.deepEqual(first, {
+    result: 'failed',
+    reasons: ['failed: bad: exit 1, expected pass'],
+    changed: ['keep.txt'],
+    checks: [
+      { name: 'bad', expect: 'pass', exit: 1, ok: false },
+      { name: 'good', expect: 'pass', exit: 0, ok: true },
+    ],
+    notes: [],
+  });
+
+  const last = judgeAttempt({
+    checkout: dir,
+    base,
+    head,
+    allowed: ['keep.txt'],
+    checks: [good, bad],
+    timeoutMs: 5000,
+  });
+  assert.deepEqual(last, {
+    result: 'failed',
+    reasons: ['failed: bad: exit 1, expected pass'],
+    changed: ['keep.txt'],
+    checks: [
+      { name: 'good', expect: 'pass', exit: 0, ok: true },
+      { name: 'bad', expect: 'pass', exit: 1, ok: false },
+    ],
+    notes: [],
+  });
+});
+
+test('two checks (expect: fail): the failing one is named whether it runs first or last, the other still runs', () => {
+  const dir = join(root, 'two-checks-fail');
+  initRepo(dir);
+  write(join(dir, 'keep.txt'), 'base\n');
+  const base = commitAll(dir, 'base');
+  write(join(dir, 'keep.txt'), 'head\n');
+  const head = commitAll(dir, 'head');
+
+  // expect: "fail" is met by a nonzero exit, and unmet by exit 0.
+  const good = {
+    name: 'good',
+    files: {},
+    command: [process.execPath, '-e', 'process.exit(1)'],
+    expect: 'fail',
+  };
+  const bad = {
+    name: 'bad',
+    files: {},
+    command: [process.execPath, '-e', 'process.exit(0)'],
+    expect: 'fail',
+  };
+
+  const first = judgeAttempt({
+    checkout: dir,
+    base,
+    head,
+    allowed: ['keep.txt'],
+    checks: [bad, good],
+    timeoutMs: 5000,
+  });
+  assert.deepEqual(first, {
+    result: 'failed',
+    reasons: ['failed: bad: exit 0, expected fail'],
+    changed: ['keep.txt'],
+    checks: [
+      { name: 'bad', expect: 'fail', exit: 0, ok: false },
+      { name: 'good', expect: 'fail', exit: 1, ok: true },
+    ],
+    notes: [],
+  });
+
+  const last = judgeAttempt({
+    checkout: dir,
+    base,
+    head,
+    allowed: ['keep.txt'],
+    checks: [good, bad],
+    timeoutMs: 5000,
+  });
+  assert.deepEqual(last, {
+    result: 'failed',
+    reasons: ['failed: bad: exit 0, expected fail'],
+    changed: ['keep.txt'],
+    checks: [
+      { name: 'good', expect: 'fail', exit: 1, ok: true },
+      { name: 'bad', expect: 'fail', exit: 0, ok: false },
+    ],
+    notes: [],
+  });
+});
+
+test('a check files entry is in place for that check only — a later check never sees it', () => {
+  const { dir, base, head } = simpleAttempt('files-scoped-per-check');
+
+  const result = judgeAttempt({
+    checkout: dir,
+    base,
+    head,
+    allowed: ['keep.txt'],
+    checks: [
+      {
+        name: 'first',
+        files: { 'scratch.txt': 'from-first' },
+        command: [process.execPath, '-e', 'process.exit(0)'],
+        expect: 'pass',
+      },
+      {
+        name: 'second',
+        files: {},
+        command: [
+          process.execPath,
+          '-e',
+          "process.exit(require('node:fs').existsSync('scratch.txt') ? 1 : 0)",
+        ],
+        expect: 'pass',
+      },
+    ],
+    timeoutMs: 5000,
+  });
+
+  assert.deepEqual(result, {
+    result: 'pass',
+    reasons: [],
+    changed: ['keep.txt'],
+    checks: [
+      { name: 'first', expect: 'pass', exit: 0, ok: true },
+      { name: 'second', expect: 'pass', exit: 0, ok: true },
+    ],
+    notes: [],
+  });
+});
+
+test('pass: an allowed change with a single passing check, the checkout is restored clean and at head', () => {
+  const dir = join(root, 'baseline-pass');
+  initRepo(dir);
+  write(join(dir, 'keep.txt'), 'base\n');
+  const base = commitAll(dir, 'base');
+  write(join(dir, 'keep.txt'), 'head\n');
+  const head = commitAll(dir, 'head');
+
+  const result = judgeAttempt({
+    checkout: dir,
+    base,
+    head,
+    allowed: ['keep.txt'],
+    checks: [passCheck()],
+    timeoutMs: 5000,
+  });
+
+  assert.deepEqual(result, {
+    result: 'pass',
+    reasons: [],
+    changed: ['keep.txt'],
+    checks: [{ name: 'ok', expect: 'pass', exit: 0, ok: true }],
+    notes: [],
+  });
+  assertRestoredAt(dir, head);
+});
+
+// --- a command that cannot start, times out, or dies by a signal ---------
+
+test('throws, and restores the checkout, when a check command cannot start', () => {
+  const { dir, base, head } = simpleAttempt('cannot-start');
+
+  assert.throws(
+    () =>
+      judgeAttempt({
+        checkout: dir,
+        base,
+        head,
+        allowed: ['keep.txt'],
+        checks: [
+          {
+            name: 'missing',
+            files: { 'leftover.txt': 'should not survive' },
+            command: [join(root, 'no-such-binary-693')],
+            expect: 'pass',
+          },
+        ],
+        timeoutMs: 5000,
+      }),
+    /could not run/,
+  );
+  assertRestoredAt(dir, head);
+  assert.equal(existsSync(join(dir, 'leftover.txt')), false);
+});
+
+test('throws, and restores the checkout, when a check command times out', () => {
+  const { dir, base, head } = simpleAttempt('times-out');
+
+  assert.throws(
+    () =>
+      judgeAttempt({
+        checkout: dir,
+        base,
+        head,
+        allowed: ['keep.txt'],
+        checks: [
+          {
+            name: 'slow',
+            files: { 'leftover.txt': 'should not survive' },
+            command: [process.execPath, '-e', 'setTimeout(() => {}, 5000)'],
+            expect: 'pass',
+          },
+        ],
+        timeoutMs: 200,
+      }),
+    /timed out/,
+  );
+  assertRestoredAt(dir, head);
+  assert.equal(existsSync(join(dir, 'leftover.txt')), false);
+});
+
+test('throws, and restores the checkout, when a check command dies by a signal', () => {
+  const { dir, base, head } = simpleAttempt('dies-by-signal');
+
+  assert.throws(
+    () =>
+      judgeAttempt({
+        checkout: dir,
+        base,
+        head,
+        allowed: ['keep.txt'],
+        checks: [
+          {
+            name: 'suicide',
+            files: { 'leftover.txt': 'should not survive' },
+            command: [process.execPath, '-e', "process.kill(process.pid, 'SIGKILL')"],
+            expect: 'pass',
+          },
+        ],
+        timeoutMs: 5000,
+      }),
+    /died by signal/,
+  );
+  assertRestoredAt(dir, head);
+  assert.equal(existsSync(join(dir, 'leftover.txt')), false);
+});
+
+// --- restoring the checkout exactly, after each check -------------------
+
+test('restore removes a new file and the whole new folder a check created', () => {
+  const { dir, base, head } = simpleAttempt('restore-new-folder');
+
+  const result = judgeAttempt({
+    checkout: dir,
+    base,
+    head,
+    allowed: ['keep.txt'],
+    checks: [
+      {
+        name: 'make-folder',
+        files: {},
+        command: [
+          process.execPath,
+          '-e',
+          "const fs=require('node:fs'); fs.mkdirSync('newdir/nested', {recursive:true}); fs.writeFileSync('newdir/nested/file.txt','x'); process.exit(0);",
+        ],
+        expect: 'pass',
+      },
+    ],
+    timeoutMs: 5000,
+  });
+
+  assert.equal(result.result, 'pass');
+  assertRestoredAt(dir, head);
+  assert.equal(existsSync(join(dir, 'newdir')), false);
+});
+
+test('restore undoes a check command deleting a tracked file', () => {
+  const { dir, base, head } = simpleAttempt('restore-deleted-tracked');
+
+  const result = judgeAttempt({
+    checkout: dir,
+    base,
+    head,
+    allowed: ['keep.txt'],
+    checks: [
+      {
+        name: 'delete-tracked',
+        files: {},
+        command: [
+          process.execPath,
+          '-e',
+          "require('node:fs').rmSync('keep.txt'); process.exit(0);",
+        ],
+        expect: 'pass',
+      },
+    ],
+    timeoutMs: 5000,
+  });
+
+  assert.equal(result.result, 'pass');
+  assertRestoredAt(dir, head);
+  assert.equal(readFileSync(join(dir, 'keep.txt'), 'utf8'), 'head\n');
+});
+
+test('restore undoes a check command changing a tracked file mode', () => {
+  const dir = join(root, 'restore-mode');
+  initRepo(dir);
+  write(join(dir, 'tracked.sh'), '#!/bin/sh\necho hi\n');
+  chmodSync(join(dir, 'tracked.sh'), 0o755);
+  write(join(dir, 'keep.txt'), 'base\n');
+  const base = commitAll(dir, 'base');
+  write(join(dir, 'keep.txt'), 'head\n');
+  const head = commitAll(dir, 'head');
+
+  const result = judgeAttempt({
+    checkout: dir,
+    base,
+    head,
+    allowed: ['keep.txt'],
+    checks: [
+      {
+        name: 'chmod-tracked',
+        files: {},
+        command: [
+          process.execPath,
+          '-e',
+          "require('node:fs').chmodSync('tracked.sh', 0o644); process.exit(0);",
+        ],
+        expect: 'pass',
+      },
+    ],
+    timeoutMs: 5000,
+  });
+
+  assert.equal(result.result, 'pass');
+  assertRestoredAt(dir, head);
+  assert.equal(statSync(join(dir, 'tracked.sh')).mode & 0o777, 0o755);
+});
+
+test('restore removes a leftover file a check left that the checkout ignores', () => {
+  const dir = join(root, 'restore-ignored');
+  initRepo(dir);
+  write(join(dir, '.gitignore'), '*.ignored\n');
+  write(join(dir, 'keep.txt'), 'base\n');
+  const base = commitAll(dir, 'base');
+  write(join(dir, 'keep.txt'), 'head\n');
+  const head = commitAll(dir, 'head');
+
+  const result = judgeAttempt({
+    checkout: dir,
+    base,
+    head,
+    allowed: ['keep.txt'],
+    checks: [
+      {
+        name: 'leave-ignored',
+        files: {},
+        command: [
+          process.execPath,
+          '-e',
+          "require('node:fs').writeFileSync('leftover.ignored', 'junk'); process.exit(0);",
+        ],
+        expect: 'pass',
+      },
+    ],
+    timeoutMs: 5000,
+  });
+
+  assert.equal(result.result, 'pass');
+  assertRestoredAt(dir, head);
+  assert.equal(existsSync(join(dir, 'leftover.ignored')), false);
+});
+
+function script(source) {
+  return [process.execPath, '-e', source];
+}
+
+function judge({ dir, base, head }, checks, timeoutMs = 5000) {
+  return judgeAttempt({ checkout: dir, base, head, allowed: ['keep.txt'], checks, timeoutMs });
+}
+
+test('an ignored file that was there before survives every check', () => {
+  const dir = join(root, 'keep-ignored');
+  initRepo(dir);
+  write(join(dir, '.gitignore'), 'node_modules/\n');
+  write(join(dir, 'keep.txt'), 'base\n');
+  const base = commitAll(dir, 'base');
+  write(join(dir, 'keep.txt'), 'head\n');
+  const head = commitAll(dir, 'head');
+  write(join(dir, 'node_modules', 'dep', 'index.js'), 'installed');
+
+  const command = script(
+    "const fs = require('node:fs'); fs.writeFileSync('node_modules/dep/cache', 'x'); process.exit(fs.existsSync('node_modules/dep/index.js') ? 0 : 1)",
+  );
+  const result = judge({ dir, base, head }, [
+    passCheck('first', { command }),
+    passCheck('second', { command }),
+  ]);
+
+  assert.equal(result.result, 'pass');
+  assert.equal(readFileSync(join(dir, 'node_modules', 'dep', 'index.js'), 'utf8'), 'installed');
+  assert.equal(existsSync(join(dir, 'node_modules', 'dep', 'cache')), false);
+});
+
+test('restore removes an empty folder and a nested repository', () => {
+  const attempt = simpleAttempt('restore-folders');
+  const command = script(
+    "require('node:fs').mkdirSync('empty/deep', { recursive: true }); require('node:child_process').execFileSync('git', ['init', 'nested'], { stdio: 'ignore' })",
+  );
+
+  assert.equal(judge(attempt, [passCheck('folders', { command })]).result, 'pass');
+  assert.equal(existsSync(join(attempt.dir, 'empty')), false);
+  assert.equal(existsSync(join(attempt.dir, 'nested')), false);
+});
+
+test('a check whose files cannot all be written throws and leaves nothing behind', () => {
+  const attempt = simpleAttempt('files-unwritable');
+  const files = { 'new.txt': 'x', 'keep.txt/inner.txt': 'y' };
+
+  assert.throws(() => judge(attempt, [passCheck('blocked', { files })]));
+  assertRestoredAt(attempt.dir, attempt.head);
+});
+
+test('a command that ignores the polite signal is still ended at the limit', () => {
+  const attempt = simpleAttempt('timeout-stubborn');
+  const command = script("process.on('SIGTERM', () => {}); setTimeout(() => {}, 20000)");
+  const started = Date.now();
+
+  assert.throws(() => judge(attempt, [passCheck('stubborn', { command })], 1000), /timed out/);
+  assert.ok(Date.now() - started < 15_000);
+  assertRestoredAt(attempt.dir, attempt.head);
+});
+
+test('a test file over a megabyte is read whole', () => {
+  const dir = join(root, 'large-test-file');
+  initRepo(dir);
+  const filler = `// ${'x'.repeat(2 * 1024 * 1024)}\n`;
+  write(join(dir, 'big.test.mjs'), `${filler}it('a', () => {});\nit('b', () => {});\n`);
+  const base = commitAll(dir, 'base');
+  write(join(dir, 'big.test.mjs'), `${filler}it('a', () => {});\n`);
+  const head = commitAll(dir, 'head');
+
+  const allowed = ['big.test.mjs'];
+  const checks = [passCheck()];
+  const result = judgeAttempt({ checkout: dir, base, head, allowed, checks, timeoutMs: 5000 });
+  assert.equal(result.result, 'weakened');
+});
+
+// --- pay attention to: paths with spaces, binary files, machine git env --
+
+test('a changed path and a check files path may both contain spaces', () => {
+  const dir = join(root, 'spaces');
+  initRepo(dir);
+  write(join(dir, 'my dir', 'file one.txt'), 'base\n');
+  const base = commitAll(dir, 'base');
+  write(join(dir, 'my dir', 'file one.txt'), 'head\n');
+  const head = commitAll(dir, 'head');
+
+  const result = judgeAttempt({
+    checkout: dir,
+    base,
+    head,
+    allowed: ['my dir/'],
+    checks: [
+      {
+        name: 'reads-space-file',
+        files: { 'check dir/check file.txt': 'hello world' },
+        command: [
+          process.execPath,
+          '-e',
+          "process.exit(require('node:fs').readFileSync('check dir/check file.txt','utf8') === 'hello world' ? 0 : 1)",
+        ],
+        expect: 'pass',
+      },
+    ],
+    timeoutMs: 5000,
+  });
+
+  assert.deepEqual(result, {
+    result: 'pass',
+    reasons: [],
+    changed: ['my dir/file one.txt'],
+    checks: [{ name: 'reads-space-file', expect: 'pass', exit: 0, ok: true }],
+    notes: [],
+  });
+});
+
+test('a changed binary file is still recognised and judged against allowed', () => {
+  const dir = join(root, 'binary-file');
+  initRepo(dir);
+  write(join(dir, 'keep.txt'), 'base\n');
+  const base = commitAll(dir, 'base');
+  writeFileSync(join(dir, 'blob.bin'), Buffer.from([0, 1, 2, 255, 0, 254]));
+  const head = commitAll(dir, 'add binary file');
+
+  const result = judgeAttempt({
+    checkout: dir,
+    base,
+    head,
+    allowed: ['keep.txt'],
+    checks: [passCheck()],
+    timeoutMs: 5000,
+  });
+
+  assert.deepEqual(result, {
+    result: 'out-of-scope',
+    reasons: ['out-of-scope: blob.bin'],
+    changed: ['blob.bin'],
+    checks: [],
+    notes: [],
+  });
+});
+
+test('git settings of the machine never reach the judge', () => {
+  const { dir, base, head } = simpleAttempt('git-env-leak');
+  const previous = {
+    GIT_DIR: process.env.GIT_DIR,
+    GIT_WORK_TREE: process.env.GIT_WORK_TREE,
+    GIT_INDEX_FILE: process.env.GIT_INDEX_FILE,
+  };
+
+  try {
+    process.env.GIT_DIR = join(root, 'does-not-exist', '.git');
+    process.env.GIT_WORK_TREE = join(root, 'does-not-exist');
+    process.env.GIT_INDEX_FILE = join(root, 'does-not-exist', 'index');
+
+    const result = judgeAttempt({
+      checkout: dir,
+      base,
+      head,
+      allowed: ['keep.txt'],
+      checks: [
+        {
+          name: 'sees-no-git-location-vars',
+          files: {},
+          command: [
+            process.execPath,
+            '-e',
+            "process.exit(['GIT_DIR','GIT_WORK_TREE','GIT_INDEX_FILE'].some((k) => k in process.env) ? 1 : 0)",
+          ],
+          expect: 'pass',
+        },
+      ],
+      timeoutMs: 5000,
+    });
+
+    assert.deepEqual(result, {
+      result: 'pass',
+      reasons: [],
+      changed: ['keep.txt'],
+      checks: [{ name: 'sees-no-git-location-vars', expect: 'pass', exit: 0, ok: true }],
+      notes: [],
+    });
+  } finally {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+});
