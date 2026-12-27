@@ -2122,6 +2122,651 @@ describe('RP-620 gate-round: the reviewer prompt names the change relative to th
 });
 
 // =============================================================================
+// Exact results
+// =============================================================================
+
+describe('RP-620 gate-round: a refused step ends the round with exactly this result', () => {
+  const ROUTED = ['code-reviewer'];
+  const FAILED = { code: 3, stdout: 'printed', stderr: 'why\n' };
+  const steps: Array<[string, string, string | null, string[], object | null]> = [
+    ['git-diff', 'diff-failed', 'diff', [], null],
+    ['git-rev-parse-head', 'checkout-mismatch', null, [], null],
+    ['git-status', 'checkout-dirty', 'checkout', [], null],
+    ['gate-round-check', 'gate-round-failed', 'gate-round', [], null],
+    ['duplicate-work', 'duplicate-work', 'duplicate-work', [], null],
+    ['revalidate', 'revalidation', 'revalidation', [], null],
+    ['decision-router', 'route-failed', 'route', [], null],
+    ['git-ls-remote', 'head-unreadable', null, ROUTED, null],
+    ['gate-round-reserve', 'gate-round-failed', 'gate-round', ROUTED, null],
+    ['gate-round-consume', 'gate-round-failed', 'gate-round', ROUTED, null],
+  ];
+
+  const roundWith = async (label: string, change: (usual: RunResult) => RunResult) => {
+    const fixture = await baseParams();
+    const { handlers } = defaultHandlers(fixture);
+    const usual = handlers[label]!;
+    handlers[label] = async (call, occurrence) => change(await usual(call, occurrence));
+    const { run } = makeFakeRun(handlers);
+    return runGateRound({ ...fixture, run });
+  };
+
+  it.each(steps)('%s exits non-zero', async (label, reason, rule, reviewers, round) => {
+    const blockers = rule === null ? [] : [{ rule, note: 'why' }];
+    const expected = { result: 'hold', reason, blockers, reviewers, usage: [], round };
+    expect(await roundWith(label, () => FAILED)).toEqual(expected);
+    if (rule === null) return;
+    expect(await roundWith(label, () => ({ ...FAILED, stderr: '' }))).toEqual({
+      ...expected,
+      blockers: [{ rule, note: 'printed' }],
+    });
+    expect(await roundWith(label, () => ({ ...FAILED, stdout: '', stderr: '' }))).toEqual({
+      ...expected,
+      blockers: [{ rule, note: '' }],
+    });
+  });
+
+  it.each(steps)(
+    '%s times out, though it printed a good answer',
+    async (label, reason, rule, reviewers, round) => {
+      const result = await roundWith(label, (usual) => ({
+        ...usual,
+        stderr: 'late',
+        timedOut: true,
+      }));
+      expect({ ...result, blockers: [] }).toEqual({
+        result: 'hold',
+        reason,
+        blockers: [],
+        reviewers,
+        usage: [],
+        round,
+      });
+      expect(result.blockers.map((b: { rule: string }) => b.rule)).toEqual(
+        rule === null ? [] : [rule],
+      );
+    },
+  );
+
+  it.each([
+    ['exits non-zero', FAILED],
+    ['times out', { code: 0, stdout: 'complete', stderr: 'why', timedOut: true }],
+  ])('the coverage check %s', async (_name, answer) => {
+    expect(await roundWith('verdict-coverage', () => answer)).toEqual({
+      result: 'hold',
+      reason: 'not-covered',
+      blockers: [{ rule: 'gate-round', note: 'why' }],
+      reviewers: ROUTED,
+      usage: [{ role: 'code-reviewer', attempt: 1, usage: DEFAULT_USAGE }],
+      round: { number: 1, max: null },
+    });
+  });
+
+  it('a clean round returns the consumed round and one usage entry', async () => {
+    const consumed = 'gate round reservation TKN-1 consumed as round 2.\ngate round 2 of 3 on b.\n';
+    expect(
+      await roundWith('gate-round-consume', (usual) => ({ ...usual, stdout: consumed })),
+    ).toEqual({
+      result: 'ship',
+      reason: 'ship',
+      blockers: [],
+      reviewers: ROUTED,
+      usage: [{ role: 'code-reviewer', attempt: 1, usage: DEFAULT_USAGE }],
+      round: { number: 2, max: 3 },
+    });
+  });
+
+  const launchWith = async (launch: (fixture: Fixture, call: RunCall) => Promise<RunResult>) => {
+    const fixture = await baseParams();
+    const { handlers } = defaultHandlers(fixture);
+    handlers['reviewer-launch'] = async (call) => launch(fixture, call);
+    const { run, callsFor } = makeFakeRun(handlers);
+    return { result: await runGateRound({ ...fixture, run }), fixture, callsFor };
+  };
+  const incomplete = (note: string, usage: object | null) => ({
+    result: 'incomplete',
+    reason: 'reviewer-incomplete',
+    blockers: [{ rule: 'reviewer', note, role: 'code-reviewer' }],
+    reviewers: ROUTED,
+    usage: [1, 2].map((attempt) => ({ role: 'code-reviewer', attempt, usage })),
+    round: { number: 1, max: null },
+  });
+  const answer = async (fixture: Fixture, call: RunCall, code: number, record?: object) => {
+    if (record) await writeFile(flagValue(call.args, '--out')!, JSON.stringify(record));
+    recordCleanCheckResult(call, fixture.now());
+    return { code, stdout: '', stderr: '' };
+  };
+
+  it.each<[string, number, object | undefined, string, object | null]>([
+    ['no record', 0, undefined, 'no-record', null],
+    ['no record and a failed exit', 1, undefined, 'launch-exit', null],
+    [
+      'an incomplete record',
+      0,
+      { result: 'incomplete', reason: 'no-answer', usage: DEFAULT_USAGE },
+      'no-answer',
+      DEFAULT_USAGE,
+    ],
+    ['an incomplete record without a reason', 0, { result: 'incomplete' }, 'no-record', null],
+    [
+      'an incomplete record and a failed exit',
+      1,
+      { result: 'incomplete', reason: 'timed-out', usage: DEFAULT_USAGE },
+      'timed-out',
+      DEFAULT_USAGE,
+    ],
+    [
+      'a report with no verdict',
+      0,
+      { text: 'no block here', usage: DEFAULT_USAGE },
+      'verdict-unreadable',
+      DEFAULT_USAGE,
+    ],
+  ])('a launch that leaves %s', async (_name, code, record, note, usage) => {
+    const { result } = await launchWith((fixture, call) => answer(fixture, call, code, record));
+    expect(result).toEqual(incomplete(note, usage));
+  });
+
+  it.each([
+    ['exits non-zero', { code: 1 }],
+    ['times out', { timedOut: true }],
+  ])('a verdict check that %s is no verdict, whatever it printed', async (_name, change) => {
+    const result = await roundWith('verdict-check', (usual) => ({ ...usual, ...change }));
+    expect(result).toEqual(incomplete('verdict-unreadable', DEFAULT_USAGE));
+  });
+
+  it('checks the report from the reviewed checkout', async () => {
+    const { callsFor, fixture } = await launchWith(async (f, call) => {
+      await writeShipRecordOnly(f, call);
+      return answer(f, call, 0);
+    });
+    expect(callsFor('verdict-check').map((c) => c.cwd)).toEqual([fixture.repoRoot]);
+  });
+
+  it.each([['answered for another commit', 'd'.repeat(40)]])(
+    'a stale verdict %s',
+    async (note, headSha) => {
+      const fixture = await baseParams();
+      const { handlers } = defaultHandlers(fixture, {
+        reviewerPlan: () => ({ kind: 'ship', headSha }),
+      });
+      const { run } = makeFakeRun(handlers);
+      expect(await runGateRound({ ...fixture, run })).toEqual({
+        result: 'hold',
+        reason: 'reviewer-stale',
+        blockers: [{ rule: 'headSha', note: `code-reviewer ${note}`, role: 'code-reviewer' }],
+        reviewers: ROUTED,
+        usage: [{ role: 'code-reviewer', attempt: 1, usage: DEFAULT_USAGE }],
+        round: { number: 1, max: null },
+      });
+    },
+  );
+
+  it("does not pass on the runner's own reservation token or attempt directory", async () => {
+    const names = ['RIG_GATE_RESERVATION', 'RIG_OPENCODE_ATTEMPT_DIR'];
+    const before = names.map((name) => process.env[name]);
+    for (const name of names) process.env[name] = 'set-by-the-test';
+    try {
+      const { callsFor } = await launchWith((f, call) => answer(f, call, 0));
+      const env = callsFor('reviewer-launch')[0]!.env!;
+      expect(names.filter((name) => name in env)).toEqual([]);
+      expect(Object.keys(env).length).toBeGreaterThan(1);
+    } finally {
+      names.forEach((name, i) => {
+        if (before[i] === undefined) delete process.env[name];
+        else process.env[name] = before[i];
+      });
+    }
+  });
+});
+
+describe('RP-620 gate-round: exactly these calls', () => {
+  const tail = (call: RunCall, names: Array<[string, string]>) => {
+    const args = call.file === 'git' ? gitSubcommandArgs(call.args) : call.args;
+    return args.map((arg) =>
+      names.reduce((text, [from, to]) => text.replace(from, to), arg).replaceAll('\\', '/'),
+    );
+  };
+
+  it('each with its own arguments, checkout and run directory', async () => {
+    const fixture = await baseParams();
+    const { handlers } = defaultHandlers(fixture);
+    const { run, calls, callsFor } = makeFakeRun(handlers);
+    await runGateRound({ ...fixture, run });
+
+    const launch = callsFor('reviewer-launch')[0]!;
+    const launchDir = launch.env!.RIG_RUN_DIR!;
+    const review = launch.cwd!;
+    const names: Array<[string, string]> = [
+      [launchDir, 'LAUNCH'],
+      [review, 'REVIEW'],
+      [fixture.repoRoot, 'REPO'],
+      [path.dirname(fixture.configPath), 'ROOT'],
+      [process.execPath, 'NODE'],
+    ];
+    const S = 'REPO/.claude/scripts';
+    const B = fixture.branch;
+    expect(calls.map((call) => [call.label, tail(call, names)])).toEqual([
+      ['git-diff', ['diff', '--name-only', '-z', '--no-renames', `origin/master...${HEAD}`]],
+      ['git-rev-parse-head', ['rev-parse', 'HEAD']],
+      ['git-status', ['status', '--porcelain=v1', '-z', '--untracked-files=all']],
+      ['gate-round-check', [`${S}/queue/index.mjs`, 'gate-round', '--check', '--branch', B]],
+      ['duplicate-work', [`${S}/duplicate-work.mjs`, '--ticket', 'RP-1', '--json']],
+      [
+        'revalidate',
+        [
+          `${S}/revalidate.mjs`,
+          '--point',
+          'BEFORE_PR',
+          '--runner-attempt',
+          'RP-1',
+          '--base',
+          'origin/master',
+        ],
+      ],
+      [
+        'decision-router',
+        [`${S}/decision-router.mjs`, '--base', 'origin/master', '--head', HEAD, '--json'],
+      ],
+      ['git-ls-remote', ['ls-remote', 'origin', `refs/heads/${B}`]],
+      ['gate-round-reserve', [`${S}/queue/index.mjs`, 'gate-round', '--reserve', '--branch', B]],
+      ['git-worktree-add', ['worktree', 'add', '--detach', 'REVIEW', HEAD]],
+      [
+        'gate-round-consume',
+        [`${S}/queue/index.mjs`, 'gate-round', '--reservation', 'TKN-1', '--branch', B],
+      ],
+      [
+        'reviewer-launch',
+        [
+          `${S}/check-run.mjs`,
+          ...['--name', 'reviewer-code-reviewer', '--timeout', '30', '--grace', '17', '--', 'NODE'],
+          ...[`${S}/runner/reviewer-dispatch.mjs`, 'review', '--role', 'code-reviewer'],
+          ...['--agents-dir', 'REPO/.claude/agents', '--config', 'ROOT/runner.json'],
+          ...[
+            '--prompt-file',
+            'LAUNCH/prompt.txt',
+            '--head',
+            HEAD,
+            '--out',
+            'LAUNCH/reviewer.json',
+          ],
+        ],
+      ],
+      ['verdict-check', [`${S}/verdict.mjs`, 'check', 'LAUNCH/report.txt', 'code-reviewer']],
+      ['git-ls-remote', ['ls-remote', 'origin', `refs/heads/${B}`]],
+      ['verdict-coverage', [`${S}/verdict.mjs`, 'coverage', HEAD]],
+      ['git-worktree-remove', ['worktree', 'remove', '--force', 'REVIEW']],
+    ]);
+
+    const others = calls.filter((c) => c.label !== 'reviewer-launch');
+    expect(new Set(others.map((c) => c.cwd))).toEqual(new Set([fixture.repoRoot]));
+    const scripts = others.filter((c) => c.file !== 'git' && c.label !== 'verdict-check');
+    expect(new Set(scripts.map((c) => c.env?.RIG_RUN_DIR))).toEqual(new Set([fixture.gateRunDir]));
+    expect(path.dirname(launchDir)).toBe(path.join(fixture.gateRunDir, 'reviews'));
+    expect(existsSync(path.dirname(review))).toBe(false); // its own temp directory is gone
+  });
+
+  it('releases the reservation by its token when no review worktree can be made', async () => {
+    const fixture = await baseParams();
+    const { handlers } = defaultHandlers(fixture);
+    handlers['git-worktree-add'] = async () => ({ code: 128, stdout: '', stderr: 'no space\n' });
+    const { run, callsFor } = makeFakeRun(handlers);
+    expect(await runGateRound({ ...fixture, run })).toEqual({
+      result: 'hold',
+      reason: 'worktree-failed',
+      blockers: [{ rule: 'gate-round', note: 'review worktree: no space' }],
+      reviewers: ['code-reviewer'],
+      usage: [],
+      round: null,
+    });
+    const [release] = callsFor('gate-round-release');
+    expect(release!.args.slice(1)).toEqual([
+      'gate-round',
+      '--release',
+      '--reservation',
+      'TKN-1',
+      '--branch',
+      fixture.branch,
+    ]);
+    expect(release!.cwd).toBe(fixture.repoRoot);
+    expect(release!.env?.RIG_RUN_DIR).toBe(fixture.gateRunDir);
+  });
+
+  it('names a reservation whose release timed out, and names the role in the prompt', async () => {
+    const fixture = await baseParams();
+    const { handlers } = defaultHandlers(fixture);
+    const { run, callsFor } = makeFakeRun(handlers);
+    await runGateRound({ ...fixture, run });
+    const promptFile = flagValue(callsFor('reviewer-launch')[0]!.args, '--prompt-file')!;
+    const prompt = await readFile(promptFile, 'utf8');
+    expect(prompt).toContain('Review, as the code-reviewer gate,');
+    expect(prompt).toContain('"gate": "code-reviewer"');
+
+    handlers['git-worktree-add'] = async () => ({ code: 128, stdout: '', stderr: 'no space\n' });
+    handlers['gate-round-release'] = async () => ({
+      code: 0,
+      stdout: '',
+      stderr: '',
+      timedOut: true,
+    });
+    expect((await runGateRound({ ...fixture, run })).blockers).toEqual([
+      { rule: 'gate-round', note: 'review worktree: no space' },
+      { rule: 'gate-round', note: 'the reservation was not released and may still be held' },
+    ]);
+  });
+
+  it('journals the fan-out with its reservation, and each verdict with its blockers', async () => {
+    const fixture = await baseParams();
+    const blockers = [{ rule: 'x', note: 'found' }];
+    const { handlers } = defaultHandlers(fixture, {
+      reviewers: ['code-reviewer', 'prose-reviewer'],
+      reviewerPlan: (role) =>
+        role === 'code-reviewer' ? { kind: 'hold', blockers } : { kind: 'ship' },
+    });
+    const { run } = makeFakeRun(handlers);
+    await runGateRound({ ...fixture, run });
+    const { decisions } = await readJournal(fixture.gateRunDir);
+    expect(decisions).toMatchObject([
+      {
+        gate: 'reviewer-fan-out',
+        verdict: 'launched',
+        headSha: HEAD,
+        why: 'gate-round reservation: TKN-1',
+      },
+      { gate: 'code-reviewer', verdict: 'HOLD', headSha: HEAD, blockers },
+      { gate: 'prose-reviewer', verdict: 'SHIP', headSha: HEAD, blockers: [] },
+    ]);
+  });
+});
+
+describe('RP-620 gate-round: every other ending, exactly', () => {
+  const USED = [{ role: 'code-reviewer', attempt: 1, usage: DEFAULT_USAGE }];
+  const HELD = [{ rule: 'x', note: 'found', role: 'code-reviewer' }];
+  const TWO = ['code-reviewer', 'prose-reviewer'];
+  const ROUND = { number: 1, max: null };
+
+  /** The first reviewer holds; `change` alters what happens around the second. */
+  const roundOfTwo = async (
+    change: (handlers: Record<string, Handler>, fixture: Fixture) => void,
+  ) => {
+    const fixture = await baseParams();
+    const { handlers } = defaultHandlers(fixture, {
+      reviewers: TWO,
+      reviewerPlan: (role) =>
+        role === 'code-reviewer'
+          ? { kind: 'hold', blockers: [{ rule: 'x', note: 'found' }] }
+          : { kind: 'ship' },
+    });
+    change(handlers, fixture);
+    const { run } = makeFakeRun(handlers);
+    return runGateRound({ ...fixture, run });
+  };
+  const survivorsOf = (
+    handlers: Record<string, Handler>,
+    fixture: Fixture,
+    survivors: object | null,
+  ) => {
+    const usual = handlers['reviewer-launch']!;
+    handlers['reviewer-launch'] = async (call, occurrence) => {
+      if (occurrence === 1) return usual(call, occurrence);
+      await writeShipRecordOnly(fixture, call);
+      const runDir = call.env!.RIG_RUN_DIR!;
+      if (survivors)
+        recordEvent({ runDir, kind: 'check-result', data: { survivors }, now: fixture.now() });
+      return { code: 0, stdout: '', stderr: '' };
+    };
+  };
+  const both = [...USED, { role: 'prose-reviewer', attempt: 1, usage: DEFAULT_USAGE }];
+
+  it('processes left behind by the second reviewer', async () => {
+    const left = {
+      ...CLEAN_SURVIVORS,
+      status: 'found',
+      pids: ['9'],
+      reaped: [],
+      remaining: ['9'],
+      processGroupEmpty: false,
+    };
+    expect(await roundOfTwo((h, f) => survivorsOf(h, f, left))).toEqual({
+      result: 'hold',
+      reason: 'reviewer-survivors',
+      stop: true,
+      blockers: HELD,
+      reviewers: TWO,
+      usage: both,
+      round: ROUND,
+    });
+  });
+
+  it('no process report from the second reviewer', async () => {
+    expect(await roundOfTwo((h, f) => survivorsOf(h, f, null))).toEqual({
+      result: 'hold',
+      reason: 'reviewer-unclean',
+      blockers: [
+        ...HELD,
+        { rule: 'reviewer', note: 'launch ended no-report', role: 'prose-reviewer' },
+      ],
+      reviewers: TWO,
+      usage: both,
+      round: ROUND,
+    });
+  });
+
+  it.each([
+    ['fails', { code: 128, stdout: '', stderr: 'no space\n' }],
+    ['times out', { code: 0, stdout: '', stderr: 'no space', timedOut: true }],
+  ])('the second review worktree %s', async (_name, answer) => {
+    const result = await roundOfTwo((handlers) => {
+      const usual = handlers['git-worktree-add']!;
+      handlers['git-worktree-add'] = async (call, n) => (n === 1 ? usual(call, n) : answer);
+    });
+    expect(result).toEqual({
+      result: 'hold',
+      reason: 'worktree-failed',
+      blockers: [...HELD, { rule: 'gate-round', note: 'review worktree: no space' }],
+      reviewers: TWO,
+      usage: USED,
+      round: ROUND,
+    });
+  });
+
+  it('the remote head moves after the first reviewer', async () => {
+    const result = await roundOfTwo((handlers) => {
+      const usual = handlers['git-ls-remote']!;
+      handlers['git-ls-remote'] = async (call, n) =>
+        n === 1
+          ? usual(call, n)
+          : { code: 0, stdout: `${'e'.repeat(40)}\trefs/heads/b\n`, stderr: '' };
+    });
+    expect(result).toEqual({
+      result: 'hold',
+      reason: 'head-moved',
+      blockers: HELD,
+      reviewers: TWO,
+      usage: USED,
+      round: ROUND,
+    });
+  });
+
+  const beforeAnyLaunch = (blockers: object[]) => ({
+    result: 'hold',
+    reason: 'gate-round-failed',
+    blockers,
+    reviewers: TWO,
+    usage: [],
+    round: null,
+  });
+  it.each<[string, string, RunResult, string]>([
+    [
+      'a reserve that times out',
+      'gate-round-reserve',
+      { code: 1, stdout: '', stderr: '', timedOut: true },
+      '--reserve timed out; the reservation may exist — check before retrying, do not assume either way',
+    ],
+    [
+      'a reserve that prints no token',
+      'gate-round-reserve',
+      { code: 0, stdout: 'ok\n', stderr: '' },
+      'no reservation token in output',
+    ],
+    [
+      'a consume that prints no round',
+      'gate-round-consume',
+      { code: 0, stdout: 'ok\n', stderr: '' },
+      'could not read the consumed round number from queue/index.mjs output',
+    ],
+  ])('%s', async (_name, label, answer, note) => {
+    const result = await roundOfTwo((handlers) => {
+      handlers[label] = async () => answer;
+    });
+    expect(result).toEqual(beforeAnyLaunch([{ rule: 'gate-round', note }]));
+  });
+
+  it.each([
+    ['gate-round-check', []],
+    ['gate-round-reserve', TWO],
+  ])('a spent cap at %s carries no blockers', async (label, reviewers) => {
+    const result = await roundOfTwo((handlers) => {
+      handlers[label] = async () => ({ code: 2, stdout: '', stderr: '3 of 3 spent\n' });
+    });
+    expect(result).toEqual({
+      result: 'hold',
+      reason: 'gate-round-cap',
+      blockers: [],
+      reviewers,
+      usage: [],
+      round: null,
+    });
+  });
+
+  it.each([['null'], ['{"lane":"model"}'], ['not json']])('a route of %s', async (stdout) => {
+    const result = await roundOfTwo((handlers) => {
+      handlers['decision-router'] = async () => ({ code: 0, stdout, stderr: '' });
+    });
+    expect(result).toEqual({
+      result: 'hold',
+      reason: 'route-failed',
+      blockers: [{ rule: 'route', note: stdout }],
+      reviewers: [],
+      usage: [],
+      round: null,
+    });
+  });
+
+  it('a SHIP on this commit does not turn a stale sibling into a hold on this commit', async () => {
+    const fixture = await baseParams();
+    const { handlers } = defaultHandlers(fixture, {
+      reviewers: TWO,
+      reviewerPlan: (role) =>
+        role === 'code-reviewer' ? { kind: 'ship' } : { kind: 'ship', headSha: 'd'.repeat(40) },
+    });
+    const { run } = makeFakeRun(handlers);
+    expect((await runGateRound({ ...fixture, run })).reason).toBe('reviewer-stale');
+  });
+
+  it('a stale verdict without a headSha says so', async () => {
+    const result = await roundOfTwo((handlers) => {
+      const usual = handlers['verdict-check']!;
+      handlers['verdict-check'] = async (call, n) => {
+        const answer = await usual(call, n);
+        const verdict = JSON.parse(answer.stdout) as Record<string, unknown>;
+        return { ...answer, stdout: JSON.stringify({ ...verdict, headSha: undefined }) };
+      };
+    });
+    expect(result.blockers.map((b: { note: string }) => b.note)).toEqual([
+      'code-reviewer answered with no headSha',
+      'found',
+      'prose-reviewer answered with no headSha',
+    ]);
+  });
+});
+
+describe('RP-620 gate-round: its own child processes', () => {
+  const gitIn = (cwd: string, ...args: string[]) =>
+    execFileSync(
+      'git',
+      [
+        '-c',
+        'user.email=t@example.invalid',
+        '-c',
+        'user.name=t',
+        '-c',
+        'commit.gpgsign=false',
+        ...args,
+      ],
+      {
+        cwd,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      },
+    ).trim();
+
+  /** A clean checkout whose round counter is `script`, the first rig script a round runs. */
+  const checkoutWith = async (script: string, checkTimeoutS: number) => {
+    const fixture = await baseParams();
+    await mkdir(path.join(fixture.repoRoot, '.claude', 'scripts', 'queue'), { recursive: true });
+    await writeFile(
+      path.join(fixture.repoRoot, '.claude', 'scripts', 'queue', 'index.mjs'),
+      script,
+    );
+    gitIn(fixture.repoRoot, 'init', '-q');
+    gitIn(fixture.repoRoot, 'add', '-A');
+    gitIn(fixture.repoRoot, 'commit', '-q', '-m', 'seed');
+    const head = gitIn(fixture.repoRoot, 'rev-parse', 'HEAD');
+    return { ...fixture, base: head, head, config: { ...fixture.config, checkTimeoutS } };
+  };
+
+  it('keeps both outputs of a failed script, whole characters included', async () => {
+    const params = await checkoutWith(
+      `process.stderr.write(Buffer.from([0xc3]));
+setTimeout(() => { process.stderr.write(Buffer.from([0xa9])); process.exitCode = 3; }, 300);\n`,
+      60,
+    );
+    const result = await runGateRound(params);
+    expect(result).toMatchObject({ reason: 'gate-round-failed', blockers: [{ note: '\u00e9' }] });
+    const onStdout = await checkoutWith(
+      `process.stdout.write(Buffer.from([0xc3]));
+setTimeout(() => { process.stdout.write(Buffer.from([0xa9])); process.exitCode = 3; }, 300);\n`,
+      60,
+    );
+    expect(await runGateRound(onStdout)).toMatchObject({ blockers: [{ note: '\u00e9' }] });
+  });
+
+  it('kills a script that outlives its bound, and holds with what it printed', async () => {
+    const params = await checkoutWith(
+      `import { writeFileSync } from 'node:fs';
+writeFileSync(new URL('../../../../pid', import.meta.url), String(process.pid));
+process.stderr.write('started');
+setTimeout(() => {}, 60_000);\n`,
+      5,
+    );
+    const result = await runGateRound(params);
+    expect(result).toMatchObject({ reason: 'gate-round-failed', blockers: [{ note: 'started' }] });
+    const pid = Number(await readFile(path.join(params.repoRoot, '..', 'pid'), 'utf8'));
+    expect(() => process.kill(pid, 0)).toThrow();
+  }, 30_000);
+
+  it('rejects when a program cannot be started at all', async () => {
+    const fixture = await baseParams(); // its repoRoot does not exist
+    await expect(runGateRound(fixture)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('leaves no timer behind that would keep the runner alive', async () => {
+    const params = await checkoutWith('process.exitCode = 3;\n', 600);
+    const caller = path.join(params.repoRoot, '..', 'caller.mjs');
+    const plain = { ...params, now: undefined };
+    const modulePath = path.join(scriptsDir, 'runner', 'gate-round.mjs');
+    await writeFile(
+      caller,
+      `import { runGateRound } from ${JSON.stringify(pathToFileURL(modulePath).href)};
+console.log((await runGateRound(${JSON.stringify(plain)})).reason);
+await runGateRound({ ...${JSON.stringify(plain)}, repoRoot: '/no/such/checkout' }).catch((e) => console.log(e.code));\n`,
+    );
+    const printed = execFileSync(process.execPath, [caller], { encoding: 'utf8', timeout: 25_000 });
+    expect(printed).toBe('gate-round-failed\nENOENT\n');
+  }, 30_000);
+});
+
+// =============================================================================
 // Real scripts, end to end
 // =============================================================================
 

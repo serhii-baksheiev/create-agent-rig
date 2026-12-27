@@ -54,7 +54,6 @@ const defaultRun = (file, args, { cwd, env, timeoutMs } = {}) =>
     let stdout = '';
     let stderr = '';
     let timedOut = false;
-    let settled = false;
     const timer = timeoutMs
       ? setTimeout(() => {
           timedOut = true;
@@ -71,14 +70,10 @@ const defaultRun = (file, args, { cwd, env, timeoutMs } = {}) =>
     });
     child.once('error', (error) => {
       if (timer) clearTimeout(timer);
-      if (settled) return;
-      settled = true;
       reject(error);
     });
     child.once('close', (code) => {
       if (timer) clearTimeout(timer);
-      if (settled) return;
-      settled = true;
       resolve(timedOut ? { code: 1, stdout, stderr, timedOut: true } : { code: code ?? 1, stdout, stderr });
     });
   });
@@ -149,7 +144,6 @@ const buildReviewPrompt = ({ itemText, base, head, role }) =>
 
 const dropReviewerEnv = () => {
   const env = { ...process.env };
-  delete env.RIG_RUN_DIR;
   delete env.RIG_GATE_RESERVATION;
   delete env.RIG_OPENCODE_ATTEMPT_DIR;
   return env;
@@ -250,7 +244,7 @@ const runReviewers = async (ctx) => {
     }
     const { verdict } = outcome;
     recordDecision({
-      runDir: gateRunDir, gate: role, verdict: verdict.verdict, blockers: verdict.blockers ?? [],
+      runDir: gateRunDir, gate: role, verdict: verdict.verdict, blockers: verdict.blockers,
       ...(verdict.headSha !== undefined ? { headSha: verdict.headSha } : {}),
       now: now(),
     });
@@ -262,7 +256,7 @@ const runReviewers = async (ctx) => {
     }
     if (BLOCKING_VERDICTS.includes(verdict.verdict)) {
       held ||= !stale;
-      heldBlockers.push(...(verdict.blockers ?? []).map((b) => ({ ...b, role })));
+      heldBlockers.push(...verdict.blockers.map((b) => ({ ...b, role })));
     }
     headIssue = await remoteHeadIssue(run, repoRoot, branch, head);
     if (headIssue) break;
@@ -404,7 +398,7 @@ export async function runGateRound(params) {
     if (incompleteRole) {
       return {
         result: 'incomplete', reason: 'reviewer-incomplete', reviewers, usage, round,
-        blockers: [...heldBlockers, { rule: 'reviewer', note: incompleteReason ?? `${incompleteRole} never answered`, role: incompleteRole }],
+        blockers: [...heldBlockers, { rule: 'reviewer', note: incompleteReason, role: incompleteRole }],
       };
     }
     if (headIssue) return { result: 'hold', reason: headIssue, blockers: heldBlockers, reviewers, usage, round };
