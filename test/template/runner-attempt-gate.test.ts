@@ -100,14 +100,18 @@ describe('gateAttempt', () => {
       head: HEAD,
       config: { gate: { enabled: true } },
       configPath: '/c/runner.json',
+      onReviewer: expect.any(Function),
     });
     expect(path.dirname(gateRunDir)).toBe(path.join(attemptDir, 'gate'));
     expect(existsSync(gateRunDir)).toBe(true);
     expect(JSON.parse(readFileSync(path.join(gateRunDir, 'result.json'), 'utf8'))).toEqual(ship);
+    // Rule A.1: a running marker, recorded before `runGateRound` is ever
+    // called, naming the round's own directory and no reviewer yet.
+    const running = { running: true, runDir: gateRunDir, reviewerPid: null };
     const gate = { round: 1, head: HEAD, result: 'ship', reason: 'ship', runDir: gateRunDir };
-    expect(recorded).toEqual([gate]);
+    expect(recorded).toEqual([running, gate]);
     expect(events).toEqual([{ kind: 'gate-terminal', data: { item: 'RP-1', ...gate } }]);
-    expect(steps).toEqual(['record', 'event']);
+    expect(steps).toEqual(['record', 'record', 'event']);
   });
 
   it('gives every round its own run directory', async () => {
@@ -122,7 +126,8 @@ describe('gateAttempt', () => {
   ])('records %j and answers stop %s', async (answer, stop) => {
     const round = { runGateRound: async () => answer };
     expect(await gateAttempt(input(), ports(round))).toEqual({ stop });
-    expect(recorded[0]).toMatchObject({
+    expect(recorded[0]).toMatchObject({ running: true, reviewerPid: null });
+    expect(recorded[1]).toMatchObject({
       result: answer.result,
       reason: answer.reason,
       round: answer.round,
@@ -134,16 +139,26 @@ describe('gateAttempt', () => {
     expect([calls, rounds, recorded, events]).toEqual([[], [], [], []]);
   });
 
-  it.each([[undefined], [null], ['a'.repeat(39)], ['A'.repeat(40)], ['main']])(
-    'holds when the verified head is %j',
-    async (head) => {
-      expect(await gateAttempt(input({ head }), ports())).toEqual({ stop: false });
-      expect([calls, rounds]).toEqual([[], []]);
-      expect(recorded).toEqual([
-        { round: null, head: null, result: 'hold', reason: 'gate-head-unreadable', runDir: null },
-      ]);
-    },
-  );
+  const DIGITS = '0123456789abcdef';
+  it.each([
+    [undefined],
+    [null],
+    ['main'],
+    ['A'.repeat(40)],
+    [`${'a'.repeat(39)}g`],
+    [`g${'a'.repeat(39)}`],
+    [`${'a'.repeat(63)}g`],
+    ['a'.repeat(39)],
+    ['a'.repeat(41)],
+    ['a'.repeat(63)],
+    ['a'.repeat(65)],
+  ])('holds when the verified head is %j', async (head) => {
+    expect(await gateAttempt(input({ head }), ports())).toEqual({ stop: false });
+    expect([calls, rounds]).toEqual([[], []]);
+    expect(recorded).toEqual([
+      { round: null, head: null, result: 'hold', reason: 'gate-head-unreadable', runDir: null },
+    ]);
+  });
 
   it.each([
     ['the branch cannot be fetched', 0, { status: 1, stdout: '' }, 'gate-upstream-failed'],
@@ -161,8 +176,10 @@ describe('gateAttempt', () => {
     expect(events).toEqual([{ kind: 'gate-terminal', data: { item: 'RP-1', ...gate } }]);
   });
 
-  it('accepts 64-digit commit ids', async () => {
-    const long = 'c'.repeat(64);
+  it.each([
+    ['40', `${DIGITS}${DIGITS}01234567`],
+    ['64', DIGITS.repeat(4)],
+  ])('accepts a commit id of %s digits', async (_name, long) => {
     const git = (args: string[]) => ({ status: 0, stdout: args[0] === 'rev-parse' ? long : '' });
     await gateAttempt(input({ head: long }), ports({ git }));
     expect(rounds[0]).toMatchObject({ head: long, base: long });
@@ -173,8 +190,9 @@ describe('gateAttempt', () => {
       throw new Error('broke\u001b[31m here');
     };
     expect(await gateAttempt(input(), ports({ runGateRound }))).toEqual({ stop: false });
-    expect(recorded[0]).toMatchObject({ round: null, result: 'hold', reason: 'gate-round-error' });
-    const saved = readFileSync(path.join(String(recorded[0]!.runDir), 'result.json'), 'utf8');
+    expect(recorded[0]).toMatchObject({ running: true, reviewerPid: null });
+    expect(recorded[1]).toMatchObject({ round: null, result: 'hold', reason: 'gate-round-error' });
+    const saved = readFileSync(path.join(String(recorded[1]!.runDir), 'result.json'), 'utf8');
     expect(JSON.parse(saved).message).toContain('broke');
     expect(saved).not.toContain('\\u001b');
   });
@@ -198,6 +216,56 @@ describe('gateAttempt', () => {
     ],
   ])('stops the runner when %s fails', async (_name, broken) => {
     expect(await gateAttempt(input(), ports(broken))).toEqual({ stop: true });
+  });
+
+  it('when the pre-round running marker fails, runGateRound is never called', async () => {
+    const recordGate = () => {
+      throw new Error('disk');
+    };
+    expect(await gateAttempt(input(), ports({ recordGate }))).toEqual({ stop: true });
+    expect(rounds).toEqual([]);
+  });
+
+  describe('the onReviewer callback passed to runGateRound', () => {
+    it("calls recordGate with the running marker and the given reviewerPid, for 'starting', a pid, and null", async () => {
+      let gateRunDir = '';
+      const runGateRound = async (params: Json & { onReviewer: (value: unknown) => void }) => {
+        gateRunDir = params.gateRunDir as string;
+        params.onReviewer('starting');
+        params.onReviewer(4321);
+        params.onReviewer(null);
+        return ship;
+      };
+      await gateAttempt(input(), ports({ runGateRound }));
+      expect(recorded).toEqual([
+        { running: true, runDir: gateRunDir, reviewerPid: null },
+        { running: true, runDir: gateRunDir, reviewerPid: 'starting' },
+        { running: true, runDir: gateRunDir, reviewerPid: 4321 },
+        { running: true, runDir: gateRunDir, reviewerPid: null },
+        { round: 1, head: HEAD, result: 'ship', reason: 'ship', runDir: gateRunDir },
+      ]);
+    });
+
+    it('rethrows when recordGate throws for it', async () => {
+      let caught: unknown = null;
+      let calls = 0;
+      const recordGate = (gate: Json) => {
+        calls += 1;
+        recorded.push(gate);
+        if (calls === 2) throw new Error('disk');
+      };
+      const runGateRound = async (params: Json & { onReviewer: (value: unknown) => void }) => {
+        try {
+          params.onReviewer('starting');
+        } catch (error) {
+          caught = error;
+        }
+        return ship;
+      };
+      await gateAttempt(input(), ports({ recordGate, runGateRound }));
+      expect(caught).toBeInstanceOf(Error);
+      expect((caught as Error).message).toBe('disk');
+    });
   });
 
   it('a run directory that cannot be made is a hold, and no round starts', async () => {

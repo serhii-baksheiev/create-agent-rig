@@ -227,6 +227,15 @@ An item from `PLAN.md` never gets past revalidation, because its line is gone
 from the finished branch — the same file ›
 "a PLAN.md item holds with a named reason before any reviewer starts".
 
+If the runner dies during that round, its next start closes the round as
+`gate-interrupted` and stops once. While a reviewer of that round may still
+run, or the record does not say, every start stops and changes nothing, and
+`hand-back` is refused until the round is closed —
+`test/template/runner-gate-wiring.test.ts` (absent in a generated rig) ›
+"hand-back refuses while gate.running is true, naming the gate round, and changes nothing".
+A record that says `starting` is never closed by itself: the runner died
+before it knew the process. The operator checks that no reviewer runs.
+
 ## Decision 7 — stop conditions for the runner itself (RP-403)
 
 - No runner for a client whose headless protections cannot be proven.

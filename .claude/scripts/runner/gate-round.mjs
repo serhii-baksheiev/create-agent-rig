@@ -49,9 +49,10 @@ const rigScriptPaths = (repoRoot) => {
 };
 
 /** The real `run()`: spawn argv, never a shell; `timeoutMs` kills the child and sets `timedOut`. */
-const defaultRun = (file, args, { cwd, env, timeoutMs } = {}) =>
+const defaultRun = (file, args, { cwd, env, timeoutMs, onSpawn } = {}) =>
   new Promise((resolve, reject) => {
     const child = spawn(file, args, { cwd, env });
+    if (onSpawn && child.pid) onSpawn(child.pid);
     let stdout = '';
     let stderr = '';
     let timedOut = false;
@@ -154,7 +155,7 @@ const staleBlocker = (role, note) => ({ rule: 'headSha', note: `${role} ${note}`
 
 // One reviewer, one attempt. check-run gets launchDir as its own RIG_RUN_DIR
 // (never gateRunDir); the reviewer's own Claude process still gets none.
-const launchOnce = async ({ role, attempt, repoRoot, worktreeDir, agentsDir, configPath, config, launchDir, head, itemText, base, run, paths }) => {
+const launchOnce = async ({ role, attempt, repoRoot, worktreeDir, agentsDir, configPath, config, launchDir, head, itemText, base, run, paths, onSpawn }) => {
   const outPath = path.join(launchDir, 'reviewer.json');
   const promptPath = path.join(launchDir, 'prompt.txt');
   await writeFile(promptPath, buildReviewPrompt({ itemText, base, head, role }));
@@ -167,7 +168,7 @@ const launchOnce = async ({ role, attempt, repoRoot, worktreeDir, agentsDir, con
       '--role', role, '--agents-dir', agentsDir, '--config', configPath,
       '--prompt-file', promptPath, '--head', head, '--out', outPath,
     ],
-    { cwd: worktreeDir, env: { ...dropReviewerEnv(), RIG_RUN_DIR: launchDir } },
+    { cwd: worktreeDir, env: { ...dropReviewerEnv(), RIG_RUN_DIR: launchDir }, ...(onSpawn ? { onSpawn } : {}) },
   );
 
   const usageEntry = { role, attempt, usage: null };
@@ -219,7 +220,7 @@ const checkoutIssue = async (run, repoRoot, head) => {
 
 /** Reviewers in order, each launch in a worktree and a run directory no earlier reviewer could have touched. */
 const runReviewers = async (ctx) => {
-  const { reviewers, gateRunDir, head, branch, repoRoot, now, run, addWorktree } = ctx;
+  const { reviewers, gateRunDir, head, branch, repoRoot, now, run, addWorktree, onReviewer } = ctx;
   let { worktreeDir } = ctx;
   const usage = [];
   const heldBlockers = [];
@@ -229,7 +230,15 @@ const runReviewers = async (ctx) => {
   let survivors = false;
   let unclean = null;
   let held = false; // a reviewer stopped THIS commit
-  const answer = (extra = {}) => ({ usage, heldBlockers, held, incompleteRole, incompleteReason, headIssue, survivors, unclean, ...extra });
+  let unrecorded = null; // the caller could not record which reviewer runs
+  const seen = (value) => {
+    try {
+      onReviewer?.(value);
+    } catch (error) {
+      unrecorded ??= sanitizeDiagnostic(error?.message);
+    }
+  };
+  const answer = (extra = {}) => ({ usage, heldBlockers, held, incompleteRole, incompleteReason, headIssue, survivors, unclean, unrecorded, ...extra });
   outer: for (const role of reviewers) {
     let outcome = null;
     for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
@@ -240,7 +249,10 @@ const runReviewers = async (ctx) => {
       }
       const launchDir = path.join(gateRunDir, 'reviews', `${role}-${attempt}-${randomUUID()}`);
       await mkdir(launchDir, { recursive: true });
-      outcome = await launchOnce({ ...ctx, worktreeDir, launchDir, role, attempt });
+      seen('starting');
+      if (unrecorded !== null) break outer;
+      outcome = await launchOnce({ ...ctx, worktreeDir, launchDir, role, attempt, onSpawn: onReviewer && seen });
+      seen(null);
       worktreeDir = null;
       usage.push(outcome.usageEntry);
       if (outcome.survivors) {
@@ -251,6 +263,7 @@ const runReviewers = async (ctx) => {
         unclean = { rule: 'reviewer', note: `launch ended ${outcome.unclean}`, role };
         break outer;
       }
+      if (unrecorded !== null) break outer;
       if (outcome.verdict) break;
     }
     if (!outcome.verdict) {
@@ -282,7 +295,7 @@ const runReviewers = async (ctx) => {
 };
 
 export async function runGateRound(params) {
-  const { repoRoot, item, itemText, branch, base, head, gateRunDir, config, configPath, run = defaultRun, now = () => new Date().toISOString() } = params;
+  const { repoRoot, item, itemText, branch, base, head, gateRunDir, config, configPath, onReviewer, run = defaultRun, now = () => new Date().toISOString() } = params;
   const paths = rigScriptPaths(repoRoot);
   const runDirEnv = () => ({ ...process.env, RIG_RUN_DIR: gateRunDir });
   let round = null; // set once the reservation is consumed; null before then
@@ -398,8 +411,8 @@ export async function runGateRound(params) {
     }
 
     const agentsDir = path.join(repoRoot, '.claude', 'agents');
-    const { usage, heldBlockers, held, incompleteRole, incompleteReason, headIssue, survivors, unclean, worktreeFailure } = await runReviewers({
-      reviewers, gateRunDir, head, branch, repoRoot, worktreeDir: first.dir, addWorktree, agentsDir, configPath, config, itemText, base, run, now, paths,
+    const { usage, heldBlockers, held, incompleteRole, incompleteReason, headIssue, survivors, unclean, unrecorded, worktreeFailure } = await runReviewers({
+      reviewers, gateRunDir, head, branch, repoRoot, worktreeDir: first.dir, addWorktree, agentsDir, configPath, config, itemText, base, run, now, paths, onReviewer,
     });
 
     if (survivors) {
@@ -407,6 +420,10 @@ export async function runGateRound(params) {
     }
     if (unclean) {
       return { result: 'hold', reason: 'reviewer-unclean', blockers: [...heldBlockers, unclean], reviewers, usage, round };
+    }
+    if (unrecorded !== null) {
+      const blocker = { rule: 'gate-round', note: `the running reviewer was not recorded: ${unrecorded}` };
+      return { result: 'hold', reason: 'gate-record-failed', blockers: [...heldBlockers, blocker], reviewers, usage, round };
     }
     if (worktreeFailure !== undefined) {
       return { result: 'hold', reason: 'worktree-failed', blockers: [...heldBlockers, ...worktreeFailed(worktreeFailure)], reviewers, usage, round };

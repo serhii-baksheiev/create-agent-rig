@@ -46,6 +46,7 @@ interface RunCall {
   cwd?: string;
   env?: NodeJS.ProcessEnv;
   timeoutMs?: number;
+  onSpawn?: (pid: number) => void;
   label: string;
 }
 type RunResult = { code: number; stdout: string; stderr: string; timedOut?: boolean };
@@ -53,7 +54,12 @@ type Handler = (call: RunCall, occurrence: number) => RunResult | Promise<RunRes
 type RunFn = (
   file: string,
   args: string[],
-  opts?: { cwd?: string; env?: NodeJS.ProcessEnv; timeoutMs?: number },
+  opts?: {
+    cwd?: string;
+    env?: NodeJS.ProcessEnv;
+    timeoutMs?: number;
+    onSpawn?: (pid: number) => void;
+  },
 ) => Promise<RunResult>;
 
 /** The flag's value, or undefined when the flag is absent. */
@@ -137,6 +143,7 @@ const makeFakeRun = (handlers: Record<string, Handler>) => {
       cwd: opts.cwd,
       env: opts.env,
       timeoutMs: opts.timeoutMs,
+      onSpawn: opts.onSpawn,
       label,
     };
     calls.push(call);
@@ -1139,7 +1146,7 @@ describe('RP-620 gate-round: the reviewer never receives the gate run directory 
 // =============================================================================
 
 describe('RP-620 gate-round: the reviewer prompt', () => {
-  it('carries the item text, base, head and the verdict shape, and nothing about the executor', async () => {
+  it('is exactly the item text, the change to review and the verdict shape', async () => {
     const fixture = await baseParams({ itemText: 'RP-1: a distinctive item description' });
     const { handlers } = defaultHandlers(fixture);
     const { run, calls } = makeFakeRun(handlers);
@@ -1151,16 +1158,14 @@ describe('RP-620 gate-round: the reviewer prompt', () => {
     expect(promptFile).toBeDefined();
     const prompt = await readFile(promptFile!, 'utf8');
 
-    expect(prompt).toContain(fixture.itemText);
-    expect(prompt).toContain(fixture.base);
-    expect(prompt).toContain(fixture.head);
-    expect(prompt).toMatch(/SHIP/);
-    expect(prompt).toMatch(/HOLD/);
-
-    expect(prompt).not.toContain(fixture.gateRunDir);
-    expect(prompt.toLowerCase()).not.toContain('resume');
-    expect(prompt.toLowerCase()).not.toContain('transcript');
-    expect(prompt.toLowerCase()).not.toContain('executor');
+    expect(prompt).toBe(
+      [
+        fixture.itemText,
+        `Review, as the code-reviewer gate, what ${fixture.head} adds since its merge base with ${fixture.base} in this checkout.`,
+        'End your report with exactly one fenced ```json code block naming your gate and a verdict of SHIP or HOLD, every blocker with a rule and a note, and the headSha you reviewed:',
+        `{"gate": "code-reviewer", "verdict": "SHIP|HOLD", "blockers": [], "advisories": [], "evidence": [], "headSha": "${fixture.head}"}`,
+      ].join('\n\n'),
+    );
   });
 });
 
@@ -1886,6 +1891,22 @@ describe('RP-620 gate-round: the result carries the consumed round number and ca
     expect(result.round).toEqual({ number: 2, max: 3 });
   });
 
+  it('reads every digit of the round number and the cap, for any digits', async () => {
+    const fixture = await baseParams();
+    const { handlers } = defaultHandlers(fixture);
+    handlers['gate-round-consume'] = async () => ({
+      code: 0,
+      stdout: `round 9 of 9\ngate round 1023456789 of 9876543210 on ${fixture.branch}.\n`,
+      stderr: '',
+    });
+    const { run } = makeFakeRun(handlers);
+
+    expect((await runGateRound({ ...fixture, run })).round).toEqual({
+      number: 1023456789,
+      max: 9876543210,
+    });
+  });
+
   it('round is null before any round is consumed (an early hold)', async () => {
     const fixture = await baseParams();
     const { handlers } = defaultHandlers(fixture);
@@ -1994,9 +2015,12 @@ describe('RP-620 gate-round: an early hold says what the refused step printed', 
 });
 
 describe('RP-620 gate-round: every rig script except the reviewer launch is bounded by config.checkTimeoutS', () => {
-  it('passes timeoutMs = config.checkTimeoutS * 1000 to every non-git, non-reviewer rig script call', async () => {
+  it.each([
+    ['83 s when the config says so', { checkTimeoutS: 83 }, 83_000],
+    ['300 s when it does not', {}, 300_000],
+  ])('bounds every rig script but the reviewer at %s', async (_name, limit, timeoutMs) => {
     const fixture = await baseParams({
-      config: { permissionMode: 'auto', maxTurns: 5, timeoutS: 30, graceS: 17, checkTimeoutS: 83 },
+      config: { permissionMode: 'auto', maxTurns: 5, timeoutS: 30, graceS: 17, ...limit },
     });
     const { handlers } = defaultHandlers(fixture);
     const { run, calls } = makeFakeRun(handlers);
@@ -2016,7 +2040,7 @@ describe('RP-620 gate-round: every rig script except the reviewer launch is boun
     const boundedCalls = calls.filter((c) => boundedLabels.includes(c.label));
     expect(boundedCalls.length).toBeGreaterThan(0);
     for (const call of boundedCalls) {
-      expect(call.timeoutMs).toBe(83_000);
+      expect(call.timeoutMs).toBe(timeoutMs);
     }
     const launch = calls.find((c) => c.label === 'reviewer-launch')!;
     expect(launch.timeoutMs).toBeUndefined(); // bounded by check-run's own --timeout/--grace
@@ -3426,4 +3450,160 @@ syncBuiltinESMExports();
     expect(result.reason).toBe('reviewer-incomplete');
     expect(coverageExitCode(f.clone, f.head, f.gateRunDir)).toBe(1);
   }, 60_000);
+
+  it('onReviewer sees the real spawned pid, bracketed by starting and null, for the one real reviewer launch', async (ctx) => {
+    skipUnless(
+      ctx,
+      process.platform !== 'win32',
+      'drives real git worktrees and a preload-patched spawn; exercised on POSIX only',
+    );
+    const f = await buildRealFixture('ship');
+    savedNodeOptions = process.env.NODE_OPTIONS;
+    process.env.NODE_OPTIONS = `--import=${pathToFileURL(f.preloadPath).href}`;
+    const seen: Array<string | number | null> = [];
+
+    const result = await runGateRound({
+      repoRoot: f.clone,
+      item: ITEM,
+      itemText: 'a fixture item for the onReviewer-pid scenario',
+      branch: f.branch,
+      base: 'origin/master',
+      head: f.head,
+      gateRunDir: f.gateRunDir,
+      config: f.runnerConfig,
+      configPath: f.runnerConfigPath,
+      now: makeClock(),
+      onReviewer: (value: string | number | null) => seen.push(value),
+    });
+
+    expect(result.result).toBe('ship');
+    expect(seen).toHaveLength(3);
+    expect(seen[0]).toBe('starting');
+    expect(typeof seen[1]).toBe('number');
+    expect(seen[1]).toBeGreaterThan(0);
+    expect(seen[2]).toBeNull();
+  }, 60_000);
+});
+
+/** Wraps a reviewer-launch handler so the fake run calls `onSpawn`, exactly
+ * as a correctly-wired `run()` call for that launch would. */
+const withSpawnPid =
+  (handler: Handler, pid: number): Handler =>
+  async (call, occurrence) => {
+    call.onSpawn?.(pid);
+    return handler(call, occurrence);
+  };
+
+describe('RP-620 gate-round: onReviewer brackets every reviewer launch attempt with starting/pid/null', () => {
+  it('wires onSpawn only onto the reviewer-launch call, never any other run call', async () => {
+    const fixture = await baseParams();
+    const { handlers } = defaultHandlers(fixture);
+    handlers['reviewer-launch'] = withSpawnPid(handlers['reviewer-launch']!, 4321);
+    const { run, calls } = makeFakeRun(handlers);
+    const seen: Array<string | number | null> = [];
+
+    const result = await runGateRound({
+      ...fixture,
+      run,
+      onReviewer: (v: string | number | null) => seen.push(v),
+    });
+
+    expect(result.result).toBe('ship');
+    expect(seen).toEqual(['starting', 4321, null]);
+    const launch = calls.find((c) => c.label === 'reviewer-launch')!;
+    expect(typeof launch.onSpawn).toBe('function');
+    const others = calls.filter((c) => c.label !== 'reviewer-launch');
+    expect(others.length).toBeGreaterThan(0);
+    for (const call of others) expect(call.onSpawn).toBeUndefined();
+  });
+
+  it('repeats the starting/pid/null sequence for each retry attempt of the same reviewer', async () => {
+    const fixture = await baseParams();
+    const { handlers } = defaultHandlers(fixture, {
+      reviewerPlan: (_role, attempt) => (attempt === 1 ? { kind: 'incomplete' } : { kind: 'ship' }),
+    });
+    handlers['reviewer-launch'] = withSpawnPid(handlers['reviewer-launch']!, 777);
+    const { run } = makeFakeRun(handlers);
+    const seen: Array<string | number | null> = [];
+
+    const result = await runGateRound({
+      ...fixture,
+      run,
+      onReviewer: (v: string | number | null) => seen.push(v),
+    });
+
+    expect(result.result).toBe('ship');
+    expect(seen).toEqual(['starting', 777, null, 'starting', 777, null]);
+  });
+
+  it('without onReviewer, no run call carries onSpawn and the result is unchanged', async () => {
+    const fixture = await baseParams();
+    const { handlers } = defaultHandlers(fixture);
+    const { run, calls } = makeFakeRun(handlers);
+
+    const result = await runGateRound({ ...fixture, run });
+
+    expect(result.result).toBe('ship');
+    for (const call of calls) expect(call.onSpawn).toBeUndefined();
+  });
+});
+
+describe('RP-620 gate-round: a failed onReviewer record never leaves a reviewer running unnoticed', () => {
+  it("onReviewer('starting') throwing holds as gate-record-failed, with no reviewer spawned, never a rejection", async () => {
+    const fixture = await baseParams();
+    const { handlers } = defaultHandlers(fixture);
+    const { run, countOf } = makeFakeRun(handlers);
+    const onReviewer = (value: string | number | null) => {
+      if (value === 'starting') throw new Error('disk');
+    };
+
+    const result = await runGateRound({ ...fixture, run, onReviewer });
+
+    expect(result.result).toBe('hold');
+    expect(result.reason).toBe('gate-record-failed');
+    expect(countOf('reviewer-launch')).toBe(0);
+  });
+
+  it('a failed onReviewer(null) after a good answer holds, in full', async () => {
+    const fixture = await baseParams();
+    const { handlers } = defaultHandlers(fixture);
+    const { run, countOf } = makeFakeRun(handlers);
+    const onReviewer = (value: string | number | null) => {
+      if (value === null) throw new Error('disk');
+    };
+    const result = await runGateRound({ ...fixture, run, onReviewer });
+    expect(result).toMatchObject({
+      result: 'hold',
+      reason: 'gate-record-failed',
+      blockers: [{ rule: 'gate-round', note: 'the running reviewer was not recorded: disk' }],
+    });
+    expect(countOf('reviewer-launch')).toBe(1);
+  });
+
+  it('a throw from onReviewer(pid) still lets the launch run to completion, then holds as gate-record-failed', async () => {
+    const fixture = await baseParams();
+    const { handlers } = defaultHandlers(fixture);
+    const base = handlers['reviewer-launch']!;
+    let ran = false;
+    handlers['reviewer-launch'] = async (call, occurrence) => {
+      call.onSpawn?.(4321);
+      const out = await base(call, occurrence);
+      ran = true; // the launch completed fully — never abandoned mid-flight
+      return out;
+    };
+    const { run, countOf } = makeFakeRun(handlers);
+    const seen: Array<string | number | null> = [];
+    const onReviewer = (value: string | number | null) => {
+      seen.push(value);
+      if (typeof value === 'number') throw new Error('disk');
+    };
+
+    const result = await runGateRound({ ...fixture, run, onReviewer });
+
+    expect(ran).toBe(true);
+    expect(seen).toEqual(['starting', 4321, null]);
+    expect(result.result).toBe('hold');
+    expect(result.reason).toBe('gate-record-failed');
+    expect(countOf('reviewer-launch')).toBe(1); // never retried after a record failure
+  });
 });
