@@ -17,7 +17,7 @@ export const ROUTED_ROLES = Object.freeze([
 ]);
 
 // A second copy of a generator-only list this shipped file cannot import.
-const CLAUDE_EFFORTS = Object.freeze(['low', 'medium', 'high', 'xhigh', 'max']);
+export const CLAUDE_EFFORTS = Object.freeze(['low', 'medium', 'high', 'xhigh', 'max']);
 const NOT_SUPPORTED_ROLE_NAMES = Object.freeze(['controller', 'decider', 'advisor', 'orchestrator']);
 const CODEX_EFFORT_CHARSET = /^[a-z]+$/;
 const VENDOR_CHARSET = /^[a-z0-9.-]+$/;
@@ -40,10 +40,11 @@ function isWellFormedProviderModel(value) {
 }
 
 function effortsKnownFor(model, fileModels, releaseModels) {
-  if (Object.hasOwn(fileModels, model) && Array.isArray(fileModels[model])) return fileModels[model];
+  // The release wins: a project adds models, it does not widen a known one.
   if (releaseModels && Object.hasOwn(releaseModels, model) && Array.isArray(releaseModels[model])) {
     return releaseModels[model];
   }
+  if (Object.hasOwn(fileModels, model) && Array.isArray(fileModels[model])) return fileModels[model];
   return undefined;
 }
 
@@ -52,7 +53,7 @@ function effortsKnownFor(model, fileModels, releaseModels) {
  * @param {{ releaseClaudeModels?: Record<string, string[]> }} [options]
  */
 export function parseRoleRouting(text, options = {}) {
-  const releaseClaudeModels = options.releaseClaudeModels;
+  const releaseClaudeModels = options.releaseClaudeModels ?? undefined;
   const problems = [];
   const addProblem = (code, rawPath, rawMessage) => {
     if (problems.length > MAX_PROBLEMS) return;
@@ -67,7 +68,10 @@ export function parseRoleRouting(text, options = {}) {
     problems.push({ code, path: safeForDiagnosis(rawPath), message: safeForDiagnosis(rawMessage) });
   };
 
-  if (typeof text !== 'string' || new TextEncoder().encode(text).length > MAX_TEXT_BYTES) {
+  if (typeof text !== 'string') {
+    return { ok: false, problems: [{ code: 'not-text', path: '', message: 'the file content is not text' }] };
+  }
+  if (text.length > MAX_TEXT_BYTES || new TextEncoder().encode(text).length > MAX_TEXT_BYTES) {
     return { ok: false, problems: [{ code: 'too-large', path: '', message: 'the file exceeds 64 KiB' }] };
   }
 

@@ -7,10 +7,10 @@ import {
   // @ts-expect-error — a plain .mjs script, imported for its pure parts
 } from '../../scripts/subagent-routing.mjs';
 import {
+  CLAUDE_EFFORTS as SHIPPED_EFFORTS,
   parseRoleRouting,
   ROUTED_ROLES,
-  // @ts-expect-error — a plain .mjs script, no type declarations: role-routing.mjs
-  // does not exist yet (RP-603 slice 1, Red step)
+  // @ts-expect-error — a plain .mjs script, no type declarations
 } from '../../templates/agent-os/universal/.claude/scripts/runner/role-routing.mjs';
 
 /**
@@ -293,11 +293,10 @@ describe('RP-603 slice 1 — parseRoleRouting: the executor row', () => {
     },
   );
 
-  it('refuses an executor row with no column at all, as invalid-model', () => {
+  it('refuses an executor whose opencode column is not an object, as invalid-model', () => {
     const file = clone(V2_BASE);
-    file.roles.executor = {};
-    const result = parse(JSON.stringify(file));
-    expect(result.ok).toBe(false);
+    Object.assign(file.roles, { executor: { opencode: null } });
+    expect(codesOf(parse(JSON.stringify(file)))).toContain('invalid-model');
   });
 });
 
@@ -338,10 +337,10 @@ describe('RP-603 slice 1 — parseRoleRouting: Claude and Codex columns', () => 
     },
   );
 
-  // Correspondence, both directions, against scripts/subagent-routing.mjs's
-  // own CLAUDE_EFFORTS: every level that module declares is accepted here,
-  // and a level it does not declare is refused — so the two can never drift
-  // without one of these going red.
+  it('ships the same effort list scripts/subagent-routing.mjs declares', () => {
+    expect(SHIPPED_EFFORTS).toEqual(CLAUDE_EFFORTS);
+  });
+
   it.each(CLAUDE_EFFORTS as readonly string[])(
     'accepts Claude effort %s, a level scripts/subagent-routing.mjs declares',
     (effort) => {
@@ -368,6 +367,18 @@ describe('RP-603 slice 1 — parseRoleRouting: Claude and Codex columns', () => 
     const result = parse(JSON.stringify(file));
     expect(result.ok).toBe(false);
     expect(codesOf(result)).toContain('invalid-effort');
+  });
+
+  it('lets a project add a model, never widen one the release defines', () => {
+    const file = clone(V1_BASE);
+    const reviewer = file.roles['code-reviewer'];
+    if (!reviewer?.claude) throw new Error('expected a code-reviewer claude route');
+    reviewer.claude.effort = 'high';
+    file.claudeModels = { [String(reviewer.claude.model)]: ['low', 'high'] };
+    const releaseClaudeModels = { [String(reviewer.claude.model)]: ['low'] };
+    expect(codesOf(parse(JSON.stringify(file), { releaseClaudeModels }))).toContain(
+      'invalid-effort',
+    );
   });
 
   it('refuses an effort the declaring model does not list, as invalid-effort', () => {
@@ -645,5 +656,66 @@ describe('parseRoleRouting: malformed values are refused, never ignored', () => 
     const result = parse(JSON.stringify(file));
     expect(result.ok).toBe(false);
     expect(codesOf(result)).toContain('unknown-key');
+  });
+
+  const withExecutor = (extra: object, opencode: object = {}) => ({
+    schemaVersion: 2,
+    roles: { executor: { opencode: { model: 'p/m', ...opencode } } },
+    ...extra,
+  });
+
+  it.each([
+    [
+      'a claude column field',
+      { roles: { 'code-reviewer': { claude: { model: 'm', effort: 'high', x: 1 } } } },
+    ],
+    [
+      'a codex column field',
+      { roles: { 'code-reviewer': { codex: { model: 'm', effort: 'high', x: 1 } } } },
+    ],
+    ['an executor opencode field', withExecutor({}, { x: 1 })],
+  ])('refuses an unknown name given as %s, as unknown-key', (_name, file) => {
+    expect(codesOf(parse(JSON.stringify(file)))).toContain('unknown-key');
+  });
+
+  const rule = { reviewer: 'code-reviewer', from: 'executor', differsBy: 'vendor' };
+  it.each([
+    ['an object', rule],
+    ['a list of strings', ['code-reviewer']],
+    ['an unknown reviewer', [{ ...rule, reviewer: 'nobody' }]],
+    ['an unknown from', [{ ...rule, from: 'nobody' }]],
+    ['an unknown differsBy', [{ ...rule, differsBy: 'mood' }]],
+    ['a role compared with itself', [{ ...rule, from: 'code-reviewer' }]],
+  ])('refuses independence given as %s, as invalid-independence', (_name, independence) => {
+    const codes = codesOf(parse(JSON.stringify(withExecutor({ independence }))));
+    expect(codes).toContain('invalid-independence');
+  });
+
+  it.each(['Vendor', 'a b', 'v'.repeat(33)])(
+    'refuses the vendor %j, as invalid-vendor',
+    (vendor) => {
+      expect(codesOf(parse(JSON.stringify(withExecutor({}, { vendor }))))).toContain(
+        'invalid-vendor',
+      );
+    },
+  );
+
+  it('reports at most fifty problems, then says there are more', () => {
+    const roles = Object.fromEntries(Array.from({ length: 80 }, (_, i) => [`r${i}`, {}]));
+    const codes = codesOf(parse(JSON.stringify({ roles })));
+    expect(codes).toHaveLength(51);
+    expect(codes.at(-1)).toBe('too-many-problems');
+  });
+
+  it('refuses a value that is not text, as not-text', () => {
+    expect(codesOf(parse(Buffer.from('{}') as unknown as string))).toEqual(['not-text']);
+  });
+
+  it.each([
+    ['no model', { effort: 'high' }],
+    ['a model with a space', { model: 'gpt 5', effort: 'high' }],
+  ])('refuses a codex column with %s, as invalid-model', (_name, codex) => {
+    const roles = { 'code-reviewer': { codex } };
+    expect(codesOf(parse(JSON.stringify({ roles })))).toContain('invalid-model');
   });
 });
