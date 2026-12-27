@@ -3023,6 +3023,7 @@ describe('RP-620 gate-round: the reviewed checkout is rechecked after every revi
 
     expect(result.result).toBe('hold');
     expect(result.reason).toBe('checkout-dirty');
+    expect(JSON.stringify(result.blockers)).toContain('src/app.js');
     expect(countOf('reviewer-launch')).toBe(1);
     expect(countOf('verdict-coverage')).toBe(0);
     const { decisions } = await readJournal(fixture.gateRunDir);

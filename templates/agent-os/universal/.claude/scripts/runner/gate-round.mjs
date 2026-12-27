@@ -274,7 +274,8 @@ const runReviewers = async (ctx) => {
       held ||= !stale;
       heldBlockers.push(...verdict.blockers.map((b) => ({ ...b, role })));
     }
-    headIssue = (await remoteHeadIssue(run, repoRoot, branch, head)) ?? (await checkoutIssue(run, repoRoot, head))?.reason ?? null;
+    const moved = await remoteHeadIssue(run, repoRoot, branch, head);
+    headIssue = moved ? { reason: moved, blockers: [] } : await checkoutIssue(run, repoRoot, head);
     if (headIssue) break;
   }
   return answer();
@@ -416,7 +417,7 @@ export async function runGateRound(params) {
         blockers: [...heldBlockers, { rule: 'reviewer', note: incompleteReason, role: incompleteRole }],
       };
     }
-    if (headIssue) return { result: 'hold', reason: headIssue, blockers: heldBlockers, reviewers, usage, round };
+    if (headIssue) return { result: 'hold', reason: headIssue.reason, blockers: [...heldBlockers, ...headIssue.blockers], reviewers, usage, round };
     if (heldBlockers.length > 0) {
       return { result: 'hold', reason: held ? 'reviewer-hold' : 'reviewer-stale', blockers: heldBlockers, reviewers, usage, round };
     }

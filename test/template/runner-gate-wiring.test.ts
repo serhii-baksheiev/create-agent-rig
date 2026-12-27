@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { chmod, cp, mkdir, mkdtemp, readFile, readdir, writeFile } from 'node:fs/promises';
+import { chmod, cp, mkdir, mkdtemp, readFile, readdir, stat, writeFile } from 'node:fs/promises';
 import { realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -422,6 +422,13 @@ const theOneAttemptTokenDir = async (root: string, runDir: string): Promise<stri
   return path.join(runDir, 'attempts', dirs[0]!);
 };
 
+/** A held attempt releases its record, so the journal is what shows it was taken. */
+const expectSecondItemUntouched = async (runDir: string) => {
+  const items = (await journalEventsBelow(runDir)).map(({ event }) => event.data?.item);
+  expect(items).toContain(ITEM_ID);
+  expect(items).not.toContain('2');
+};
+
 describe('RP-620 — gate wiring, one round after a completed attempt', () => {
   it('without gate.enabled, no gate process starts; the record and journal are exactly as today', async (ctx) => {
     skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
@@ -674,10 +681,10 @@ describe('RP-620 — gate wiring, one round after a completed attempt', () => {
     await writeFile(controlFile, JSON.stringify({ verdict: 'SHIP' }), 'utf8');
     await installClaude(rig.bin, claudeScriptSource({ marker: rig.marker, controlFile }));
 
-    const prMarker = path.join(rig.root, 'gh-pr-create-called');
+    const prMarker = path.join(rig.root, 'gh-pr-write-called');
     const gh = await stubCommand(
       'gh',
-      `if (args[1] === 'create') { require('fs').writeFileSync(${JSON.stringify(prMarker)}, 'called'); return { exitCode: 0, stdout: 'https://example.invalid/pr/1\\n' }; } ` +
+      `if (args[1] === 'create' || args[1] === 'merge') { require('fs').writeFileSync(${JSON.stringify(prMarker)}, 'called'); return { exitCode: 0, stdout: 'https://example.invalid/pr/1\\n' }; } ` +
         "process.stderr.write('none of the git remotes configured for this repository point to a known GitHub host\\n'); return { exitCode: 1 };",
     );
     let result: Result;
@@ -796,14 +803,7 @@ describe('RP-620 — gate wiring, one round after a completed attempt', () => {
     expect(gate.result).toBe('hold');
     expect(String(gate.reason)).toMatch(/survivor/);
 
-    // The second item was never attempted: its plan-md line is still there,
-    // and no second attempt record exists.
-    const plan = await fileText(path.join(rig.root, 'PLAN.md'));
-    expect(plan).toContain('a second runner-owned item');
-    const secondRecord = await fileText(
-      path.join(rig.root, '.git', 'rig-runner', 'attempts', '2.json'),
-    );
-    expect(secondRecord).toBeNull();
+    await expectSecondItemUntouched(rig.runDir);
   }, 30_000);
 
   it('a PLAN.md item holds with a named reason before any reviewer starts', async (ctx) => {
@@ -817,8 +817,7 @@ describe('RP-620 — gate wiring, one round after a completed attempt', () => {
     const record = await readAttemptRecord(rig.root);
     const gate = record!.gate as Record<string, unknown>;
     expect(gate.result).toBe('hold');
-    expect(typeof gate.reason).toBe('string');
-    expect((gate.reason as string).length).toBeGreaterThan(0);
+    expect(gate.reason).toBe('revalidation');
 
     // No reviewer ever ran: no `.claude/agents` directory was read from a
     // review worktree, and no `reviewer-fan-out` decision was journalled.
@@ -882,12 +881,30 @@ describe('RP-620 — gate wiring, one round after a completed attempt', () => {
     // never let the wiring reach `runGateRound`.
     expect(record).not.toHaveProperty('gate');
 
-    const plan = await fileText(path.join(rig.root, 'PLAN.md'));
-    expect(plan).toContain('a second runner-owned item');
-    const secondRecord = await fileText(
-      path.join(rig.root, '.git', 'rig-runner', 'attempts', '2.json'),
+    await expectSecondItemUntouched(rig.runDir);
+  });
+
+  it('a completed attempt that asks the runner to stop starts no round', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    const rig = await fixture({ gate: { enabled: true } });
+    // The outside check leaves the run journal read-only, so the finished
+    // attempt cannot be journalled and answers `completed` with `stop`.
+    const journalFile = path.join(rig.runDir, 'events.jsonl');
+    await writeFile(
+      path.join(rig.root, '.claude', 'hooks', 'dod-checks.json'),
+      `${JSON.stringify([`chmod 444 '${journalFile}'`])}\n`,
     );
-    expect(secondRecord).toBeNull();
+    await run('git', ['-C', rig.root, 'add', '.claude/hooks/dod-checks.json'], { env: gitEnv() });
+    await run('git', ['-C', rig.root, 'commit', '-qm', 'read-only journal'], { env: gitEnv() });
+    await run('git', ['-C', rig.root, 'push', 'origin', 'HEAD'], { env: gitEnv() });
+    await installClaude(rig.bin, claudeScriptSource({ marker: rig.marker }));
+
+    await invokeWithGh(rig.root, rig.env, rig.bin);
+
+    expect((await stat(journalFile)).mode & 0o777).toBe(0o444);
+    const record = await readAttemptRecord(rig.root);
+    expect(record!.terminal).toMatchObject({ outcome: { outcome: 'completed' } });
+    expect(record).not.toHaveProperty('gate');
   });
 
   it("the upstream-setting git call the round's wiring adds is bounded by the shared git timeout constant", async (ctx) => {
