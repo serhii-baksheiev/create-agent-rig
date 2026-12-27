@@ -40,6 +40,16 @@ describe('doctor workflow inspection', () => {
     expect(await readFile(claimRecords(), 'utf8')).toBe(claimsBefore);
   });
 
+  it('verifies the workflow layer beside a role routing file that cannot be read', async () => {
+    await initProject(repo, { withWorkflow: true });
+    await writeFile(path.join(repo, '.claude', 'subagent-routing.json'), '{');
+
+    expect(await inspectWorkflow({ repoDir: repo })).toEqual({
+      status: 'pass',
+      reason: 'workflow-verified',
+    });
+  });
+
   it('fails a changed workflow revalidation mechanism without replacing its bytes', async () => {
     await initProject(repo, { withWorkflow: true });
     const edited = `${await readFile(revalidate(), 'utf8')}\n// local edit\n`;

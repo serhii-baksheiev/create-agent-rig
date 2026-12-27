@@ -167,7 +167,8 @@ path whenever an unattended session is armed. Pinned in the generator's
 exported rulebook-path mechanism" (absent in a generated rig).
 
 `.claude/subagent-routing.json` is a file a project may write itself, never one
-an install ships. Nothing applies it yet (`docs/decisions/subagent-routing.md`).
+an install ships. A first `init` and every `upgrade` put its models into the
+agent files (`docs/decisions/subagent-routing.md`).
 
 The owner's threat model for this layer is: in
 scope, drift and accident; out of scope, a session that deliberately reads

@@ -40,6 +40,7 @@ import { SubsystemsError, refreshSubsystems, subsystemsManifestPath } from './li
 import { promptConfirm } from './lib/prompts.js';
 import { collectGovernance, renderSummary } from './lib/summary.js';
 import { packageVersion, rigHandshake } from './lib/version.js';
+import { RoleRoutingError } from './lib/role-routing.js';
 import { runMemory } from './commands/memory.js';
 import { runDoctor } from './commands/doctor.js';
 import { runFreshnessCommand } from './commands/freshness.js';
@@ -1531,6 +1532,7 @@ main()
       error instanceof CreateError ||
       error instanceof InitError ||
       error instanceof UpgradeError ||
+      error instanceof RoleRoutingError ||
       error instanceof UninstallError
     ) {
       process.stderr.write(`${error.message}\n`);

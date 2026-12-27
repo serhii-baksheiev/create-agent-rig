@@ -111,7 +111,15 @@ export async function inspectGuards(options: InspectGuardsOptions): Promise<Guar
   const manifest =
     manifestFile.status === 'ok' ? parseManifest(text(manifestFile.bytes) ?? '') : null;
   if (manifest === null) return failed('hook-wiring-invalid');
-  const expected = await initFileContents(options.repoDir, manifest.project, manifest.layers);
+  const expected = await initFileContents(
+    options.repoDir,
+    manifest.project,
+    manifest.layers,
+    undefined,
+    {
+      applyRoleRouting: false,
+    },
+  );
 
   for (const rel of WIRING) {
     const observed = await readBounded(options.repoDir, rel, MAX_BYTES);

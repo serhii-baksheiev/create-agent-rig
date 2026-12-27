@@ -76,6 +76,12 @@ async function addFigmaForBothHarnesses(): Promise<void> {
 }
 
 describe('setup integrations Codex adapter (RP-22)', () => {
+  it('adds a Codex integration beside a role routing file that cannot be read', async () => {
+    await writeFile(path.join(repo, '.claude', 'subagent-routing.json'), '{');
+    await addFigmaForBothHarnesses();
+    expect(await readFile(configPath(), 'utf8')).not.toBe(baseConfig);
+  });
+
   it('lists both release MCP providers as automatic Codex routes', async () => {
     const result = await runIntegrationsCommand({
       verb: 'list',

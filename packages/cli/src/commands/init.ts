@@ -17,6 +17,7 @@ import { isSeedOncePath, priorSeedHash, SEED_ONCE } from '../lib/seed-once.js';
 import { substituteContent } from '../lib/substitute.js';
 import type { SubstitutionContext } from '../lib/substitute.js';
 import { agentOsUniversalDir } from '../templates.js';
+import { projectRoleRouting } from '../lib/role-routing.js';
 import { packageVersion } from '../lib/version.js';
 import { resolvePreset } from '../lib/presets.js';
 import { readBoundedFileInRepo } from '../lib/bounded-file.js';
@@ -348,6 +349,11 @@ export async function initManifest(
   return files;
 }
 
+export interface InitFileContentsOptions {
+  /** Default `true`. Callers that read no agent file pass `false`, so a bad role routing file cannot stop them. */
+  applyRoleRouting?: boolean;
+}
+
 /**
  * Exactly the bytes `init` would write, keyed by destination path — the single
  * source the plan, the install and the template tests all read.
@@ -362,6 +368,7 @@ export async function initFileContents(
   project?: RigProject,
   layers: readonly Layer[] = DEFAULT_LAYERS,
   placement: ClaudeMdPlacement = 'root',
+  options: InitFileContentsOptions = {},
 ): Promise<Map<string, string>> {
   const projectName = project?.name ?? projectNameFor(repoDir);
   const ctx: SubstitutionContext = {
@@ -398,6 +405,9 @@ export async function initFileContents(
     CODEX_HOOKS,
     `${JSON.stringify(settingsForInstalledHooks(shippedCodex, installedHooks), null, 2)}\n`,
   );
+  if (options.applyRoleRouting ?? true) {
+    await projectRoleRouting(repoDir, contents);
+  }
   return contents;
 }
 

@@ -1319,3 +1319,25 @@ describe('`memory <verb> --help` passes through to Memory, not the rig usage (RP
     }
   });
 });
+
+describe('an invalid role routing file (RP-603)', () => {
+  it.each([
+    ['init', []],
+    ['upgrade', ['--yes']],
+  ])(
+    '%s prints one line that names the file, exits 1 and shows no stack',
+    async (command, args) => {
+      if (command === 'upgrade') await installRig();
+      await mkdir(abs('.claude'), { recursive: true });
+      await writeFile(abs('.claude/subagent-routing.json'), '{');
+      const before = await snapshot(repo);
+
+      const run = await runCli(repo, [command, ...args]);
+
+      expect(run.code).toBe(1);
+      expect(run.stderr).toMatch(/^invalid \.claude\/subagent-routing\.json: not-json: [^\n]*\n$/);
+      expect(run.stderr).not.toContain('()');
+      expect(await snapshot(repo)).toEqual(before);
+    },
+  );
+});

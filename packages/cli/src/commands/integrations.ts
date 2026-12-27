@@ -574,9 +574,11 @@ export async function runIntegrationsCommand(
       const manifest =
         manifestFile.bytes === null ? null : parseManifest(decode(manifestFile.bytes));
       if (manifest === null) throw new Refusal('release-manifest-unreadable');
-      const base = (await initFileContents(options.cwd, manifest.project, manifest.layers)).get(
-        CODEX_CONFIG,
-      );
+      const base = (
+        await initFileContents(options.cwd, manifest.project, manifest.layers, undefined, {
+          applyRoleRouting: false,
+        })
+      ).get(CODEX_CONFIG);
       if (base === undefined) throw new Refusal('release-codex-baseline-unavailable');
       if (codexFile.bytes === null) {
         if (verb !== 'apply' || targets?.codex === undefined)

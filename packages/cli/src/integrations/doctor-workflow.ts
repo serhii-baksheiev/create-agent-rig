@@ -12,7 +12,15 @@ export async function inspectWorkflow(options: { repoDir: string }): Promise<{
   const manifest = parseManifest(source.bytes.toString('utf8'));
   if (manifest === null) return failed;
   if (!manifest.layers.includes('workflow')) return { status: 'pass', reason: 'not-selected' };
-  const expected = await initFileContents(options.repoDir, manifest.project, manifest.layers);
+  const expected = await initFileContents(
+    options.repoDir,
+    manifest.project,
+    manifest.layers,
+    undefined,
+    {
+      applyRoleRouting: false,
+    },
+  );
   // Package-owned mechanisms only. No tracker reads, claim rewrites, or execution
   // of repository scripts: the frozen behavior is compared as installed bytes.
   for (const [rel, content] of expected) {
