@@ -419,7 +419,11 @@ a thing is there, the limits at the end say so by name.
     opencode-checkout-tree-mismatch before any opencode call".
   - The worktree's `.opencode/` tree, its `.claude/settings.json`, and the
     guard scripts that file wires with the modules they import, are
-    byte-for-byte what the checkout has.
+    byte-for-byte what the checkout has. So are the two files the Probity
+    guard reads in the worktree, `.rig/integrations.json` and the launcher
+    under `node_modules`; a launcher the worktree does not have yet is no
+    mismatch. See (absent in a generated rig)
+    `test/template/runner-opencode-exec.test.ts` › "a fresh worktree without node_modules still runs when the checkout has the launcher".
   - OpenCode's own list of what it will read, asked for in the worktree
     the same way, names three directories and nothing
     else: the attempt-owned configuration directory, the checkout's
@@ -458,7 +462,10 @@ a thing is there, the limits at the end say so by name.
   they import, with what they were before the start, the way the runner already compares its own scripts
   after a session: `test/template/runner-cli.test.ts` (absent in a
   generated rig) › "holds runner-scripts-changed and spawns no DoD check
-  when the session edits the main checkout's check-run.mjs".
+  when the session edits the main checkout's check-run.mjs". It compares the
+  worktree's side again as well:
+  `test/template/runner-opencode-exec.test.ts` (absent in a generated rig) ›
+  "a session that %s in its own worktree holds".
 - **The attempt's outcome is `hold`** in each of these cases, whatever the
   session pushed and whether or not it called a tool: a check before the
   start failed; no load record was accepted, or more than one was written;

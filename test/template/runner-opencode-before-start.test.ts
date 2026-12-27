@@ -947,44 +947,13 @@ describe('RP-680 — runOpencodeBeforeStartChecks holds on each check failing al
   });
 });
 
-/**
- * RP-689 — item-RP-689.md bullet: "SIGTERM at entry and before a failed step
- * returns" (open as of 2026-12-26). The existing, already-closed half of
- * this rule — a signal observed while a PASSING blocking (exec-based) step
- * is running stops the NEXT step from ever starting — is pinned by
- * `runner-opencode-session.test.ts` › "RP-689 — a SIGTERM observed during
- * one before-start step must stop the NEXT one, not only the final
- * pre-spawn check" › "a signal flipped from inside the first exec call never
- * reaches a later before-start port, and spawn is never called"; nothing new
- * is written for that case here.
- *
- * What stays open, and what each test below pins:
- *   - "at entry": `signal.terminated` is already true before the very FIRST
- *     check (`host`) ever runs — today only the exec-based (BLOCKING_STEPS)
- *     checks ever consult `signal` at all, and only AFTER they already ran,
- *     so an entry-time signal is not noticed until the first blocking step
- *     has already executed a real `opencode` call.
- *   - "has just failed": a step's own result is `{ ok: false }` at the exact
- *     moment `signal.terminated` is already true — today
- *     `runOpencodeBeforeStartChecks` returns a FAILING step's own reason
- *     immediately, without ever consulting `signal`, for both a blocking and
- *     a non-blocking step.
- *   - a non-blocking (no-exec) step that itself PASSES while the signal
- *     flips true inside its own port callback — today non-blocking steps
- *     never consult `signal` at all, pass or fail, so the NEXT step still
- *     runs.
- */
 describe('RP-689 — a SIGTERM always outranks the before-start check it meets, whatever that check decides', () => {
-  it('signal.terminated already true at entry holds before the FIRST check (host) ever runs, even though host itself would otherwise fail with its own distinct reason', async () => {
+  it('a signal already set at entry outranks a failing host check, and nothing is executed', async () => {
     const { runOpencodeBeforeStartChecks } = await load();
     const base = passingPorts();
     const execCalls: string[] = [];
     const ports = {
       ...base,
-      // Deliberately a FAILING host, so "the sigterm reason wins" and "host
-      // never even ran" are both provable from one assertion: today's code
-      // (with no entry-time signal check at all) reports
-      // 'opencode-host-unsupported' here instead.
       host: { platform: 'linux', arch: 'arm64' },
       exec: (argv: string[]) => {
         execCalls.push(argv.join(' '));

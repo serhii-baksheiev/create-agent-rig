@@ -956,12 +956,9 @@ export async function runOpencodeBeforeStartChecks(ports, trace) {
     ['config-sources', () => checkConfigSources({ exec: ports.exec, expectedDirs: ports.expectedConfigDirs })],
   ];
 
-  let held = await sigtermHoldIfTerminated(ports.signal);
-  if (held) return held;
-
   for (const [name, step] of steps) {
     const result = step();
-    held = await sigtermHoldIfTerminated(ports.signal);
+    const held = await sigtermHoldIfTerminated(ports.signal);
     if (held) return held;
     if (!result.ok) return result;
     if (Array.isArray(trace)) trace.push(name);
@@ -1650,7 +1647,9 @@ export async function runOpencodeExec({
         !afterOpencodeFiles.every((relPath) => expectedOpencodeFiles.has(relPath));
 
       const drift = guardedPathsChanged(checkoutBefore, ports.checkoutSnapshot());
-      if (drift.changed || opencodeTreeChanged) {
+      // Probity reads its two files from the worktree, so that side is compared too.
+      const worktreeDrift = guardedPathsChanged(worktreeSnap, ports.worktreeSnapshot());
+      if (drift.changed || worktreeDrift.changed || opencodeTreeChanged) {
         finish({ ok: false, reason: 'opencode-guard-files-changed' });
         return settleValue;
       }

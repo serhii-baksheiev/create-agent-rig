@@ -1562,19 +1562,6 @@ describe('RP-689 — a SIGTERM observed during one before-start step must stop t
   });
 });
 
-// RP-689 — item-RP-689.md: "SIGTERM at entry ... is noticed only after
-// opencode --version" (open as of 2026-12-26). `signal.terminated` is
-// already true BEFORE `runOpencodeExec` is ever called — today nothing
-// consults `signal` until a blocking before-start check has already run, so
-// the real `opencode --version` call still fires once before the hold is
-// ever reported, even though the final `reason` already happens to be
-// `opencode-sigterm-before-run` by the time that one call's result comes
-// back. The unit-level cases pinning this at `runOpencodeBeforeStartChecks`
-// itself are in `runner-opencode-before-start.test.ts` › "RP-689 — a SIGTERM
-// always outranks the before-start check it meets, whatever that check
-// decides"; this is the one integration-level case added here, since it is
-// the only observable way (through this exported entry point) to prove that
-// NO exec call happens at all, not even the first one.
 describe('RP-689 — a SIGTERM already set before runOpencodeExec is ever called', () => {
   it('never execs the real opencode binary even once, and never spawns a session', async () => {
     const { runOpencodeExec } = await load();

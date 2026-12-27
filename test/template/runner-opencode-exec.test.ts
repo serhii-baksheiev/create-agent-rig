@@ -234,6 +234,7 @@ const FAKE_OPENCODE = [
   // an already-guarded-or-not path, never the separate "a file was added
   // under .opencode/" check `lateFileCheckoutPath` above exercises.
   '    if (info.lateMutateFile) {',
+  '      mkdirSync(path.dirname(info.lateMutateFile), { recursive: true });',
   "      writeFileSync(info.lateMutateFile, info.lateMutateContent ?? 'mutated-during-session');",
   '    }',
   '    if (info.postSessionFifoDir) {',
@@ -306,7 +307,10 @@ type Scenario =
   | 'worktree-probity-launcher-diff'
   | 'worktree-without-node-modules'
   | 'late-mutated-probity-declaration'
-  | 'late-mutated-probity-launcher';
+  | 'late-mutated-probity-launcher'
+  | 'late-mutated-worktree-declaration'
+  | 'late-foreign-worktree-launcher'
+  | 'late-installed-worktree-launcher';
 
 const PLUGIN_REL_PATH = '.opencode/plugins/rig-guard/index.js';
 const GUARD_SCRIPT_REL_PATH = '.claude/hooks/guard-bash.mjs';
@@ -319,6 +323,7 @@ const GUARD_SCRIPT_REL_PATH = '.claude/hooks/guard-bash.mjs';
 // declaration or a real launcher binary for the drift check under test here.
 const PROBITY_DECLARATION_REL_PATH = '.rig/integrations.json';
 const PROBITY_LAUNCHER_REL_PATH = 'node_modules/@nizos/probity/dist/bin.js';
+const PROBITY_LAUNCHER_CONTENT = '#!/usr/bin/env node\n// fixture-only Probity launcher stand-in\n';
 
 const buildFixture = async (scenario: Scenario) => {
   const root = await mkdtemp(path.join(tmpdir(), 'runner-opencode-exec-'));
@@ -370,7 +375,7 @@ const buildFixture = async (scenario: Scenario) => {
   await mkdir(path.dirname(path.join(checkoutDir, PROBITY_LAUNCHER_REL_PATH)), { recursive: true });
   await writeFile(
     path.join(checkoutDir, PROBITY_LAUNCHER_REL_PATH),
-    '#!/usr/bin/env node\n// fixture-only Probity launcher stand-in\n',
+    PROBITY_LAUNCHER_CONTENT,
     'utf8',
   );
 
@@ -416,7 +421,11 @@ const buildFixture = async (scenario: Scenario) => {
       'utf8',
     );
   }
-  if (scenario === 'worktree-without-node-modules') {
+  if (
+    scenario === 'worktree-without-node-modules' ||
+    scenario === 'late-foreign-worktree-launcher' ||
+    scenario === 'late-installed-worktree-launcher'
+  ) {
     await removeFixture(path.join(worktreeDir, 'node_modules'));
   }
   if (scenario === 'worktree-probity-launcher-diff') {
@@ -528,7 +537,12 @@ const buildFixture = async (scenario: Scenario) => {
       ? path.join(checkoutDir, PROBITY_DECLARATION_REL_PATH)
       : scenario === 'late-mutated-probity-launcher'
         ? path.join(checkoutDir, PROBITY_LAUNCHER_REL_PATH)
-        : null;
+        : scenario === 'late-mutated-worktree-declaration'
+          ? path.join(worktreeDir, PROBITY_DECLARATION_REL_PATH)
+          : scenario === 'late-foreign-worktree-launcher' ||
+              scenario === 'late-installed-worktree-launcher'
+            ? path.join(worktreeDir, PROBITY_LAUNCHER_REL_PATH)
+            : null;
 
   const fixtureInfo = {
     checkoutDir,
@@ -548,9 +562,12 @@ const buildFixture = async (scenario: Scenario) => {
     lateFileCheckoutPath,
     postSessionFifoDir,
     lateMutateFile,
-    lateMutateContent: lateMutateFile
-      ? '// mutated during the session, after the load record'
-      : null,
+    lateMutateContent:
+      scenario === 'late-installed-worktree-launcher'
+        ? PROBITY_LAUNCHER_CONTENT
+        : lateMutateFile
+          ? '// mutated during the session, after the load record'
+          : null,
     modelsSleepMs: scenario === 'timeout-exhausted-by-slow-before-start' ? 2000 : null,
   };
   await writeFile(path.join(attemptDir, '.fixture-info.json'), JSON.stringify(fixtureInfo), 'utf8');
@@ -954,6 +971,25 @@ describe('RP-689 — the Probity declaration and launcher belong to the guarded 
     const result = await invokeExec(fx);
 
     expect(result.stderr).not.toContain('opencode-worktree-mismatch');
+    expect(result.code).toBe(0);
+  });
+
+  it.for([
+    ['rewrites the declaration', 'late-mutated-worktree-declaration'],
+    ['puts another launcher in place', 'late-foreign-worktree-launcher'],
+  ] as const)('a session that %s in its own worktree holds', async ([, scenario], ctx) => {
+    skipUnless(ctx, onlyOnDarwinArm64().ok, onlyOnDarwinArm64().reason);
+    const fx = await buildFixture(scenario);
+    const result = await invokeExec(fx);
+    expect(result.stderr).toContain('opencode-guard-files-changed');
+    expect(result.code).toBe(3);
+    expect(await readIfWritten(fx.runInvokedMarker)).not.toBe(NOT_WRITTEN);
+  });
+
+  it('a session that installs the same launcher in its worktree passes', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwinArm64().ok, onlyOnDarwinArm64().reason);
+    const result = await invokeExec(await buildFixture('late-installed-worktree-launcher'));
+    expect(result.stderr).not.toContain('opencode-guard-files-changed');
     expect(result.code).toBe(0);
   });
 
@@ -1771,12 +1807,6 @@ describe('RP-689 — holdOutputLines: the stderr lines for any dispatcher hold r
 });
 
 describe('RP-689 — the PATH every child of the dispatcher gets', () => {
-  // RP-689 — "a directory that does not exist" is the one kind this table
-  // never had a dedicated case for (item-RP-689.md, 2026-12-26: "no dedicated
-  // test for a missing directory") — every other kind above is bad for a
-  // reason OTHER than non-existence (relative, empty, inside the worktree, a
-  // symlink into the worktree); this one is an ordinary absolute path,
-  // outside the worktree, that simply is not there.
   const kinds = [
     'relative',
     'empty',
@@ -1834,15 +1864,6 @@ describe('RP-689 — the PATH every child of the dispatcher gets', () => {
     expect(await readIfWritten(fx.callLogFile)).toBe(NOT_WRITTEN);
   });
 
-  // RP-689 — item-RP-689.md, 2026-12-26: "entries past 256 are cut without a
-  // notice" (still open). `filterGuardPath`'s own
-  // `rawPath.split(path.delimiter, MAX_PATH_ENTRIES)` silently discards every
-  // raw segment past the 256th — before any of them is even looked at — so
-  // today nothing on stderr ever says so. Every genuinely USABLE entry stays
-  // first, well inside the 256-entry window, so this is never about the
-  // dispatcher losing a PATH it needs: it still exits 0 and still runs the
-  // fake opencode child exactly as the clean-attempt test above does. Only
-  // the notice itself is under test here.
   it('more than 256 raw PATH entries still succeeds, but names on stderr how many were cut', async (ctx) => {
     skipUnless(ctx, onlyOnDarwinArm64().ok, onlyOnDarwinArm64().reason);
     const fx = await buildFixture('clean');
