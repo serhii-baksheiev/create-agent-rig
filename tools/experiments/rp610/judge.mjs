@@ -209,18 +209,21 @@ function entriesOf(checkout) {
  * Ignored files that were there before, such as installed dependencies, stay;
  * a change a command made inside one of them is not undone.
  */
-function restoreCheckout(checkout, head, before) {
+function restoreCheckout(checkout, head, before, overwritten) {
   for (const path of entriesOf(checkout)) {
     if (!before.has(path)) rmSync(join(checkout, path), { recursive: true, force: true });
   }
+  for (const [target, contents] of overwritten) writeFileSync(target, contents);
   git(checkout, ['reset', '--hard', head]);
 }
 
 function runCheck(checkout, check, head, timeoutMs) {
   const before = new Set(entriesOf(checkout));
+  const overwritten = new Map();
   try {
     for (const [path, contents] of Object.entries(check.files ?? {})) {
       const target = join(checkout, path);
+      if (lstatOrNull(target)?.isFile()) overwritten.set(target, readFileSync(target));
       mkdirSync(dirname(target), { recursive: true });
       writeFileSync(target, contents);
     }
@@ -249,7 +252,7 @@ function runCheck(checkout, check, head, timeoutMs) {
     const ok = check.expect === 'pass' ? exit === 0 : exit !== 0;
     return { name: check.name, expect: check.expect, exit, ok };
   } finally {
-    restoreCheckout(checkout, head, before);
+    restoreCheckout(checkout, head, before, overwritten);
   }
 }
 

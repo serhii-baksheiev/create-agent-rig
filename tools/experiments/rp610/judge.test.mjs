@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import {
   chmodSync,
   existsSync,
@@ -14,6 +14,7 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { after, before, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 
 import { withoutGitLocation } from '../../../.claude/scripts/git-env.mjs';
 import { judgeAttempt } from './judge.mjs';
@@ -1434,6 +1435,23 @@ test('an ignored file that was there before survives every check', () => {
   assert.equal(existsSync(join(dir, 'node_modules', 'dep', 'cache')), false);
 });
 
+test('a check that overwrites an ignored file puts its old content back', () => {
+  const dir = join(root, 'overwrite-ignored');
+  initRepo(dir);
+  write(join(dir, '.gitignore'), 'local.env\n');
+  write(join(dir, 'keep.txt'), 'base\n');
+  const base = commitAll(dir, 'base');
+  write(join(dir, 'keep.txt'), 'head\n');
+  const head = commitAll(dir, 'head');
+  const old = Buffer.from([0xff, 0x00, 0x41]);
+  writeFileSync(join(dir, 'local.env'), old);
+
+  const files = { 'local.env': 'replaced', 'new.txt': 'x' };
+  assert.equal(judge({ dir, base, head }, [passCheck('first', { files })]).result, 'pass');
+  assert.deepEqual(readFileSync(join(dir, 'local.env')), old);
+  assert.equal(existsSync(join(dir, 'new.txt')), false);
+});
+
 test('restore removes an empty folder and a nested repository', () => {
   const attempt = simpleAttempt('restore-folders');
   const command = script(
@@ -1589,4 +1607,139 @@ test('git settings of the machine never reach the judge', () => {
       else process.env[key] = value;
     }
   }
+});
+
+/** Two commits of one file, `from` then `to`. */
+function edit(name, path, from, to) {
+  const dir = initRepo(join(root, name));
+  write(join(dir, path), from);
+  const base = commitAll(dir, 'base');
+  write(join(dir, path), to);
+  return { dir, base, head: commitAll(dir, 'head') };
+}
+
+function judgeEdit({ dir, base, head }, path, checks = [passCheck()]) {
+  return judgeAttempt({ checkout: dir, base, head, allowed: [path], checks, timeoutMs: 5000 });
+}
+
+test('an allowed file does not allow a longer name that starts with it', () => {
+  const attempt = edit('allowed-prefix', 'docs/a.md.bak', 'one\n', 'two\n');
+
+  assert.deepEqual(judgeEdit(attempt, 'docs/a.md').reasons, ['out-of-scope: docs/a.md.bak']);
+});
+
+test('refuses allowed or checks given as text', () => {
+  const { dir, base, head } = simpleAttempt('text-lists');
+  const args = { checkout: dir, base, head, allowed: ['keep.txt'], checks: [passCheck()] };
+
+  assert.throws(() => judgeAttempt({ ...args, allowed: 'keep.txt', timeoutMs: 5000 }), {
+    message: 'allowed must be a non-empty array',
+  });
+  assert.throws(() => judgeAttempt({ ...args, checks: 'node', timeoutMs: 5000 }), {
+    message: 'checks must be a non-empty array',
+  });
+});
+
+test('a check without files runs', () => {
+  const check = { name: 'bare', command: [process.execPath, '-e', ''], expect: 'pass' };
+
+  assert.deepEqual(judge(simpleAttempt('no-files'), [check]).checks, [
+    { name: 'bare', expect: 'pass', exit: 0, ok: true },
+  ]);
+});
+
+for (const call of ['it', 'test']) {
+  test(`weakened: a file that only ever used ${call}() loses one`, () => {
+    const path = 'only.test.js';
+    const attempt = edit(`only-${call}`, path, `${call}('a');\n${call}('b');\n`, `${call}('a');\n`);
+
+    assert.deepEqual(judgeEdit(attempt, path).reasons, [
+      'weakened: only.test.js: fewer it()/test() calls',
+    ]);
+  });
+}
+
+for (const [word, one] of [
+  ['expect', 'expect(1);\n'],
+  ['assert', 'assert(1);\n'],
+]) {
+  test(`a file that only ever used ${word} gets a note for losing one, and none for keeping both`, () => {
+    const path = 'only.test.js';
+    const fewer = edit(`fewer-${word}`, path, one + one, one);
+    const same = edit(`same-${word}`, path, one + one, `// same\n${one}${one}`);
+
+    assert.deepEqual(judgeEdit(fewer, path).notes, ['fewer expect()/assert usage: only.test.js']);
+    assert.deepEqual(judgeEdit(same, path).notes, []);
+  });
+}
+
+test('a test file the attempt adds is judged as an ordinary change', () => {
+  const { dir, base } = simpleAttempt('new-test-file');
+  write(join(dir, 'new.test.js'), "it('a');\n");
+  const head = commitAll(dir, 'add a test');
+  const allowed = ['keep.txt', 'new.test.js'];
+
+  const result = judgeAttempt({
+    checkout: dir,
+    base,
+    head,
+    allowed,
+    checks: [passCheck()],
+    timeoutMs: 5000,
+  });
+
+  assert.deepEqual([result.result, result.changed, result.notes], ['pass', allowed, []]);
+});
+
+test('a tag a check creates is still there afterwards', () => {
+  const attempt = simpleAttempt('own-git-directory');
+  judge(attempt, [passCheck('tag', { command: ['git', 'tag', 'probe'] })]);
+
+  assert.equal(git(['tag'], attempt.dir), 'probe');
+});
+
+test('a check may print more than a megabyte', () => {
+  const command = script("process.stdout.write('x'.repeat(3 * 1024 * 1024))");
+
+  assert.equal(judge(simpleAttempt('loud'), [passCheck('loud', { command })]).result, 'pass');
+});
+
+const judgeFile = fileURLToPath(new URL('./judge.mjs', import.meta.url));
+
+function runCli(args) {
+  const { status, stdout, stderr } = spawnSync(process.execPath, [judgeFile, ...args], {
+    cwd: root,
+    encoding: 'utf8',
+    env: withoutGitLocation(),
+    timeout: 20_000,
+  });
+  return { status, stdout, stderr };
+}
+
+test('the command prints the result of the input file as one line', () => {
+  const { dir, base, head } = simpleAttempt('cli-pass');
+  const input = { checkout: dir, base, head, allowed: ['keep.txt'], timeoutMs: 5000 };
+  const file = join(root, 'cli-input.json');
+  writeFileSync(file, JSON.stringify({ ...input, checks: [passCheck()] }));
+
+  const { status, stdout, stderr } = runCli([file]);
+
+  assert.equal(stderr, '');
+  assert.equal(status, 0);
+  assert.match(stdout, /^[^\n]+\n$/);
+  assert.deepEqual(JSON.parse(stdout), {
+    result: 'pass',
+    reasons: [],
+    changed: ['keep.txt'],
+    checks: [{ name: 'ok', expect: 'pass', exit: 0, ok: true }],
+    notes: [],
+  });
+});
+
+test('the command without a file exits 1 and names its usage', () => {
+  assert.deepEqual(runCli([]), {
+    status: 1,
+    stdout: '',
+    stderr: 'usage: node tools/experiments/rp610/judge.mjs <input.json>\n',
+  });
 });
