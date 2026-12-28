@@ -761,6 +761,7 @@ describe('RP-620 gate-round: a changed gate configuration refuses before reserva
     ['.claude/agents/new-agent.md'],
     ['.claude/queue.json'],
     ['.claude/runner.json'],
+    ['.claude/subagent-routing.json'],
     ['.claude/hooks/quo"ted.mjs'],
     ['.Claude/Settings.json'],
   ])(

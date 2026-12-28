@@ -772,6 +772,33 @@ describe('RP-680 — opencode-dispatch.mjs "exec" CLI entry (Decision 8)', () =>
     expect(runLine).toContain('--model opencode/test-model');
   });
 
+  const expectUnlistedModelHeld = async (runnerKeys: object, roles: object | null) => {
+    const fx = await buildFixture('clean');
+    const config = { permissionMode: 'auto', maxTurns: 5, timeoutS: 600, ...runnerKeys };
+    await writeFile(fx.configPath, JSON.stringify(config), 'utf8');
+    if (roles !== null) {
+      const file = path.join(path.dirname(fx.configPath), 'subagent-routing.json');
+      await writeFile(file, JSON.stringify({ schemaVersion: 2, roles }), 'utf8');
+    }
+
+    const result = await invokeExec(fx);
+
+    expect(result.code).toBe(3);
+    expect(result.stderr).toContain('opencode-model-not-listed');
+    expect(await readIfWritten(fx.runInvokedMarker)).toBe(NOT_WRITTEN);
+  };
+
+  it('a role-file model that opencode does not list holds the dispatch before opencode run', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwinArm64().ok, onlyOnDarwinArm64().reason);
+    await expectUnlistedModelHeld({}, { executor: { opencode: { model: 'opencode/unlisted' } } });
+  });
+
+  it('a runner.json model that opencode does not list holds the dispatch before opencode run', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwinArm64().ok, onlyOnDarwinArm64().reason);
+    const keys = { harness: 'opencode', opencodeModel: 'opencode/unlisted' };
+    await expectUnlistedModelHeld(keys, null);
+  });
+
   it("RP-603 — a different subagent-routing.json inside the attempt's own worktree (the exec call's cwd) changes nothing; only the file beside --config is read", async (ctx) => {
     skipUnless(ctx, onlyOnDarwinArm64().ok, onlyOnDarwinArm64().reason);
     const fx = await buildFixture('clean');
@@ -794,7 +821,7 @@ describe('RP-680 — opencode-dispatch.mjs "exec" CLI entry (Decision 8)', () =>
     // beside --config, the run would either hold or spawn with the wrong
     // --model.
     await writeFile(
-      path.join(fx.worktreeDir, 'subagent-routing.json'),
+      path.join(fx.worktreeDir, '.claude', 'subagent-routing.json'),
       JSON.stringify({
         schemaVersion: 2,
         roles: { executor: { opencode: { model: 'opencode/not-the-real-model' } } },

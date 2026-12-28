@@ -103,7 +103,9 @@
  * leading space on the whole entry".
  *
  * RP-603 — the executor may come from the role file beside `runner.json`:
- * `test/template/runner-executor-route.test.ts` (absent in a generated rig).
+ * `test/template/runner-executor-route.test.ts` (absent in a generated rig) ›
+ * "an ordinary subagent-routing.json beside runner.json merges its executor
+ * route".
  */
 
 import { constants } from 'node:fs';
