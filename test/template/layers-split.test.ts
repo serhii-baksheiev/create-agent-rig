@@ -179,6 +179,7 @@ describe('layers.json — the core/workflow split (RP-180)', () => {
       '.claude/scripts/runner/gate-loop.mjs',
       '.claude/scripts/runner/gate-round.mjs',
       '.claude/scripts/runner/open-pr.mjs',
+      '.claude/scripts/runner/await-checks.mjs',
       '.claude/scripts/runner/observer.mjs',
       '.claude/scripts/runner/opencode-dispatch.mjs',
       '.claude/scripts/runner/reviewer-dispatch.mjs',

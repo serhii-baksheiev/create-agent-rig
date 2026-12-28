@@ -228,6 +228,12 @@ After a SHIP the runner opens a pull request for the reviewed commit, or takes
 the one already open there, and merges nothing —
 `test/template/runner-open-pr.test.ts` (absent in a generated rig) ›
 "no gh call across a reused PR, a created PR, an ambiguous PR, or a failed lookup ever carries one of those arguments".
+It then waits for `gate.requiredChecks` on that commit, at most
+`gate.checkWaitS` seconds, and stops unless every one succeeded —
+`test/template/runner-await-checks.test.ts` (absent in a generated rig) ›
+"a check that is %s is never green, and the wait ends on time". With no required
+check named it waits for none. A commit status that is not a check run is not
+seen, so a name that only has one ends as `timeout`.
 An item from `PLAN.md` never gets past revalidation, because its line is gone
 from the finished branch — `test/template/runner-gate-wiring.test.ts` (absent
 in a generated rig) ›

@@ -1,5 +1,15 @@
 import { execFile } from 'node:child_process';
-import { chmod, cp, mkdir, mkdtemp, readFile, readdir, stat, writeFile } from 'node:fs/promises';
+import {
+  chmod,
+  cp,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  stat,
+  utimes,
+  writeFile,
+} from 'node:fs/promises';
 import { realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -196,7 +206,7 @@ const claudeScriptSource = ({
   lines.push(`#!${process.execPath}`);
   lines.push("import { execFileSync } from 'node:child_process';");
   lines.push(
-    "import { readFileSync, writeFileSync, readdirSync, statSync, renameSync, mkdirSync } from 'node:fs';",
+    "import { readFileSync, writeFileSync, readdirSync, renameSync, mkdirSync } from 'node:fs';",
   );
   lines.push("import { tmpdir } from 'node:os';");
   lines.push("import path from 'node:path';");
@@ -241,13 +251,14 @@ const claudeScriptSource = ({
   // against that 1-second reap loop every run.
   lines.push('    try {');
   lines.push('      const dir = tmpdir();');
+  // check-run is this process's grandparent, and its pid is in the file names;
+  // the temp directory also holds the capture files of tests running beside.
   lines.push(
-    '      const names = readdirSync(dir).filter((n) => /^check-run-\\d+-[0-9a-f]+-std(out|err)\\.tmp$/.test(n));',
+    "      const checkRun = execFileSync('ps', ['-o', 'ppid=', '-p', String(process.ppid)], { encoding: 'utf8' }).trim();",
   );
-  lines.push('      const newest = names');
-  lines.push('        .map((n) => ({ n, mtime: statSync(path.join(dir, n)).mtimeMs }))');
-  lines.push('        .sort((a, b) => b.mtime - a.mtime);');
-  lines.push('      for (const { n } of newest.slice(0, 2)) {');
+  lines.push(
+    "      for (const n of readdirSync(dir).filter((n) => n.startsWith('check-run-' + checkRun + '-'))) {",
+  );
   lines.push('        const target = path.join(dir, n);');
   lines.push("        const swap = target + '.swap';");
   lines.push("        writeFileSync(swap, 'swapped');");
@@ -883,7 +894,14 @@ describe('RP-620 — gate wiring, one round after a completed attempt', () => {
     await writeFile(controlFile, JSON.stringify({ hang: true }), 'utf8');
     await installClaude(rig.bin, claudeScriptSource({ marker: rig.marker, controlFile }));
 
+    // A capture file of a test running beside this one, newer than the reviewer's own.
+    const neighbour = path.join(tmpdir(), `check-run-${process.pid}-abcdef-stdout.tmp`);
+    await writeFile(neighbour, 'neighbour', 'utf8');
+    roots.push(neighbour);
+    await utimes(neighbour, new Date(), new Date(Date.now() + 3_600_000));
+
     const result = await invokeWithGh(rig.root, rig.env, rig.bin);
+    expect(await readFile(neighbour, 'utf8')).toBe('neighbour');
     expect(result.code, `${result.stdout}\n${result.stderr}`).toBe(0);
 
     const record = await readAttemptRecord(rig.root);
@@ -1478,15 +1496,22 @@ const prTrackingGhSource = ({
   counterFile,
   createMarker,
   prNumber = 42,
+  conclusion,
+  listedHead,
 }: {
   root: string;
   counterFile: string;
   createMarker: string;
   prNumber?: number;
+  conclusion?: string;
+  listedHead?: string;
 }): string =>
   [
     "const fs = require('fs');",
     "const cp = require('child_process');",
+    `const ended = ${JSON.stringify({ total_count: 1, check_runs: [{ name: 'ci', status: 'completed', conclusion }] })};`,
+    `const reviewed = () => cp.execFileSync('git', ['-C', ${JSON.stringify(root)}, 'for-each-ref', '--format=%(objectname)', 'refs/heads/runner'], { encoding: 'utf8' }).trim();`,
+    "if (args[0] === 'api' && args[1].includes('/check-runs?') && args[1].includes(reviewed())) return { exitCode: 0, stdout: JSON.stringify(ended) };",
     "if (args[0] === 'api') {",
     "  process.stderr.write('none of the git remotes configured for this repository point to a known GitHub host\\n');",
     '  return { exitCode: 1 };',
@@ -1503,7 +1528,7 @@ const prTrackingGhSource = ({
     '  try {',
     `    sha = cp.execFileSync('git', ['-C', ${JSON.stringify(root)}, 'rev-parse', 'refs/heads/' + branch], { encoding: 'utf8' }).trim();`,
     '  } catch {}',
-    `  return { exitCode: 0, stdout: JSON.stringify([{ number: ${prNumber}, url: 'https://example.invalid/pr/${prNumber}', headRefOid: sha }]) };`,
+    `  return { exitCode: 0, stdout: JSON.stringify([{ number: ${prNumber}, url: 'https://example.invalid/pr/${prNumber}', headRefOid: ${listedHead === undefined ? 'sha' : JSON.stringify(listedHead)} }]) };`,
     '}',
     "if (args[0] === 'pr' && args[1] === 'create') {",
     `  fs.writeFileSync(${JSON.stringify(createMarker)}, JSON.stringify(args));`,
@@ -1546,6 +1571,7 @@ describe('after SHIP, the runner opens a pull request', () => {
     const gate = record!.gate as Record<string, unknown>;
     expect(gate.result, JSON.stringify(gate)).toBe('ship');
     expect(gate.pr).toEqual({ number: 42, url: 'https://example.invalid/pr/42' });
+    expect(gate).not.toHaveProperty('checks');
 
     const args = JSON.parse((await fileText(createMarker)) ?? '[]') as string[];
     expect(args[args.indexOf('--title') + 1]).toBe(`${ITEM_ID}: ship runner fixture`);
@@ -1595,7 +1621,10 @@ describe('after SHIP, the runner opens a pull request', () => {
     gateResult = 'ship',
     openPullRequests: Array<Record<string, unknown>> = [],
   ) => {
-    const rig = await fixture({ gate: { enabled: true }, stubRevalidate: true });
+    const rig = await fixture({
+      gate: { enabled: true, requiredChecks: ['ci'], checkWaitS: 1 },
+      stubRevalidate: true,
+    });
     if (secondItem) await addSecondItem(rig.root);
     const scripts = path.join(rig.root, '.claude', 'scripts');
     await cp(path.join(scripts, 'verdict.mjs'), path.join(scripts, 'verdict-real.mjs'));
@@ -1624,6 +1653,7 @@ describe('after SHIP, the runner opens a pull request', () => {
     const record = (await readAttemptRecord(rig.root))!;
     expect((record.gate as { result: string }).result, result.stderr).toBe(gateResult);
     expect(record.gate).not.toHaveProperty('pr');
+    expect(record.gate).not.toHaveProperty('checks');
     const events = (await journalEventsBelow(rig.runDir))
       .filter(({ event }) => event.kind === 'pull-request')
       .map(({ event }) => event.data);
@@ -1679,6 +1709,82 @@ describe('after SHIP, the runner opens a pull request', () => {
     );
     expect(events).toEqual([]);
     expect(stderr).toMatch(/^pull request step stopped: .*EISDIR/m);
+  });
+
+  const runWithCheck = async (conclusion: string, listedHead?: string) => {
+    const gate = { enabled: true, requiredChecks: ['ci'], checkWaitS: 1 };
+    const rig = await fixture({ gate, stubRevalidate: true });
+    await addSecondItem(rig.root);
+    await run('git', ['-C', rig.root, 'commit', '-qam', 'two items'], { env: gitEnv() });
+    await run('git', ['-C', rig.root, 'push', 'origin', 'HEAD'], { env: gitEnv() });
+    const controlFile = path.join(rig.root, 'gate-control.json');
+    await writeFile(controlFile, JSON.stringify({ verdict: 'SHIP' }), 'utf8');
+    await installClaude(rig.bin, claudeScriptSource({ marker: rig.marker, controlFile }));
+    const createMarker = path.join(rig.root, 'gh-pr-create-args.json');
+    const gh = await stubCommand(
+      'gh',
+      prTrackingGhSource({
+        root: rig.root,
+        counterFile: path.join(rig.root, 'gh-pr-list-count'),
+        createMarker,
+        conclusion,
+        listedHead,
+      }),
+    );
+    try {
+      const result = await invoke(rig.root, {
+        ...rig.env,
+        ...gh.env,
+        PATH: `${rig.bin}${path.delimiter}${gh.bin}${path.delimiter}${process.env.PATH ?? ''}`,
+      });
+      expect(result.code, `${result.stdout}\n${result.stderr}`).toBe(0);
+    } finally {
+      gh.restore();
+    }
+    const args = JSON.parse((await fileText(createMarker)) ?? '[]') as string[];
+    expect(await fileText(args[args.indexOf('--body-file') + 1] ?? '')).toContain(
+      '\nRequired checks (ci) ',
+    );
+    const checks = (await journalEventsBelow(rig.runDir))
+      .filter(({ event }) => event.kind === 'pull-request-checks')
+      .map(({ event }) => event.data);
+    return { rig, checks, record: (await readAttemptRecord(rig.root))! };
+  };
+
+  it('a red required check is recorded on the attempt and stops the runner before the next item', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    const { rig, checks, record } = await runWithCheck('failure');
+    expect(checks).toMatchObject([{ item: ITEM_ID, result: 'red', checks: ['ci'] }]);
+    expect(record.gate).toMatchObject({
+      result: 'ship',
+      pr: { number: 42 },
+      checks: { result: 'red', checks: ['ci'] },
+    });
+    await expectSecondItemUntouched(rig.runDir);
+  });
+
+  it('the checks of a pull request at another head are not awaited', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    const { rig, checks, record } = await runWithCheck('success', 'e'.repeat(40));
+    expect(checks).toEqual([]);
+    expect(record.gate).not.toHaveProperty('pr');
+    const events = (await journalEventsBelow(rig.runDir)).filter(
+      ({ event }) => event.kind === 'pull-request',
+    );
+    expect(events[0]!.event.data).toMatchObject({
+      result: 'hold',
+      reason: 'pr-head-changed',
+      number: 42,
+    });
+  });
+
+  it('green required checks let the runner take the next item', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    const { rig, checks, record } = await runWithCheck('success');
+    expect(checks[0]).toMatchObject({ item: ITEM_ID, result: 'green' });
+    expect(record.gate).toMatchObject({ checks: { result: 'green' } });
+    const items = (await journalEventsBelow(rig.runDir)).map(({ event }) => event.data?.item);
+    expect(items).toContain('2');
   });
 
   it('gate.enabled absent: gh is never asked about a pull request at all, not even a list', async (ctx) => {
