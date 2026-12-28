@@ -15,7 +15,7 @@ const bodyOf = ({ item, head, round, reviewers, requiredChecks }) =>
   [
     `Item: ${item}`,
     `Reviewed commit: ${head}`,
-    `Gate round ${round.number} of ${round.max} ended in SHIP.`,
+    `Gate round ${round.number}${round.max === null ? '' : ` of ${round.max}`} ended in SHIP.`,
     `Reviewers: ${reviewers.join(', ')}.`,
     '',
     'The runner never merges.',
@@ -51,11 +51,11 @@ const findOpen = async ({ branch, base, head }, gh) => {
   if (list.length > 1) return hold('pr-ambiguous');
   const [found] = list;
   if (!found) return null;
-  return found.headRefOid === head ? { number: found.number, url: found.url } : hold('pr-head-changed');
+  const { number, url, headRefOid } = found;
+  return { ...(headRefOid !== head && hold('pr-head-changed')), number, url };
 };
 
-export const openPullRequest = async (ctx, { brakeIsOn, remoteHead, gh }) => {
-  if (brakeIsOn()) return { ...hold('kill-switch'), stop: true };
+export const openPullRequest = async (ctx, { remoteHead, gh }) => {
   if (remoteHead() !== ctx.head) return hold('pr-head-changed');
 
   const existing = await findOpen(ctx, gh);

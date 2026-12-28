@@ -1564,6 +1564,30 @@ describe('after SHIP, the runner opens a pull request', () => {
     });
   });
 
+  it('journals the pull request even when the attempt record cannot take it', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    const rig = await fixture({ gate: { enabled: true }, stubRevalidate: true });
+    const controlFile = path.join(rig.root, 'gate-control.json');
+    await writeFile(controlFile, JSON.stringify({ verdict: 'SHIP' }), 'utf8');
+    await installClaude(rig.bin, claudeScriptSource({ marker: rig.marker, controlFile }));
+    const source = prTrackingGhSource({
+      root: rig.root,
+      counterFile: path.join(rig.root, 'gh-pr-list-count'),
+      createMarker: path.join(rig.root, 'gh-pr-create-args.json'),
+      prNumber: 42,
+    });
+    const breakRecord = `if (args[0] === 'pr' && args[1] === 'create') require('fs').writeFileSync(${JSON.stringify(attemptRecordPath(rig.root))}, '{');`;
+    const result = await invokeWithGh(rig.root, rig.env, rig.bin, `${breakRecord}\n${source}`);
+
+    expect(result.stderr).toMatch(/^pull request step stopped: /m);
+    const events = (await journalEventsBelow(rig.runDir)).filter(
+      ({ event }) => event.kind === 'pull-request',
+    );
+    expect(events.map(({ event }) => event.data)).toMatchObject([
+      { item: ITEM_ID, result: 'opened', number: 42 },
+    ]);
+  });
+
   /** Runs `effect` in the coverage step, the last one of a round, and answers the pull-request event. */
   const pullRequestAfter = async (
     effect: (rig: Awaited<ReturnType<typeof fixture>>) => string,
@@ -1613,6 +1637,16 @@ describe('after SHIP, the runner opens a pull request', () => {
         "const ref = git('ls-remote', 'origin', 'refs/heads/runner/*').split('\\t')[1]; git('push', '-qf', 'origin', 'HEAD:' + ref);",
     );
     expect(events).toMatchObject([{ item: ITEM_ID, result: 'hold', reason: 'pr-head-changed' }]);
+  });
+
+  it('the kill switch set after the round still lets the pull request open, and starts no further item', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    const { events } = await pullRequestAfter((rig) => {
+      const dir = path.join(rig.root, 'home', '.claude');
+      return `const { mkdirSync, writeFileSync } = await import('node:fs'); mkdirSync(${JSON.stringify(dir)}, { recursive: true }); writeFileSync(${JSON.stringify(path.join(dir, '__PROJECT_NAME__-loop-STOP'))}, '');`;
+    }, true);
+    // `gh pr create` ran and failed in the stub, so the step got past the switch.
+    expect(events).toMatchObject([{ item: ITEM_ID, result: 'hold', reason: 'pr-create-failed' }]);
   });
 
   it('opens nothing when a runner script changed during the round', async (ctx) => {

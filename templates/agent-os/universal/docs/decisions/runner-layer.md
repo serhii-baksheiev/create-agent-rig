@@ -193,18 +193,15 @@ The runner's v0 scope is narrow on purpose:
 - one client per subscription — a Claude model only through Claude Code;
 - preview: Claude Code on macOS only (RP-612 design note v2, comment
   c25502, item g);
-- no Codex runner, no OpenCode runner, no Windows runner, no PR/gate
-  automation, no multi-host.
+- no Codex runner, no OpenCode runner, no Windows runner, no multi-host.
 
 Decision 8 below decides an OpenCode executor, now shipped; the list above
-still holds for every other client (Codex, Windows, PR/gate automation,
-multi-host).
+still holds for the rest (Codex, Windows, multi-host).
 
 ## Decision 6 — the runner owns none of the gate vocabulary (RP-604)
 
 The runner launches, observes and stops sessions. It does not decide verdicts,
 coverage or freshness, which remain with the existing governance contracts.
-The preview therefore does not open a PR.
 
 **RP-620, first slice.** `runner/reviewer-dispatch.mjs` runs one reviewer role
 as its own Claude process and records its answer. The token comes from

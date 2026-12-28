@@ -13,7 +13,7 @@ const runnerDir = path.join(universal, '.claude', 'scripts', 'runner');
 const moduleUrl = pathToFileURL(path.join(runnerDir, 'open-pr.mjs')).href;
 
 type GhResult = { status: number; stdout: string; stderr: string; timedOut?: boolean };
-type Round = { number: number; max: number };
+type Round = { number: number; max: number | null };
 type OpenPrInput = {
   item: string;
   title: string;
@@ -30,11 +30,9 @@ type OpenPrResult = {
   reason?: string;
   number?: number;
   url?: string;
-  stop?: boolean;
   message?: string;
 };
 type Ports = {
-  brakeIsOn: () => boolean;
   remoteHead: () => string | null;
   gh: (args: string[]) => Promise<GhResult> | GhResult;
 };
@@ -99,15 +97,10 @@ const emptyList = (): GhResult => ({ status: 0, stdout: '[]', stderr: '', timedO
 const ports = (
   rec: ReturnType<typeof recorder>,
   overrides: Partial<{
-    brakeIsOn: () => boolean;
     remoteHead: () => string | null;
     gh: (args: string[]) => Promise<GhResult> | GhResult;
   }> = {},
 ): Ports => ({
-  brakeIsOn: () => {
-    rec.record('brakeIsOn');
-    return overrides.brakeIsOn ? overrides.brakeIsOn() : false;
-  },
   remoteHead: () => {
     rec.record('remoteHead');
     return overrides.remoteHead ? overrides.remoteHead() : HEAD;
@@ -116,23 +109,6 @@ const ports = (
     rec.record('gh', args);
     return overrides.gh ? await overrides.gh(args) : emptyList();
   },
-});
-
-describe('openPullRequest: the kill switch refuses before any gh call', () => {
-  it.each<[string, Partial<Ports>, string, string[]]>([
-    ['the kill switch is on', { brakeIsOn: () => true }, 'kill-switch', ['brakeIsOn']],
-  ])(
-    '%s: hold %s, stop:true, no gh call, and nothing past %s',
-    async (_name, overrides, reason, expectedPorts) => {
-      const { openPullRequest } = await load();
-      const rec = recorder();
-      const result = await openPullRequest(baseArgs(), ports(rec, overrides));
-
-      expect(result).toEqual({ result: 'hold', reason, stop: true });
-      expect(rec.countOf('gh')).toBe(0);
-      expect(rec.calls.map((c) => c.port)).toEqual(expectedPorts);
-    },
-  );
 });
 
 describe('openPullRequest: a remote head that moved or cannot be read refuses before any gh call', () => {
@@ -146,7 +122,7 @@ describe('openPullRequest: a remote head that moved or cannot be read refuses be
 
     expect(result).toEqual({ result: 'hold', reason: 'pr-head-changed' });
     expect(rec.countOf('gh')).toBe(0);
-    expect(rec.calls.map((c) => c.port)).toEqual(['brakeIsOn', 'remoteHead']);
+    expect(rec.calls.map((c) => c.port)).toEqual(['remoteHead']);
   });
 });
 
@@ -204,7 +180,12 @@ describe('openPullRequest: an existing open PR is reused, or held, never recreat
     [
       'exactly one open PR, at a different head',
       [{ number: 42, url: 'https://example.invalid/pr/42', headRefOid: 'e'.repeat(40) }],
-      { result: 'hold', reason: 'pr-head-changed' },
+      {
+        result: 'hold',
+        reason: 'pr-head-changed',
+        number: 42,
+        url: 'https://example.invalid/pr/42',
+      },
     ],
     [
       'more than one open PR for this branch',
@@ -297,7 +278,7 @@ describe('openPullRequest: no open PR creates one, then re-reads the PR from a s
           stderr: '',
         },
       ],
-      { result: 'hold', reason: 'pr-head-changed' },
+      { result: 'hold', reason: 'pr-head-changed', number: 7, url: 'u' },
     ],
   ])('create fails and the second lookup finds %s', async (_name, [second], expected) => {
     const { openPullRequest } = await load();
@@ -339,7 +320,6 @@ describe('openPullRequest: never a merge, an auto-merge, a label, an edit, or a 
     const { openPullRequest } = await load();
     const allCalls: string[][] = [];
     const recordingPorts = (gh: (args: string[]) => Promise<GhResult>): Ports => ({
-      brakeIsOn: () => false,
       remoteHead: () => HEAD,
       gh: async (args: string[]) => {
         allCalls.push(args);
@@ -533,6 +513,11 @@ describe('openPullRequest: the PR body file', () => {
     );
     return readFile(bodyFilePath(runDir), 'utf8');
   };
+
+  it('a round whose cap is unknown is named without one', async () => {
+    const body = await bodyOf({ round: { number: 2, max: null } });
+    expect(body).toContain('\nGate round 2 ended in SHIP.\n');
+  });
 
   it('exact text for one full example: item id, reviewed commit, gate round, reviewers, and the four owner statements', async () => {
     const body = await bodyOf({

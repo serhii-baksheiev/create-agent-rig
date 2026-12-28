@@ -1594,25 +1594,24 @@ const runCliAttempt = async ({
   if (!looped.answer) return { ...result, stop: looped.stop };
 
   try {
-    const { stop = false, message, ...pullRequest } = await openPullRequest(
+    const { message, ...pullRequest } = await openPullRequest(
       {
         item: ticket.id, title: ticket.title ?? '', branch, base: defaultBranch, head: looped.head, runDir: attemptDir,
         round: looped.answer.round, reviewers: looped.answer.reviewers, requiredChecks: config.gate.requiredChecks,
       },
       {
-        brakeIsOn,
         remoteHead: () => originSnapshot(root, defaultBranch).refs[branch] ?? null,
         gh: (args) => runGh(args, root),
       },
     );
     const { number, url } = pullRequest;
+    await gatePorts.recordEvent({ kind: 'pull-request', data: { item: ticket.id, ...pullRequest } });
     if (number !== undefined) {
       const { gate } = attempts.readRecord(commonDir, ticket.id).record;
       gatePorts.recordGate({ ...gate, pr: { number, url } });
     }
-    await gatePorts.recordEvent({ kind: 'pull-request', data: { item: ticket.id, ...pullRequest } });
     if (message !== undefined) process.stderr.write(`no pull request for ${ticket.id}: ${pullRequest.reason}: ${message}\n`);
-    return { ...result, stop };
+    return { ...result, stop: false };
   } catch (error) {
     process.stderr.write(`pull request step stopped: ${sanitizeDiagnostic(error?.message)}\n`);
     return { ...result, stop: true };
