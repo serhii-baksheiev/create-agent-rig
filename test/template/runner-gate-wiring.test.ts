@@ -1593,6 +1593,7 @@ describe('after SHIP, the runner opens a pull request', () => {
     effect: (rig: Awaited<ReturnType<typeof fixture>>) => string,
     secondItem = false,
     gateResult = 'ship',
+    openPullRequests: Array<Record<string, unknown>> = [],
   ) => {
     const rig = await fixture({ gate: { enabled: true }, stubRevalidate: true });
     if (secondItem) await addSecondItem(rig.root);
@@ -1618,7 +1619,7 @@ describe('after SHIP, the runner opens a pull request', () => {
       rig.root,
       rig.env,
       rig.bin,
-      "if (args[0] === 'pr' && args[1] === 'list') return { exitCode: 0, stdout: '[]' };",
+      `if (args[0] === 'pr' && args[1] === 'list') return { exitCode: 0, stdout: ${JSON.stringify(JSON.stringify(openPullRequests))} };`,
     );
     const record = (await readAttemptRecord(rig.root))!;
     expect((record.gate as { result: string }).result, result.stderr).toBe(gateResult);
@@ -1637,6 +1638,15 @@ describe('after SHIP, the runner opens a pull request', () => {
         "const ref = git('ls-remote', 'origin', 'refs/heads/runner/*').split('\\t')[1]; git('push', '-qf', 'origin', 'HEAD:' + ref);",
     );
     expect(events).toMatchObject([{ item: ITEM_ID, result: 'hold', reason: 'pr-head-changed' }]);
+  });
+
+  it('journals an open pull request at another head, and keeps it out of the attempt record', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    const other = { number: 42, url: 'https://example.invalid/pr/42', headRefOid: 'e'.repeat(40) };
+    const { events } = await pullRequestAfter(() => '', false, 'ship', [other]);
+    expect(events).toMatchObject([
+      { item: ITEM_ID, result: 'hold', reason: 'pr-head-changed', number: 42 },
+    ]);
   });
 
   it('the kill switch set after the round still lets the pull request open, and starts no further item', async (ctx) => {

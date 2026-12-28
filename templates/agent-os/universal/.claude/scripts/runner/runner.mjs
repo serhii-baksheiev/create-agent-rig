@@ -1604,9 +1604,9 @@ const runCliAttempt = async ({
         gh: (args) => runGh(args, root),
       },
     );
-    const { number, url } = pullRequest;
+    const { result: prResult, number, url } = pullRequest;
     await gatePorts.recordEvent({ kind: 'pull-request', data: { item: ticket.id, ...pullRequest } });
-    if (number !== undefined) {
+    if (prResult !== 'hold') {
       const { gate } = attempts.readRecord(commonDir, ticket.id).record;
       gatePorts.recordGate({ ...gate, pr: { number, url } });
     }

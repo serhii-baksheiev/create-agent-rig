@@ -55,7 +55,7 @@ recovery instead of resuming the provider session.
 This is a preview for drift and accident. It runs with the operator's
 privileges, is not a sandbox, and does not claim to prevent a deliberate
 credential read or network access. It is a native process without a container
-boundary, PR creation or gate execution. The shipped local checks document and exercise the individual
+boundary. The shipped local checks document and exercise the individual
 dispatch, observer, scope and recovery contracts. A real macOS Claude attempt,
 its remote branch, outside checks and terminal journal are required release
 acceptance evidence.
