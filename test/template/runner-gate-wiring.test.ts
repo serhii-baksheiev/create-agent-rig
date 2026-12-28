@@ -17,7 +17,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { afterEach, describe, expect, it, onTestFinished } from 'vitest';
 import { gitEnv } from '../../packages/cli/src/lib/git-env.js';
-import { onlyOnDarwin, skipUnless } from '../helpers/env.js';
+import { onRunnerHost, skipUnless } from '../helpers/env.js';
 import { removeFixture } from '../helpers/remove-fixture.js';
 import { stubCommand } from '../helpers/stub-command.js';
 
@@ -520,7 +520,7 @@ const expectSecondItemUntouched = async (runDir: string) => {
 
 describe('RP-620 — gate wiring, one round after a completed attempt', () => {
   it('without gate.enabled, no gate process starts; the record and journal are exactly as today', async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     const rig = await fixture();
     await installClaude(rig.bin, claudeScriptSource({ marker: rig.marker }));
 
@@ -544,7 +544,7 @@ describe('RP-620 — gate wiring, one round after a completed attempt', () => {
   });
 
   it('a completed attempt with gate.enabled:true starts one round for the head the observer verified', async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     const rig = await fixture({ gate: { enabled: true } });
     await installClaude(rig.bin, claudeScriptSource({ marker: rig.marker }));
 
@@ -569,7 +569,7 @@ describe('RP-620 — gate wiring, one round after a completed attempt', () => {
   });
 
   it('an attempt that does not complete starts no round', async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     const rig = await fixture({ gate: { enabled: true } });
     // A failing DoD check keeps the outcome from ever being 'completed'.
     await writeFile(
@@ -601,7 +601,7 @@ describe('RP-620 — gate wiring, one round after a completed attempt', () => {
   });
 
   it('the branch, pushed without -u, gets its upstream set before the round reaches its own checkout checks', async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     const rig = await fixture({ gate: { enabled: true } });
     // The fixture's own attempt-branch push carries no `-u` — matching
     // `runCliAttempt`'s real push. Confirmed
@@ -639,7 +639,7 @@ describe('RP-620 — gate wiring, one round after a completed attempt', () => {
   });
 
   it('a worktree dirtied by a DoD check after the outside checks holds the round, without being cleaned', async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     const rig = await fixture({
       gate: { enabled: true },
       dodCommands: [
@@ -671,7 +671,7 @@ describe('RP-620 — gate wiring, one round after a completed attempt', () => {
   });
 
   it('a head moved by a DoD check after the outside checks holds the round, without being reset', async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     const rig = await fixture({
       gate: { enabled: true },
       dodCommands: [DOD_COMMAND, "git commit --allow-empty -m 'moved by a dod check'"],
@@ -706,7 +706,7 @@ describe('RP-620 — gate wiring, one round after a completed attempt', () => {
   });
 
   it('the round gets its own, existing, readable run directory under the attempt directory', async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     const rig = await fixture({ gate: { enabled: true } });
     await installClaude(rig.bin, claudeScriptSource({ marker: rig.marker }));
 
@@ -725,7 +725,7 @@ describe('RP-620 — gate wiring, one round after a completed attempt', () => {
   });
 
   it('a hold keeps the attempt terminal completed, journals a gate-terminal event, keeps the record, and still allows hand-back', async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     const rig = await fixture({ gate: { enabled: true } });
     await installClaude(rig.bin, claudeScriptSource({ marker: rig.marker }));
 
@@ -764,7 +764,7 @@ describe('RP-620 — gate wiring, one round after a completed attempt', () => {
   });
 
   it('a ship whose pull requests cannot be read stays completed, opens none and merges nothing', async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     const rig = await fixture({ gate: { enabled: true }, stubRevalidate: true });
     const controlFile = path.join(rig.root, 'gate-control.json');
     await writeFile(controlFile, JSON.stringify({ verdict: 'SHIP' }), 'utf8');
@@ -808,7 +808,7 @@ describe('RP-620 — gate wiring, one round after a completed attempt', () => {
   });
 
   it("the round's base is the default branch's freshly fetched origin head, not the attempt's starting commit", async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     const rig = await fixture({ gate: { enabled: true }, stubRevalidate: true });
     const controlFile = path.join(rig.root, 'gate-control.json');
     const promptSeenFile = path.join(rig.root, 'reviewer-prompt-seen.txt');
@@ -864,7 +864,7 @@ describe('RP-620 — gate wiring, one round after a completed attempt', () => {
   });
 
   it('a round that answers stop (reviewer processes left behind) stops the runner before the next item', async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     const rig = await fixture({ gate: { enabled: true }, stubRevalidate: true });
     // Two runner-owned items, so "stops before the next item" is observable.
     await writeFile(
@@ -914,7 +914,7 @@ describe('RP-620 — gate wiring, one round after a completed attempt', () => {
   }, 30_000);
 
   it('a PLAN.md item holds with a named reason before any reviewer starts', async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     const rig = await fixture({ gate: { enabled: true } });
     await installClaude(rig.bin, claudeScriptSource({ marker: rig.marker }));
 
@@ -937,7 +937,7 @@ describe('RP-620 — gate wiring, one round after a completed attempt', () => {
   });
 
   it('the kill switch stops the runner before the round starts', async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     const rig = await fixture({ gate: { enabled: true } });
     await writeFile(
       path.join(rig.root, 'PLAN.md'),
@@ -992,7 +992,7 @@ describe('RP-620 — gate wiring, one round after a completed attempt', () => {
   });
 
   it('a completed attempt that asks the runner to stop starts no round', async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     const rig = await fixture({ gate: { enabled: true } });
     // The outside check leaves the run journal read-only, so the finished
     // attempt cannot be journalled and answers `completed` with `stop`.
@@ -1015,7 +1015,7 @@ describe('RP-620 — gate wiring, one round after a completed attempt', () => {
   });
 
   it("the upstream-setting git call the round's wiring adds is bounded by the shared git timeout constant", async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     const rig = await fixture({ gate: { enabled: true } });
     await installClaude(rig.bin, claudeScriptSource({ marker: rig.marker }));
 
@@ -1090,7 +1090,7 @@ const runHandBack = (root: string, env: NodeJS.ProcessEnv, runDir: string): Prom
 
 describe('RP-620 — a runner that died during a gate round', () => {
   it('hand-back refuses while gate.running is true, naming the gate round, and changes nothing', async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     const rig = await fixture({ gate: { enabled: true }, stubRevalidate: true });
     const controlFile = path.join(rig.root, 'gate-control.json');
     await writeFile(controlFile, JSON.stringify({ verdict: 'SHIP' }), 'utf8');
@@ -1114,7 +1114,7 @@ describe('RP-620 — a runner that died during a gate round', () => {
   });
 
   it('a completed record with a dead reviewer pid makes the next start stop, leaving the reason in the record and journal', async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     const rig = await fixture({ gate: { enabled: true }, stubRevalidate: true });
     const controlFile = path.join(rig.root, 'gate-control.json');
     await writeFile(controlFile, JSON.stringify({ verdict: 'SHIP' }), 'utf8');
@@ -1167,7 +1167,7 @@ describe('RP-620 — a runner that died during a gate round', () => {
 
 describe('RP-620 — a held round starts one fix session, then re-rounds the new head', () => {
   it('HOLD then SHIP runs exactly one fix session, counts two rounds for the branch, and ends with gate.result ship, terminal completed', async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     const rig = await fixture({ gate: { enabled: true }, stubRevalidate: true });
     const controlFile = path.join(rig.root, 'gate-control.json');
     const fixMarker = path.join(rig.root, 'fix-session-called');
@@ -1198,7 +1198,7 @@ describe('RP-620 — a held round starts one fix session, then re-rounds the new
   });
 
   it('the fix session gets its own run directory under the attempt directory, its own check-run result, and the unattended flag is off afterwards', async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     const rig = await fixture({ gate: { enabled: true }, stubRevalidate: true });
     const controlFile = path.join(rig.root, 'gate-control.json');
     const fixMarker = path.join(rig.root, 'fix-session-called');
@@ -1253,7 +1253,7 @@ describe('RP-620 — a held round starts one fix session, then re-rounds the new
   });
 
   it('a fix that pushes a file outside the item scope ends the attempt as hold with the scope reason, and starts no second round', async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     const rig = await fixture({ gate: { enabled: true }, stubRevalidate: true });
     // Narrow the declared scope to exactly what the FIRST session touches,
     // so a file the FIX session pushes outside it is refused.
@@ -1322,7 +1322,7 @@ describe('RP-620 — a held round starts one fix session, then re-rounds the new
   });
 
   it('a runner that died during a fix session is recovered: its flag is cleared and the record released', async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     const rig = await fixture({ gate: { enabled: true }, stubRevalidate: true });
     const controlFile = path.join(rig.root, 'gate-control.json');
     await writeFile(
@@ -1364,7 +1364,7 @@ describe('RP-620 — a held round starts one fix session, then re-rounds the new
   });
 
   it('a fix that changes nothing holds as fix-no-effect, the record stays completed, and hand-back still works', async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     const rig = await fixture({ gate: { enabled: true }, stubRevalidate: true });
     const controlFile = path.join(rig.root, 'gate-control.json');
     const fixMarker = path.join(rig.root, 'fix-session-called');
@@ -1402,7 +1402,7 @@ describe('RP-620 — a held round starts one fix session, then re-rounds the new
   });
 
   it('a fix session that cannot be prepared stops the runner and says why', async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     const rig = await fixture({ gate: { enabled: true }, stubRevalidate: true });
     const controlFile = path.join(rig.root, 'gate-control.json');
     const blockers = [{ rule: 'x', note: 'found by the fixture' }];
@@ -1464,7 +1464,7 @@ describe('RP-620 — a held round starts one fix session, then re-rounds the new
   };
 
   it('a runner script changed while a reviewer runs starts no fix session', async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     await expectNoFixAfter((rig) => {
       const script = path.join(rig.root, '.claude', 'scripts', 'check-run.mjs');
       return [`  writeFileSync(${JSON.stringify(script)}, '\\n', { flag: 'a' });`];
@@ -1472,7 +1472,7 @@ describe('RP-620 — a held round starts one fix session, then re-rounds the new
   });
 
   it('the kill switch set while a reviewer runs starts no fix session', async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     await expectNoFixAfter((rig) => {
       const dir = path.join(rig.root, 'home', '.claude');
       return [
@@ -1483,7 +1483,7 @@ describe('RP-620 — a held round starts one fix session, then re-rounds the new
   });
 
   it('a failed deploy recorded while a reviewer runs starts no fix session', async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     await expectNoFixAfter((rig) => [
       `  writeFileSync(${JSON.stringify(path.join(rig.runDir, 'state.json'))}, JSON.stringify({ lastDeployVerdict: 'REGRESSION' }));`,
     ]);
@@ -1540,7 +1540,7 @@ const prTrackingGhSource = ({
 
 describe('after SHIP, the runner opens a pull request', () => {
   it('a SHIP gate round opens a PR: gate.pr gains number/url (from the second lookup, not from create), and the journal gets one pull-request event', async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     const rig = await fixture({ gate: { enabled: true }, stubRevalidate: true });
     const controlFile = path.join(rig.root, 'gate-control.json');
     await writeFile(controlFile, JSON.stringify({ verdict: 'SHIP' }), 'utf8');
@@ -1591,7 +1591,7 @@ describe('after SHIP, the runner opens a pull request', () => {
   });
 
   it('journals the pull request even when the attempt record cannot take it', async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     const rig = await fixture({ gate: { enabled: true }, stubRevalidate: true });
     const controlFile = path.join(rig.root, 'gate-control.json');
     await writeFile(controlFile, JSON.stringify({ verdict: 'SHIP' }), 'utf8');
@@ -1662,7 +1662,7 @@ describe('after SHIP, the runner opens a pull request', () => {
   };
 
   it('opens nothing when the branch moved on origin after the round', async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     const { events } = await pullRequestAfter(
       () =>
         "const ref = git('ls-remote', 'origin', 'refs/heads/runner/*').split('\\t')[1]; git('push', '-qf', 'origin', 'HEAD:' + ref);",
@@ -1671,7 +1671,7 @@ describe('after SHIP, the runner opens a pull request', () => {
   });
 
   it('journals an open pull request at another head, and keeps it out of the attempt record', async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     const other = { number: 42, url: 'https://example.invalid/pr/42', headRefOid: 'e'.repeat(40) };
     const { events } = await pullRequestAfter(() => '', false, 'ship', [other]);
     expect(events).toMatchObject([
@@ -1680,7 +1680,7 @@ describe('after SHIP, the runner opens a pull request', () => {
   });
 
   it('the kill switch set after the round still lets the pull request open, and starts no further item', async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     const { events } = await pullRequestAfter((rig) => {
       const dir = path.join(rig.root, 'home', '.claude');
       return `const { mkdirSync, writeFileSync } = await import('node:fs'); mkdirSync(${JSON.stringify(dir)}, { recursive: true }); writeFileSync(${JSON.stringify(path.join(dir, '__PROJECT_NAME__-loop-STOP'))}, '');`;
@@ -1690,7 +1690,7 @@ describe('after SHIP, the runner opens a pull request', () => {
   });
 
   it('opens nothing when a runner script changed during the round', async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     const { events } = await pullRequestAfter(
       (rig) =>
         `appendFileSync(${JSON.stringify(path.join(rig.root, '.claude', 'scripts', 'runner', 'open-pr.mjs'))}, '\\n');`,
@@ -1701,7 +1701,7 @@ describe('after SHIP, the runner opens a pull request', () => {
   });
 
   it('stops and says why when the step itself fails', async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     const { events, stderr } = await pullRequestAfter(
       (rig) =>
         `const { mkdirSync, readdirSync } = await import('node:fs'); const attempts = ${JSON.stringify(path.join(rig.runDir, 'attempts'))}; mkdirSync(attempts + '/' + readdirSync(attempts)[0] + '/pull-request.md');`,
@@ -1752,7 +1752,7 @@ describe('after SHIP, the runner opens a pull request', () => {
   };
 
   it('a red required check is recorded on the attempt and stops the runner before the next item', async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     const { rig, checks, record } = await runWithCheck('failure');
     expect(checks).toMatchObject([{ item: ITEM_ID, result: 'red', checks: ['ci'] }]);
     expect(record.gate).toMatchObject({
@@ -1764,7 +1764,7 @@ describe('after SHIP, the runner opens a pull request', () => {
   });
 
   it('the checks of a pull request at another head are not awaited', async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     const { rig, checks, record } = await runWithCheck('success', 'e'.repeat(40));
     expect(checks).toEqual([]);
     expect(record.gate).not.toHaveProperty('pr');
@@ -1779,7 +1779,7 @@ describe('after SHIP, the runner opens a pull request', () => {
   });
 
   it('green required checks let the runner take the next item', async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     const { rig, checks, record } = await runWithCheck('success');
     expect(checks[0]).toMatchObject({ item: ITEM_ID, result: 'green' });
     expect(record.gate).toMatchObject({ checks: { result: 'green' } });
@@ -1788,7 +1788,7 @@ describe('after SHIP, the runner opens a pull request', () => {
   });
 
   it('gate.enabled absent: gh is never asked about a pull request at all, not even a list', async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     const rig = await fixture();
     await installClaude(rig.bin, claudeScriptSource({ marker: rig.marker }));
 
@@ -1834,7 +1834,7 @@ describe('after SHIP, the runner opens a pull request', () => {
     configure: (rig: Awaited<ReturnType<typeof fixture>>) => Promise<void>,
     stubRevalidate = false,
   ): Promise<void> => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     const rig = await fixture({ gate: { enabled: true }, stubRevalidate });
     await configure(rig);
 

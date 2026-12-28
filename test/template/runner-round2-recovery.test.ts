@@ -6,7 +6,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
 import { gitEnv } from '../../packages/cli/src/lib/git-env.js';
-import { onlyOnDarwin, skipUnless } from '../helpers/env.js';
+import { onRunnerHost, skipUnless } from '../helpers/env.js';
 import { removeFixture } from '../helpers/remove-fixture.js';
 import { stubCommand } from '../helpers/stub-command.js';
 
@@ -180,7 +180,7 @@ describe('RP-619 round 2 — native startup recovery ownership', () => {
         );
       });
 
-      if (process.platform !== 'darwin') {
+      if (!onRunnerHost().ok) {
         expect(result.code).not.toBe(0);
         return;
       }
@@ -206,7 +206,7 @@ describe('RP-619 round 2 — native startup recovery ownership', () => {
   });
 
   it('reconciles a dead check-run after its owned attempt journal records a complete clean receipt', async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     const root = await mkdtemp(path.join(tmpdir(), 'runner-round2-recovery-clean-receipt-'));
     roots.push(root);
     const runDir = path.join(root, 'fresh-run');
@@ -321,7 +321,7 @@ describe('RP-619 round 2 — native startup recovery ownership', () => {
         );
       });
 
-      if (process.platform !== 'darwin') {
+      if (!onRunnerHost().ok) {
         expect(result.code).not.toBe(0);
         return;
       }
@@ -440,7 +440,7 @@ describe('RP-619 round 2 — native startup recovery ownership', () => {
       gh.restore();
     }
 
-    if (process.platform !== 'darwin') {
+    if (!onRunnerHost().ok) {
       expect(result!.code).not.toBe(0);
       return;
     }
@@ -570,7 +570,7 @@ describe('RP-619 round 2 — native startup recovery ownership', () => {
       gh.restore();
     }
 
-    if (process.platform !== 'darwin') {
+    if (!onRunnerHost().ok) {
       expect(result!.code).not.toBe(0);
       return;
     }

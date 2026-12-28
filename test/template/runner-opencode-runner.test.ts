@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { gitEnv } from '../../packages/cli/src/lib/git-env.js';
-import { onlyOnDarwin, skipUnless } from '../helpers/env.js';
+import { onRunnerHost, skipUnless } from '../helpers/env.js';
 import { removeFixture } from '../helpers/remove-fixture.js';
 import { stubCommand } from '../helpers/stub-command.js';
 
@@ -229,7 +229,7 @@ const FAKE_CLAUDE_STREAM_FOR_RUNNER = `${JSON.stringify({ type: 'system', subtyp
 
 describe('RP-680 — harness: opencode never spawns the real claude binary, and no Claude token is read', () => {
   it('a fake claude binary on a controlled PATH is never invoked when harness is opencode', async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     const rig = await fixture({
       permissionMode: 'auto',
       maxTurns: 1,
@@ -331,7 +331,7 @@ describe('RP-680 — a dispatcher reason outside the opencode- prefix pattern is
     );
 
   it('a 40-char lowercase hex string holds opencode-hold with dispatcherReason: null', async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     const rig = await fixture({
       permissionMode: 'auto',
       maxTurns: 1,
@@ -354,7 +354,7 @@ describe('RP-680 — a dispatcher reason outside the opencode- prefix pattern is
   });
 
   it('a reason-shaped line carrying trailing punctuation and text holds opencode-hold with dispatcherReason: null', async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     const rig = await fixture({
       permissionMode: 'auto',
       maxTurns: 1,
@@ -376,7 +376,7 @@ describe('RP-680 — a dispatcher reason outside the opencode- prefix pattern is
   });
 
   it('a fake dispatcher writing three stderr lines, the last followed by a blank line, surfaces the LAST non-empty line as dispatcherReason', async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     const rig = await fixture({
       permissionMode: 'auto',
       maxTurns: 1,
@@ -410,7 +410,7 @@ describe('RP-680 — a dispatcher reason outside the opencode- prefix pattern is
   it.for(outsidePatternCases)(
     '%s holds opencode-hold with dispatcherReason: null',
     async ([, lastLine], ctx) => {
-      skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+      skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
       const rig = await fixture({
         permissionMode: 'auto',
         maxTurns: 1,
@@ -463,7 +463,7 @@ describe("RP-689 — an opencode hold's terminal record carries the usage held-s
     );
 
   it('a hold whose dispatcher wrote held-session.json carries that usage on the attempt-terminal record', async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     const rig = await fixture({
       permissionMode: 'auto',
       maxTurns: 1,

@@ -6,6 +6,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { describe, expect, it } from 'vitest';
 import { gitEnv } from '../../packages/cli/src/lib/git-env.js';
+import { onRunnerHost } from '../helpers/env.js';
 import { removeFixture } from '../helpers/remove-fixture.js';
 import { stubCommand } from '../helpers/stub-command.js';
 
@@ -214,7 +215,7 @@ describe('RP-619 G16 — runner CLI interrupt', () => {
         runnerExit = observeExit(runner);
         runner.stderr?.on('data', (chunk: Buffer) => runnerStderr.push(chunk.toString('utf8')));
 
-        if (process.platform !== 'darwin') {
+        if (!onRunnerHost().ok) {
           const exit = await runnerExit.wait();
           expect(exit, 'the unsupported-platform CLI did not exit within its bound').not.toBeNull();
           expect(await fileText(rig.claudePidMarker)).toBeNull();

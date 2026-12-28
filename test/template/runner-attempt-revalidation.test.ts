@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
-import { onlyOnDarwin, skipUnless } from '../helpers/env.js';
+import { onRunnerHost, skipUnless } from '../helpers/env.js';
 import { removeFixture } from '../helpers/remove-fixture.js';
 import { stubCommand } from '../helpers/stub-command.js';
 
@@ -1324,7 +1324,7 @@ describe('runner.mjs — a real attempt actually computes and stores the baselin
   };
 
   it('leaves a scope baseline on the attempt record, and --runner-attempt continues against it', async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     const rig = await realRunnerFixture();
     const gh = await stubCommand(
       'gh',
@@ -1374,7 +1374,7 @@ describe('runner.mjs — a real attempt actually computes and stores the baselin
   });
 
   it('dispatches the session normally when the baseline cannot be computed, and --runner-attempt later reports unverifiable naming the reason', async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     const rig = await realRunnerFixture({ withContract: false });
     const gh = await stubCommand(
       'gh',

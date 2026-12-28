@@ -16,7 +16,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
 import { gitEnv } from '../../packages/cli/src/lib/git-env.js';
-import { onlyOnDarwin, skipUnless } from '../helpers/env.js';
+import { onRunnerHost, skipUnless } from '../helpers/env.js';
 import { removeFixture } from '../helpers/remove-fixture.js';
 import { stubCommand } from '../helpers/stub-command.js';
 
@@ -249,7 +249,7 @@ describe('RP-619 — runner.mjs CLI configuration gate', () => {
     const result = await invoke(rig.root, rig.env);
     const output = `${result.stdout}\n${result.stderr}`;
 
-    if (process.platform !== 'darwin') {
+    if (!onRunnerHost().ok) {
       expect(result.code).not.toBe(0);
       expect(output).toMatch(/macOS|win32|unsupported/i);
     } else {
@@ -267,7 +267,7 @@ describe('RP-619 — runner.mjs CLI configuration gate', () => {
     const result = await invoke(rig.root, rig.env);
     const output = `${result.stdout}\n${result.stderr}`;
 
-    if (process.platform !== 'darwin') {
+    if (!onRunnerHost().ok) {
       expect(result.code).not.toBe(0);
       expect(output).toMatch(/macOS|win32|unsupported/i);
     } else {
@@ -299,7 +299,7 @@ describe('RP-619 — runner.mjs CLI configuration gate', () => {
     const result = await invoke(rig.root, rig.env);
     const output = `${result.stdout}\n${result.stderr}`;
 
-    if (process.platform !== 'darwin') {
+    if (!onRunnerHost().ok) {
       expect(result.code).not.toBe(0);
       expect(output).toMatch(/macOS|win32|unsupported/i);
     } else {
@@ -346,7 +346,7 @@ describe('RP-619 — runner.mjs CLI configuration gate', () => {
     const result = await invoke(rig.root, rig.env);
     const output = `${result.stdout}\n${result.stderr}`;
 
-    if (process.platform !== 'darwin') {
+    if (!onRunnerHost().ok) {
       expect(result.code).not.toBe(0);
       expect(output).toMatch(/macOS|win32|unsupported/i);
       return;
@@ -369,7 +369,7 @@ describe('RP-619 — runner.mjs CLI configuration gate', () => {
     const result = await invoke(rig.root, rig.env);
     const output = `${result.stdout}\n${result.stderr}`;
 
-    if (process.platform !== 'darwin') {
+    if (!onRunnerHost().ok) {
       expect(result.code).not.toBe(0);
       expect(output).toMatch(/macOS|win32|unsupported/i);
       expect(await fileText(path.join(rig.runDir, 'events.jsonl'))).toBeNull();
@@ -426,7 +426,7 @@ describe('RP-619 — runner.mjs CLI configuration gate', () => {
     }
     const output = `${result!.stdout}\n${result!.stderr}`;
 
-    if (process.platform !== 'darwin') {
+    if (!onRunnerHost().ok) {
       expect(result!.code).not.toBe(0);
       expect(output).toMatch(/macOS|win32|unsupported/i);
       expect(await fileText(rig.marker)).toBeNull();
@@ -518,7 +518,7 @@ describe('RP-619 — runner.mjs CLI configuration gate', () => {
   });
 
   it('RP-619 r4 S2 — never runs a session-planted fsmonitor during post-session git', async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     const rig = await fixture(JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }), {
       attempt: true,
       plan: '## Agent queue\n- ship runner fixture [runner-owned]\n\n## Operator queue\n',
@@ -605,7 +605,7 @@ describe('RP-619 — runner.mjs CLI configuration gate', () => {
   });
 
   it("RP-619 r4 S2 — post-session git runs with the minimal env, never the runner's full ambient process.env", async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     const rig = await fixture(JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }), {
       attempt: true,
       plan: '## Agent queue\n- ship runner fixture [runner-owned]\n\n## Operator queue\n',
@@ -706,7 +706,7 @@ describe('RP-619 — runner.mjs CLI configuration gate', () => {
   // loads the probe — the pass condition is therefore "no log entry at all"
   // for those two scripts, not merely "no entry carrying the sentinel".
   it('the check-run wrapper and the claude-dispatch wrapper receive only the allowlisted environment', async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     const rig = await fixture(JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }), {
       attempt: true,
       plan: '## Agent queue\n- ship runner fixture [runner-owned]\n\n## Operator queue\n',
@@ -798,7 +798,7 @@ describe('RP-619 — runner.mjs CLI configuration gate', () => {
     "holds runner-scripts-changed and spawns no DoD check when the session edits the main checkout's check-run.mjs",
     { timeout: 45_000 },
     async (ctx) => {
-      skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+      skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
       const rig = await fixture(
         JSON.stringify({ permissionMode: 'auto', maxTurns: 1, maxAttemptsPerRun: 2 }),
         {
@@ -938,7 +938,7 @@ describe('RP-619 — runner.mjs CLI configuration gate', () => {
     'holds runner-scripts-changed when the session writes to the shared git config from its worktree',
     { timeout: 30_000 },
     async (ctx) => {
-      skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+      skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
       const rig = await fixture(JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }), {
         attempt: true,
         plan: '## Agent queue\n- tamper the shared git config during the session [runner-owned]\n\n## Operator queue\n',
@@ -1046,7 +1046,7 @@ describe('RP-619 — runner.mjs CLI configuration gate', () => {
     "holds runner-scripts-changed when the session edits the main checkout's .claude/runner.json",
     { timeout: 30_000 },
     async (ctx) => {
-      skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+      skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
       const rig = await fixture(JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }), {
         attempt: true,
         plan: '## Agent queue\n- tamper runner.json during the session [runner-owned]\n\n## Operator queue\n',
@@ -1157,7 +1157,7 @@ describe('RP-619 — runner.mjs CLI configuration gate', () => {
     "holds runner-scripts-changed when the session writes the main checkout's AGENTS.md",
     { timeout: 30_000 },
     async (ctx) => {
-      skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+      skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
       const rig = await fixture(JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }), {
         attempt: true,
         plan: '## Agent queue\n- tamper AGENTS.md during the session [runner-owned]\n\n## Operator queue\n',
@@ -1256,7 +1256,7 @@ describe('RP-619 — runner.mjs CLI configuration gate', () => {
     "holds runner-scripts-changed when the session edits the main checkout's .claude/rules/workflow.md",
     { timeout: 30_000 },
     async (ctx) => {
-      skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+      skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
       const rig = await fixture(JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }), {
         attempt: true,
         plan: '## Agent queue\n- tamper a rule file during the session [runner-owned]\n\n## Operator queue\n',
@@ -1356,7 +1356,7 @@ describe('RP-619 — runner.mjs CLI configuration gate', () => {
     "holds runner-scripts-changed when the session edits the main checkout's .claude/hooks/block-no-verify.mjs",
     { timeout: 30_000 },
     async (ctx) => {
-      skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+      skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
       const rig = await fixture(JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }), {
         attempt: true,
         plan: '## Agent queue\n- tamper a hook file during the session [runner-owned]\n\n## Operator queue\n',
@@ -1455,7 +1455,7 @@ describe('RP-619 — runner.mjs CLI configuration gate', () => {
   // for `runner-scripts-changed` — the hash check is scoped to the watched
   // paths, not to "the session changed something".
   it('does not hold runner-scripts-changed for a session that changes only files inside its own attempt worktree', async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     const rig = await fixture(JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }), {
       attempt: true,
       plan: '## Agent queue\n- ordinary worktree-only change [runner-owned]\n\n## Operator queue\n',
@@ -1497,7 +1497,7 @@ describe('RP-619 — runner.mjs CLI configuration gate', () => {
   // performs every time it publishes its branch, not tampering, and must
   // never trip the `runner-scripts-changed` hold the three tests above pin.
   it("does not hold runner-scripts-changed when the session's push sets upstream tracking for its attempt branch", async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     const rig = await fixture(JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }), {
       attempt: true,
       plan: '## Agent queue\n- push the attempt branch with upstream tracking [runner-owned]\n\n## Operator queue\n',
@@ -1611,7 +1611,7 @@ describe('RP-619 — runner.mjs CLI configuration gate', () => {
   // `credential.helper` rather than the session-safe reset silently
   // replacing it with an empty value.
   it('RP-619 r5 K1(b) — post-session git still honours a GLOBAL credential.helper', async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     const rig = await fixture(JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }), {
       attempt: true,
       plan: '## Agent queue\n- ship runner fixture [runner-owned]\n\n## Operator queue\n',
@@ -1697,7 +1697,7 @@ describe('RP-619 — runner.mjs CLI configuration gate', () => {
   });
 
   it('a refs/replace planted for the base dod-checks.json blob does not change the commands the outside checks run', async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
 
     // Two markers, one per DoD command version, in a directory that lives
     // outside the attempt worktree entirely — the oracle is which file lands
@@ -1796,7 +1796,7 @@ describe('RP-619 — runner.mjs CLI configuration gate', () => {
     }
 
     const output = `${result!.stdout}\n${result!.stderr}`;
-    if (process.platform !== 'darwin') {
+    if (!onRunnerHost().ok) {
       expect(result!.code).not.toBe(0);
       expect(output).toMatch(/macOS|win32|unsupported/i);
       return;
@@ -1867,7 +1867,7 @@ process.exit(0);
       } finally {
         gh.restore();
       }
-      if (process.platform !== 'darwin') {
+      if (!onRunnerHost().ok) {
         expect(result!.code).not.toBe(0);
         return;
       }
@@ -1943,7 +1943,7 @@ process.exit(0);
     }
 
     const output = `${result!.stdout}\n${result!.stderr}`;
-    if (process.platform !== 'darwin') {
+    if (!onRunnerHost().ok) {
       expect(result!.code).not.toBe(0);
       expect(output).toMatch(/macOS|win32|unsupported/i);
       expect(await fileText(rig.marker)).toBeNull();
@@ -2043,7 +2043,7 @@ process.exit(0);
     }
 
     const output = `${result!.stdout}\n${result!.stderr}`;
-    if (process.platform !== 'darwin') {
+    if (!onRunnerHost().ok) {
       expect(result!.code).not.toBe(0);
       expect(output).toMatch(/macOS|win32|unsupported/i);
       expect(await fileText(rig.marker)).toBeNull();
@@ -2082,7 +2082,7 @@ process.exit(0);
   });
 
   it("dispatches the attempt and bases it on origin's new head when origin's default branch is ahead of the main checkout's local object store (RP-619 R6)", async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     // RP-619 round 6: the runner prompt and design note both say the attempt
     // branch starts from origin's default branch. Origin's default branch
     // moving past what the main checkout's object store holds — with no
@@ -2198,7 +2198,7 @@ process.exit(0);
   // itself, the session's own add/commit/push) passes through to the real
   // binary untouched.
   it('holds with origin-fetch-failed when the pre-worktree-add fetch of origin’s default branch itself fails (RP-619 R6)', async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     const rig = await fixture(JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }), {
       attempt: true,
       plan: '## Agent queue\n- never reached because the fetch fails [runner-owned]\n\n## Operator queue\n',
@@ -2266,7 +2266,7 @@ process.exit(0);
   // lets the real fetch through — so the fetch succeeds, but the fetched
   // head is no longer `ctx.baseSha`.
   it("holds with origin-base-missing when origin's default branch moves between the ls-remote snapshot and the pre-worktree-add fetch (RP-619 R6)", async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     const rig = await fixture(JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }), {
       attempt: true,
       plan: '## Agent queue\n- never reached because origin moves mid-fetch [runner-owned]\n\n## Operator queue\n',
@@ -2384,7 +2384,7 @@ process.exit(0);
     }
 
     const output = `${result!.stdout}\n${result!.stderr}`;
-    if (process.platform !== 'darwin') {
+    if (!onRunnerHost().ok) {
       expect(result!.code).not.toBe(0);
       expect(output).toMatch(/macOS|win32|unsupported/i);
       expect(await fileText(rig.marker)).toBeNull();
@@ -2421,7 +2421,7 @@ process.exit(0);
   });
 
   it('RP-619 r4 C1 (runner level) — an unreadable plan at the pushed head ends as hold, never completed', async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     const rig = await fixture(JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }), {
       attempt: true,
       plan: '## Agent queue\n- ship fixture [runner-owned]\n\n## Operator queue\n',
@@ -2481,7 +2481,7 @@ process.exit(0);
   // The outcome must be `hold` — the runner must read the configured path,
   // never fall back to (or be fooled by) a hardcoded `PLAN.md`.
   it('RP-619 r5 K3 — a configured non-PLAN.md plan that still lists the item holds, even when a PLAN.md lacking it exists', async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     const rig = await fixture(
       JSON.stringify({
         permissionMode: 'auto',
@@ -2643,7 +2643,7 @@ describe('RP-619 P8 — the attempt diff is verified against the item scope and 
     }
 
     const output = `${result!.stdout}\n${result!.stderr}`;
-    if (process.platform !== 'darwin') {
+    if (!onRunnerHost().ok) {
       expect(result!.code).not.toBe(0);
       expect(output).toMatch(/macOS|win32|unsupported/i);
       return;
@@ -2736,7 +2736,7 @@ describe('RP-619 P8 — the attempt diff is verified against the item scope and 
     }
 
     const output = `${result!.stdout}\n${result!.stderr}`;
-    if (process.platform !== 'darwin') {
+    if (!onRunnerHost().ok) {
       expect(result!.code).not.toBe(0);
       expect(output).toMatch(/macOS|win32|unsupported/i);
       return;
@@ -2844,7 +2844,7 @@ describe('RP-619 P8 — the attempt diff is verified against the item scope and 
     }
 
     const output = result!.stdout + '\n' + result!.stderr;
-    if (process.platform !== 'darwin') {
+    if (!onRunnerHost().ok) {
       expect(result!.code).not.toBe(0);
       expect(output).toMatch(/macOS|win32|unsupported/i);
       return;
@@ -2939,7 +2939,7 @@ describe('RP-619 P8 — the attempt diff is verified against the item scope and 
     }
 
     const output = `${result!.stdout}\n${result!.stderr}`;
-    if (process.platform !== 'darwin') {
+    if (!onRunnerHost().ok) {
       expect(result!.code).not.toBe(0);
       expect(output).toMatch(/macOS|win32|unsupported/i);
       return;
@@ -2998,7 +2998,7 @@ describe('RP-619 P8 — the attempt diff is verified against the item scope and 
     }
 
     const output = `${result!.stdout}\n${result!.stderr}`;
-    if (process.platform !== 'darwin') {
+    if (!onRunnerHost().ok) {
       expect(result!.code).not.toBe(0);
       expect(output).toMatch(/macOS|win32|unsupported/i);
       return;
@@ -3088,7 +3088,7 @@ describe('RP-619 P8 — the attempt diff is verified against the item scope and 
     }
 
     const output = `${result!.stdout}\n${result!.stderr}`;
-    if (process.platform !== 'darwin') {
+    if (!onRunnerHost().ok) {
       expect(result!.code).not.toBe(0);
       expect(output).toMatch(/macOS|win32|unsupported/i);
       return;
@@ -3195,7 +3195,7 @@ describe("RP-685 — the attempt diff is verified against the item's own ruleboo
     }
 
     const output = `${result!.stdout}\n${result!.stderr}`;
-    if (process.platform !== 'darwin') {
+    if (!onRunnerHost().ok) {
       expect(result!.code).not.toBe(0);
       expect(output).toMatch(/macOS|win32|unsupported/i);
       return;
@@ -3281,7 +3281,7 @@ describe("RP-685 — the attempt diff is verified against the item's own ruleboo
     }
 
     const output = `${result!.stdout}\n${result!.stderr}`;
-    if (process.platform !== 'darwin') {
+    if (!onRunnerHost().ok) {
       expect(result!.code).not.toBe(0);
       expect(output).toMatch(/macOS|win32|unsupported/i);
       return;
@@ -3368,7 +3368,7 @@ describe("RP-685 — the attempt diff is verified against the item's own ruleboo
     }
 
     const output = `${result!.stdout}\n${result!.stderr}`;
-    if (process.platform !== 'darwin') {
+    if (!onRunnerHost().ok) {
       expect(result!.code).not.toBe(0);
       expect(output).toMatch(/macOS|win32|unsupported/i);
       return;
@@ -3433,7 +3433,7 @@ process.exit(0);
       } finally {
         gh.restore();
       }
-      if (process.platform !== 'darwin') {
+      if (!onRunnerHost().ok) {
         expect(result!.code).not.toBe(0);
         return;
       }
@@ -3527,7 +3527,7 @@ process.exit(0);
       gh.restore();
     }
 
-    if (process.platform !== 'darwin') {
+    if (!onRunnerHost().ok) {
       expect(result!.code).not.toBe(0);
       return;
     }
@@ -3545,7 +3545,7 @@ process.exit(0);
 
 describe('RP-619 P10 — runner start line', () => {
   it('prints the limits line once at start, before any dispatch', async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     const { RUNNER_LIMITS_LINE } = await loadRunnerModule();
 
     // The three facts the owner's RP-619 threat model (c25903) requires this

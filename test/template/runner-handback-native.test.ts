@@ -5,7 +5,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
-import { onlyOnDarwin, skipUnless } from '../helpers/env.js';
+import { onRunnerHost, skipUnless } from '../helpers/env.js';
 import { removeFixture } from '../helpers/remove-fixture.js';
 import { gitEnv } from '../../packages/cli/src/lib/git-env.js';
 
@@ -260,7 +260,7 @@ describe('RP-619 PR3b — native hand-back command contract', () => {
   });
 
   it('refuses an item whose attempt record was already released without entering the ordinary runner loop', async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     const root = await mkdtemp(path.join(tmpdir(), 'runner-handback-native-released-'));
     roots.push(root);
     await cp(
@@ -291,7 +291,7 @@ describe('RP-619 PR3b — native hand-back command contract', () => {
   });
 
   it('hands back an owned PLAN attempt only after writing its exact branch/head receipt, then removes the runner label and releases its record', async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     const root = await mkdtemp(path.join(tmpdir(), 'runner-handback-native-owned-'));
     roots.push(root);
     const ownedWorktree = path.join(root, 'owned-attempt');
@@ -397,7 +397,7 @@ describe('RP-619 PR3b — native hand-back command contract', () => {
   });
 
   it('refuses a native hand-back when its owned branch has no origin remote', async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     const fixture = await ownedFixture();
     await run('git', ['-C', fixture.root, 'remote', 'remove', 'origin'], { env: gitEnv() });
 
@@ -405,7 +405,7 @@ describe('RP-619 PR3b — native hand-back command contract', () => {
   });
 
   it('refuses a native hand-back when readable origin has no owned branch ref', async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     const fixture = await ownedFixture();
     await run(
       'git',
@@ -417,7 +417,7 @@ describe('RP-619 PR3b — native hand-back command contract', () => {
   });
 
   it('refuses a native hand-back when its owned local head was not pushed to origin', async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     const fixture = await ownedFixture();
     await run(
       'git',
@@ -429,7 +429,7 @@ describe('RP-619 PR3b — native hand-back command contract', () => {
   });
 
   it('refuses a native hand-back when origin has a different head for the owned branch', async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     const fixture = await ownedFixture();
     await run(
       'git',
@@ -445,7 +445,7 @@ describe('RP-619 PR3b — native hand-back command contract', () => {
   });
 
   it('refuses a native hand-back when origin cannot be read', async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     const fixture = await ownedFixture();
     await run(
       'git',
@@ -464,7 +464,7 @@ describe('RP-619 PR3b — native hand-back command contract', () => {
   });
 
   it('refuses an owned native hand-back when PLAN cannot acknowledge runner-owned removal, retaining its attempt record', async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     const fixture = await ownedFixture();
     const planBefore = (await readFile(path.join(fixture.root, 'PLAN.md'), 'utf8')).replace(
       ' [runner-owned]',
@@ -484,7 +484,7 @@ describe('RP-619 PR3b — native hand-back command contract', () => {
   });
 
   it('hands back a retained found-reaped hold only after the owned clean receipt still proves its branch and head', async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     const fixture = await ownedFixture();
     const record = JSON.parse(await readFile(fixture.attemptPath, 'utf8'));
     record.terminal = {
@@ -506,7 +506,7 @@ describe('RP-619 PR3b — native hand-back command contract', () => {
   });
 
   it('hands back a journaled completed attempt only after its owned branch and head still prove exact', async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     const fixture = await ownedFixture();
     const record = JSON.parse(await readFile(fixture.attemptPath, 'utf8'));
     record.terminal = {
@@ -578,7 +578,7 @@ describe('RP-619 PR3b — native hand-back command contract', () => {
 
   for (const scenario of refusesCompletedAttemptScenarios) {
     it(`refuses a completed attempt without its journal acknowledgement or exact existing liveness and origin proof — ${scenario.name}`, async (ctx) => {
-      skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+      skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
       const fixture = await ownedFixture();
       await markCompletedAwaitingHandBack(fixture, scenario.terminalJournaled);
       await scenario.mutate(fixture);
@@ -710,7 +710,7 @@ describe('RP-619 PR3b — native hand-back command contract', () => {
 
   for (const scenario of refusesUnsafeOwnershipEvidenceScenarios) {
     it(`refuses unsafe native ownership evidence and preserves the owned label, attempt record, and any foreign flag — ${scenario.name}`, async (ctx) => {
-      skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+      skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
       const fixture = await ownedFixture();
       const mutation = await scenario.mutate(fixture);
       const recordBefore = await readFile(fixture.attemptPath, 'utf8');

@@ -171,7 +171,7 @@ describe('RP-619 G13 — runner selection', () => {
     );
   });
 
-  it('refuses win32 with an explicit macOS-only reason before any attempt can start', async () => {
+  it('refuses win32 with an explicit reason before any attempt can start', async () => {
     const { main } = await loadRunner();
     let attempts = 0;
     let printed = '';
@@ -191,30 +191,35 @@ describe('RP-619 G13 — runner selection', () => {
     expect(attempts).toBe(0);
   });
 
-  it('refuses linux the same way win32 is refused, naming macOS as the only supported platform (RP-619 S7)', async () => {
+  it.each([
+    ['linux', 'arm64'],
+    ['freebsd', 'x64'],
+  ])(
+    'refuses %s %s before any attempt can start, naming what is supported',
+    async (platform, arch) => {
+      const { main } = await loadRunner();
+      let printed = '';
+      const result = await main([], {
+        platform,
+        arch,
+        lsof: '/usr/bin/lsof',
+        print: (line: string) => {
+          printed += line;
+        },
+      });
+      expect(result).toEqual({ ok: false, reason: 'platform-unsupported' });
+      expect(printed).toContain('macOS and Linux x64');
+      expect(printed).toContain(`not ${platform} ${arch}`);
+    },
+  );
+
+  it.each([
+    ['darwin', 'arm64'],
+    ['darwin', 'x64'],
+    ['linux', 'x64'],
+  ])('lets %s %s through', async (platform, arch) => {
     const { main } = await loadRunner();
-    let attempts = 0;
-    let printed = '';
-
-    const linuxResult = await main([], {
-      platform: 'linux',
-      print: (line: string) => {
-        printed += line;
-      },
-      runLoop: () => {
-        attempts += 1;
-      },
-    });
-
-    expect(linuxResult.ok).toBe(false);
-    expect(printed).toMatch(/macOS/i);
-    expect(attempts).toBe(0);
-
-    // Contrast: darwin is the one platform this gate lets through — proves
-    // the refusal above is "not darwin", not "not win32" repeated under a
-    // new name.
-    const darwinResult = await main([], { platform: 'darwin', lsof: '/usr/sbin/lsof' });
-    expect(darwinResult.ok).toBe(true);
+    expect(await main([], { platform, arch, lsof: '/usr/bin/lsof' })).toEqual({ ok: true });
   });
 
   it('refuses a host without lsof, naming it, before any attempt can start', async () => {
@@ -259,7 +264,11 @@ describe('RP-619 G13 — runner selection', () => {
           `data:text/javascript,${encodeURIComponent(preload)}`,
           path.join(scriptsDir, 'runner', 'runner.mjs'),
         ],
-        { cwd, encoding: 'utf8' },
+        {
+          cwd,
+          encoding: 'utf8',
+          env: { ...process.env, GIT_CEILING_DIRECTORIES: path.dirname(cwd) },
+        },
       );
       expect(result.status).toBe(1);
       expect(result.stderr.includes('rig runner: not a sandbox')).toBe(found);

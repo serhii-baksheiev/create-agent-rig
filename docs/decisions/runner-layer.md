@@ -191,8 +191,9 @@ real provider attempt has completed successfully.
 The runner's v0 scope is narrow on purpose:
 
 - one client per subscription — a Claude model only through Claude Code;
-- preview: Claude Code on macOS only (RP-612 design note v2, comment
-  c25502, item g);
+- preview: Claude Code on macOS and Linux x64; every other system is refused
+  by name — `test/template/runner-selection.test.ts` (absent in a generated
+  rig) › "refuses %s %s before any attempt can start, naming what is supported";
 - no Codex runner, no OpenCode runner, no Windows runner, no multi-host.
 
 Decision 8 below decides an OpenCode executor, now shipped; the list above

@@ -204,19 +204,14 @@ export const preAttemptStop = async ({ candidates }, { brakeIsOn, readRunState, 
   });
 };
 
-export const main = async (_argv, { platform = process.platform, lsof = lsofPath(), print } = {}) => {
-  // RP-619 S7 (owner decision c25903): the runner supports macOS only. See
-  // test/template/runner-selection.test.ts › "refuses linux the same way
-  // win32 is refused, naming macOS as the only supported platform (RP-619 S7)".
-  if (platform === 'win32') {
-    const result = { ok: false, reason: 'win32-unsupported' };
-    print?.('runner is supported on macOS, not win32\n');
-    return result;
-  }
-  if (platform !== 'darwin') {
-    const result = { ok: false, reason: 'platform-unsupported' };
-    print?.(`runner is supported on macOS only, not ${platform}\n`);
-    return result;
+export const main = async (
+  _argv,
+  { platform = process.platform, arch = process.arch, lsof = lsofPath(), print } = {},
+) => {
+  // A system is added here only with a recorded real attempt on it (RP-694).
+  if (platform !== 'darwin' && !(platform === 'linux' && arch === 'x64')) {
+    print?.(`runner is supported on macOS and Linux x64, not ${platform} ${arch}\n`);
+    return { ok: false, reason: platform === 'win32' ? 'win32-unsupported' : 'platform-unsupported' };
   }
   // Without it every attempt would end in a runner stop, after the money is spent.
   if (lsof === null) {

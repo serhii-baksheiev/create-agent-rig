@@ -6,7 +6,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
 import { gitEnv } from '../../packages/cli/src/lib/git-env.js';
-import { onlyOnDarwin, skipUnless } from '../helpers/env.js';
+import { onRunnerHost, skipUnless } from '../helpers/env.js';
 import { removeFixture } from '../helpers/remove-fixture.js';
 import { stubCommand } from '../helpers/stub-command.js';
 
@@ -123,7 +123,7 @@ describe('RP-619 G16 — native runner CLI startup reconciliation', () => {
       );
     });
 
-    if (process.platform !== 'darwin') {
+    if (!onRunnerHost().ok) {
       expect(result.code).not.toBe(0);
       expect(result.stderr).toMatch(/macOS|win32|unsupported/i);
       expect(attempts.listRecords({ commonDir })).toEqual([
@@ -257,7 +257,7 @@ describe('RP-619 G16 — native runner CLI startup reconciliation', () => {
 
     try {
       const failed = await invoke(true);
-      if (process.platform !== 'darwin') {
+      if (!onRunnerHost().ok) {
         expect(failed.code).not.toBe(0);
         expect(failed.stderr).toMatch(/macOS|win32|unsupported/i);
         return;
@@ -347,7 +347,7 @@ describe('RP-619 G16 — native runner CLI startup reconciliation', () => {
           resolve({ code: error ? ((error as { code?: number }).code ?? 1) : 0, stderr }),
       );
     });
-    if (process.platform !== 'darwin') {
+    if (!onRunnerHost().ok) {
       expect(result.code).not.toBe(0);
       return;
     }
@@ -416,7 +416,7 @@ describe('RP-619 G16 — native runner CLI startup reconciliation', () => {
           resolve({ code: error ? ((error as { code?: number }).code ?? 1) : 0, stderr }),
       );
     });
-    if (process.platform !== 'darwin') {
+    if (!onRunnerHost().ok) {
       expect(result.code).not.toBe(0);
       return;
     }
@@ -436,7 +436,7 @@ describe('RP-619 G16 — native runner CLI startup reconciliation', () => {
   });
 
   it('records a confirmed-dead registered check-run as interrupted, clears its owned flag, and stops before a new runner-owned item dispatches', async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     const root = await mkdtemp(path.join(tmpdir(), 'runner-cli-reconcile-dead-'));
     roots.push(root);
     const runDir = path.join(root, 'fresh-run');
@@ -628,7 +628,7 @@ describe('RP-619 G16 — native runner CLI startup reconciliation', () => {
     const flagAfterStartup = await nativeUnattended('read', { env: flagEnv });
     await nativeUnattended('clear', { env: flagEnv });
 
-    if (process.platform !== 'darwin') {
+    if (!onRunnerHost().ok) {
       expect(result.code).not.toBe(0);
       expect(result.stderr).toMatch(/macOS|win32|unsupported/i);
       expect(attempts.listRecords({ commonDir })).toEqual([
@@ -672,7 +672,7 @@ describe('RP-619 G16 — native runner CLI startup reconciliation', () => {
   });
 
   it('holds a confirmed-dead record when its scoped unattended flag names another item, retaining it before any next dispatch', async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     const root = await mkdtemp(path.join(tmpdir(), 'runner-cli-reconcile-foreign-flag-'));
     roots.push(root);
     const runDir = path.join(root, 'fresh-run');
@@ -832,7 +832,7 @@ describe('RP-619 G16 — native runner CLI startup reconciliation', () => {
     const flagAfterStartup = await nativeUnattended('read', { env: flagEnv });
     await nativeUnattended('clear', { env: flagEnv });
 
-    if (process.platform !== 'darwin') {
+    if (!onRunnerHost().ok) {
       expect(result!.code).not.toBe(0);
       expect(result!.stderr).toMatch(/macOS|win32|unsupported/i);
       expect(attempts.listRecords({ commonDir })).toEqual([
@@ -988,7 +988,7 @@ describe('RP-619 G16 — native runner CLI startup reconciliation', () => {
       gh.restore();
     }
 
-    if (process.platform !== 'darwin') {
+    if (!onRunnerHost().ok) {
       expect(result!.code).not.toBe(0);
       expect(result!.stderr).toMatch(/macOS|win32|unsupported/i);
       expect(attempts.listRecords({ commonDir })).toEqual([
@@ -1101,7 +1101,7 @@ describe('RP-619 G16 — native runner CLI startup reconciliation', () => {
       gh.restore();
     }
 
-    if (process.platform !== 'darwin') {
+    if (!onRunnerHost().ok) {
       expect(result!.code).not.toBe(0);
       expect(result!.stderr).toMatch(/macOS|win32|unsupported/i);
       expect(attempts.listRecords({ commonDir })).toEqual([

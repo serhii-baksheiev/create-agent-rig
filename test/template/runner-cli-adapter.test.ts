@@ -15,6 +15,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
 import { gitEnv } from '../../packages/cli/src/lib/git-env.js';
+import { onRunnerHost } from '../helpers/env.js';
 import { removeFixture } from '../helpers/remove-fixture.js';
 import { stubCommand } from '../helpers/stub-command.js';
 
@@ -145,7 +146,7 @@ describe('RP-619 — runner CLI respects the configured queue adapter', () => {
     }
 
     const output = `${result!.stdout}\n${result!.stderr}`;
-    if (process.platform !== 'darwin') {
+    if (!onRunnerHost().ok) {
       expect(result!.code).not.toBe(0);
       expect(output).toMatch(/macOS|win32|unsupported/i);
       expect(await fileText(claudeMarker)).toBeNull();
@@ -275,7 +276,7 @@ describe('RP-619 — runner CLI respects the configured queue adapter', () => {
     }
 
     const output = `${result!.stdout}\n${result!.stderr}`;
-    if (process.platform !== 'darwin') {
+    if (!onRunnerHost().ok) {
       expect(result!.code).not.toBe(0);
       expect(output).toMatch(/macOS|win32|unsupported/i);
       return;
@@ -383,7 +384,7 @@ describe('RP-619 — runner CLI respects the configured queue adapter', () => {
       gh.restore();
     }
 
-    if (process.platform !== 'darwin') {
+    if (!onRunnerHost().ok) {
       expect(result!.code).not.toBe(0);
       return;
     }
@@ -443,7 +444,7 @@ describe('RP-619 — runner CLI respects the configured queue adapter', () => {
     });
     const output = `${result.stdout}\n${result.stderr}`;
 
-    if (process.platform !== 'darwin') {
+    if (!onRunnerHost().ok) {
       expect(result.code).not.toBe(0);
       expect(output).toMatch(/macOS|win32|unsupported/i);
       expect(await fileText(claudeMarker)).toBeNull();
@@ -584,7 +585,7 @@ describe('RP-619 — runner CLI respects the configured queue adapter', () => {
     }
 
     const output = `${result!.stdout}\n${result!.stderr}`;
-    if (process.platform !== 'darwin') {
+    if (!onRunnerHost().ok) {
       expect(result!.code).not.toBe(0);
       expect(output).toMatch(/macOS|win32|unsupported/i);
       expect(await fileText(claudeMarker)).toBeNull();

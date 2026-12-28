@@ -5,7 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { gitEnv } from '../../packages/cli/src/lib/git-env.js';
-import { onlyOnDarwin, skipUnless } from '../helpers/env.js';
+import { onRunnerHost, skipUnless } from '../helpers/env.js';
 import { removeFixture } from '../helpers/remove-fixture.js';
 import { stubCommand } from '../helpers/stub-command.js';
 
@@ -183,7 +183,7 @@ const filesBelow = async (dir: string): Promise<string[]> => {
 
 describe('RP-683 — a leaked Claude token in the attempt directory holds credential-in-attempt-records, same as OpenCode', () => {
   it('a fake claude binary that leaks the token into $RIG_RUN_DIR and exits 1 holds credential-in-attempt-records, never session-init-missing, and the file is gone', async (ctx) => {
-    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    skipUnless(ctx, onRunnerHost().ok, onRunnerHost().reason);
     const keyRoot = await mkdtemp(path.join(tmpdir(), 'runner-claude-key-attempt-records-key-'));
     roots.push(keyRoot);
     const tokenValue = ['rp683', 'claude', 'early', 'hold', 'token'].join('-');

@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
 import { gitEnv } from '../../packages/cli/src/lib/git-env.js';
+import { onRunnerHost } from '../helpers/env.js';
 import { removeFixture } from '../helpers/remove-fixture.js';
 
 /**
@@ -58,7 +59,7 @@ describe('RP-619 runner CLI native run directory', () => {
       );
     });
 
-    if (process.platform !== 'darwin') {
+    if (!onRunnerHost().ok) {
       expect(result.code).not.toBe(0);
       expect(result.stderr).toMatch(/macOS|win32|unsupported/i);
       return;
