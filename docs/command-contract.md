@@ -350,7 +350,7 @@ fields:
 A `probity:<harness>` and a `bmad-tea` record also carry a per-check `version`
 object — see "Declared versions (RP-445)" below.
 
-`id` has a closed set of thirteen fixed values as of the RP-603 minor bump. A
+`id` has a closed set of fixed values, listed in the table below. A
 single id may be emitted from more than one branch of
 `packages/cli/src/commands/doctor.ts` — one per outcome of the same check —
 so what identifies a check is the id, never the call site:
@@ -370,15 +370,11 @@ so what identifies a check is the id, never the call site:
 | `personal-tracker`    | Presence-only report of the tracker credential env var NAMES this repository's `.claude/queue.json` adapter requires (RP-230) — see "`personal-tracker` and `codex-hook-trust` (RP-230)" below. Absent from the report when there is nothing personal to check.                                                                                         |
 | `codex-hook-trust`    | Diagnostic-only pointer at Codex's own `/hooks` view, emitted only when `.codex/hooks.json` exists (RP-230) — see "`personal-tracker` and `codex-hook-trust` (RP-230)" below. Never `ok`: trust is not something doctor observes.                                                                                                                       |
 | `role-routing`        | The project's `.claude/subagent-routing.json` and the installed agent files it applies to — see "Role routing (RP-603)" below. Absent when the project has no such file.                                                                                                                                                                                |
-| `role-independence`   | The file's `independence` rules. Absent when it has none.                                                                                                                                                                                                                                                                                               |
+| `role-independence`   | The file's `independence` rules. Absent when it has none, or when `role-routing` is `invalid` or `unknown-model`.                                                                                                                                                                                                                                       |
 
-This is the closed set as of the RP-603 minor bump (RP-229 first closed it at
-eight; RP-256 added `rig-managed-regions` as the ninth; RP-230 added
-`personal-tracker` and `codex-hook-trust` as the tenth and eleventh; RP-603
-added `role-routing` and `role-independence`): like
-every other closed value domain this contract names, adding another fixed
-id is a minor bump, and removing or renaming one of those above needs a
-major one (`## Deprecation policy and ledger`). It excludes the
+Like every other closed value domain this contract names, adding another
+fixed id is a minor bump, and removing or renaming one of those above needs a
+major one (`## Deprecation policy and ledger`). The table excludes the
 per-integration and per-harness records the same run also emits —
 `id: '<integration>:<harness>'` (e.g. `figma-mcp:claude-code`) or
 `id: '<integration>:harness-selection'` — whose ids are built from whatever
@@ -406,7 +402,10 @@ The table is what is configured, not what ran.
 
 `role-independence` answers with the worst result over all rules:
 `same-model` or `same-vendor` (`fail`), `vendor-unknown` or
-`executor-not-declared` (`warn`), `independent` (`ok`).
+`executor-not-declared` (`warn`), `independent` (`ok`). Against `executor`
+only the reviewer's Claude column is compared; a reviewer run in Codex is not.
+Models are compared by the text after the last `/`, so another spelling of the
+same model is not noticed.
 
 Pinned in `packages/cli/test/role-routing-doctor.test.ts`.
 

@@ -468,7 +468,7 @@ describe('the role-routing check', () => {
 
     for (const rel of [CODE_REVIEWER_MD, CODE_REVIEWER_TOML]) await write(repo, rel, '');
     expect((await check())?.fix).toBe(
-      `Reinstall the effective pins with create-agent-rig upgrade, or review: ${CODE_REVIEWER_MD}, ${CODE_REVIEWER_TOML}.`,
+      `Run create-agent-rig upgrade, or correct by hand a file you edited: ${CODE_REVIEWER_MD}, ${CODE_REVIEWER_TOML}.`,
     );
 
     const unknown = { claude: { model: 'claude-new', effort: 'high' } };
@@ -674,7 +674,7 @@ describe('the role-independence check', () => {
       expect(checkFor(await doctorJson(repo, home), 'role-independence')).toMatchObject({
         status: 'warn',
         reason: 'executor-not-declared',
-        detail: 'code-reviewer vs executor',
+        detail: 'code-reviewer vs executor: executor-not-declared',
       });
     },
   );
@@ -716,7 +716,7 @@ describe('the role-independence check', () => {
         'test-writer': { claude: high('m-one'), codex: high('c-two') },
       },
       byModel,
-      { status: 'fail', reason: 'same-model', detail: 'code-reviewer vs test-writer' },
+      { status: 'fail', reason: 'same-model', detail: 'code-reviewer vs test-writer: same-model' },
     ],
     [
       'only the Codex models are equal',
@@ -725,7 +725,7 @@ describe('the role-independence check', () => {
         'test-writer': { claude: high('m-two'), codex: high('c-one') },
       },
       byModel,
-      { status: 'fail', reason: 'same-model', detail: 'code-reviewer vs test-writer' },
+      { status: 'fail', reason: 'same-model', detail: 'code-reviewer vs test-writer: same-model' },
     ],
     [
       'no model is equal',
@@ -740,7 +740,7 @@ describe('the role-independence check', () => {
       "the executor's model is the reviewer's Claude model",
       { 'code-reviewer': { claude: high('acme/one') }, ...executor('acme/one', 'acme') },
       againstExecutor('model'),
-      { status: 'fail', reason: 'same-model', detail: 'code-reviewer vs executor' },
+      { status: 'fail', reason: 'same-model', detail: 'code-reviewer vs executor: same-model' },
     ],
     [
       "the executor's model is only the reviewer's Codex model",
@@ -752,12 +752,30 @@ describe('the role-independence check', () => {
       'the executor is from anthropic',
       executor('acme/one', 'anthropic'),
       againstExecutor('vendor'),
-      { status: 'fail', reason: 'same-vendor', detail: 'code-reviewer vs executor' },
+      { status: 'fail', reason: 'same-vendor', detail: 'code-reviewer vs executor: same-vendor' },
     ],
     [
       'the executor is from openai',
       executor('acme/one', 'openai'),
       againstExecutor('vendor'),
+      { status: 'ok', reason: 'independent' },
+    ],
+    [
+      "the executor's model is the reviewer's Claude model behind a provider",
+      executor('anthropic/claude-opus-5-5', 'acme'),
+      againstExecutor('model'),
+      { status: 'fail', reason: 'same-model', detail: 'code-reviewer vs executor: same-model' },
+    ],
+    [
+      'the same model behind two providers',
+      executor('router/anthropic/claude-opus-5-5', 'acme'),
+      againstExecutor('model'),
+      { status: 'fail', reason: 'same-model', detail: 'code-reviewer vs executor: same-model' },
+    ],
+    [
+      'another spelling of the same model is not noticed',
+      executor('anthropic/claude-opus-5.5', 'acme'),
+      againstExecutor('model'),
       { status: 'ok', reason: 'independent' },
     ],
     [
@@ -767,7 +785,11 @@ describe('the role-independence check', () => {
         ...againstExecutor('vendor'),
         { reviewer: 'prose-reviewer', from: 'test-writer', differsBy: 'vendor' },
       ],
-      { status: 'fail', reason: 'same-vendor', detail: 'prose-reviewer vs test-writer' },
+      {
+        status: 'fail',
+        reason: 'same-vendor',
+        detail: 'prose-reviewer vs test-writer: same-vendor',
+      },
     ],
     [
       'two rules fail: the first is named',
@@ -776,7 +798,7 @@ describe('the role-independence check', () => {
         ...againstExecutor('vendor'),
         { reviewer: 'prose-reviewer', from: 'test-writer', differsBy: 'vendor' },
       ],
-      { status: 'fail', reason: 'same-vendor', detail: 'code-reviewer vs executor' },
+      { status: 'fail', reason: 'same-vendor', detail: 'code-reviewer vs executor: same-vendor' },
     ],
   ])('%s', async (_name, roles, independence, expected) => {
     const { repo, home } = await freshRepo();
@@ -791,7 +813,27 @@ describe('the role-independence check', () => {
     if (expected.status === 'ok') expect(check?.detail ?? '').not.toContain(' vs ');
   });
 
-  it('is absent entirely when the file is otherwise invalid, even with an independence entry present', async () => {
+  it.each([
+    ['same-model', executor('a/claude-opus-5-5'), 'model', 'another model'],
+    ['same-vendor', executor('a/b', 'anthropic'), 'vendor', 'another vendor'],
+    ['vendor-unknown', executor('a/b'), 'vendor', 'roles.executor.opencode.vendor'],
+    ['executor-not-declared', NO_CHANGE.roles, 'model', 'roles.executor'],
+  ])('%s: the human line names the reason and its own fix', async (reason, roles, by, fix) => {
+    const { repo, home } = await freshRepo();
+    await installWithRouting(repo, {
+      schemaVersion: 2,
+      roles,
+      independence: againstExecutor(by),
+    });
+    const line = (await doctorHuman(repo, home)).stdout
+      .split('\n')
+      .find((text) => text.includes(': role-independence: '));
+    expect(line).toContain(`role-independence: code-reviewer vs executor: ${reason} — `);
+    expect(line).toContain(fix);
+    expect(line).toContain(ROUTING_REL);
+  });
+
+  it('is absent entirely when the file names an unknown model, even with an independence entry present', async () => {
     const { repo, home } = await freshRepo();
     await install(repo);
     await writeJSON(repo, ROUTING_REL, {
@@ -889,7 +931,11 @@ describe('a raw control character from the file never reaches the output', () =>
     });
     const body = JSON.parse(result.stdout) as Report;
     expect(checkFor(body, 'role-routing')).toMatchObject({ status: 'fail', reason: 'invalid' });
+    const { stdout } = await doctorHuman(repo, home);
+    expect(stdout).toContain('bad-role-');
     // eslint-disable-next-line no-control-regex
-    expect(/[\x00-\x08\x0b\x0c\x0e-\x1f]/.test(result.stdout)).toBe(false);
+    const raw = /[\x00-\x08\x0b\x0c\x0e-\x1f]/;
+    expect(raw.test(result.stdout)).toBe(false);
+    expect(raw.test(stdout)).toBe(false);
   });
 });

@@ -184,13 +184,24 @@ type DimensionVerdict = {
 
 const DIMENSION_RANK: Record<RoleTableStatus, number> = { fail: 2, warn: 1, pass: 0 };
 
+/** An OpenCode model carries its provider, a Claude one does not. */
+const modelName = (model: string): string => model.slice(model.lastIndexOf('/') + 1);
+
+const INDEPENDENCE_FIX: Record<DimensionVerdict['reason'], string | undefined> = {
+  independent: undefined,
+  'same-model': `Give one of them another model in ${ROUTING_REL}, or remove the rule.`,
+  'same-vendor': `Give one of them a model from another vendor in ${ROUTING_REL}, or remove the rule.`,
+  'vendor-unknown': `Name roles.executor.opencode.vendor in ${ROUTING_REL}.`,
+  'executor-not-declared': `Name roles.executor in ${ROUTING_REL}, or remove the rule.`,
+};
+
 function compareDimension(
   dimension: 'model' | 'vendor',
   a: ComparableRoute,
   b: ComparableRoute,
 ): DimensionVerdict {
   if (dimension === 'model') {
-    return a.model === b.model
+    return modelName(a.model) === modelName(b.model)
       ? { status: 'fail', reason: 'same-model' }
       : { status: 'pass', reason: 'independent' };
   }
@@ -245,7 +256,12 @@ function independenceCheck(
     id: 'role-independence',
     status: worst.status,
     reason: worst.reason,
-    ...(worstEntry ? { detail: `${worstEntry.reviewer} vs ${worstEntry.from}` } : {}),
+    ...(worstEntry
+      ? {
+          detail: `${worstEntry.reviewer} vs ${worstEntry.from}: ${worst.reason}`,
+          fix: INDEPENDENCE_FIX[worst.reason],
+        }
+      : {}),
   };
 }
 
@@ -308,7 +324,7 @@ export async function inspectRoleRouting(repoDir: string): Promise<RoleTableResu
           status: 'warn',
           reason: 'agent-file-differs',
           detail: 'an installed agent file no longer carries its effective pins',
-          fix: `Reinstall the effective pins with create-agent-rig upgrade, or review: ${differing.join(', ')}.`,
+          fix: `Run create-agent-rig upgrade, or correct by hand a file you edited: ${differing.join(', ')}.`,
         };
       } else {
         routingCheck = { id: 'role-routing', status: 'pass', reason: 'configured' };
