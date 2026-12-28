@@ -29,6 +29,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { GIT_CHILD_TIMEOUT_MS, SESSION_SAFE_GIT_FLAGS, withoutGitLocation } from '../git-env.mjs';
 import { openScopeFingerprintOf } from '../lib/claim-records.mjs';
@@ -72,6 +73,7 @@ import { verifyAttemptDiff } from './verify.mjs';
 import { gateAttempt, recordGateOutcome } from './attempt-gate.mjs';
 import { gateLoop } from './gate-loop.mjs';
 import { runGateRound } from './gate-round.mjs';
+import { awaitChecks } from './await-checks.mjs';
 import { openPullRequest } from './open-pr.mjs';
 
 /** Explicit opt-in to runner mode (design note v2, item c). */
@@ -1593,25 +1595,34 @@ const runCliAttempt = async ({
   if (looped.error) process.stderr.write(`gate loop stopped: ${sanitizeDiagnostic(looped.error.message)}\n`);
   if (!looped.answer) return { ...result, stop: looped.stop };
 
+  const gh = (args) => runGh(args, root);
+  const addToGate = (fields) =>
+    gatePorts.recordGate({ ...attempts.readRecord(commonDir, ticket.id).record.gate, ...fields });
+  const { requiredChecks, checkWaitS } = config.gate;
   try {
     const { message, ...pullRequest } = await openPullRequest(
       {
         item: ticket.id, title: ticket.title ?? '', branch, base: defaultBranch, head: looped.head, runDir: attemptDir,
-        round: looped.answer.round, reviewers: looped.answer.reviewers, requiredChecks: config.gate.requiredChecks,
+        round: looped.answer.round, reviewers: looped.answer.reviewers, requiredChecks,
       },
       {
         remoteHead: () => originSnapshot(root, defaultBranch).refs[branch] ?? null,
-        gh: (args) => runGh(args, root),
+        gh,
       },
     );
     const { result: prResult, number, url } = pullRequest;
     await gatePorts.recordEvent({ kind: 'pull-request', data: { item: ticket.id, ...pullRequest } });
-    if (prResult !== 'hold') {
-      const { gate } = attempts.readRecord(commonDir, ticket.id).record;
-      gatePorts.recordGate({ ...gate, pr: { number, url } });
-    }
+    if (prResult !== 'hold') addToGate({ pr: { number, url } });
     if (message !== undefined) process.stderr.write(`no pull request for ${ticket.id}: ${pullRequest.reason}: ${message}\n`);
-    return { ...result, stop: false };
+    if (prResult === 'hold' || requiredChecks.length === 0) return { ...result, stop: false };
+
+    const checks = await awaitChecks(
+      { head: looped.head, names: requiredChecks, waitS: checkWaitS },
+      { gh, brakeIsOn, now: Date.now, sleep },
+    );
+    await gatePorts.recordEvent({ kind: 'pull-request-checks', data: { item: ticket.id, ...checks } });
+    addToGate({ checks });
+    return { ...result, stop: checks.result !== 'green' };
   } catch (error) {
     process.stderr.write(`pull request step stopped: ${sanitizeDiagnostic(error?.message)}\n`);
     return { ...result, stop: true };
