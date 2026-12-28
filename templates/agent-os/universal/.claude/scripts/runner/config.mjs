@@ -101,10 +101,18 @@
  * inside the final component, and a backslash used as the family
  * separator", and › "refuses a leading space inside a later component, and a
  * leading space on the whole entry".
+ *
+ * RP-603 — the executor may come from the role file beside `runner.json`:
+ * `test/template/runner-executor-route.test.ts` (absent in a generated rig) ›
+ * "an ordinary subagent-routing.json beside runner.json merges its executor
+ * route".
  */
 
-import { isAbsolute } from 'node:path';
+import { constants } from 'node:fs';
+import { lstat, open, readFile } from 'node:fs/promises';
+import { dirname, isAbsolute, join } from 'node:path';
 import { isWidening, MAX_ALLOW_ENTRIES } from '../unattended-flag.mjs';
+import { parseRoleRouting } from './role-routing.mjs';
 
 export const ALLOWED_PERMISSION_MODES = Object.freeze(['acceptEdits', 'auto']);
 
@@ -290,9 +298,10 @@ const isValidItems = (value) => {
 
 /**
  * @param {string} text
+ * @param {string | null} [routingText] the role file's text; `null` when there is none
  * @returns {{ ok: true, config: Record<string, unknown> } | { ok: false, reason: string }}
  */
-export function loadRunnerConfig(text) {
+export function loadRunnerConfig(text, routingText) {
   let parsed;
   try {
     parsed = JSON.parse(text);
@@ -320,6 +329,21 @@ export function loadRunnerConfig(text) {
 
   if (!isValidItems(parsed.items)) {
     return { ok: false, reason: 'invalid-items' };
+  }
+
+  // Merged before the harness rules, so each of them judges the merged values.
+  if (routingText !== undefined && routingText !== null) {
+    const parsedRouting = parseRoleRouting(routingText);
+    if (!parsedRouting.ok) {
+      return { ok: false, reason: 'role-routing-invalid' };
+    }
+    const executor = parsedRouting.routing.roles.executor;
+    if (executor) {
+      if (Object.hasOwn(parsed, 'harness') || Object.hasOwn(parsed, 'opencodeModel')) {
+        return { ok: false, reason: 'executor-declared-twice' };
+      }
+      parsed = { ...parsed, harness: 'opencode', opencodeModel: executor.opencode.model };
+    }
   }
 
   const harness = parsed.harness ?? DEFAULT_HARNESS;
@@ -444,4 +468,34 @@ export function loadRunnerConfig(text) {
   }
 
   return { ok: true, config };
+}
+
+const MAX_ROLE_FILE_BYTES = 64 * 1024;
+
+/** The role file's text, `null` when there is none, `undefined` when it cannot be trusted. */
+async function readRoleRoutingText(routingPath) {
+  let handle;
+  try {
+    // Windows has no O_NOFOLLOW, so the link check comes first.
+    if (!(await lstat(routingPath)).isFile()) return undefined;
+    handle = await open(routingPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  } catch (error) {
+    return error?.code === 'ENOENT' ? null : undefined;
+  }
+  try {
+    const stat = await handle.stat();
+    return stat.isFile() && stat.size <= MAX_ROLE_FILE_BYTES ? await handle.readFile('utf8') : undefined;
+  } catch {
+    return undefined;
+  } finally {
+    await handle.close();
+  }
+}
+
+/** `runner.json` at `configPath`, with the role file from the same directory. */
+export async function readRunnerConfig(configPath) {
+  const text = await readFile(configPath, 'utf8');
+  const routingText = await readRoleRoutingText(join(dirname(configPath), 'subagent-routing.json'));
+  if (routingText === undefined) return { ok: false, reason: 'role-routing-invalid' };
+  return loadRunnerConfig(text, routingText);
 }

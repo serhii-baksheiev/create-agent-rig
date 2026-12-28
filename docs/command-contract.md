@@ -2549,6 +2549,16 @@ provider ownership`); the only delivery path this contract covers is a
   either harness (present and invalid under `"opencode"`, or present at all
   under `"claude"`) — and refuses `claudeTokenFile` with
   `invalid-claude-token-file`.
+  Both keys may come from `.claude/subagent-routing.json` instead (RP-603):
+  its `executor` row sets `harness: "opencode"` and the model. An invalid file
+  is `role-routing-invalid`; an executor named in both files is
+  `executor-declared-twice`
+  (`test/template/runner-cli.test.ts` › "RP-603 — refuses an invalid subagent-routing.json beside runner.json before any dispatch" and
+  › "RP-603 — refuses an executor declared in both runner.json and the role file before any dispatch, even before the harness rule that would otherwise fire").
+  Whichever file names it, a model `opencode models` does not list ends the
+  attempt before the session, as `opencode-model-not-listed`
+  (`test/template/runner-opencode-exec.test.ts` › "a role-file model that opencode does not list holds the dispatch before opencode run" and
+  › "a runner.json model that opencode does not list holds the dispatch before opencode run").
   `opencodeKeyFile` (RP-683), valid only under `harness: "opencode"`, is an
   absolute-path string — `invalid-opencode-key-file` otherwise, for either
   the path's own shape or the wrong harness

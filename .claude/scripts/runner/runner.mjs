@@ -54,7 +54,7 @@ import {
 } from './claude-dispatch.mjs';
 import { runOutsideChecks } from './checks.mjs';
 import { clientOf } from './clients.mjs';
-import { loadRunnerConfig } from './config.mjs';
+import { readRunnerConfig } from './config.mjs';
 import { outcomeOf } from './observer.mjs';
 import { compileScope } from './scope.mjs';
 import { checkNameOf, isKept, release, sessionOf } from './attempts.mjs';
@@ -1605,7 +1605,7 @@ const runCli = async () => {
 
   const root = mainCheckoutRoot(process.cwd());
   const configPath = join(root, '.claude', 'runner.json');
-  const loaded = loadRunnerConfig(readFileSync(configPath, 'utf8'));
+  const loaded = await readRunnerConfig(configPath);
   if (!loaded.ok) {
     process.stderr.write(`invalid runner config at ${configPath}: ${loaded.reason}\n`);
     process.exitCode = 2;

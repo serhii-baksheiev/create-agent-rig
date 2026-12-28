@@ -30,7 +30,7 @@ import {
   readCredentialFile,
   usageOf,
 } from './claude-dispatch.mjs';
-import { loadRunnerConfig } from './config.mjs';
+import { readRunnerConfig } from './config.mjs';
 
 const ROLE = /^[a-z0-9][a-z0-9-]*$/;
 
@@ -108,7 +108,7 @@ const usageSeen = (events) => {
 };
 
 const review = async ({ role, agentsDir, configPath, promptFile, headSha, out }) => {
-  const loaded = loadRunnerConfig(await readFile(configPath, 'utf8'));
+  const loaded = await readRunnerConfig(configPath);
   if (!loaded.ok) throw new Error(loaded.reason);
   const { config } = loaded;
   const pin = await readPin(agentsDir, role);

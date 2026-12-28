@@ -729,6 +729,115 @@ describe('RP-680 — opencode-dispatch.mjs "exec" CLI entry (Decision 8)', () =>
     expect(result.code).toBe(0);
   });
 
+  it('RP-603 — an invalid subagent-routing.json beside --config exits 2 before the fake opencode binary is ever invoked', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwinArm64().ok, onlyOnDarwinArm64().reason);
+    const fx = await buildFixture('clean');
+    await writeFile(
+      path.join(path.dirname(fx.configPath), 'subagent-routing.json'),
+      '{not json',
+      'utf8',
+    );
+
+    const result = await invokeExec(fx);
+
+    expect(result.code).toBe(2);
+    expect(await readIfWritten(fx.runInvokedMarker)).toBe(NOT_WRITTEN);
+  });
+
+  it("RP-603 — the --model argument for opencode run is the role file's own executor model, with no opencodeModel in runner.json at all", async (ctx) => {
+    skipUnless(ctx, onlyOnDarwinArm64().ok, onlyOnDarwinArm64().reason);
+    const fx = await buildFixture('clean');
+    // Replace runner.json with one that declares no harness/opencodeModel —
+    // the role file beside it must supply both on its own.
+    await writeFile(
+      fx.configPath,
+      JSON.stringify({ permissionMode: 'auto', maxTurns: 5, timeoutS: 600 }),
+      'utf8',
+    );
+    await writeFile(
+      path.join(path.dirname(fx.configPath), 'subagent-routing.json'),
+      JSON.stringify({
+        schemaVersion: 2,
+        roles: { executor: { opencode: { model: 'opencode/test-model' } } },
+      }),
+      'utf8',
+    );
+
+    const result = await invokeExec(fx);
+
+    expect(result.code).toBe(0);
+    const callLogLines = (await readFile(fx.callLogFile, 'utf8')).trim().split('\n');
+    const runLine = callLogLines.find((line) => line.startsWith('run '));
+    expect(runLine).toBeDefined();
+    expect(runLine).toContain('--model opencode/test-model');
+  });
+
+  const expectUnlistedModelHeld = async (runnerKeys: object, roles: object | null) => {
+    const fx = await buildFixture('clean');
+    const config = { permissionMode: 'auto', maxTurns: 5, timeoutS: 600, ...runnerKeys };
+    await writeFile(fx.configPath, JSON.stringify(config), 'utf8');
+    if (roles !== null) {
+      const file = path.join(path.dirname(fx.configPath), 'subagent-routing.json');
+      await writeFile(file, JSON.stringify({ schemaVersion: 2, roles }), 'utf8');
+    }
+
+    const result = await invokeExec(fx);
+
+    expect(result.code).toBe(3);
+    expect(result.stderr).toContain('opencode-model-not-listed');
+    expect(await readIfWritten(fx.runInvokedMarker)).toBe(NOT_WRITTEN);
+  };
+
+  it('a role-file model that opencode does not list holds the dispatch before opencode run', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwinArm64().ok, onlyOnDarwinArm64().reason);
+    await expectUnlistedModelHeld({}, { executor: { opencode: { model: 'opencode/unlisted' } } });
+  });
+
+  it('a runner.json model that opencode does not list holds the dispatch before opencode run', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwinArm64().ok, onlyOnDarwinArm64().reason);
+    const keys = { harness: 'opencode', opencodeModel: 'opencode/unlisted' };
+    await expectUnlistedModelHeld(keys, null);
+  });
+
+  it("RP-603 — a different subagent-routing.json inside the attempt's own worktree (the exec call's cwd) changes nothing; only the file beside --config is read", async (ctx) => {
+    skipUnless(ctx, onlyOnDarwinArm64().ok, onlyOnDarwinArm64().reason);
+    const fx = await buildFixture('clean');
+    await writeFile(
+      fx.configPath,
+      JSON.stringify({ permissionMode: 'auto', maxTurns: 5, timeoutS: 600 }),
+      'utf8',
+    );
+    await writeFile(
+      path.join(path.dirname(fx.configPath), 'subagent-routing.json'),
+      JSON.stringify({
+        schemaVersion: 2,
+        roles: { executor: { opencode: { model: 'opencode/test-model' } } },
+      }),
+      'utf8',
+    );
+    // A conflicting role file placed where the exec call's own cwd is
+    // (`fx.worktreeDir` — see `invokeExec` above), naming a different
+    // executor model. If this were ever consulted instead of the file
+    // beside --config, the run would either hold or spawn with the wrong
+    // --model.
+    await writeFile(
+      path.join(fx.worktreeDir, '.claude', 'subagent-routing.json'),
+      JSON.stringify({
+        schemaVersion: 2,
+        roles: { executor: { opencode: { model: 'opencode/not-the-real-model' } } },
+      }),
+      'utf8',
+    );
+
+    const result = await invokeExec(fx);
+
+    expect(result.code).toBe(0);
+    const callLogLines = (await readFile(fx.callLogFile, 'utf8')).trim().split('\n');
+    const runLine = callLogLines.find((line) => line.startsWith('run '));
+    expect(runLine).toContain('--model opencode/test-model');
+    expect(runLine).not.toContain('not-the-real-model');
+  });
+
   it('RP-680 — session-digest.json names the before-start checks that ran, matching the exec call log', async (ctx) => {
     skipUnless(ctx, onlyOnDarwinArm64().ok, onlyOnDarwinArm64().reason);
     const fx = await buildFixture('clean');

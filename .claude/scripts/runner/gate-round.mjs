@@ -27,6 +27,7 @@ const GATE_CONFIG_EXACT = new Set([
   '.claude/settings.local.json',
   '.claude/queue.json',
   '.claude/runner.json',
+  '.claude/subagent-routing.json',
 ]);
 const GATE_CONFIG_PREFIXES = ['.claude/hooks/', '.claude/scripts/', '.claude/agents/'];
 const isGateConfigPath = (raw) => {

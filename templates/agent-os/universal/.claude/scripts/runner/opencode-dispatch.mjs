@@ -42,7 +42,7 @@ import {
 import { tmpdir, userInfo } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { loadRunnerConfig } from './config.mjs';
+import { readRunnerConfig } from './config.mjs';
 import { buildPrompt, readCredentialFile } from './claude-dispatch.mjs';
 import {
   ATTESTATION_FILE,
@@ -716,10 +716,11 @@ const OPENCODE_MODEL_PROVIDERS = Object.freeze(['opencode']);
 const OPENCODE_KEY_MODEL_PROVIDERS = Object.freeze(['opencode', 'opencode-go']);
 
 /**
- * @param {{ exec: (argv: string[]) => { status: number, stdout: string }, hasKey?: boolean }} ports
+ * `model`, when given, must be one of the printed lines; the older refusal wins.
+ * @param {{ exec: (argv: string[]) => { status: number, stdout: string }, hasKey?: boolean, model?: string }} ports
  * @returns {{ ok: true } | { ok: false, reason: string }}
  */
-export function checkOpencodeModels({ exec, hasKey = false }) {
+export function checkOpencodeModels({ exec, hasKey = false, model }) {
   const result = exec(['opencode', 'models', '--standalone']);
   if (result.status !== 0) return { ok: false, reason: 'opencode-models-unverified' };
   const lines = result.stdout
@@ -741,6 +742,9 @@ export function checkOpencodeModels({ exec, hasKey = false }) {
     return slashIndex > 0 && allowedProviders.includes(line.slice(0, slashIndex));
   });
   if (!everyModelAllowed) return { ok: false, reason: 'opencode-models-unverified' };
+  if (typeof model === 'string' && model !== '' && !lines.includes(model)) {
+    return { ok: false, reason: 'opencode-model-not-listed' };
+  }
   return { ok: true };
 }
 
@@ -919,6 +923,7 @@ export function checkSessionEnvNames(env, { hasKey = false } = {}) {
  *   expectedConfigDirs: string[],
  *   sessionEnv: Record<string, string>,
  *   hasKey?: boolean,
+ *   model?: string,
  *   signal?: { terminated: boolean },
  * }} ports
  * @param {string[]} [trace] - when given, the name of each check that ran
@@ -952,7 +957,7 @@ export async function runOpencodeBeforeStartChecks(ports, trace) {
     ['session-env-names', () => checkSessionEnvNames(ports.sessionEnv, { hasKey: sessionHasKey })],
     ['opencode-version', () => checkOpencodeVersion({ exec: ports.exec })],
     ['opencode-auth', () => checkOpencodeAuth({ exec: ports.exec, hasKey: ports.hasKey })],
-    ['opencode-models', () => checkOpencodeModels({ exec: ports.exec, hasKey: ports.hasKey })],
+    ['opencode-models', () => checkOpencodeModels({ exec: ports.exec, hasKey: ports.hasKey, model: ports.model })],
     ['config-sources', () => checkConfigSources({ exec: ports.exec, expectedDirs: ports.expectedConfigDirs })],
   ];
 
@@ -1188,6 +1193,7 @@ export async function runOpencodeExec({
               : ports.expectedConfigDirs,
           sessionEnv,
           hasKey: ports.hasKey,
+          model: config.opencodeModel,
           signal,
         },
         beforeStartChecks,
@@ -1786,13 +1792,12 @@ async function runOpencodeExecCliBody({
   dispatcherStartedAt,
   signal,
 }) {
-  let configText;
+  let loaded;
   try {
-    configText = readFileSync(configPath, 'utf8');
+    loaded = await readRunnerConfig(configPath);
   } catch {
     return 2;
   }
-  const loaded = loadRunnerConfig(configText);
   if (!loaded.ok) return 2;
   const { config } = loaded;
 

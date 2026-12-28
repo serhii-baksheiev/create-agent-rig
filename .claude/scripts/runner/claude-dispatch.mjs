@@ -54,10 +54,10 @@
 
 import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { lstat, mkdir, open, readFile, realpath, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, open, realpath, writeFile } from 'node:fs/promises';
 import { isAbsolute, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ALLOWED_PERMISSION_MODES, loadRunnerConfig } from './config.mjs';
+import { ALLOWED_PERMISSION_MODES, readRunnerConfig } from './config.mjs';
 
 const MAX_EVENTS_READ = 10000;
 export const MAX_STREAM_LINE_BYTES = 64 * 1024;
@@ -490,7 +490,7 @@ const readClaudeTokenFromStdin = async () => {
 };
 
 const runExec = async (attemptDir, configPath, promptFile, tokenFromStdin = false) => {
-  const loaded = loadRunnerConfig(await readFile(configPath, 'utf8'));
+  const loaded = await readRunnerConfig(configPath);
   if (!loaded.ok) return 2;
   const { config } = loaded;
   await mkdir(attemptDir, { recursive: true });
