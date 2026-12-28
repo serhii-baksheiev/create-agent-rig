@@ -20,7 +20,7 @@ const bodyOf = ({ item, head, round, reviewers, requiredChecks }) =>
     '',
     'The runner never merges.',
     'Reviewers were chosen by paths only; triggers based on content were not applied.',
-    'The Definition of Done was not walked.',
+    'The Definition of Done list was not walked; only the configured checks ran.',
     requiredChecks.length === 0
       ? 'No required checks are configured, so none were awaited.'
       : `Required checks (${requiredChecks.join(', ')}) were not awaited yet.`,

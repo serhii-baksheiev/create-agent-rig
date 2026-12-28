@@ -535,7 +535,7 @@ describe('openPullRequest: the PR body file', () => {
         '',
         'The runner never merges.',
         'Reviewers were chosen by paths only; triggers based on content were not applied.',
-        'The Definition of Done was not walked.',
+        'The Definition of Done list was not walked; only the configured checks ran.',
         'Required checks (ci, e2e) were not awaited yet.',
         '',
       ].join('\n'),
