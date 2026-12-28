@@ -54,11 +54,43 @@ is accepted or frozen. Entries are added here as their changes merge.
 - **RP-620 — the runner records an item's scope when it takes the item up,**
   and `revalidate.mjs --runner-attempt <id>` compares it before a PR
   (`runner-attempt-revalidation.test.ts` › "holds on a changed title, naming
-  claim:scope as the ticketed path names it", absent in a generated rig). The
-  runner does not call it yet.
+  claim:scope as the ticketed path names it", absent in a generated rig).
 - **RP-688 — the gate-round counter retries a lock file the system briefly
   refuses** (`gate-rounds.test.ts` › "retries a single EPERM refusal removing
   the lock at release, and still counts the round", absent in a generated rig).
+- **RP-603 — one file names the model of each role,**
+  `.claude/subagent-routing.json`, version 2. `init` and `upgrade` put it into
+  the Claude Code and Codex agent files (`role-routing-projection.test.ts` ›
+  "changes only the harness the role names, and only a file that is there"),
+  `doctor` shows and checks it (`role-routing-doctor.test.ts` › "names every
+  problem, every unknown model and every differing file"), and the runner takes
+  its OpenCode executor from it (`runner-executor-route.test.ts` › "an ordinary
+  subagent-routing.json beside runner.json merges its executor route"), all
+  absent in a generated rig.
+- **RP-603 — the runner holds when OpenCode does not list the configured
+  model** (`runner-opencode-exec.test.ts` › "a runner.json model that opencode
+  does not list holds the dispatch before opencode run", absent in a generated
+  rig).
+- **RP-620 — with `gate.enabled`, off by default, the runner reviews a finished
+  attempt itself** (`runner-gate-wiring.test.ts` › "a completed attempt with
+  gate.enabled:true starts one round for the head the observer verified"),
+  fixes a HOLD within the allowed rounds (same file › "HOLD then SHIP runs
+  exactly one fix session, counts two rounds for the branch, and ends with
+  gate.result ship, terminal completed"), opens the pull request and waits for
+  `gate.requiredChecks` (`runner-await-checks.test.ts` › "a check that is %s is
+  never green, and the wait ends on time"). It never merges
+  (`runner-open-pr.test.ts` › "no gh call across a reused PR, a created PR, an
+  ambiguous PR, or a failed lookup ever carries one of those arguments"). All
+  absent in a generated rig.
+- **RP-694 — the runner refuses to start on a host without `lsof`**
+  (`runner-selection.test.ts` › "refuses a host without lsof, naming it, before
+  any attempt can start", absent in a generated rig).
+- **RP-689 — the OpenCode dispatcher says when it cut a long `PATH`**
+  (`runner-opencode-exec.test.ts` › "more than 256 raw PATH entries still
+  succeeds, but names on stderr how many were cut", absent in a generated rig)
+  **and stops between its checks when told to** (`runner-opencode-before-start.test.ts`
+  › "a SIGTERM flipped during a NON-blocking step that itself PASSES still stops
+  the next check from running", absent in a generated rig).
 
 ## 1.9.0
 
