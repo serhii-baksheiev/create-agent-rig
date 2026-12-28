@@ -19,11 +19,20 @@ const MAX_ROUTING_BYTES = 128 * 1024;
 /** A user-facing failure: message is printed as-is, no stack trace. */
 export class RoleRoutingError extends Error {}
 
-type ClaudeOrCodexRoute = { model: string; effort: string };
-type RoleEntry = { claude?: ClaudeOrCodexRoute; codex?: ClaudeOrCodexRoute };
-type ParsedRouting = { roles: Record<string, RoleEntry> };
-type Problem = { code: string; path: string; message: string };
-type ParseResult =
+export type ClaudeOrCodexRoute = { model: string; effort: string };
+export type ExecutorOpencodeRoute = { model: string; vendor?: string };
+export type RoleEntry = {
+  claude?: ClaudeOrCodexRoute;
+  codex?: ClaudeOrCodexRoute;
+  opencode?: ExecutorOpencodeRoute;
+};
+export type IndependenceEntry = { reviewer: string; from: string; differsBy: 'model' | 'vendor' };
+export type ParsedRouting = {
+  roles: Record<string, RoleEntry>;
+  independence?: IndependenceEntry[];
+};
+export type Problem = { code: string; path: string; message: string };
+export type ParseResult =
   | {
       ok: true;
       routing: ParsedRouting;
@@ -31,14 +40,15 @@ type ParseResult =
     }
   | { ok: false; problems: Problem[] };
 
-type RoleRoutingModule = {
+export type RoleRoutingModule = {
   parseRoleRouting: (
     text: string,
     options?: { releaseClaudeModels?: Record<string, string[]> },
   ) => ParseResult;
+  ROUTED_ROLES: readonly string[];
 };
 
-async function loadRoleRoutingReader(): Promise<RoleRoutingModule> {
+export async function loadRoleRoutingReader(): Promise<RoleRoutingModule> {
   const href = pathToFileURL(
     path.join(agentOsUniversalDir(), '.claude', 'scripts', 'runner', 'role-routing.mjs'),
   ).href;
@@ -46,13 +56,22 @@ async function loadRoleRoutingReader(): Promise<RoleRoutingModule> {
 }
 
 /** The release's own Claude model list (`templates/agent-os/subagent-routing.json`). */
-async function releaseClaudeModels(): Promise<Record<string, string[]>> {
+export async function releaseClaudeModels(): Promise<Record<string, string[]>> {
+  return (await releaseRoutingTable()).claudeModels;
+}
+
+export type ReleaseRoutingTable = {
+  claudeModels: Record<string, string[]>;
+  roles: Record<string, { claude: ClaudeOrCodexRoute; codex: ClaudeOrCodexRoute }>;
+};
+
+/** The release's own table (`templates/agent-os/subagent-routing.json`). */
+export async function releaseRoutingTable(): Promise<ReleaseRoutingTable> {
   const raw = await readFile(
     path.join(templatesRoot(), 'agent-os', 'subagent-routing.json'),
     'utf8',
   );
-  const parsed = JSON.parse(raw) as { claudeModels: Record<string, string[]> };
-  return parsed.claudeModels;
+  return JSON.parse(raw) as ReleaseRoutingTable;
 }
 
 /**
@@ -60,7 +79,7 @@ async function releaseClaudeModels(): Promise<Record<string, string[]>> {
  * non-regular file, or any other read failure is an error, never `null` — a
  * project file nobody could read is not the same thing as no project file.
  */
-async function readProjectRoutingText(repoDir: string): Promise<string | null> {
+export async function readProjectRoutingText(repoDir: string): Promise<string | null> {
   const abs = path.join(repoDir, ...ROUTING_REL.split('/'));
   let stat;
   try {
@@ -86,7 +105,7 @@ async function readProjectRoutingText(repoDir: string): Promise<string | null> {
   return bytes.toString('utf8');
 }
 
-const describeProblems = (problems: Problem[]): string =>
+export const describeProblems = (problems: Problem[]): string =>
   problems.map((p) => `${p.code}: ${p.message}${p.path === '' ? '' : ` (${p.path})`}`).join('; ');
 
 /** The exact content line a role's route projects — exactly one of each is
