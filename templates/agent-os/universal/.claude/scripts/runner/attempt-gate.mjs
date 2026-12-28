@@ -24,7 +24,7 @@ export const recordGateOutcome = async ({ item, head }, { recordGate, recordEven
 
 export const gateAttempt = async (
   { item, itemText, branch, worktree, attemptDir, defaultBranch, configPath, config, head },
-  { brakeIsOn, git, runGateRound, recordGate, recordEvent, onAnswer },
+  { brakeIsOn, git, runGateRound, verifyScripts, recordGate, recordEvent, onAnswer },
 ) => {
   // `onAnswer` gets the round's full answer once it is on record.
   const finish = async (answer, runDir = null) => {
@@ -78,6 +78,10 @@ export const gateAttempt = async (
     });
   } catch (error) {
     answer = roundError(error);
+  }
+  // A reviewer ran with no unattended flag; whatever the runner starts next must be unchanged.
+  if (answer.stop !== true && !verifyScripts().ok) {
+    answer = { ...answer, result: 'hold', reason: 'runner-scripts-changed', stop: true };
   }
   return finish(answer, runDir);
 };

@@ -1531,6 +1531,7 @@ const runCliAttempt = async ({
     brakeIsOn,
     git: (args, cwd) => gitResult(args, cwd, { timeoutMs: GIT_CHILD_TIMEOUT_MS }),
     runGateRound,
+    verifyScripts: attemptPorts.verifyScripts,
     recordGate: (gate) => attempts.recordGate({ commonDir, item: ticket.id, token, gate }),
     recordEvent: ({ kind, data }) => journal.recordEvent({ kind, data: { token, ...data } }),
   };
@@ -1563,18 +1564,19 @@ const runCliAttempt = async ({
 
   // One more session of the same attempt, with its own directory.
   const runFix = async ({ prompt, number }) => {
-    const reopened = attempts.reopen({ commonDir, item: ticket.id, token });
     const fixDir = join(attemptDir, `fix-${number}`);
     mkdirSync(fixDir, { recursive: true });
     const fixPromptFile = join(fixDir, 'runner-prompt.txt');
     writeFileSync(fixPromptFile, prompt, { encoding: 'utf8', mode: 0o600 });
     chmodSync(fixPromptFile, 0o600);
+    const before = await observer.snapshot();
+    // Last, so a failure above leaves the finished session's record as it was.
+    const reopened = attempts.reopen({ commonDir, item: ticket.id, token });
     const fixPorts = {
       ...attemptPorts,
       ...makeSessionPorts({ sessionDir: fixDir, promptFile: fixPromptFile, checkName: checkNameOf(reopened) }),
     };
     const fixCtx = { ...ctx, runDir: fixDir, attemptDir: fixDir };
-    const before = await observer.snapshot();
     const session = await runSession(fixCtx, { ...fixPorts, before });
     return finishSession(fixCtx, fixPorts, session);
   };

@@ -1371,11 +1371,14 @@ describe('RP-620 — a held round starts one fix session, then re-rounds the new
     const result = await invokeWithGh(rig.root, rig.env, rig.bin);
 
     expect(result.stderr).toMatch(/^gate loop stopped: .*EEXIST/m);
-    expect((await readAttemptRecord(rig.root))!.session).toBe(2);
+    const record = (await readAttemptRecord(rig.root))!;
+    expect(record.terminal).toMatchObject({ outcome: { outcome: 'completed' } });
+    expect(record).not.toHaveProperty('session');
   });
 
   const expectNoFixAfter = async (
     stopLines: (rig: Awaited<ReturnType<typeof fixture>>) => string[],
+    reason = 'reviewer-hold',
   ) => {
     const rig = await fixture({ gate: { enabled: true }, stubRevalidate: true });
     const controlFile = path.join(rig.root, 'gate-control.json');
@@ -1406,11 +1409,19 @@ describe('RP-620 — a held round starts one fix session, then re-rounds the new
     const record = await readAttemptRecord(rig.root);
     expect(record!.terminal).toMatchObject({ outcome: { outcome: 'completed' } });
     const gate = record!.gate as Record<string, unknown>;
-    expect(gate.reason).toBe('reviewer-hold');
+    expect(gate.reason).toBe(reason);
 
     const branch = record!.branch as string;
     expect(gateRoundsFor({ branch, projectRoot: rig.root })).toBe(1);
   };
+
+  it('a runner script changed while a reviewer runs starts no fix session', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    await expectNoFixAfter((rig) => {
+      const script = path.join(rig.root, '.claude', 'scripts', 'check-run.mjs');
+      return [`  writeFileSync(${JSON.stringify(script)}, '\\n', { flag: 'a' });`];
+    }, 'runner-scripts-changed');
+  });
 
   it('the kill switch set while a reviewer runs starts no fix session', async (ctx) => {
     skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
