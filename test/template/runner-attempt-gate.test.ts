@@ -66,6 +66,7 @@ const ports = (extra: Json = {}): Json => ({
     rounds.push(params);
     return ship;
   },
+  verifyScripts: () => ({ ok: true }),
   recordGate: (gate: Json) => {
     steps.push('record');
     recorded.push(gate);
@@ -137,6 +138,26 @@ describe('gateAttempt', () => {
       reason: answer.reason,
       round: answer.round,
     });
+  });
+
+  it('a runner script changed during the round turns any answer into a stop', async () => {
+    const answers: Json[] = [];
+    const onAnswer = (answer: Json) => answers.push(answer);
+    const verifyScripts = () => ({ ok: rounds.length === 0 });
+    expect(await gateAttempt(input(), ports({ onAnswer, verifyScripts }))).toEqual({ stop: true });
+    expect(recorded[1]).toMatchObject({
+      result: 'hold',
+      reason: 'runner-scripts-changed',
+      round: 1,
+    });
+    expect(answers).toMatchObject([{ reason: 'runner-scripts-changed', stop: true }]);
+  });
+
+  it('a round that already stops the runner keeps its own reason', async () => {
+    const answer = { result: 'hold', reason: 'reviewer-survivors', round: 2, stop: true };
+    const changed = { runGateRound: async () => answer, verifyScripts: () => ({ ok: false }) };
+    expect(await gateAttempt(input(), ports(changed))).toEqual({ stop: true });
+    expect(recorded[1]).toMatchObject({ reason: 'reviewer-survivors' });
   });
 
   it('the kill switch stops the runner before anything starts or is written', async () => {

@@ -33,6 +33,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { GIT_CHILD_TIMEOUT_MS, SESSION_SAFE_GIT_FLAGS, withoutGitLocation } from '../git-env.mjs';
 import { openScopeFingerprintOf } from '../lib/claim-records.mjs';
 import { recordEvent, readRun, endRun } from '../run-journal.mjs';
+import { sanitizeDiagnostic } from '../reconcile-external-prs.mjs';
 import { brakeIsOn } from '../stop-flag.mjs';
 import { readStateForSelection } from '../run-state.mjs';
 import {
@@ -56,7 +57,7 @@ import { clientOf } from './clients.mjs';
 import { loadRunnerConfig } from './config.mjs';
 import { outcomeOf } from './observer.mjs';
 import { compileScope } from './scope.mjs';
-import { release } from './attempts.mjs';
+import { checkNameOf, isKept, release, sessionOf } from './attempts.mjs';
 import { RULEBOOK_PREFIXES, clearUnattended, readUnattended, writeUnattended } from '../unattended-flag.mjs';
 import { lsofPath } from '../lib/lsof.mjs';
 import { sweepVariants } from '../lib/secrets.mjs';
@@ -67,7 +68,8 @@ import {
   runUnattendedAttempt,
 } from './session.mjs';
 import { verifyAttemptDiff } from './verify.mjs';
-import { gateAttempt } from './attempt-gate.mjs';
+import { gateAttempt, recordGateOutcome } from './attempt-gate.mjs';
+import { gateLoop } from './gate-loop.mjs';
 import { runGateRound } from './gate-round.mjs';
 
 /** Explicit opt-in to runner mode (design note v2, item c). */
@@ -220,13 +222,72 @@ export const main = async (_argv, { platform = process.platform, lsof = lsofPath
   return { ok: true };
 };
 
-export const runAttempt = async (ctx, ports) => {
+/** The writes that end a session: kept for recovery, commented on the tracker, or both. */
+const terminalWriters = (ctx, ports) => {
   // The caller's own env, minus the journal-owning `RIG_RUN_DIR` — this
   // runner is the sole journal writer for its attempt, but a tracker
   // comment (`projectComment` below) is otherwise allowed to keep the
   // caller's other environment values (see `runner-comment-env.test.ts`).
   const commentEnv = { ...(ports.env ?? process.env) };
   delete commentEnv.RIG_RUN_DIR;
+  const retainTerminal = async (outcomeIn) => {
+    const outcome = { ...outcomeIn, allow: ctx.allow ?? [] };
+    const record = await ports.attempts.recordTerminal({
+      commonDir: ctx.commonDir,
+      item: ctx.item,
+      token: ctx.token,
+      outcome,
+      now: ports.now(),
+    });
+    const session = sessionOf(record ?? {});
+    try {
+      if (!(await ports.journal.hasTerminal?.(ctx.token, session))) {
+        await ports.journal.appendTerminal({ token: ctx.token, session, item: ctx.item, terminal: { outcome } });
+      }
+    } catch {
+      return false;
+    }
+    return true;
+  };
+  const projectComment = async (body) => {
+    const projection = await ports.adapter.comment({ id: ctx.item }, body, { env: commentEnv });
+    if (projection?.journalInstead) {
+      await ports.journal.recordEvent?.({
+        kind: 'attempt-comment',
+        data: { item: ctx.item, journalInstead: projection.journalInstead },
+      });
+    }
+    return projection;
+  };
+  const projectTerminal = async (outcomeIn) => {
+    const outcome = { ...outcomeIn, allow: ctx.allow ?? [] };
+    await ports.attempts.recordTerminal({
+      commonDir: ctx.commonDir,
+      item: ctx.item,
+      token: ctx.token,
+      outcome: { ...outcome, trackerProjection: 'pending' },
+      now: ports.now(),
+    });
+    let projection;
+    try {
+      projection = await projectComment(`terminal: ${outcome.outcome}`);
+    } catch {
+      return false;
+    }
+    if (projection?.ok !== true && !projection?.journalInstead) return false;
+    await ports.attempts.recordTerminal({
+      commonDir: ctx.commonDir,
+      item: ctx.item,
+      token: ctx.token,
+      outcome: { ...outcome, trackerProjection: 'complete' },
+      now: ports.now(),
+    });
+    return true;
+  };
+  return { retainTerminal, projectComment, projectTerminal };
+};
+
+export const runAttempt = async (ctx, ports) => {
   // RP-619 r5 K1(a): the duplicate-work CHILD specifically gets the same
   // minimal allowlisted env the session itself gets, never the runner's
   // full ambient environment (`JIRA_*`, `GH_TOKEN`, `GITHUB_TOKEN`,
@@ -236,24 +297,7 @@ export const runAttempt = async (ctx, ports) => {
   // only: `projectComment`'s tracker-comment calls keep `commentEnv` above.
   const duplicateWorkChildEnv = minimalChildEnv({}, ports.env ?? process.env);
   delete duplicateWorkChildEnv.RIG_RUN_DIR;
-  const retainTerminal = async (outcomeIn) => {
-    const outcome = { ...outcomeIn, allow: ctx.allow ?? [] };
-    await ports.attempts.recordTerminal({
-      commonDir: ctx.commonDir,
-      item: ctx.item,
-      token: ctx.token,
-      outcome,
-      now: ports.now(),
-    });
-    try {
-      if (!(await ports.journal.hasTerminal?.(ctx.token))) {
-        await ports.journal.appendTerminal({ token: ctx.token, item: ctx.item, terminal: { outcome } });
-      }
-    } catch {
-      return false;
-    }
-    return true;
-  };
+  const { retainTerminal, projectComment } = terminalWriters(ctx, ports);
   const duplicate = await ports.child.run('node', ['duplicate-work.mjs', ctx.item], { env: duplicateWorkChildEnv });
   if (duplicate.status !== 0) {
     const reason = duplicate.status === 2 ? 'duplicate' : 'unverifiable';
@@ -316,41 +360,6 @@ export const runAttempt = async (ctx, ports) => {
     return { ...outcome, stop: true };
   }
   const before = await ports.observer.snapshot();
-  const projectComment = async (body) => {
-    const projection = await ports.adapter.comment({ id: ctx.item }, body, { env: commentEnv });
-    if (projection?.journalInstead) {
-      await ports.journal.recordEvent?.({
-        kind: 'attempt-comment',
-        data: { item: ctx.item, journalInstead: projection.journalInstead },
-      });
-    }
-    return projection;
-  };
-  const projectTerminal = async (outcomeIn) => {
-    const outcome = { ...outcomeIn, allow: ctx.allow ?? [] };
-    await ports.attempts.recordTerminal({
-      commonDir: ctx.commonDir,
-      item: ctx.item,
-      token: ctx.token,
-      outcome: { ...outcome, trackerProjection: 'pending' },
-      now: ports.now(),
-    });
-    let projection;
-    try {
-      projection = await projectComment(`terminal: ${outcome.outcome}`);
-    } catch {
-      return false;
-    }
-    if (projection?.ok !== true && !projection?.journalInstead) return false;
-    await ports.attempts.recordTerminal({
-      commonDir: ctx.commonDir,
-      item: ctx.item,
-      token: ctx.token,
-      outcome: { ...outcome, trackerProjection: 'complete' },
-      now: ports.now(),
-    });
-    return true;
-  };
   let acquisitionProjection;
   try {
     acquisitionProjection = await projectComment('acquired');
@@ -364,6 +373,13 @@ export const runAttempt = async (ctx, ports) => {
   }
 
   const session = await runSession(ctx, { ...ports, before });
+  return finishSession(ctx, ports, session);
+};
+
+/** Records how a session of an attempt ended. */
+export const finishSession = async (ctx, ports, session) => {
+  const { retainTerminal, projectTerminal } = terminalWriters(ctx, ports);
+
   if (session.cleared === false) {
     await retainTerminal(session.outcome);
     return session.result;
@@ -530,7 +546,7 @@ export const reconcileRunner = async (
         retainedTerminal = true;
         continue;
       }
-      if (record.terminal.outcome?.outcome === 'completed' && record.terminalJournaled === true) {
+      if (isKept(record) && record.terminalJournaled === true) {
         const gateRound = gateRoundOf(record.gate, isAlive);
         if (gateRound === 'unclear') return { stop: true };
         if (gateRound === 'interrupted') {
@@ -629,17 +645,24 @@ const waitFor = (child) =>
 
 const runChild = (command, args, options = {}) => waitFor(spawn(command, args, options));
 
+/** One attempt may end once per session; an event without `session` is the first one's. */
 const journalPort = (runDir) => ({
   recordEvent: (entry) => recordEvent({ runDir, ...entry, now: new Date().toISOString() }),
-  hasTerminal: (token) =>
-    readRun({ runDir }).events.some((event) => event.kind === 'attempt-terminal' && event.data?.token === token),
-  appendTerminal: ({ token, item, terminal }) =>
+  hasTerminal: (token, session = 1) =>
+    readRun({ runDir }).events.some(
+      (event) =>
+        event.kind === 'attempt-terminal' &&
+        event.data?.token === token &&
+        (Number.isInteger(event.data?.session) ? event.data.session : 1) === session,
+    ),
+  appendTerminal: ({ token, item, terminal, session = 1 }) =>
     recordEvent({
       runDir,
       kind: 'attempt-terminal',
       data: {
         token,
         item,
+        session,
         ...(typeof terminal.outcome === 'object' ? terminal.outcome : { outcome: terminal.outcome }),
       },
       now: new Date().toISOString(),
@@ -677,7 +700,7 @@ const reconcileNativeUnattended = async (record) => {
   let ownedReceipt;
   try {
     ownedReceipt = readRun({ runDir: intent.runDir }).events.find(
-      (event) => event.kind === 'check-result' && event.data?.name === `runner-${record.token}`,
+      (event) => event.kind === 'check-result' && event.data?.name === checkNameOf(record),
     )?.data;
   } catch {
     return { verdict: 'hold' };
@@ -736,7 +759,7 @@ const nativeHandBackProof = async (record, commonDir, { root, ticket, adapterNam
   let worktree;
   try {
     checkResult = readRun({ runDir: record.flagIntent.runDir }).events.find(
-      (event) => event.kind === 'check-result' && event.data?.name === `runner-${record.token}`,
+      (event) => event.kind === 'check-result' && event.data?.name === checkNameOf(record),
     )?.data;
     worktree = realpathSync(record.worktree);
   } catch {
@@ -760,7 +783,7 @@ const nativeHandBackProof = async (record, commonDir, { root, ticket, adapterNam
       (record.terminal?.outcome?.outcome === 'hold' &&
         record.terminal?.outcome?.reason === 'found-reaped' &&
         record.terminal?.outcome?.stopClass === 'found-reaped') ||
-      (record.terminal?.outcome?.outcome === 'completed' && record.terminalJournaled === true)
+      (isKept(record) && record.terminalJournaled === true)
     )
   ) return null;
 
@@ -1201,7 +1224,6 @@ const runCliAttempt = async ({
   const promptFile = join(attemptDir, 'runner-prompt.txt');
   writeFileSync(promptFile, prompt, { encoding: 'utf8', mode: 0o600 });
   chmodSync(promptFile, 0o600);
-  const effectStarted = client.effectStarted(config, attemptDir);
   const git = (args, options = {}) => {
     if (args[0] === 'worktree' && args[1] === 'add') {
       // `ctx.baseSha` came from the `ls-remote` snapshot above, which reads
@@ -1232,69 +1254,115 @@ const runCliAttempt = async ({
   // `test/template/runner-cli.test.ts` (absent in a generated rig) › "the
   // check-run wrapper and the claude-dispatch wrapper receive only the
   // allowlisted environment".
-  const flagEnv = minimalChildEnv({ CLAUDE_PROJECT_DIR: worktree, RIG_RUN_DIR: attemptDir });
-  const child = {
-    run: (command, args, options = {}) => {
-      if (command === 'node' && args.includes('duplicate-work.mjs')) {
-        return runChild(
+  // One set per session: `sessionDir` holds its own check results.
+  const makeSessionPorts = ({ sessionDir, promptFile: sessionPromptFile, checkName }) => {
+    const sessionFlagEnv = minimalChildEnv({ CLAUDE_PROJECT_DIR: worktree, RIG_RUN_DIR: sessionDir });
+    const sessionChild = {
+      run: (command, args, options = {}) => {
+        if (command === 'node' && args.includes('duplicate-work.mjs')) {
+          return runChild(
+            process.execPath,
+            [fileURLToPath(new URL('../duplicate-work.mjs', import.meta.url)), '--ticket', ticket.id],
+            { cwd: root, env: options.env, stdio: 'ignore' },
+          );
+        }
+        if (command !== 'check-run') throw new Error(`unsupported runner child: ${command}`);
+        // `config.mjs` refuses `claudeTokenFile` with any harness but claude, so
+        // `--token-stdin` never reaches another client.
+        const spawned = spawn(
           process.execPath,
-          [fileURLToPath(new URL('../duplicate-work.mjs', import.meta.url)), '--ticket', ticket.id],
-          { cwd: root, env: options.env, stdio: 'ignore' },
+          [
+            fileURLToPath(new URL('../check-run.mjs', import.meta.url)),
+            '--name',
+            checkName,
+            '--timeout',
+            String(config.timeoutS),
+            '--grace',
+            String(config.graceS),
+            '--',
+            process.execPath,
+            fileURLToPath(new URL(client.dispatchScript, import.meta.url)),
+            'exec',
+            ...(typeof claudeToken === 'string' ? ['--token-stdin'] : []),
+            '--attempt-dir',
+            sessionDir,
+            '--config',
+            configPath,
+            '--prompt-file',
+            sessionPromptFile,
+          ],
+          {
+            cwd: worktree,
+            env: sessionFlagEnv,
+            stdio: typeof claudeToken === 'string' ? ['pipe', 'inherit', 'inherit'] : 'inherit',
+          },
         );
-      }
-      if (command !== 'check-run') throw new Error(`unsupported runner child: ${command}`);
-      // `config.mjs` refuses `claudeTokenFile` with any harness but claude, so
-      // `--token-stdin` never reaches another client.
-      const spawned = spawn(
-        process.execPath,
-        [
-          fileURLToPath(new URL('../check-run.mjs', import.meta.url)),
-          '--name',
-          `runner-${token}`,
-          '--timeout',
-          String(config.timeoutS),
-          '--grace',
-          String(config.graceS),
-          '--',
-          process.execPath,
-          fileURLToPath(new URL(client.dispatchScript, import.meta.url)),
-          'exec',
-          ...(typeof claudeToken === 'string' ? ['--token-stdin'] : []),
-          '--attempt-dir',
-          attemptDir,
-          '--config',
-          configPath,
-          '--prompt-file',
-          promptFile,
-        ],
-        {
-          cwd: worktree,
-          env: flagEnv,
-          stdio: typeof claudeToken === 'string' ? ['pipe', 'inherit', 'inherit'] : 'inherit',
-        },
-      );
-      if (typeof claudeToken === 'string' && spawned.stdin) {
-        spawned.stdin.on('error', () => {});
-        spawned.stdin.end(claudeToken);
-      }
-      return Promise.resolve(spawned);
-    },
-    wait: async (spawned) => {
-      await waitFor(spawned);
-      return (
-        readRun({ runDir: attemptDir }).events.find(
-          (event) => event.kind === 'check-result' && event.data?.name === `runner-${token}`,
-        )?.data ?? null
-      );
-    },
-    detachedLiveness: () => 'unknown',
-    interrupt: (spawned) => {
-      try {
-        process.kill(spawned.pid, 'SIGINT');
-      } catch (error) {
-        if (error?.code !== 'ESRCH') throw error;
-      }
-    },
+        if (typeof claudeToken === 'string' && spawned.stdin) {
+          spawned.stdin.on('error', () => {});
+          spawned.stdin.end(claudeToken);
+        }
+        return Promise.resolve(spawned);
+      },
+      wait: async (spawned) => {
+        await waitFor(spawned);
+        return (
+          readRun({ runDir: sessionDir }).events.find(
+            (event) => event.kind === 'check-result' && event.data?.name === checkName,
+          )?.data ?? null
+        );
+      },
+      detachedLiveness: () => 'unknown',
+      interrupt: (spawned) => {
+        try {
+          process.kill(spawned.pid, 'SIGINT');
+        } catch (error) {
+          if (error?.code !== 'ESRCH') throw error;
+        }
+      },
+    };
+    const sessionChecks = {
+      runOutsideChecks: (verifiedHead) => {
+        const journalEvents = () => {
+          const run = readRun({ runDir: sessionDir });
+          return [...run.decisions, ...run.events];
+        };
+        // RP-619 P8: the worktree-HEAD match below compares against the SAME
+        // head the diff check already verified, never a second fresh read of
+        // origin that a race on the shared branch could move out from under
+        // this call.
+        const pushedHead =
+          typeof verifiedHead === 'string' && verifiedHead !== ''
+            ? verifiedHead
+            : (originSnapshot(root, defaultBranch).refs[branch] ?? '');
+        return runOutsideChecks({
+          git,
+          spawn: (argv, options) => runChild(argv[0], argv.slice(1), options),
+          readCheckCursor: () => Math.max(0, ...journalEvents().map((event) => event.seq)),
+          readCheckResult: ({ name, afterSeq }) =>
+            journalEvents().find(
+              (event) => event.kind === 'check-result' && event.data?.name === name && event.seq > afterSeq,
+            ) ?? null,
+          worktree,
+          baseSha: ctx.baseSha,
+          pushedHead,
+          checkRun: fileURLToPath(new URL('../check-run.mjs', import.meta.url)),
+          attemptDir: sessionDir,
+          timeoutS: config.checkTimeoutS,
+          graceS: config.graceS,
+        });
+      },
+    };
+    return {
+      child: sessionChild,
+      checks: sessionChecks,
+      unattended: {
+        read: () => readUnattended(sessionFlagEnv),
+        write: (entry) => writeUnattended(entry, sessionFlagEnv),
+        clear: () => clearUnattended(sessionFlagEnv),
+      },
+      readDigest: () => JSON.parse(readFileSync(join(sessionDir, 'session-digest.json'), 'utf8')),
+      effectStarted: client.effectStarted(config, sessionDir),
+    };
   };
   const observer = {
     snapshot: () => originSnapshot(root, defaultBranch),
@@ -1344,38 +1412,6 @@ const runCliAttempt = async ({
           oldSha: before.defaultSha,
           newSha: after.defaultSha,
         }),
-      });
-    },
-  };
-  const checks = {
-    runOutsideChecks: (verifiedHead) => {
-      const journalEvents = () => {
-        const run = readRun({ runDir: attemptDir });
-        return [...run.decisions, ...run.events];
-      };
-      // RP-619 P8: the worktree-HEAD match below compares against the SAME
-      // head the diff check already verified, never a second fresh read of
-      // origin that a race on the shared branch could move out from under
-      // this call.
-      const pushedHead =
-        typeof verifiedHead === 'string' && verifiedHead !== ''
-          ? verifiedHead
-          : (originSnapshot(root, defaultBranch).refs[branch] ?? '');
-      return runOutsideChecks({
-        git,
-        spawn: (argv, options) => runChild(argv[0], argv.slice(1), options),
-        readCheckCursor: () => Math.max(0, ...journalEvents().map((event) => event.seq)),
-        readCheckResult: ({ name, afterSeq }) =>
-          journalEvents().find(
-            (event) => event.kind === 'check-result' && event.data?.name === name && event.seq > afterSeq,
-          ) ?? null,
-        worktree,
-        baseSha: ctx.baseSha,
-        pushedHead,
-        checkRun: fileURLToPath(new URL('../check-run.mjs', import.meta.url)),
-        attemptDir,
-        timeoutS: config.checkTimeoutS,
-        graceS: config.graceS,
       });
     },
   };
@@ -1451,22 +1487,15 @@ const runCliAttempt = async ({
     return { ok: true, head: expectedHead };
   };
 
-  const result = await runAttempt(ctx, {
-    child,
+  const attemptPorts = {
     git,
     adapter: {
       comment: (commentTicket, body, options = {}) =>
         queueAdapter.comment(commentTicket, body, { ...queueOptions, ...options }),
     },
     attempts,
-    unattended: {
-      read: () => readUnattended(flagEnv),
-      write: (entry) => writeUnattended(entry, flagEnv),
-      clear: () => clearUnattended(flagEnv),
-    },
     realpath: realpathSync,
     observer,
-    checks,
     // RP-619 P4: re-derived fresh on every call (never cached), and
     // compared against the ONE snapshot `runCli` took at CLI start — see
     // the block above `runCliAttempt` for the full rationale and the tests
@@ -1485,28 +1514,76 @@ const runCliAttempt = async ({
         tokenValues: [claudeToken, opencodeKey].filter((value) => typeof value === 'string'),
       }),
     verifyAttemptDiff: verifyAttemptDiffPort,
-    readDigest: () => JSON.parse(readFileSync(join(attemptDir, 'session-digest.json'), 'utf8')),
-    effectStarted,
     journal,
     now: () => new Date().toISOString(),
     env: withoutGitLocation(),
+  };
+  const result = await runAttempt(ctx, {
+    ...attemptPorts,
+    ...makeSessionPorts({ sessionDir: attemptDir, promptFile, checkName: checkNameOf({ token }) }),
   });
 
   if (config.gate?.enabled !== true || result.outcome !== 'completed' || result.stop) return result;
-  const gated = await gateAttempt(
-    {
-      item: ticket.id, itemText: ticket.body ?? ticket.title, branch, worktree, attemptDir,
-      defaultBranch, configPath, config, head: result.verifiedHead,
-    },
-    {
-      brakeIsOn,
-      git: (args, cwd) => gitResult(args, cwd, { timeoutMs: GIT_CHILD_TIMEOUT_MS }),
-      runGateRound,
-      recordGate: (gate) => attempts.recordGate({ commonDir, item: ticket.id, token, gate }),
-      recordEvent: ({ kind, data }) => journal.recordEvent({ kind, data: { token, ...data } }),
-    },
-  );
-  return { ...result, stop: gated.stop };
+
+  const itemText = ticket.body ?? ticket.title;
+  const gateCtx = { item: ticket.id, itemText, branch, worktree, attemptDir, defaultBranch, configPath, config };
+  const gatePorts = {
+    brakeIsOn,
+    git: (args, cwd) => gitResult(args, cwd, { timeoutMs: GIT_CHILD_TIMEOUT_MS }),
+    runGateRound,
+    verifyScripts: attemptPorts.verifyScripts,
+    recordGate: (gate) => attempts.recordGate({ commonDir, item: ticket.id, token, gate }),
+    recordEvent: ({ kind, data }) => journal.recordEvent({ kind, data: { token, ...data } }),
+  };
+
+  const runRound = async ({ head }) => {
+    let answer = null;
+    const gated = await gateAttempt(
+      { ...gateCtx, head },
+      { ...gatePorts, onAnswer: (value) => { answer = value; } },
+    );
+    return { stop: gated.stop, answer };
+  };
+
+  const mayContinue = async () => {
+    const preStop = await preAttemptStop(
+      { candidates: 1 },
+      { brakeIsOn, readRunState: () => readStateForSelection(runDir), stopConditionOf },
+    );
+    return !preStop;
+  };
+
+  const buildFixPrompt = (blockers) => client.buildPrompt(itemText, branch, blockers);
+
+  const recordHold = ({ reason, head: holdHead, round }) =>
+    recordGateOutcome(
+      { item: ticket.id, head: holdHead },
+      { recordGate: gatePorts.recordGate, recordEvent: gatePorts.recordEvent },
+      { result: 'hold', reason, round },
+    );
+
+  // One more session of the same attempt, with its own directory.
+  const runFix = async ({ prompt, number }) => {
+    const fixDir = join(attemptDir, `fix-${number}`);
+    mkdirSync(fixDir, { recursive: true });
+    const fixPromptFile = join(fixDir, 'runner-prompt.txt');
+    writeFileSync(fixPromptFile, prompt, { encoding: 'utf8', mode: 0o600 });
+    chmodSync(fixPromptFile, 0o600);
+    const before = await observer.snapshot();
+    // Last, so a failure above leaves the finished session's record as it was.
+    const reopened = attempts.reopen({ commonDir, item: ticket.id, token });
+    const fixPorts = {
+      ...attemptPorts,
+      ...makeSessionPorts({ sessionDir: fixDir, promptFile: fixPromptFile, checkName: checkNameOf(reopened) }),
+    };
+    const fixCtx = { ...ctx, runDir: fixDir, attemptDir: fixDir };
+    const session = await runSession(fixCtx, { ...fixPorts, before });
+    return finishSession(fixCtx, fixPorts, session);
+  };
+
+  const looped = await gateLoop({ head: result.verifiedHead, itemText, branch }, { runRound, mayContinue, buildFixPrompt, runFix, recordHold });
+  if (looped.error) process.stderr.write(`gate loop stopped: ${sanitizeDiagnostic(looped.error.message)}\n`);
+  return { ...result, stop: looped.stop };
 };
 
 const runCli = async () => {
@@ -1625,7 +1702,7 @@ const runCli = async () => {
       .filter(
         (record) =>
           record.terminal?.outcome?.stopClass === 'found-reaped' ||
-          (record.terminal?.outcome?.outcome === 'completed' && record.terminalJournaled === true),
+          (isKept(record) && record.terminalJournaled === true),
       )
       .map((record) => record.item),
   );

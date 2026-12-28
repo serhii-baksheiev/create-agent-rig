@@ -13,21 +13,28 @@ const roundError = (error) => ({
   result: 'hold', reason: 'gate-round-error', message: sanitizeDiagnostic(error?.message),
 });
 
+/** Writes one gate answer to the attempt record and the journal. */
+export const recordGateOutcome = async ({ item, head }, { recordGate, recordEvent }, answer, runDir = null) => {
+  const { result, reason, round = null } = answer;
+  const gate = { round, head: isCommitId(head) ? head : null, result, reason, runDir };
+  if (runDir !== null) writeFileSync(join(runDir, 'result.json'), JSON.stringify(answer));
+  recordGate(gate);
+  await recordEvent({ kind: 'gate-terminal', data: { item, ...gate } });
+};
+
 export const gateAttempt = async (
   { item, itemText, branch, worktree, attemptDir, defaultBranch, configPath, config, head },
-  { brakeIsOn, git, runGateRound, recordGate, recordEvent },
+  { brakeIsOn, git, runGateRound, verifyScripts, recordGate, recordEvent, onAnswer },
 ) => {
+  // `onAnswer` gets the round's full answer once it is on record.
   const finish = async (answer, runDir = null) => {
-    const { result, reason, round = null, stop } = answer;
-    const gate = { round, head: isCommitId(head) ? head : null, result, reason, runDir };
     try {
-      if (runDir !== null) writeFileSync(join(runDir, 'result.json'), JSON.stringify(answer));
-      recordGate(gate);
-      await recordEvent({ kind: 'gate-terminal', data: { item, ...gate } });
+      await recordGateOutcome({ item, head }, { recordGate, recordEvent }, answer, runDir);
     } catch {
       return { stop: true };
     }
-    return { stop: stop === true };
+    onAnswer?.(answer);
+    return { stop: answer.stop === true };
   };
   const hold = (reason) => finish({ result: 'hold', reason });
 
@@ -71,6 +78,10 @@ export const gateAttempt = async (
     });
   } catch (error) {
     answer = roundError(error);
+  }
+  // A reviewer ran with no unattended flag; whatever the runner starts next must be unchanged.
+  if (answer.stop !== true && !verifyScripts().ok) {
+    answer = { ...answer, result: 'hold', reason: 'runner-scripts-changed', stop: true };
   }
   return finish(answer, runDir);
 };

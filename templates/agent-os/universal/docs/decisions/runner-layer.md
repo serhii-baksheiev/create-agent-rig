@@ -223,8 +223,15 @@ attempt that completed, in the attempt's worktree. The result goes into the
 attempt record and the journal; no pull request is opened —
 `test/template/runner-gate-wiring.test.ts` (absent in a generated rig) ›
 "a ship is recorded the same way, with no pull request opened and no merge call made".
+A HOLD from a reviewer starts one more session of the same attempt, with the
+findings as its task, and then the next round — the same file ›
+"HOLD then SHIP runs exactly one fix session, counts two rounds for the branch, and ends with gate.result ship, terminal completed".
+The last allowed round starts none — `test/template/runner-gate-loop.test.ts`
+(absent in a generated rig) ›
+"rounds on H0, H1, H2; fixes H0->H1 and H1->H2; the third hold (3 of 3) ends it with the second fix's result".
 An item from `PLAN.md` never gets past revalidation, because its line is gone
-from the finished branch — the same file ›
+from the finished branch — `test/template/runner-gate-wiring.test.ts` (absent
+in a generated rig) ›
 "a PLAN.md item holds with a named reason before any reviewer starts".
 
 If the runner dies during that round, its next start closes the round as

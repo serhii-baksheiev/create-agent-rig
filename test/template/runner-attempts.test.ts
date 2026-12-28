@@ -711,3 +711,327 @@ describe('recordGate', () => {
     expect(readRecord(commonDir, 'IT-9').status).not.toBe('ok');
   });
 });
+
+describe('attempts.reopen — ready for a second session, in one write', () => {
+  const base = {
+    item: 'IT-20',
+    token: 'tok-1',
+    baseSha: 'x',
+    branch: 'runner/x',
+    worktree: '/tmp/x',
+    now: '2026-01-01T00:00:00.000Z',
+  };
+  const gate = { round: { number: 1, max: 3 }, result: 'hold', reason: 'reviewer-hold' };
+
+  /** A fully completed, journaled first-session record — every field reopen must touch. */
+  const completedRecord = async (commonDir: string) => {
+    const {
+      acquire,
+      recordEffectStarted,
+      register,
+      recordFlagIntent,
+      recordGate,
+      recordTerminal,
+      reconcileTerminal,
+    } = await load();
+    acquire({ commonDir, ...base });
+    recordEffectStarted({
+      commonDir,
+      item: base.item,
+      effectStarted: { token: base.token, harness: 'claude' },
+    });
+    register({
+      commonDir,
+      item: base.item,
+      token: base.token,
+      checkRunPid: 111,
+      startTime: base.now,
+    });
+    recordFlagIntent({
+      commonDir,
+      item: base.item,
+      token: base.token,
+      flagIntent: { item: base.item, runDir: '/r', allow: [] },
+    });
+    recordGate({ commonDir, item: base.item, token: base.token, gate });
+    recordTerminal({
+      commonDir,
+      item: base.item,
+      token: base.token,
+      outcome: { outcome: 'completed' },
+      now: '2026-01-01T01:00:00.000Z',
+    });
+    const journaled = new Set<string>();
+    await reconcileTerminal({
+      commonDir,
+      item: base.item,
+      journal: {
+        hasTerminal: async (token: string) => journaled.has(token),
+        appendTerminal: async ({ token }: { token: string }) => {
+          journaled.add(token);
+        },
+      },
+      afterStep: () => {},
+    });
+  };
+
+  it('clears terminal, terminalJournaled, registration, effectStarted and flagIntent; raises an absent session to 2; keeps everything else, including gate', async () => {
+    const { readRecord, reopen } = await load();
+    const commonDir = await newStore();
+    await completedRecord(commonDir);
+    const before = readRecord(commonDir, base.item).record as Record<string, unknown>;
+    expect(before).toMatchObject({
+      terminal: { outcome: { outcome: 'completed' } },
+      terminalJournaled: true,
+      registration: { checkRunPid: 111 },
+      effectStarted: { token: base.token },
+      flagIntent: { item: base.item },
+      gate,
+    });
+    expect(before.session).toBeUndefined();
+
+    reopen({ commonDir, item: base.item, token: base.token });
+
+    const after = readRecord(commonDir, base.item).record;
+    expect(after).toEqual({
+      item: base.item,
+      token: base.token,
+      baseSha: base.baseSha,
+      branch: base.branch,
+      worktree: base.worktree,
+      acquiredAt: base.now,
+      gate,
+      session: 2,
+    });
+  });
+
+  it('an already-reopened record (session: 2) raises to session: 3 on a second reopen', async () => {
+    const { acquire, recordTerminal, reopen, readRecord } = await load();
+    const commonDir = await newStore();
+    acquire({ commonDir, ...base });
+    recordTerminal({
+      commonDir,
+      item: base.item,
+      token: base.token,
+      outcome: { outcome: 'completed' },
+      now: base.now,
+    });
+    reopen({ commonDir, item: base.item, token: base.token });
+    expect(readRecord(commonDir, base.item).record!.session).toBe(2);
+
+    recordTerminal({
+      commonDir,
+      item: base.item,
+      token: base.token,
+      outcome: { outcome: 'completed' },
+      now: base.now,
+    });
+    reopen({ commonDir, item: base.item, token: base.token });
+
+    expect(readRecord(commonDir, base.item).record!.session).toBe(3);
+  });
+
+  it('a wrong token throws and changes nothing', async () => {
+    const { acquire, recordTerminal, reopen, readRecord } = await load();
+    const commonDir = await newStore();
+    acquire({ commonDir, ...base });
+    recordTerminal({
+      commonDir,
+      item: base.item,
+      token: base.token,
+      outcome: { outcome: 'completed' },
+      now: base.now,
+    });
+    const before = readRecord(commonDir, base.item).record;
+
+    expect(() => reopen({ commonDir, item: base.item, token: 'wrong-token' })).toThrow(
+      'cannot reopen IT-20: token mismatch',
+    );
+    expect(readRecord(commonDir, base.item).record).toEqual(before);
+  });
+
+  it('an absent record throws and creates none', async () => {
+    const { reopen, readRecord } = await load();
+    const commonDir = await newStore();
+
+    expect(() => reopen({ commonDir, item: base.item, token: base.token })).toThrow(
+      'cannot reopen IT-20: no readable record',
+    );
+    expect(readRecord(commonDir, base.item).status).not.toBe('ok');
+  });
+
+  it('a record whose terminal outcome is not completed throws and changes nothing', async () => {
+    const { acquire, recordTerminal, reopen, readRecord } = await load();
+    const commonDir = await newStore();
+    acquire({ commonDir, ...base });
+    recordTerminal({
+      commonDir,
+      item: base.item,
+      token: base.token,
+      outcome: { outcome: 'hold', reason: 'checks-failed' },
+      now: base.now,
+    });
+    const before = readRecord(commonDir, base.item).record;
+
+    expect(() => reopen({ commonDir, item: base.item, token: base.token })).toThrow(
+      'cannot reopen IT-20: its session did not complete',
+    );
+    expect(readRecord(commonDir, base.item).record).toEqual(before);
+  });
+
+  it('a record with no terminal at all throws and changes nothing', async () => {
+    const { acquire, reopen, readRecord } = await load();
+    const commonDir = await newStore();
+    acquire({ commonDir, ...base });
+    const before = readRecord(commonDir, base.item).record;
+
+    expect(() => reopen({ commonDir, item: base.item, token: base.token })).toThrow(
+      'cannot reopen IT-20: its session did not complete',
+    );
+    expect(readRecord(commonDir, base.item).record).toEqual(before);
+  });
+
+  it('after reopen, reconcile answers hold (nothing registered), exactly as it would for a first session', async () => {
+    const { reconcile, readRecord } = await load();
+    const commonDir = await newStore();
+    await completedRecord(commonDir);
+    const { reopen } = await load();
+    reopen({ commonDir, item: base.item, token: base.token });
+
+    const result = reconcile({
+      commonDir,
+      item: base.item,
+      now: '2026-01-02T00:00:00.000Z',
+      isAlive: () => false,
+    });
+
+    expect(result).toEqual({
+      verdict: 'hold',
+      reason:
+        'effect-started with no registration recorded — a missing registration is not evidence of safety',
+    });
+    expect(readRecord(commonDir, base.item).record).not.toHaveProperty('registration');
+  });
+});
+
+describe('reconcileTerminal — hasTerminal must tell sessions apart across a reopen', () => {
+  const base = {
+    item: 'IT-21',
+    token: 'tok-reused',
+    baseSha: 'x',
+    branch: 'runner/x',
+    worktree: '/tmp/x',
+    now: '2026-01-01T00:00:00.000Z',
+  };
+
+  /** Keyed by token and session. */
+  const sessionAwareJournal = () => {
+    const journaled = new Set<string>();
+    const appendCalls: Array<{ token: string; session: number }> = [];
+    return {
+      journal: {
+        hasTerminal: async (token: string, session: number) => journaled.has(`${token}:${session}`),
+        appendTerminal: async ({ token, session }: { token: string; session: number }) => {
+          journaled.add(`${token}:${session}`);
+          appendCalls.push({ token, session });
+        },
+      },
+      appendCalls,
+    };
+  };
+
+  it("a second session of the same token is journalled again — reconcileTerminal passes the record's own session to hasTerminal/appendTerminal", async () => {
+    const { acquire, recordTerminal, reconcileTerminal, reopen } = await load();
+    const commonDir = await newStore();
+    acquire({ commonDir, ...base });
+    recordTerminal({
+      commonDir,
+      item: base.item,
+      token: base.token,
+      outcome: { outcome: 'completed' },
+      now: base.now,
+    });
+    const { journal, appendCalls } = sessionAwareJournal();
+    await reconcileTerminal({ commonDir, item: base.item, journal, afterStep: () => {} });
+    expect(appendCalls).toEqual([{ token: base.token, session: 1 }]);
+
+    reopen({ commonDir, item: base.item, token: base.token });
+    recordTerminal({
+      commonDir,
+      item: base.item,
+      token: base.token,
+      outcome: { outcome: 'completed' },
+      now: base.now,
+    });
+    await reconcileTerminal({ commonDir, item: base.item, journal, afterStep: () => {} });
+
+    expect(appendCalls).toEqual([
+      { token: base.token, session: 1 },
+      { token: base.token, session: 2 },
+    ]);
+  });
+
+  it('a repeated reconcile of the SAME session still journals it only once', async () => {
+    const { acquire, recordTerminal, reconcileTerminal } = await load();
+    const commonDir = await newStore();
+    acquire({ commonDir, ...base });
+    recordTerminal({
+      commonDir,
+      item: base.item,
+      token: base.token,
+      outcome: { outcome: 'completed' },
+      now: base.now,
+    });
+    const { journal, appendCalls } = sessionAwareJournal();
+    await reconcileTerminal({ commonDir, item: base.item, journal, afterStep: () => {} });
+    await reconcileTerminal({ commonDir, item: base.item, journal, afterStep: () => {} });
+
+    expect(appendCalls).toHaveLength(1);
+    expect(appendCalls[0]!.token).toBe(base.token);
+  });
+});
+
+it.each([
+  [{ token: 't' }, 'runner-t'],
+  [{ token: 't', session: 1 }, 'runner-t'],
+  [{ token: 't', session: 2 }, 'runner-t-fix-1'],
+  [{ token: 't', session: 3 }, 'runner-t-fix-2'],
+])('%j is checked under the name %s', async (record, name) => {
+  const { checkNameOf } = (await load()) as unknown as { checkNameOf: (r: object) => string };
+  expect(checkNameOf(record)).toBe(name);
+});
+
+describe('what stays on record after a fix session', () => {
+  const ended = async (sessions: number, outcome: string) => {
+    const attempts = await load();
+    const commonDir = await newStore();
+    const key = { commonDir, item: 'IT-22', token: 'tok-22' };
+    attempts.acquire({ ...key, baseSha: 'x', branch: 'b', worktree: '/w', now: 'n' });
+    for (let session = 1; session <= sessions; session += 1) {
+      if (session > 1) attempts.reopen(key);
+      const last = session === sessions;
+      attempts.recordTerminal({
+        ...key,
+        outcome: { outcome: last ? outcome : 'completed' },
+        now: 'n',
+      });
+    }
+    const journal = { hasTerminal: async () => false, appendTerminal: async () => {} };
+    await attempts.reconcileTerminal({ commonDir, item: key.item, journal, afterStep: () => {} });
+    return attempts.readRecord(commonDir, key.item);
+  };
+
+  it.each([
+    [1, 'completed', true],
+    [1, 'hold', false],
+    [1, 'interrupted', false],
+    [2, 'completed', true],
+    [2, 'hold', true],
+    [2, 'interrupted', false],
+    [3, 'hold', true],
+  ])('session %i that ends as %s: kept is %s', async (sessions, outcome, kept) => {
+    const read = await ended(sessions, outcome);
+    expect(read.status).toBe(kept ? 'ok' : 'absent');
+    if (kept) expect(read.record!.terminalJournaled).toBe(true);
+  });
+});

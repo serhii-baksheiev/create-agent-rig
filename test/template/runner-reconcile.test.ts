@@ -719,6 +719,34 @@ describe('RP-619 G16 — startup reconciliation', () => {
 });
 
 describe("RP-685 round 2 — the startup-recovery interrupted terminal carries the record's own flag-intent allow list", () => {
+  it('a held fix session on record is left for hand-back and stops no later start', async () => {
+    const [{ reconcileRunner }, attempts] = await Promise.all([loadRunner(), loadAttempts()]);
+    const commonDir = await realpath(await mkdtemp(path.join(tmpdir(), 'runner-reconcile-fix-')));
+    const key = { commonDir, item: 'fix-held', token: 'tok-fix' };
+    try {
+      attempts.acquire({ ...key, baseSha: 'b', branch: 'b', worktree: '/w', now: 'n' });
+      attempts.recordTerminal({ ...key, outcome: { outcome: 'completed' }, now: 'n' });
+      attempts.reopen(key);
+      attempts.recordTerminal({ ...key, outcome: { outcome: 'hold', reason: 'x' }, now: 'n' });
+      const journal = { hasTerminal: () => false, appendTerminal: async () => {} };
+      await attempts.reconcileTerminal({ ...key, journal, afterStep: () => {} });
+      const before = attempts.listRecords({ commonDir });
+      const never = () => {
+        throw new Error('a settled record needs no further look');
+      };
+
+      expect(
+        await reconcileRunner(
+          { commonDir },
+          { attempts, journal: { recordEvent: never }, isAlive: never, reconcileUnattended: never },
+        ),
+      ).toEqual({ stop: false });
+      expect(attempts.listRecords({ commonDir })).toEqual(before);
+    } finally {
+      await removeFixture(commonDir);
+    }
+  });
+
   it('sources the interrupted terminal allow list from the attempt record\u2019s own flag intent, since no ctx exists at startup', async () => {
     const [{ reconcileRunner }, attempts] = await Promise.all([loadRunner(), loadAttempts()]);
     const commonDir = await realpath(await mkdtemp(path.join(tmpdir(), 'runner-reconcile-allow-')));

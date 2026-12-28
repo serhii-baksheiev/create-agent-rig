@@ -3,9 +3,9 @@ import { chmod, cp, mkdir, mkdtemp, readFile, readdir, stat, writeFile } from 'n
 import { realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, onTestFinished } from 'vitest';
 import { gitEnv } from '../../packages/cli/src/lib/git-env.js';
 import { onlyOnDarwin, skipUnless } from '../helpers/env.js';
 import { removeFixture } from '../helpers/remove-fixture.js';
@@ -19,6 +19,17 @@ import { stubCommand } from '../helpers/stub-command.js';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const universal = path.join(repoRoot, 'templates', 'agent-os', 'universal');
+
+const { gateRoundsFor } = (await import(
+  pathToFileURL(path.join(universal, '.claude', 'scripts', 'queue', 'gate-rounds.mjs')).href
+)) as { gateRoundsFor: (input: { branch: string; projectRoot: string }) => number };
+const { clearUnattended, readUnattended, writeUnattended } = (await import(
+  pathToFileURL(path.join(universal, '.claude', 'scripts', 'unattended-flag.mjs')).href
+)) as {
+  readUnattended: (env?: NodeJS.ProcessEnv) => { on: boolean };
+  writeUnattended: (entry: object, env?: NodeJS.ProcessEnv) => void;
+  clearUnattended: (env?: NodeJS.ProcessEnv) => void;
+};
 
 const roots: string[] = [];
 afterEach(async () => {
@@ -130,6 +141,12 @@ const gateRunDirOf = (attemptDir: string, file: string): string => {
   return dir;
 };
 
+/** Every distinct directory under `attemptDir` holding its own `events.jsonl`. */
+const runDirsBelow = async (attemptDir: string): Promise<string[]> => {
+  const found = await journalEventsBelow(attemptDir);
+  return [...new Set(found.map(({ file }) => path.dirname(file)))];
+};
+
 /**
  * The lines of the fake `claude` binary every gate-wiring fixture writes.
  * `--agent <role>` on argv is a reviewer session; its absence is the attempt
@@ -151,6 +168,11 @@ const gateRunDirOf = (attemptDir: string, file: string): string => {
  * `promptSeenFile` (reviewer mode, optional): the raw prompt text received on
  * stdin, written verbatim — `B5` recovers the `base` the round used from it,
  * since nothing else journals that value.
+ *
+ * Without `--agent`, a prompt that lacks the PLAN.md sentence is a fix session:
+ * it runs `control.fixSession` (`changeFile` or `outOfScopeFile` is committed
+ * and pushed; neither means no change). `control.reviewerSequence` gives each
+ * reviewer launch the next verdict, and repeats the last one.
  *
  * `B5` advances the default branch from an independent clone of `origin`,
  * never from inside the attempt's own worktree: `attribution.mjs`'s
@@ -240,8 +262,22 @@ const claudeScriptSource = ({
   lines.push(
     "    const head = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();",
   );
-  lines.push("    const verdict = control.verdict === undefined ? 'SHIP' : control.verdict;");
-  lines.push('    const blockers = control.blockers === undefined ? [] : control.blockers;');
+  lines.push('    let verdict;');
+  lines.push('    if (Array.isArray(control.reviewerSequence)) {');
+  if (controlFile) {
+    lines.push(`      const countFile = ${JSON.stringify(controlFile)} + '.reviewer-seq-count';`);
+  } else {
+    lines.push("      const countFile = '';");
+  }
+  lines.push('      let n = 0;');
+  lines.push("      try { n = parseInt(readFileSync(countFile, 'utf8'), 10) || 0; } catch {}");
+  lines.push('      const idx = Math.min(n, control.reviewerSequence.length - 1);');
+  lines.push('      verdict = control.reviewerSequence[idx];');
+  lines.push('      try { writeFileSync(countFile, String(n + 1)); } catch {}');
+  lines.push('    } else {');
+  lines.push("      verdict = control.verdict === undefined ? 'SHIP' : control.verdict;");
+  lines.push('    }');
+  lines.push("    const blockers = verdict === 'SHIP' ? [] : (control.blockers ?? []);");
   lines.push(
     '    const verdictBlock = { gate: role, verdict: verdict, blockers: blockers, advisories: [], evidence: [], headSha: head };',
   );
@@ -260,16 +296,39 @@ const claudeScriptSource = ({
   );
   lines.push('  }');
   lines.push('} else {');
+  lines.push("  let attemptPrompt = '';");
+  lines.push("  try { attemptPrompt = readFileSync(0, 'utf8'); } catch {}");
+  lines.push('  let attemptControl = {};');
+  if (controlFile) {
+    lines.push(
+      `  try { attemptControl = JSON.parse(readFileSync(${JSON.stringify(controlFile)}, 'utf8')); } catch {}`,
+    );
+  }
+  lines.push(
+    "  const isFixSession = attemptPrompt.indexOf('remove only its selected line from PLAN.md') === -1;",
+  );
   lines.push(`  writeFileSync(${JSON.stringify(marker)}, 'called');`);
   lines.push(`  process.stdout.write(${JSON.stringify(FAKE_CLAUDE_STREAM)});`);
-  lines.push("  const plan = readFileSync('PLAN.md', 'utf8').split('\\n');");
-  lines.push('  const selected = plan.findIndex((line) => /\\[runner-owned\\]/i.test(line));');
-  lines.push('  if (selected >= 0) plan.splice(selected, 1);');
-  lines.push("  writeFileSync('PLAN.md', plan.join('\\n'));");
-  lines.push("  writeFileSync('runner-change.txt', 'completed\\n');");
-  lines.push("  execFileSync('git', ['add', 'PLAN.md', 'runner-change.txt']);");
-  lines.push("  execFileSync('git', ['commit', '-m', 'runner fixture']);");
-  lines.push("  execFileSync('git', ['push', 'origin', 'HEAD']);");
+  lines.push('  if (!isFixSession) {');
+  lines.push("    const plan = readFileSync('PLAN.md', 'utf8').split('\\n');");
+  lines.push('    const selected = plan.findIndex((line) => /\\[runner-owned\\]/i.test(line));');
+  lines.push('    if (selected >= 0) plan.splice(selected, 1);');
+  lines.push("    writeFileSync('PLAN.md', plan.join('\\n'));");
+  lines.push("    writeFileSync('runner-change.txt', 'completed\\n');");
+  lines.push("    execFileSync('git', ['add', 'PLAN.md', 'runner-change.txt']);");
+  lines.push("    execFileSync('git', ['commit', '-m', 'runner fixture']);");
+  lines.push("    execFileSync('git', ['push', 'origin', 'HEAD']);");
+  lines.push('  } else if (attemptControl.fixSession) {');
+  lines.push('    const fix = attemptControl.fixSession;');
+  lines.push('    if (fix.marker) writeFileSync(fix.marker, String(Date.now()));');
+  lines.push('    const changeFile = fix.changeFile || fix.outOfScopeFile || null;');
+  lines.push('    if (changeFile) {');
+  lines.push("      writeFileSync(changeFile, 'fixed\\n');");
+  lines.push("      execFileSync('git', ['add', changeFile]);");
+  lines.push("      execFileSync('git', ['commit', '-m', 'fix session change']);");
+  lines.push("      execFileSync('git', ['push', 'origin', 'HEAD']);");
+  lines.push('    }');
+  lines.push('  }');
   lines.push('}');
   lines.push('');
   return lines.join('\n');
@@ -1055,5 +1114,330 @@ describe('RP-620 — a runner that died during a gate round', () => {
     const handBackResult = await runHandBack(rig.root, rig.env, handBackRunDir);
     expect(handBackResult.code, `${handBackResult.stdout}\n${handBackResult.stderr}`).toBe(0);
     expect(await readAttemptRecord(rig.root)).toBeNull();
+  });
+});
+
+describe('RP-620 — a held round starts one fix session, then re-rounds the new head', () => {
+  it('HOLD then SHIP runs exactly one fix session, counts two rounds for the branch, and ends with gate.result ship, terminal completed', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    const rig = await fixture({ gate: { enabled: true }, stubRevalidate: true });
+    const controlFile = path.join(rig.root, 'gate-control.json');
+    const fixMarker = path.join(rig.root, 'fix-session-called');
+    const changeFile = 'fix-change.txt';
+    await writeFile(
+      controlFile,
+      JSON.stringify({
+        reviewerSequence: ['HOLD', 'SHIP'],
+        blockers: [{ rule: 'x', note: 'found by the fixture' }],
+        fixSession: { marker: fixMarker, changeFile },
+      }),
+      'utf8',
+    );
+    await installClaude(rig.bin, claudeScriptSource({ marker: rig.marker, controlFile }));
+
+    const result = await invokeWithGh(rig.root, rig.env, rig.bin);
+    expect(result.code, `${result.stdout}\n${result.stderr}`).toBe(0);
+
+    expect(await fileText(fixMarker), 'expected the fix session to have run').not.toBeNull();
+
+    const record = await readAttemptRecord(rig.root);
+    expect(record!.terminal).toMatchObject({ outcome: { outcome: 'completed' } });
+    const gate = record!.gate as Record<string, unknown>;
+    expect(gate.result).toBe('ship');
+
+    const branch = record!.branch as string;
+    expect(gateRoundsFor({ branch, projectRoot: rig.root })).toBe(2);
+  });
+
+  it('the fix session gets its own run directory under the attempt directory, its own check-run result, and the unattended flag is off afterwards', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    const rig = await fixture({ gate: { enabled: true }, stubRevalidate: true });
+    const controlFile = path.join(rig.root, 'gate-control.json');
+    const fixMarker = path.join(rig.root, 'fix-session-called');
+    const changeFile = 'fix-change.txt';
+    await writeFile(
+      controlFile,
+      JSON.stringify({
+        reviewerSequence: ['HOLD', 'SHIP'],
+        blockers: [{ rule: 'x', note: 'found by the fixture' }],
+        fixSession: { marker: fixMarker, changeFile },
+      }),
+      'utf8',
+    );
+    await installClaude(rig.bin, claudeScriptSource({ marker: rig.marker, controlFile }));
+
+    const result = await invokeWithGh(rig.root, rig.env, rig.bin);
+    expect(result.code, `${result.stdout}\n${result.stderr}`).toBe(0);
+
+    const attemptDir = await theOneAttemptTokenDir(rig.root, rig.runDir);
+    // Excludes `attemptDir` itself — the attempt session's own top-level
+    // journal, never a round's or a fix's own subdirectory.
+    const dirs = (await runDirsBelow(attemptDir)).filter((d) => d !== attemptDir);
+    for (const dir of dirs) expect(dir.startsWith(`${attemptDir}${path.sep}`)).toBe(true);
+
+    // A round's own directory is `<attemptDir>/gate/round-<id>` exactly — a
+    // reviewer's own launch nests one level deeper, under that same round
+    // directory (`.../round-<id>/reviews/<id>`), so matching on "contains
+    // /gate/" alone would wrongly count a reviewer launch as a second round.
+    const isRoundDir = (d: string) =>
+      path.basename(path.dirname(d)) === 'gate' && path.basename(d).startsWith('round-');
+    const roundDirs = dirs.filter(isRoundDir);
+    // Two gate rounds: round 1 (hold) and round 2 (ship).
+    expect(roundDirs).toHaveLength(2);
+
+    // A directory that sits inside neither round's own tree — the fix
+    // session's own, never a reviewer launch's.
+    const insideAnyRound = (d: string) => roundDirs.some((r) => d.startsWith(`${r}${path.sep}`));
+    const fixCandidateDirs = dirs.filter((d) => !isRoundDir(d) && !insideAnyRound(d));
+    expect(fixCandidateDirs.length).toBeGreaterThanOrEqual(1);
+
+    const found = await journalEventsBelow(attemptDir);
+    const fixCheckResult = found.find(
+      ({ file, event }) =>
+        fixCandidateDirs.includes(path.dirname(file)) && event.kind === 'check-result',
+    );
+    expect(
+      fixCheckResult,
+      'expected the fix session to have its own check-run result, outside both gate rounds',
+    ).toBeDefined();
+
+    expect(readUnattended(rig.env)).toEqual({ on: false });
+  });
+
+  it('a fix that pushes a file outside the item scope ends the attempt as hold with the scope reason, and starts no second round', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    const rig = await fixture({ gate: { enabled: true }, stubRevalidate: true });
+    // Narrow the declared scope to exactly what the FIRST session touches,
+    // so a file the FIX session pushes outside it is refused.
+    const runnerConfigPath = path.join(rig.root, '.claude', 'runner.json');
+    const configured = JSON.parse(await readFile(runnerConfigPath, 'utf8')) as Record<
+      string,
+      unknown
+    >;
+    (configured as { items: Record<string, unknown> }).items = {
+      'ship runner fixture': { scope: ['PLAN.md', 'runner-change.txt', 'baseline.txt'] },
+    };
+    await writeFile(runnerConfigPath, JSON.stringify(configured), 'utf8');
+    await run('git', ['-C', rig.root, 'add', '.claude/runner.json'], { env: gitEnv() });
+    await run('git', ['-C', rig.root, 'commit', '-qm', 'narrow scope'], { env: gitEnv() });
+    await run('git', ['-C', rig.root, 'push', 'origin', 'HEAD'], { env: gitEnv() });
+
+    const controlFile = path.join(rig.root, 'gate-control.json');
+    const fixMarker = path.join(rig.root, 'fix-session-called');
+    const outOfScopeFile = 'out-of-scope.txt';
+    await writeFile(
+      controlFile,
+      JSON.stringify({
+        reviewerSequence: ['HOLD', 'SHIP'],
+        blockers: [{ rule: 'x', note: 'found by the fixture' }],
+        fixSession: { marker: fixMarker, outOfScopeFile },
+      }),
+      'utf8',
+    );
+    await installClaude(rig.bin, claudeScriptSource({ marker: rig.marker, controlFile }));
+
+    const result = await invokeWithGh(rig.root, rig.env, rig.bin);
+    expect(result.code, `${result.stdout}\n${result.stderr}`).toBe(0);
+
+    expect(await fileText(fixMarker), 'expected the fix session to have run').not.toBeNull();
+
+    const record = await readAttemptRecord(rig.root);
+    expect(record!.terminal).toMatchObject({
+      outcome: { outcome: 'hold', reason: 'diff-out-of-scope' },
+    });
+
+    const branch = record!.branch as string;
+    expect(gateRoundsFor({ branch, projectRoot: rig.root })).toBe(1); // no second round
+
+    const ends = (await journalEventsBelow(rig.runDir))
+      .filter(({ event }) => event.kind === 'attempt-terminal')
+      .map(({ event }) => [event.data?.session, event.data?.outcome]);
+    expect(ends).toEqual([
+      [1, 'completed'],
+      [2, 'hold'],
+    ]);
+
+    // The kept record neither stops a later start nor lets the item be taken again.
+    const laterRunDir = path.join(rig.root, '.claude', 'runs', 'cli-later');
+    await mkdir(laterRunDir, { recursive: true });
+    const later = await invokeWithGh(rig.root, { ...rig.env, RIG_RUN_DIR: laterRunDir }, rig.bin);
+    expect(later.code, `${later.stdout}\n${later.stderr}`).toBe(0);
+    const laterEvents = await journalEventsBelow(laterRunDir);
+    expect(laterEvents.filter(({ event }) => event.kind === 'attempt-terminal')).toEqual([]);
+    expect(await readAttemptRecord(rig.root)).toEqual(record);
+
+    const handBackRunDir = path.join(rig.root, '.claude', 'runs', 'hand-back-held-fix');
+    await mkdir(handBackRunDir, { recursive: true });
+    const handBackResult = await runHandBack(rig.root, rig.env, handBackRunDir);
+    expect(handBackResult.code, `${handBackResult.stdout}\n${handBackResult.stderr}`).toBe(0);
+    expect(await readAttemptRecord(rig.root)).toBeNull();
+  });
+
+  it('a runner that died during a fix session is recovered: its flag is cleared and the record released', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    const rig = await fixture({ gate: { enabled: true }, stubRevalidate: true });
+    const controlFile = path.join(rig.root, 'gate-control.json');
+    await writeFile(
+      controlFile,
+      JSON.stringify({
+        reviewerSequence: ['HOLD', 'SHIP'],
+        blockers: [{ rule: 'x', note: 'found by the fixture' }],
+        fixSession: { changeFile: 'fix-change.txt' },
+      }),
+      'utf8',
+    );
+    await installClaude(rig.bin, claudeScriptSource({ marker: rig.marker, controlFile }));
+    const first = await invokeWithGh(rig.root, rig.env, rig.bin);
+    expect(first.code, `${first.stdout}\n${first.stderr}`).toBe(0);
+
+    const { terminal, terminalJournaled, ...open } = (await readAttemptRecord(rig.root))!;
+    expect([terminal, terminalJournaled, open.session]).toEqual([expect.anything(), true, 2]);
+    const crafted = {
+      ...open,
+      registration: { ...(open.registration as object), checkRunPid: DEAD_PID },
+    };
+    await writeFile(attemptRecordPath(rig.root), JSON.stringify(crafted), 'utf8');
+    const flagEnv = { ...rig.env, CLAUDE_PROJECT_DIR: open.worktree as string };
+    onTestFinished(() => clearUnattended(flagEnv));
+    writeUnattended(open.flagIntent as object, flagEnv);
+    expect(readUnattended(flagEnv).on).toBe(true);
+
+    const secondRunDir = path.join(rig.root, '.claude', 'runs', 'cli-2');
+    await mkdir(secondRunDir, { recursive: true });
+    const second = await invokeWithGh(rig.root, { ...rig.env, RIG_RUN_DIR: secondRunDir }, rig.bin);
+    expect(second.code, `${second.stdout}\n${second.stderr}`).toBe(0);
+
+    expect(readUnattended(flagEnv).on).toBe(false);
+    expect(await readAttemptRecord(rig.root)).toBeNull();
+    const end = (await journalEventsBelow(secondRunDir)).find(
+      ({ event }) => event.kind === 'attempt-terminal',
+    );
+    expect(end?.event.data).toMatchObject({ item: ITEM_ID, session: 2, outcome: 'interrupted' });
+  });
+
+  it('a fix that changes nothing holds as fix-no-effect, the record stays completed, and hand-back still works', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    const rig = await fixture({ gate: { enabled: true }, stubRevalidate: true });
+    const controlFile = path.join(rig.root, 'gate-control.json');
+    const fixMarker = path.join(rig.root, 'fix-session-called');
+    await writeFile(
+      controlFile,
+      JSON.stringify({
+        reviewerSequence: ['HOLD', 'SHIP'],
+        blockers: [{ rule: 'x', note: 'found by the fixture' }],
+        fixSession: { marker: fixMarker }, // no changeFile/outOfScopeFile: a no-op fix
+      }),
+      'utf8',
+    );
+    await installClaude(rig.bin, claudeScriptSource({ marker: rig.marker, controlFile }));
+
+    const result = await invokeWithGh(rig.root, rig.env, rig.bin);
+    expect(result.code, `${result.stdout}\n${result.stderr}`).toBe(0);
+
+    expect(await fileText(fixMarker), 'expected the fix session to have run').not.toBeNull();
+
+    const record = await readAttemptRecord(rig.root);
+    expect(record!.terminal).toMatchObject({ outcome: { outcome: 'completed' } });
+
+    const allEvents = await journalEventsBelow(rig.runDir);
+    const fixNoEffect = allEvents.find(({ event }) => event.data?.reason === 'fix-no-effect');
+    expect(fixNoEffect, JSON.stringify(allEvents)).toBeDefined();
+
+    const branch = record!.branch as string;
+    expect(gateRoundsFor({ branch, projectRoot: rig.root })).toBe(1); // no second round
+
+    const handBackRunDir = path.join(rig.root, '.claude', 'runs', 'hand-back-fix');
+    await mkdir(handBackRunDir, { recursive: true });
+    const handBackResult = await runHandBack(rig.root, rig.env, handBackRunDir);
+    expect(handBackResult.code, `${handBackResult.stdout}\n${handBackResult.stderr}`).toBe(0);
+    expect(await readAttemptRecord(rig.root)).toBeNull();
+  });
+
+  it('a fix session that cannot be prepared stops the runner and says why', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    const rig = await fixture({ gate: { enabled: true }, stubRevalidate: true });
+    const controlFile = path.join(rig.root, 'gate-control.json');
+    const blockers = [{ rule: 'x', note: 'found by the fixture' }];
+    await writeFile(controlFile, JSON.stringify({ verdict: 'HOLD', blockers }), 'utf8');
+    // The reviewer leaves a file where the fix session's directory belongs.
+    const source = claudeScriptSource({ marker: rig.marker, controlFile }).replace(
+      'const role = argv[agentIdx + 1];',
+      (line) =>
+        `${line}\n  const attemptsDir = ${JSON.stringify(path.join(rig.runDir, 'attempts'))};\n` +
+        "  for (const dir of readdirSync(attemptsDir)) writeFileSync(path.join(attemptsDir, dir, 'fix-1'), '');",
+    );
+    await installClaude(rig.bin, source);
+
+    const result = await invokeWithGh(rig.root, rig.env, rig.bin);
+
+    expect(result.stderr).toMatch(/^gate loop stopped: .*EEXIST/m);
+    const record = (await readAttemptRecord(rig.root))!;
+    expect(record.terminal).toMatchObject({ outcome: { outcome: 'completed' } });
+    expect(record).not.toHaveProperty('session');
+  });
+
+  const expectNoFixAfter = async (
+    stopLines: (rig: Awaited<ReturnType<typeof fixture>>) => string[],
+    reason = 'reviewer-hold',
+  ) => {
+    const rig = await fixture({ gate: { enabled: true }, stubRevalidate: true });
+    const controlFile = path.join(rig.root, 'gate-control.json');
+    const fixMarker = path.join(rig.root, 'fix-session-called');
+    const changeFile = 'fix-change.txt';
+    await writeFile(
+      controlFile,
+      JSON.stringify({
+        verdict: 'HOLD',
+        blockers: [{ rule: 'x', note: 'found by the fixture' }],
+        fixSession: { marker: fixMarker, changeFile },
+      }),
+      'utf8',
+    );
+    const source = claudeScriptSource({ marker: rig.marker, controlFile }).split('\n');
+    const roleLineIndex = source.findIndex((line) =>
+      line.includes('const role = argv[agentIdx + 1];'),
+    );
+    expect(roleLineIndex).toBeGreaterThan(-1);
+    source.splice(roleLineIndex + 1, 0, ...stopLines(rig));
+    await installClaude(rig.bin, source.join('\n'));
+
+    const result = await invokeWithGh(rig.root, rig.env, rig.bin);
+    expect(result.code, `${result.stdout}\n${result.stderr}`).toBe(0);
+
+    expect(await fileText(fixMarker)).toBeNull(); // no fix session ever started
+
+    const record = await readAttemptRecord(rig.root);
+    expect(record!.terminal).toMatchObject({ outcome: { outcome: 'completed' } });
+    const gate = record!.gate as Record<string, unknown>;
+    expect(gate.reason).toBe(reason);
+
+    const branch = record!.branch as string;
+    expect(gateRoundsFor({ branch, projectRoot: rig.root })).toBe(1);
+  };
+
+  it('a runner script changed while a reviewer runs starts no fix session', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    await expectNoFixAfter((rig) => {
+      const script = path.join(rig.root, '.claude', 'scripts', 'check-run.mjs');
+      return [`  writeFileSync(${JSON.stringify(script)}, '\\n', { flag: 'a' });`];
+    }, 'runner-scripts-changed');
+  });
+
+  it('the kill switch set while a reviewer runs starts no fix session', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    await expectNoFixAfter((rig) => {
+      const dir = path.join(rig.root, 'home', '.claude');
+      return [
+        `  mkdirSync(${JSON.stringify(dir)}, { recursive: true });`,
+        `  writeFileSync(${JSON.stringify(path.join(dir, '__PROJECT_NAME__-loop-STOP'))}, '');`,
+      ];
+    });
+  });
+
+  it('a failed deploy recorded while a reviewer runs starts no fix session', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    await expectNoFixAfter((rig) => [
+      `  writeFileSync(${JSON.stringify(path.join(rig.runDir, 'state.json'))}, JSON.stringify({ lastDeployVerdict: 'REGRESSION' }));`,
+    ]);
   });
 });
