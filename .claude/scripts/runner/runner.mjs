@@ -388,7 +388,7 @@ export const runAttempt = async (ctx, ports) => {
     return {
       outcome: terminalOutcome.outcome,
       reason: terminalOutcome.reason,
-      // `recordsOutcomeFields` is only ever non-empty for this one reason,
+      // The session's `recordsOutcomeFields` is only ever non-empty for this one reason,
       // so no other terminal outcome's returned shape gains a field here.
       ...(terminalOutcome.reason === 'credential-in-attempt-records' ? session.recordsOutcomeFields : {}),
       stop:
@@ -834,9 +834,9 @@ const handBackNativeAttempt = async ({ root, commonDir, item, journal, queueAdap
 // CLI start (`runCli`, below, right after the runner config is confirmed
 // valid). `scriptsUnchanged(root, snapshot)` recomputes the same digest and
 // compares — wired through the `verifyScripts` port `runCliAttempt`
-// constructs below, and called again in `runAttempt` before any early hold
-// and before the outside-checks phase (which is what spawns each configured
-// DoD command — see `runAttempt`'s own call site). A mismatch holds the
+// constructs below, and called in `runSession` (`session.mjs`) before any
+// early hold and before the outside-checks phase (which is what spawns each
+// configured DoD command). A mismatch holds the
 // attempt as `runner-scripts-changed` and stops the run; nothing further is
 // spawned for ANY item (`test/template/runner-cli.test.ts`, absent in a
 // generated rig, › "holds runner-scripts-changed and spawns no DoD check
@@ -1175,7 +1175,7 @@ const runCliAttempt = async ({
   // Computed from the SAME ticket already resolved above — never a second
   // tracker read — so `--runner-attempt` can later compare against exactly
   // what this attempt took up. `ok: false` never blocks this attempt; it is
-  // stored as `scopeBaselineError` instead (see `runAttempt`, below).
+  // stored as `scopeBaselineError` instead.
   let scopeBaseline;
   try {
     scopeBaseline = { ok: true, baseline: openScopeFingerprintOf({ projectRoot: root, ticket }) };
@@ -1381,7 +1381,7 @@ const runCliAttempt = async ({
   };
   // RP-619 P8 — the pushed attempt diff, verified against the item's
   // configured scope and swept for a credential shape before any outside
-  // check runs (`runAttempt`'s own `ports.verifyAttemptDiff` seam, above).
+  // check runs.
   // `scopeKey`/`itemConfig` are the same lookup `ctx.allow` above already made.
   const verifyAttemptDiffPort = async () => {
     // RP-683 — immediately before the pushed-diff sweep below,
@@ -1390,9 +1390,8 @@ const runCliAttempt = async ({
     // otherwise a value the sweep has never heard of. A re-read that fails
     // the file's own rules never fails the attempt for that alone — only
     // the value already read at the start keeps being swept. The attempt
-    // directory itself is already swept generically, in `runAttempt`
-    // (`ports.sweepAttemptRecords`, below), using the un-rotated value,
-    // before this port is reached.
+    // directory itself is already swept (`sweepAttemptRecords`, below),
+    // using the un-rotated value, before this port is reached.
     let rotatedOpencodeKey;
     if (typeof config.opencodeKeyFile === 'string') {
       try {
@@ -1473,8 +1472,8 @@ const runCliAttempt = async ({
     // the block above `runCliAttempt` for the full rationale and the tests
     // it drives.
     verifyScripts: () => ({ ok: scriptsUnchanged(root, scriptsSnapshot) }),
-    // RP-683 — the attempt directory itself, swept from `runAttempt` before
-    // any terminal reason is decided:
+    // RP-683 — the attempt directory itself, swept before any terminal
+    // reason is decided:
     // a credential left in a file there, never committed or pushed, is a
     // leak no diff-only sweep can see. Uses the un-rotated `claudeToken`/
     // `opencodeKey` read at attempt start — a rotation strictly after this
@@ -1540,9 +1539,8 @@ const runCli = async () => {
   // any dispatch — the `verifyScripts` port `runCliAttempt` builds per
   // attempt (above) always compares against THIS snapshot, never a fresh
   // one. In practice this run never reaches a second attempt after a
-  // `runner-scripts-changed` hold: that hold also returns `stop: true`
-  // (`runAttempt`'s own check site, above `runCliAttempt`), which ends the
-  // loop before any later item is even selected.
+  // `runner-scripts-changed` hold: that hold also returns `stop: true`, which
+  // ends the loop before any later item is even selected.
   const scriptsSnapshot = snapshotRunnerScripts(root);
 
   const queueConfigPath = join(root, '.claude', 'queue.json');

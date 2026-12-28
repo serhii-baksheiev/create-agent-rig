@@ -188,8 +188,8 @@ export const runSession = async (ctx, ports) => {
     terminalOutcome = { outcome: 'hold', reason: recordsReason, stopClass: stopClass.class, ...recordsOutcomeFields };
   }
 
-  // RP-619 P4 (owner ruling c25930 (a); rationale: `snapshotRunnerScripts`'s
-  // own header comment, in `runner.mjs`, above `handBackNativeAttempt`).
+  // RP-619 P4 (owner ruling c25930 (a); rationale: the comment above
+  // `snapshotRunnerScripts` in `runner.mjs`).
   // Re-checking HERE, before `ports.checks.runOutsideChecks()` spawns
   // anything AND before any early hold below is returned, means a mismatch
   // holds the attempt as `runner-scripts-changed` — superseding whatever
