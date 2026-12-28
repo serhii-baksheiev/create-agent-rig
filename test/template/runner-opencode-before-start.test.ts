@@ -319,6 +319,102 @@ describe('RP-683 — checkOpencodeModels, with a key configured, accepts opencod
   });
 });
 
+describe('RP-603 — checkOpencodeModels also takes the configured model, and holds when it is not one of the printed lines', () => {
+  it('passes when the configured model is exactly one of the printed lines', async () => {
+    const { checkOpencodeModels } = await load();
+
+    const result = checkOpencodeModels({
+      exec: () => ({ status: 0, stdout: 'opencode/model-a\nopencode/model-b\n' }),
+      model: 'opencode/model-a',
+    });
+
+    expect(result).toEqual({ ok: true });
+  });
+
+  it('holds as opencode-model-not-listed when the configured model is not among otherwise-valid printed lines', async () => {
+    const { checkOpencodeModels } = await load();
+
+    const result = checkOpencodeModels({
+      exec: () => ({ status: 0, stdout: 'opencode/model-a\nopencode/model-b\n' }),
+      model: 'opencode/model-z',
+    });
+
+    expect(result).toEqual({ ok: false, reason: 'opencode-model-not-listed' });
+  });
+
+  it("today's models-mismatch reason wins over the new model-not-listed reason when the printed list itself breaks today's provider rule", async () => {
+    const { checkOpencodeModels } = await load();
+
+    const result = checkOpencodeModels({
+      exec: () => ({ status: 0, stdout: 'opencode/model-a\nanthropic/other-model\n' }),
+      model: 'opencode/model-z',
+    });
+
+    expect(result).toEqual({ ok: false, reason: 'opencode-models-unverified' });
+  });
+
+  it("control: omitting model entirely never changes today's provider-only behaviour", async () => {
+    const { checkOpencodeModels } = await load();
+
+    const result = checkOpencodeModels({
+      exec: () => ({ status: 0, stdout: 'opencode/model-a\n' }),
+    });
+
+    expect(result).toEqual({ ok: true });
+  });
+
+  it('a configured opencode-go model is accepted once it is one of the printed lines, with { hasKey: true }', async () => {
+    const { checkOpencodeModels } = await load();
+
+    const result = checkOpencodeModels({
+      exec: () => ({ status: 0, stdout: 'opencode/model-a\nopencode-go/kimi-k3\n' }),
+      model: 'opencode-go/kimi-k3',
+      hasKey: true,
+    });
+
+    expect(result).toEqual({ ok: true });
+  });
+
+  it('calls opencode models --standalone exactly as today, with a model configured', async () => {
+    const { checkOpencodeModels } = await load();
+    const calls: string[][] = [];
+
+    checkOpencodeModels({
+      exec: (argv: string[]) => {
+        calls.push(argv);
+        return { status: 0, stdout: 'opencode/model-a\n' };
+      },
+      model: 'opencode/model-a',
+    });
+
+    expect(calls).toEqual([['opencode', 'models', '--standalone']]);
+  });
+});
+
+describe('RP-603 — runOpencodeBeforeStartChecks forwards ports.model into the opencode-models check', () => {
+  it('a configured ports.model not among the printed lines holds opencode-model-not-listed, with every other check still passing', async () => {
+    const { runOpencodeBeforeStartChecks } = await load();
+    const base = passingPorts();
+
+    const ports = { ...base, model: 'opencode/not-the-configured-one' };
+    const result = await runOpencodeBeforeStartChecks(ports);
+
+    expect(result).toEqual({ ok: false, reason: 'opencode-model-not-listed' });
+  });
+
+  it('a configured ports.model that IS among the printed lines still passes', async () => {
+    const { runOpencodeBeforeStartChecks } = await load();
+    const base = passingPorts();
+
+    // passingPorts()'s own "opencode models --standalone" answer is exactly
+    // 'opencode/model-a\n' — see that fixture above.
+    const ports = { ...base, model: 'opencode/model-a' };
+    const result = await runOpencodeBeforeStartChecks(ports);
+
+    expect(result).toEqual({ ok: true });
+  });
+});
+
 describe('RP-680 — opencodeSystemWidePaths names exactly the seven measured paths, two of them per-account', () => {
   it('seven paths: the macOS/non-macOS own paths, and both clients at both managed-preferences locations (result 27)', async () => {
     const { opencodeSystemWidePaths } = await load();

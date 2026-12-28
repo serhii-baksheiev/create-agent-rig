@@ -198,7 +198,13 @@ const basePorts = (
         return { status: 0, stdout: 'No authenticated integrations\n' };
       }
       if (joined === 'opencode models --standalone')
-        return { status: 0, stdout: 'opencode/model-a\n' };
+        // RP-603 claim 10: checkOpencodeModels also checks the configured
+        // model is one of the printed lines — this fixture's own config
+        // (below) sets opencodeModel: 'opencode/test-model', so that exact
+        // line must be present alongside the unrelated 'model-a' line, or
+        // this fixture's before-start checks would hold for a reason this
+        // file is not testing.
+        return { status: 0, stdout: 'opencode/model-a\nopencode/test-model\n' };
       if (joined === 'opencode debug config --standalone') {
         // The measured array-of-{type,path} shape — the invented
         // {directories, documents} object this stub used to return is no

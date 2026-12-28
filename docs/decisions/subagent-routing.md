@@ -138,6 +138,10 @@ difference from a literal reading is deliberate:
   generated rig) › "removing a role from the file restores the release pins on an
   untouched agent file" and › "upgrade keeps the hand-edited file even though the
   routing file names a different model for it".
+  The runner takes its OpenCode executor from it, and refuses to start when
+  `runner.json` names one too — `test/template/runner-executor-route.test.ts` (absent
+  in a generated rig) ›
+  "runner.json declaring both harness and opencodeModel, equal to the role file's own values, is still refused as executor-declared-twice".
   Rows nothing would enforce are refused as `not-supported` —
   `test/template/role-routing.test.ts` (absent in a generated rig) › "RP-603
   slice 1 — parseRoleRouting: not-supported rows, naming the row".

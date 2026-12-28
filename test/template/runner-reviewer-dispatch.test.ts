@@ -60,6 +60,8 @@ type Options = {
   roleText?: string;
   tokenFile?: boolean;
   missingClaude?: boolean;
+  /** RP-603 — written beside runner.json as subagent-routing.json, only when given. */
+  roleRoutingText?: string;
 };
 
 const setup = async ({
@@ -71,6 +73,7 @@ const setup = async ({
   roleText = `---\nname: code-reviewer\nmodel: ${PIN}\neffort: high\n---\n\nmodel: body-text\n`,
   tokenFile = true,
   missingClaude = false,
+  roleRoutingText,
 }: Options = {}) => {
   const dir = await mkdtemp(path.join(tmpdir(), 'reviewer-dispatch-'));
   roots.push(dir);
@@ -89,6 +92,9 @@ const setup = async ({
       ...config,
     }),
   );
+  if (roleRoutingText !== undefined) {
+    await writeFile(at('subagent-routing.json'), roleRoutingText);
+  }
   await writeFile(at('events'), events.map((e) => `${JSON.stringify(e)}\n`).join(''));
   await writeFile(
     at('fake.mjs'),
@@ -215,6 +221,22 @@ describe('RP-620 — a reviewer is refused before it starts', () => {
     ['a role with no model pin', { roleText: '---\nname: x\n---\nmodel: body\n' }, 'model'],
     ['an invalid config', { config: { maxTurns: 0 } }, 'invalid-max-turns'],
     ['a missing token file', { config: { gate: { claudeTokenFile: '/no/such' } } }, 'gate.claude'],
+    [
+      'RP-603 — an invalid subagent-routing.json beside runner.json',
+      { roleRoutingText: '{not json' },
+      'role-routing-invalid',
+    ],
+    [
+      'RP-603 — an executor declared in both runner.json and the role file',
+      {
+        config: { harness: 'opencode', opencodeModel: 'opencode/x' },
+        roleRoutingText: JSON.stringify({
+          schemaVersion: 2,
+          roles: { executor: { opencode: { model: 'opencode/x' } } },
+        }),
+      },
+      'executor-declared-twice',
+    ],
   ])('%s', async (_name, options, message) => {
     const f = await setup(options);
     const result = await f.run();

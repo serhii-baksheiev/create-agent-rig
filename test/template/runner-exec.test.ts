@@ -182,6 +182,26 @@ describe('RP-619 G15 — exec mode validates its CLI before spawning Claude', ()
     expect(result.code).toBe(2);
     await expect(readFile(marker, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
   });
+
+  it('RP-603 — an invalid subagent-routing.json beside --config exits 2 and leaves the test-owned Claude executable unspawned', async (ctx) => {
+    skipUnless(ctx, onlyOnPosix().ok, onlyOnPosix().reason);
+    const events = `${JSON.stringify({ type: 'system', subtype: 'init', mcp_servers: [] })}\n`;
+    const { root, attemptDir, configPath, env } = await fixture(events);
+    await writeFile(
+      path.join(path.dirname(configPath), 'subagent-routing.json'),
+      '{not json',
+      'utf8',
+    );
+    const marker = path.join(root, 'claude-spawned');
+
+    const result = await invoke(
+      ['exec', '--attempt-dir', attemptDir, '--config', configPath, '--prompt', 'x'],
+      { ...env, RUNNER_EXEC_MARKER: marker },
+    );
+
+    expect(result.code).toBe(2);
+    await expect(readFile(marker, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+  });
 });
 
 describe('RP-619 G15 — exec mode uses the hardened builder argv', () => {

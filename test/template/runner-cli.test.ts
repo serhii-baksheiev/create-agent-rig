@@ -260,6 +260,56 @@ describe('RP-619 — runner.mjs CLI configuration gate', () => {
     expect(await attemptEntries(rig.root)).toEqual([]);
   });
 
+  it('RP-603 — refuses an invalid subagent-routing.json beside runner.json before any dispatch', async () => {
+    const rig = await fixture(JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }));
+    await writeFile(path.join(rig.root, '.claude', 'subagent-routing.json'), '{not json', 'utf8');
+
+    const result = await invoke(rig.root, rig.env);
+    const output = `${result.stdout}\n${result.stderr}`;
+
+    if (process.platform !== 'darwin') {
+      expect(result.code).not.toBe(0);
+      expect(output).toMatch(/macOS|win32|unsupported/i);
+    } else {
+      expect(result.code).toBe(2);
+      expect(output).toMatch(/role-routing-invalid/i);
+    }
+    expect(await fileText(rig.marker)).toBeNull();
+    expect(await attemptEntries(rig.root)).toEqual([]);
+  });
+
+  it('RP-603 — refuses an executor declared in both runner.json and the role file before any dispatch, even before the harness rule that would otherwise fire', async () => {
+    const rig = await fixture(
+      JSON.stringify({
+        permissionMode: 'auto',
+        maxTurns: 1,
+        harness: 'opencode',
+        opencodeModel: 'opencode/x',
+      }),
+    );
+    await writeFile(
+      path.join(rig.root, '.claude', 'subagent-routing.json'),
+      JSON.stringify({
+        schemaVersion: 2,
+        roles: { executor: { opencode: { model: 'opencode/x' } } },
+      }),
+      'utf8',
+    );
+
+    const result = await invoke(rig.root, rig.env);
+    const output = `${result.stdout}\n${result.stderr}`;
+
+    if (process.platform !== 'darwin') {
+      expect(result.code).not.toBe(0);
+      expect(output).toMatch(/macOS|win32|unsupported/i);
+    } else {
+      expect(result.code).toBe(2);
+      expect(output).toMatch(/executor-declared-twice/i);
+    }
+    expect(await fileText(rig.marker)).toBeNull();
+    expect(await attemptEntries(rig.root)).toEqual([]);
+  });
+
   it('refuses a traversal tracker id before creating an attempt directory, worktree, or record', async () => {
     const rig = await fixture(JSON.stringify({ permissionMode: 'auto', maxTurns: 1 }), {
       attempt: true,

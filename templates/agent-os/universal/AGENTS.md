@@ -168,7 +168,8 @@ exported rulebook-path mechanism" (absent in a generated rig).
 
 `.claude/subagent-routing.json` is a file a project may write itself, never one
 an install ships. A first `init` and every `upgrade` put its models into the
-agent files (`docs/decisions/subagent-routing.md`).
+agent files, and it can name the runner's OpenCode executor
+(`docs/decisions/subagent-routing.md`).
 
 The owner's threat model for this layer is: in
 scope, drift and accident; out of scope, a session that deliberately reads
