@@ -228,7 +228,7 @@ describe('RP-531: one shared GH_CHILD_TIMEOUT_MS, not a copy per spawn site', ()
     return files.flat();
   }
 
-  it('discovers at least the six known gh spawn sites (a sanity check on the scan itself)', async () => {
+  it('discovers at least the seven known gh spawn sites (a sanity check on the scan itself)', async () => {
     const found = (await findGhSpawnFiles(scriptsDir)).map((abs) =>
       path.relative(scriptsDir, abs).split(path.sep).join('/'),
     );
@@ -238,6 +238,7 @@ describe('RP-531: one shared GH_CHILD_TIMEOUT_MS, not a copy per spawn site', ()
         'preflight.mjs',
         'detect-missed-gate.mjs',
         'reconcile-external-prs.mjs',
+        'runner/runner.mjs',
         'queue/github-issues.mjs',
         'queue/spec-kit-import.mjs',
       ].sort(),

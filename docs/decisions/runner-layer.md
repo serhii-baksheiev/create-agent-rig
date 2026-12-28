@@ -55,7 +55,7 @@ recovery instead of resuming the provider session.
 This is a preview for drift and accident. It runs with the operator's
 privileges, is not a sandbox, and does not claim to prevent a deliberate
 credential read or network access. It is a native process without a container
-boundary, PR creation or gate execution. The shipped local checks document and exercise the individual
+boundary. The shipped local checks document and exercise the individual
 dispatch, observer, scope and recovery contracts. A real macOS Claude attempt,
 its remote branch, outside checks and terminal journal are required release
 acceptance evidence.
@@ -193,18 +193,15 @@ The runner's v0 scope is narrow on purpose:
 - one client per subscription — a Claude model only through Claude Code;
 - preview: Claude Code on macOS only (RP-612 design note v2, comment
   c25502, item g);
-- no Codex runner, no OpenCode runner, no Windows runner, no PR/gate
-  automation, no multi-host.
+- no Codex runner, no OpenCode runner, no Windows runner, no multi-host.
 
 Decision 8 below decides an OpenCode executor, now shipped; the list above
-still holds for every other client (Codex, Windows, PR/gate automation,
-multi-host).
+still holds for the rest (Codex, Windows, multi-host).
 
 ## Decision 6 — the runner owns none of the gate vocabulary (RP-604)
 
 The runner launches, observes and stops sessions. It does not decide verdicts,
 coverage or freshness, which remain with the existing governance contracts.
-The preview therefore does not open a PR.
 
 **RP-620, first slice.** `runner/reviewer-dispatch.mjs` runs one reviewer role
 as its own Claude process and records its answer. The token comes from
@@ -220,15 +217,17 @@ rig) › "holds as gate-config-changed before any rig script starts".
 
 With `gate.enabled`, off by default, the runner starts that round after an
 attempt that completed, in the attempt's worktree. The result goes into the
-attempt record and the journal; no pull request is opened —
+attempt record and the journal. A HOLD from a reviewer starts one more session
+of the same attempt, with the findings as its task, and then the next round —
 `test/template/runner-gate-wiring.test.ts` (absent in a generated rig) ›
-"a ship is recorded the same way, with no pull request opened and no merge call made".
-A HOLD from a reviewer starts one more session of the same attempt, with the
-findings as its task, and then the next round — the same file ›
 "HOLD then SHIP runs exactly one fix session, counts two rounds for the branch, and ends with gate.result ship, terminal completed".
 The last allowed round starts none — `test/template/runner-gate-loop.test.ts`
 (absent in a generated rig) ›
 "rounds on H0, H1, H2; fixes H0->H1 and H1->H2; the third hold (3 of 3) ends it with the second fix's result".
+After a SHIP the runner opens a pull request for the reviewed commit, or takes
+the one already open there, and merges nothing —
+`test/template/runner-open-pr.test.ts` (absent in a generated rig) ›
+"no gh call across a reused PR, a created PR, an ambiguous PR, or a failed lookup ever carries one of those arguments".
 An item from `PLAN.md` never gets past revalidation, because its line is gone
 from the finished branch — `test/template/runner-gate-wiring.test.ts` (absent
 in a generated rig) ›

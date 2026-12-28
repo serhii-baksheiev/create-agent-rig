@@ -157,8 +157,7 @@ const fixBlockersParagraph = (branch, blockers) =>
 
 /**
  * The runner has already selected the item and created its owned attempt
- * branch. The session's job ends with a pushed branch; PR, review, merge and
- * tracker lifecycle remain outside this runner slice.
+ * branch. The session's job ends with a pushed branch.
  *
  * `blockers`, when there are any, replace the PLAN.md paragraph.
  *
