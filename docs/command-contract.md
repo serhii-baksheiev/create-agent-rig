@@ -350,7 +350,7 @@ fields:
 A `probity:<harness>` and a `bmad-tea` record also carry a per-check `version`
 object — see "Declared versions (RP-445)" below.
 
-`id` has a closed set of eleven fixed values as of the RP-230 minor bump. A
+`id` has a closed set of thirteen fixed values as of the RP-603 minor bump. A
 single id may be emitted from more than one branch of
 `packages/cli/src/commands/doctor.ts` — one per outcome of the same check —
 so what identifies a check is the id, never the call site:
@@ -369,17 +369,46 @@ so what identifies a check is the id, never the call site:
 | `bmad-tea`            | For a declared BMAD TEA integration, whether `_bmad/_config/manifest.yaml` lists the `tea` module with a version and `_bmad/tea/config.yaml` exists, and whether that version is the declaration entry's exact `version` or, when it declares none, the Rig-tested 1.27.2 — see "Declared versions (RP-445)" below. A warning at most, never a failure. |
 | `personal-tracker`    | Presence-only report of the tracker credential env var NAMES this repository's `.claude/queue.json` adapter requires (RP-230) — see "`personal-tracker` and `codex-hook-trust` (RP-230)" below. Absent from the report when there is nothing personal to check.                                                                                         |
 | `codex-hook-trust`    | Diagnostic-only pointer at Codex's own `/hooks` view, emitted only when `.codex/hooks.json` exists (RP-230) — see "`personal-tracker` and `codex-hook-trust` (RP-230)" below. Never `ok`: trust is not something doctor observes.                                                                                                                       |
+| `role-routing`        | The project's `.claude/subagent-routing.json` and the installed agent files it applies to — see "Role routing (RP-603)" below. Absent when the project has no such file.                                                                                                                                                                                |
+| `role-independence`   | The file's `independence` rules. Absent when it has none.                                                                                                                                                                                                                                                                                               |
 
-This is the closed set as of the RP-230 minor bump (RP-229 first closed it at
+This is the closed set as of the RP-603 minor bump (RP-229 first closed it at
 eight; RP-256 added `rig-managed-regions` as the ninth; RP-230 added
-`personal-tracker` and `codex-hook-trust` as the tenth and eleventh): like
-every other closed value domain this contract names, adding a twelfth fixed
-id is a minor bump, and removing or renaming one of the eleven above needs a
+`personal-tracker` and `codex-hook-trust` as the tenth and eleventh; RP-603
+added `role-routing` and `role-independence`): like
+every other closed value domain this contract names, adding another fixed
+id is a minor bump, and removing or renaming one of those above needs a
 major one (`## Deprecation policy and ledger`). It excludes the
 per-integration and per-harness records the same run also emits —
 `id: '<integration>:<harness>'` (e.g. `figma-mcp:claude-code`) or
 `id: '<integration>:harness-selection'` — whose ids are built from whatever
 the caller declared, not fixed here.
+
+### Role routing (RP-603)
+
+With a valid `.claude/subagent-routing.json`, the report carries a top-level
+`roles` list and the human output one `role: ` line per entry: the routed
+roles, then `executor` when the file names it. Each column gives `model`,
+`effort` when there is one, and `source`, `project` or `release`. Codex and
+OpenCode models carry `availability: "unchecked"`: Rig has no list of them.
+The table is what is configured, not what ran.
+
+`role-routing` answers with the first of these that holds:
+
+- `invalid` — the file cannot be read or breaks a rule; `fail`, and no `roles`.
+- `unknown-model` — a Claude model in neither the release list nor the file's
+  `claudeModels`; `fail`.
+- `executor-declared-twice` — `.claude/runner.json` also names `harness` or
+  `opencodeModel`; `fail`.
+- `agent-file-differs` — an installed Claude Code or Codex agent file does not
+  carry the model and effort from the table; `warn`.
+- `configured` — `ok`.
+
+`role-independence` answers with the worst result over all rules:
+`same-model` or `same-vendor` (`fail`), `vendor-unknown` or
+`executor-not-declared` (`warn`), `independent` (`ok`).
+
+Pinned in `packages/cli/test/role-routing-doctor.test.ts`.
 
 ### `probity:<harness>` (RP-416)
 

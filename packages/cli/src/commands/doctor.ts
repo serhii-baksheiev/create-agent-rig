@@ -28,6 +28,7 @@ import { inspectWorkflow } from '../integrations/doctor-workflow.js';
 import { inspectUnattended, type Outcome } from '../integrations/doctor-unattended.js';
 import { inspectAuthority } from '../integrations/doctor-authority.js';
 import { packageVersion } from '../lib/version.js';
+import { inspectRoleRouting, roleLines } from '../lib/role-table.js';
 import { knownPreset } from '../lib/presets.js';
 import type { runProviderProcess } from '../integrations/spawn.js';
 import { locateRegion, MAX_AGENTS_MD_REGION_BYTES } from '../lib/agents-md-region.js';
@@ -92,6 +93,9 @@ type Check = {
   teaVersionFound?: BmadTeaVersionFound;
   /** `probity:<harness>`, `bmad-tea` and `playwright-mcp:claude-code` only — reaches the report as-is (RP-445). */
   version?: VersionClassification;
+  /** Role checks only: their own texts, in place of the generic ones built from `reason`. */
+  detail?: string;
+  fix?: string;
 };
 export type DoctorOptions = {
   cwd: string;
@@ -484,6 +488,8 @@ export async function runDoctor(options: DoctorOptions): Promise<DoctorResult> {
   if (personalTracker) checks.push(personalTracker);
   const codexHookTrust = await codexHookTrustCheck(options.cwd);
   if (codexHookTrust) checks.push(codexHookTrust);
+  const roleRouting = await inspectRoleRouting(options.cwd);
+  checks.push(...roleRouting.checks);
   let specKit: SpecKitInspection | undefined;
   const wiring = await verifyIntegrations({ repoDir: options.cwd, env: options.env });
   const invalid = wiring.issues.some((issue) => issue.status !== 'missing');
@@ -637,6 +643,7 @@ export async function runDoctor(options: DoctorOptions): Promise<DoctorResult> {
   const report = {
     schemaVersion: 1,
     status: status === 'pass' ? 'ok' : status,
+    ...(roleRouting.roles === undefined ? {} : { roles: roleRouting.roles }),
     checks: checks.map(
       ({
         rigVersion,
@@ -690,6 +697,8 @@ export async function runDoctor(options: DoctorOptions): Promise<DoctorResult> {
                                   check.reason === 'version-drift'
                                 ? `Run create-agent-rig setup apply --yes to re-wire @playwright/mcp@${check.version?.declared ?? PLAYWRIGHT_MCP_VERSION}, the ${check.version?.declared === undefined ? 'pinned' : 'declared'} version (Rig-tested ${PLAYWRIGHT_MCP_VERSION}).`
                                 : 'Review create-agent-rig setup list and the intended provider wiring.',
+        ...(check.detail === undefined ? {} : { detail: check.detail }),
+        ...(check.fix === undefined ? {} : { fix: check.fix }),
       }),
     ),
     integrations,
@@ -759,6 +768,7 @@ export async function runDoctor(options: DoctorOptions): Promise<DoctorResult> {
             (check) =>
               `${check.status}: ${check.id}: ${check.detail}${check.fix ? ` — ${check.fix}` : ''}`,
           ),
+          ...roleLines(roleRouting.roles ?? []),
           `unattended readiness: ${report.unattended.status}`,
           ...report.unattended.conditions.map(
             (condition) => `${condition.status}: unattended:${condition.id}: ${condition.outcome}`,
