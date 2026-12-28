@@ -644,6 +644,85 @@ describe('RP-619 P8 — buildPrompt never tells the session to background or ful
   });
 });
 
+describe('buildPrompt(item, branch, blockers): unchanged without blockers, findings with them', () => {
+  const TODAY_TEXT = (item: string, branch: string) =>
+    [
+      item,
+      `You are already working in the owned current branch ${branch}. Work only in this checkout.`,
+      'Follow the project TDD workflow for your change, running only your own focused checks in the foreground. Never start a background task and never end a turn waiting on one: in this print-mode session nothing resumes you. Do not run the full test suite — the runner runs the outside checks itself once you have pushed, when the project configures them; without a configured list the attempt is reported unchecked, never passed. After your focused checks pass, commit the task changes and push the current branch to origin in the foreground, then stop.',
+      'For a selected Agent queue item, remove only its selected line from PLAN.md on the attempt branch. Preserve other Agent queue items and the main PLAN.md in the main checkout.',
+      'Do not open a pull request, run a review gate, merge, claim, relabel, or close the item. Do not modify the default branch or the main checkout.',
+    ].join('\n\n');
+
+  it("with no third argument, the text is byte-identical to today's", async () => {
+    const { buildPrompt } = await load();
+    const item = 'do the thing';
+    const branch = 'attempt/rp-620-example';
+
+    expect(buildPrompt(item, branch)).toBe(TODAY_TEXT(item, branch));
+  });
+
+  it("with an empty blockers array, the text is byte-identical to today's too", async () => {
+    const { buildPrompt } = await load();
+    const item = 'do the thing';
+    const branch = 'attempt/rp-620-example';
+
+    expect(buildPrompt(item, branch, [])).toBe(TODAY_TEXT(item, branch));
+  });
+
+  it("with blockers: holds the item text, every blocker's role/rule/file/line/note, frames them as review findings on the current branch to fix within the item, and drops the PLAN.md-removal sentence", async () => {
+    const { buildPrompt } = await load();
+    const item = 'a distinctive item body';
+    const branch = 'runner/rp-620-fix-example';
+    const blockers = [
+      {
+        role: 'code-reviewer',
+        rule: 'secrets',
+        file: 'src/app.ts',
+        line: 42,
+        note: 'possible credential leak',
+      },
+      { role: 'prose-reviewer', rule: 'doc-accuracy', note: 'overstated claim, no file given' },
+    ];
+
+    const prompt = buildPrompt(item, branch, blockers);
+
+    expect(prompt).toContain(item);
+    expect(prompt).toContain(branch);
+    for (const blocker of blockers) {
+      expect(prompt).toContain(blocker.role);
+      expect(prompt).toContain(blocker.rule);
+      expect(prompt).toContain(blocker.note);
+    }
+    expect(prompt).toContain('src/app.ts');
+    expect(prompt).toContain('42');
+
+    expect(prompt).toMatch(/review findings/i);
+    expect(prompt).toMatch(/current branch/i);
+    expect(prompt).toMatch(/within the item/i);
+
+    // By the time of a fix, the first session already removed the PLAN.md
+    // line — asking again would describe a line that no longer exists.
+    expect(prompt).not.toContain('remove only its selected line from PLAN.md');
+  });
+
+  it('writes each finding in full on one line, without control characters or absent fields', async () => {
+    const { buildPrompt } = await load();
+    const long = 'n'.repeat(500);
+    const blockers = [
+      { role: 'a\nb', rule: 'r\u001bx', file: 'src/a\n.ts', line: 42, note: `one\r\ntwo ${long}` },
+      { role: 'security-scanner', rule: 'outbound-call', note: 'unbounded fetch' },
+    ];
+
+    const lines = buildPrompt('item text', 'branch/x', blockers).split('\n');
+
+    expect(lines.filter((line: string) => line.startsWith('- '))).toEqual([
+      `- role: a b, rule: r x, file: src/a .ts, line: 42, note: one two ${long}`,
+      '- role: security-scanner, rule: outbound-call, note: unbounded fetch',
+    ]);
+  });
+});
+
 describe('RP-619 G3 — inspectInit never carries tool or account fields into the journal', () => {
   it('the result carries server names and a count, never tools or account fields', async () => {
     const { inspectInit } = await load();

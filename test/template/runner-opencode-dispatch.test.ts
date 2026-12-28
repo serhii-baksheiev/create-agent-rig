@@ -880,6 +880,38 @@ describe('RP-683 — buildOpencodePrompt tells an OpenCode session exactly which
   });
 });
 
+describe('buildOpencodePrompt carries blockers through to buildPrompt unchanged', () => {
+  it('with blockers: starts with buildPrompt(item, branch, blockers), then the unchanged tool-list suffix', async () => {
+    const { buildOpencodePrompt } = await load();
+    const { buildPrompt } = await loadClaudeDispatch();
+
+    const item = 'do the opencode thing';
+    const branch = 'runner/rp-620-fix-example';
+    const blockers = [{ role: 'code-reviewer', rule: 'secrets', note: 'possible leak' }];
+    const base = buildPrompt(item, branch, blockers);
+
+    const prompt = buildOpencodePrompt(item, branch, blockers);
+
+    expect(prompt.startsWith(base)).toBe(true);
+    expect(prompt).toContain('code-reviewer');
+    expect(prompt).toContain('possible leak');
+    const appended = prompt.slice(base.length);
+    expect(appended).toMatch(/a call to any other tool[^.]*ends? the attempt/i);
+  });
+
+  it("with no third argument, buildOpencodePrompt is unchanged from today's", async () => {
+    const { buildOpencodePrompt } = await load();
+    const { buildPrompt } = await loadClaudeDispatch();
+
+    const item = 'do the opencode thing';
+    const branch = 'runner/rp-683-example';
+
+    expect(buildOpencodePrompt(item, branch)).toBe(
+      `${buildPrompt(item, branch)}\n\nOnly these tools exist in this session: read, shell, write, edit, subagent. A call to any other tool ends the attempt: there is no glob, grep, list, skill, task or todo tool, so find and list files with shell.`,
+    );
+  });
+});
+
 // The claude-harness runner-prompt.txt byte-equality check (RP-683's second
 // requirement) is an e2e-level test, through the real `runner.mjs` CLI:
 // `test/template/runner-opencode-runner.test.ts` › "RP-683 — the

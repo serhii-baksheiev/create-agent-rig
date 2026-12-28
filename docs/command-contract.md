@@ -2540,7 +2540,8 @@ provider ownership`); the only delivery path this contract covers is a
   `gate` (RP-620), valid under either harness, is an object of optional keys:
   `claudeTokenFile`, an absolute path read under the `claudeTokenFile` content
   rules for reviewer processes only; `enabled` (default `false`), which starts
-  one gate round after a completed attempt; `requiredChecks`, a list of
+  a gate round after a completed attempt and after each fix of a reviewer's
+  HOLD; `requiredChecks`, a list of
   distinct check names (default empty), and `checkWaitS`, a positive integer
   (default 3600), which nothing reads yet. Refusals:
   `invalid-gate`, `unknown-gate-key`, `invalid-gate-claude-token-file`,

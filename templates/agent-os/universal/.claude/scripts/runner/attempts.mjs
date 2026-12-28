@@ -294,6 +294,19 @@ export const recordGate = ({ commonDir, item, token, gate }) => {
 
 export const TERMINAL_STEPS = ['store', 'journal', 'release'];
 
+/** 1 for the attempt's own session; each fix session after it adds one. */
+export const sessionOf = (record) => record.session ?? 1;
+
+/** The name `check-run` records a session's result under. */
+export const checkNameOf = (record) =>
+  sessionOf(record) === 1 ? `runner-${record.token}` : `runner-${record.token}-fix-${sessionOf(record) - 1}`;
+
+/** Whether an ended session's record stays for `hand-back` instead of being released. */
+export const isKept = (record) => {
+  const outcome = record.terminal?.outcome?.outcome;
+  return outcome === 'completed' || (outcome === 'hold' && sessionOf(record) > 1);
+};
+
 export const reconcileTerminal = async ({ commonDir, item, journal, afterStep }) => {
   const read = readRecord(commonDir, item);
   if (read.status === 'absent') return;
@@ -304,18 +317,38 @@ export const reconcileTerminal = async ({ commonDir, item, journal, afterStep })
   if (!record.terminal) {
     throw new Error(`cannot reconcile terminal record for ${item}: terminal marker is missing`);
   }
+  const session = sessionOf(record);
 
   afterStep('store');
   if (!record.terminalJournaled) {
-    if (!(await journal.hasTerminal(record.token))) {
-      await journal.appendTerminal({ token: record.token, item, terminal: record.terminal });
+    if (!(await journal.hasTerminal(record.token, session))) {
+      await journal.appendTerminal({ token: record.token, session, item, terminal: record.terminal });
     }
     afterStep('journal');
     writeRecordSync(commonDir, item, { ...record, terminalJournaled: true });
   }
-  if (record.terminal.outcome?.outcome === 'completed') return;
+  if (isKept(record)) return;
   release({ commonDir, item });
   afterStep('release');
+};
+
+/**
+ * Makes a completed attempt ready for one more session, in one write: drops
+ * what the new session must earn again and keeps the rest, `gate` included.
+ */
+export const reopen = ({ commonDir, item, token }) => {
+  const read = readRecord(commonDir, item);
+  if (read.status !== 'ok') throw new Error(`cannot reopen ${item}: no readable record`);
+  if (read.record.token !== token) throw new Error(`cannot reopen ${item}: token mismatch`);
+  if (read.record.terminal?.outcome?.outcome !== 'completed') {
+    throw new Error(`cannot reopen ${item}: its session did not complete`);
+  }
+  const record = { ...read.record, session: sessionOf(read.record) + 1 };
+  for (const key of ['terminal', 'terminalJournaled', 'registration', 'effectStarted', 'flagIntent']) {
+    delete record[key];
+  }
+  writeRecordSync(commonDir, item, record);
+  return record;
 };
 
 /**

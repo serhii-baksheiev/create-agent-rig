@@ -279,8 +279,8 @@ export const OPENCODE_CLOSED_TOOLS = Object.freeze(['read', 'shell', 'write', 'e
  * @param {string} branch
  * @returns {string}
  */
-export const buildOpencodePrompt = (item, branch) =>
-  `${buildPrompt(item, branch)}\n\nOnly these tools exist in this session: ${OPENCODE_CLOSED_TOOLS.join(', ')}. A call to any other tool ends the attempt: there is no glob, grep, list, skill, task or todo tool, so find and list files with shell.`;
+export const buildOpencodePrompt = (item, branch, blockers) =>
+  `${buildPrompt(item, branch, blockers)}\n\nOnly these tools exist in this session: ${OPENCODE_CLOSED_TOOLS.join(', ')}. A call to any other tool ends the attempt: there is no glob, grep, list, skill, task or todo tool, so find and list files with shell.`;
 
 /**
  * @param {{ streamToolCallIds: string[], callRecords: unknown[] }} options

@@ -823,6 +823,33 @@ describe('RP-619 G14a — runAttempt', () => {
   });
 });
 
+describe('finishSession', () => {
+  it('journals the end of a later session whose flag was not cleared under its own number', async () => {
+    const { finishSession } = await loadRunner();
+    const asked: unknown[] = [];
+    const written: unknown[] = [];
+    const result = { outcome: 'hold', stop: true };
+    const answer = await finishSession(
+      { commonDir: '/common', item: 'RP-1', token: 't' },
+      {
+        now: () => 'now',
+        attempts: { recordTerminal: () => ({ token: 't', session: 2 }) },
+        journal: {
+          hasTerminal: (...args: unknown[]) => {
+            asked.push(args);
+            return false;
+          },
+          appendTerminal: (entry: unknown) => written.push(entry),
+        },
+      },
+      { cleared: false, outcome: { outcome: 'hold' }, result },
+    );
+    expect(answer).toBe(result);
+    expect(asked).toEqual([['t', 2]]);
+    expect(written).toMatchObject([{ token: 't', session: 2, item: 'RP-1' }]);
+  });
+});
+
 describe('RP-619 G14a — runLoop', () => {
   it('filters an attempted runner-owned id before reselection and ends the run only after the loop exits', async () => {
     const { runLoop } = await loadRunner();

@@ -61,7 +61,7 @@ import { ALLOWED_PERMISSION_MODES, loadRunnerConfig } from './config.mjs';
 
 const MAX_EVENTS_READ = 10000;
 export const MAX_STREAM_LINE_BYTES = 64 * 1024;
-const MAX_PROMPT_BYTES = 64 * 1024;
+export const MAX_PROMPT_BYTES = 64 * 1024;
 const UNTRUSTED_INIT = { trusted: false, servers: [], count: 0 };
 // Matches any Unicode control character (including NUL and DEL) in a
 // claudeTokenFile's content, to refuse them.
@@ -140,21 +140,42 @@ export const readAttemptPrompt = async (attemptDir, promptFile) => {
   }
 };
 
+const oneLine = (value) => String(value).replace(/\p{Cc}+/gu, ' ');
+
+/** One reviewer finding, in full, on one line. */
+const fixBlockerLine = (blocker) =>
+  `- ${['role', 'rule', 'file', 'line', 'note']
+    .filter((name) => blocker[name] !== undefined)
+    .map((name) => `${name}: ${oneLine(blocker[name])}`)
+    .join(', ')}`;
+
+const fixBlockersParagraph = (branch, blockers) =>
+  [
+    `These are review findings on the current branch ${branch} to fix within the item, not a new task:`,
+    blockers.map(fixBlockerLine).join('\n'),
+  ].join('\n');
+
 /**
  * The runner has already selected the item and created its owned attempt
  * branch. The session's job ends with a pushed branch; PR, review, merge and
  * tracker lifecycle remain outside this runner slice.
  *
+ * `blockers`, when there are any, replace the PLAN.md paragraph.
+ *
  * @param {string} item
  * @param {string} branch
+ * @param {unknown[]} [blockers]
  * @returns {string}
  */
-export function buildPrompt(item, branch) {
+export function buildPrompt(item, branch, blockers) {
+  const hasBlockers = Array.isArray(blockers) && blockers.length > 0;
   return [
     item,
     `You are already working in the owned current branch ${branch}. Work only in this checkout.`,
     'Follow the project TDD workflow for your change, running only your own focused checks in the foreground. Never start a background task and never end a turn waiting on one: in this print-mode session nothing resumes you. Do not run the full test suite — the runner runs the outside checks itself once you have pushed, when the project configures them; without a configured list the attempt is reported unchecked, never passed. After your focused checks pass, commit the task changes and push the current branch to origin in the foreground, then stop.',
-    'For a selected Agent queue item, remove only its selected line from PLAN.md on the attempt branch. Preserve other Agent queue items and the main PLAN.md in the main checkout.',
+    hasBlockers
+      ? fixBlockersParagraph(branch, blockers)
+      : 'For a selected Agent queue item, remove only its selected line from PLAN.md on the attempt branch. Preserve other Agent queue items and the main PLAN.md in the main checkout.',
     'Do not open a pull request, run a review gate, merge, claim, relabel, or close the item. Do not modify the default branch or the main checkout.',
   ].join('\n\n');
 }
