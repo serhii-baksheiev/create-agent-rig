@@ -2543,7 +2543,7 @@ provider ownership`); the only delivery path this contract covers is a
   a gate round after a completed attempt and after each fix of a reviewer's
   HOLD; `requiredChecks`, a list of
   distinct check names (default empty), and `checkWaitS`, a positive integer
-  (default 3600), which nothing reads yet. Refusals:
+  (default 3600); nothing waits for the checks yet. Refusals:
   `invalid-gate`, `unknown-gate-key`, `invalid-gate-claude-token-file`,
   `invalid-gate-enabled`, `invalid-gate-required-checks` and
   `invalid-gate-check-wait-s`

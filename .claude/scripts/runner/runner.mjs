@@ -16,7 +16,7 @@
  * test/template/runner-cli-reconcile.test.ts; owned interruption:
  * test/template/runner-interrupt.test.ts.
  */
-import { execFileSync, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   chmodSync,
@@ -59,6 +59,7 @@ import { outcomeOf } from './observer.mjs';
 import { compileScope } from './scope.mjs';
 import { checkNameOf, isKept, release, sessionOf } from './attempts.mjs';
 import { RULEBOOK_PREFIXES, clearUnattended, readUnattended, writeUnattended } from '../unattended-flag.mjs';
+import { GH_CHILD_TIMEOUT_MS } from '../lib/gh.mjs';
 import { lsofPath } from '../lib/lsof.mjs';
 import { sweepVariants } from '../lib/secrets.mjs';
 import {
@@ -71,6 +72,7 @@ import { verifyAttemptDiff } from './verify.mjs';
 import { gateAttempt, recordGateOutcome } from './attempt-gate.mjs';
 import { gateLoop } from './gate-loop.mjs';
 import { runGateRound } from './gate-round.mjs';
+import { openPullRequest } from './open-pr.mjs';
 
 /** Explicit opt-in to runner mode (design note v2, item c). */
 export const RUNNER_OWNED_LABEL = 'runner-owned';
@@ -644,6 +646,12 @@ const waitFor = (child) =>
   });
 
 const runChild = (command, args, options = {}) => waitFor(spawn(command, args, options));
+
+const runGh = (args, cwd) =>
+  new Promise((resolve) => {
+    execFile('gh', args, { cwd, env: withoutGitLocation(), timeout: GH_CHILD_TIMEOUT_MS }, (error, stdout, stderr) =>
+      resolve({ status: error ? 1 : 0, stdout, stderr: stderr || (error?.message ?? ''), timedOut: error?.killed === true }));
+  });
 
 /** One attempt may end once per session; an event without `session` is the first one's. */
 const journalPort = (runDir) => ({
@@ -1583,7 +1591,32 @@ const runCliAttempt = async ({
 
   const looped = await gateLoop({ head: result.verifiedHead, itemText, branch }, { runRound, mayContinue, buildFixPrompt, runFix, recordHold });
   if (looped.error) process.stderr.write(`gate loop stopped: ${sanitizeDiagnostic(looped.error.message)}\n`);
-  return { ...result, stop: looped.stop };
+  if (!looped.answer) return { ...result, stop: looped.stop };
+
+  try {
+    const { stop = false, message, ...pullRequest } = await openPullRequest(
+      {
+        item: ticket.id, title: ticket.title ?? '', branch, base: defaultBranch, head: looped.head, runDir: attemptDir,
+        round: looped.answer.round, reviewers: looped.answer.reviewers, requiredChecks: config.gate.requiredChecks,
+      },
+      {
+        brakeIsOn,
+        remoteHead: () => originSnapshot(root, defaultBranch).refs[branch] ?? null,
+        gh: (args) => runGh(args, root),
+      },
+    );
+    const { number, url } = pullRequest;
+    if (number !== undefined) {
+      const { gate } = attempts.readRecord(commonDir, ticket.id).record;
+      gatePorts.recordGate({ ...gate, pr: { number, url } });
+    }
+    await gatePorts.recordEvent({ kind: 'pull-request', data: { item: ticket.id, ...pullRequest } });
+    if (message !== undefined) process.stderr.write(`no pull request for ${ticket.id}: ${pullRequest.reason}: ${message}\n`);
+    return { ...result, stop };
+  } catch (error) {
+    process.stderr.write(`pull request step stopped: ${sanitizeDiagnostic(error?.message)}\n`);
+    return { ...result, stop: true };
+  }
 };
 
 const runCli = async () => {

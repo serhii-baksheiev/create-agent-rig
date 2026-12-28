@@ -456,14 +456,19 @@ const installClaude = async (bin: string, source: string) => {
 };
 
 /** A `gh` stub reporting no known GitHub host — reused verbatim from `runner-cli.test.ts`'s own fixture, which already proves it lets `duplicate-work.mjs` answer clean. */
-const noGithubHostStub = () =>
+const noGithubHostStub = (before = '') =>
   stubCommand(
     'gh',
-    "process.stderr.write('none of the git remotes configured for this repository point to a known GitHub host\\n'); return { exitCode: 1 };",
+    `${before} process.stderr.write('none of the git remotes configured for this repository point to a known GitHub host\\n'); return { exitCode: 1 };`,
   );
 
-const invokeWithGh = async (root: string, env: NodeJS.ProcessEnv, bin: string): Promise<Result> => {
-  const gh = await noGithubHostStub();
+const invokeWithGh = async (
+  root: string,
+  env: NodeJS.ProcessEnv,
+  bin: string,
+  before = '',
+): Promise<Result> => {
+  const gh = await noGithubHostStub(before);
   try {
     return await invoke(root, {
       ...env,
@@ -479,6 +484,20 @@ const theOneAttemptTokenDir = async (root: string, runDir: string): Promise<stri
   const dirs = await attemptTokenDirs(root, runDir);
   expect(dirs, 'expected exactly one attempt directory').toHaveLength(1);
   return path.join(runDir, 'attempts', dirs[0]!);
+};
+
+const addSecondItem = async (root: string) => {
+  const plan = path.join(root, 'PLAN.md');
+  const line = '- ship runner fixture [runner-owned]\n';
+  const second = 'a second runner-owned item';
+  await writeFile(
+    plan,
+    (await readFile(plan, 'utf8')).replace(line, `${line}- ${second} [runner-owned]\n`),
+  );
+  const configPath = path.join(root, '.claude', 'runner.json');
+  const config = JSON.parse(await readFile(configPath, 'utf8')) as Record<string, unknown>;
+  const items = { ...(config.items as object), [second]: { scope: ['**'] } };
+  await writeFile(configPath, JSON.stringify({ ...config, items, maxAttemptsPerRun: 2 }));
 };
 
 /** A held attempt releases its record, so the journal is what shows it was taken. */
@@ -733,7 +752,7 @@ describe('RP-620 — gate wiring, one round after a completed attempt', () => {
     expect(await readAttemptRecord(rig.root)).toBeNull();
   });
 
-  it('a ship is recorded the same way, with no pull request opened and no merge call made', async (ctx) => {
+  it('a ship whose pull requests cannot be read stays completed, opens none and merges nothing', async (ctx) => {
     skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
     const rig = await fixture({ gate: { enabled: true }, stubRevalidate: true });
     const controlFile = path.join(rig.root, 'gate-control.json');
@@ -744,6 +763,7 @@ describe('RP-620 — gate wiring, one round after a completed attempt', () => {
     const gh = await stubCommand(
       'gh',
       `if (args[1] === 'create' || args[1] === 'merge') { require('fs').writeFileSync(${JSON.stringify(prMarker)}, 'called'); return { exitCode: 0, stdout: 'https://example.invalid/pr/1\\n' }; } ` +
+        "if (args[1] === 'list') return { exitCode: 1, stdout: '[]' }; " +
         "process.stderr.write('none of the git remotes configured for this repository point to a known GitHub host\\n'); return { exitCode: 1 };",
     );
     let result: Result;
@@ -762,6 +782,16 @@ describe('RP-620 — gate wiring, one round after a completed attempt', () => {
     expect(record!.terminal).toMatchObject({ outcome: { outcome: 'completed' } });
     const gate = record!.gate as Record<string, unknown>;
     expect(gate.result, JSON.stringify(gate)).toBe('ship');
+    expect(gate).not.toHaveProperty('pr');
+    const prEvents = (await journalEventsBelow(rig.runDir)).filter(
+      ({ event }) => event.kind === 'pull-request',
+    );
+    expect(prEvents.map(({ event }) => event.data)).toMatchObject([
+      { item: ITEM_ID, result: 'hold', reason: 'pr-lookup-failed' },
+    ]);
+    expect(result.stderr).toMatch(
+      new RegExp(`^no pull request for ${ITEM_ID}: pr-lookup-failed: `, 'm'),
+    );
 
     expect(await fileText(prMarker)).toBeNull();
   });
@@ -1439,5 +1469,282 @@ describe('RP-620 — a held round starts one fix session, then re-rounds the new
     await expectNoFixAfter((rig) => [
       `  writeFileSync(${JSON.stringify(path.join(rig.runDir, 'state.json'))}, JSON.stringify({ lastDeployVerdict: 'REGRESSION' }));`,
     ]);
+  });
+});
+
+/** `gh` with no open pull request at first; after `create` it lists one at the branch's real head. */
+const prTrackingGhSource = ({
+  root,
+  counterFile,
+  createMarker,
+  prNumber = 42,
+}: {
+  root: string;
+  counterFile: string;
+  createMarker: string;
+  prNumber?: number;
+}): string =>
+  [
+    "const fs = require('fs');",
+    "const cp = require('child_process');",
+    "if (args[0] === 'api') {",
+    "  process.stderr.write('none of the git remotes configured for this repository point to a known GitHub host\\n');",
+    '  return { exitCode: 1 };',
+    '}',
+    "if (args[0] === 'pr' && process.env.GIT_WORK_TREE) return { exitCode: 1 };",
+    "if (args[0] === 'pr' && args[1] === 'list') {",
+    '  let n = 0;',
+    `  try { n = parseInt(fs.readFileSync(${JSON.stringify(counterFile)}, 'utf8'), 10) || 0; } catch {}`,
+    `  fs.writeFileSync(${JSON.stringify(counterFile)}, String(n + 1));`,
+    "  if (n === 0) return { exitCode: 0, stdout: '[]' };",
+    "  const headIdx = args.indexOf('--head');",
+    "  const branch = headIdx !== -1 ? args[headIdx + 1] : '';",
+    "  let sha = '';",
+    '  try {',
+    `    sha = cp.execFileSync('git', ['-C', ${JSON.stringify(root)}, 'rev-parse', 'refs/heads/' + branch], { encoding: 'utf8' }).trim();`,
+    '  } catch {}',
+    `  return { exitCode: 0, stdout: JSON.stringify([{ number: ${prNumber}, url: 'https://example.invalid/pr/${prNumber}', headRefOid: sha }]) };`,
+    '}',
+    "if (args[0] === 'pr' && args[1] === 'create') {",
+    `  fs.writeFileSync(${JSON.stringify(createMarker)}, JSON.stringify(args));`,
+    "  return { exitCode: 0, stdout: 'https://example.invalid/pr/999\\n' };",
+    '}',
+    "process.stderr.write('unexpected gh invocation in the pr-tracking stub: ' + args.join(' ') + '\\n');",
+    'return { exitCode: 1 };',
+  ].join('\n');
+
+describe('after SHIP, the runner opens a pull request', () => {
+  it('a SHIP gate round opens a PR: gate.pr gains number/url (from the second lookup, not from create), and the journal gets one pull-request event', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    const rig = await fixture({ gate: { enabled: true }, stubRevalidate: true });
+    const controlFile = path.join(rig.root, 'gate-control.json');
+    await writeFile(controlFile, JSON.stringify({ verdict: 'SHIP' }), 'utf8');
+    await installClaude(rig.bin, claudeScriptSource({ marker: rig.marker, controlFile }));
+
+    const counterFile = path.join(rig.root, 'gh-pr-list-count');
+    const createMarker = path.join(rig.root, 'gh-pr-create-args.json');
+    const gh = await stubCommand(
+      'gh',
+      prTrackingGhSource({ root: rig.root, counterFile, createMarker, prNumber: 42 }),
+    );
+
+    let result: Result;
+    try {
+      result = await invoke(rig.root, {
+        ...rig.env,
+        GIT_WORK_TREE: rig.root,
+        ...gh.env,
+        PATH: `${rig.bin}${path.delimiter}${gh.bin}${path.delimiter}${process.env.PATH ?? ''}`,
+      });
+    } finally {
+      gh.restore();
+    }
+    expect(result.code, `${result.stdout}\n${result.stderr}`).toBe(0);
+
+    const record = await readAttemptRecord(rig.root);
+    expect(record!.terminal).toMatchObject({ outcome: { outcome: 'completed' } });
+    const gate = record!.gate as Record<string, unknown>;
+    expect(gate.result, JSON.stringify(gate)).toBe('ship');
+    expect(gate.pr).toEqual({ number: 42, url: 'https://example.invalid/pr/42' });
+
+    const args = JSON.parse((await fileText(createMarker)) ?? '[]') as string[];
+    expect(args[args.indexOf('--title') + 1]).toBe(`${ITEM_ID}: ship runner fixture`);
+    expect(await fileText(args[args.indexOf('--body-file') + 1] ?? '')).toContain(
+      '\nReviewers: prose-reviewer.\n',
+    );
+
+    const allEvents = await journalEventsBelow(rig.runDir);
+    const prEvents = allEvents.filter(({ event }) => event.kind === 'pull-request');
+    expect(prEvents, JSON.stringify(allEvents.map(({ event }) => event.kind))).toHaveLength(1);
+    expect(prEvents[0]!.event.data).toMatchObject({
+      item: ITEM_ID,
+      result: 'opened',
+      number: 42,
+      url: 'https://example.invalid/pr/42',
+    });
+  });
+
+  /** Runs `effect` in the coverage step, the last one of a round, and answers the pull-request event. */
+  const pullRequestAfter = async (
+    effect: (rig: Awaited<ReturnType<typeof fixture>>) => string,
+    secondItem = false,
+    gateResult = 'ship',
+  ) => {
+    const rig = await fixture({ gate: { enabled: true }, stubRevalidate: true });
+    if (secondItem) await addSecondItem(rig.root);
+    const scripts = path.join(rig.root, '.claude', 'scripts');
+    await cp(path.join(scripts, 'verdict.mjs'), path.join(scripts, 'verdict-real.mjs'));
+    await writeFile(
+      path.join(scripts, 'verdict.mjs'),
+      [
+        "import { execFileSync } from 'node:child_process';",
+        "import { appendFileSync } from 'node:fs';",
+        `const git = (...args) => execFileSync('git', ['-C', ${JSON.stringify(rig.root)}, ...args], { encoding: 'utf8' }).trim();`,
+        `if (process.argv[2] === 'coverage') { ${effect(rig)} }`,
+        `execFileSync(process.execPath, [${JSON.stringify(path.join(scripts, 'verdict-real.mjs'))}, ...process.argv.slice(2)], { stdio: 'inherit' });`,
+      ].join('\n'),
+    );
+    await run('git', ['-C', rig.root, 'add', '.claude', 'PLAN.md'], { env: gitEnv() });
+    await run('git', ['-C', rig.root, 'commit', '-qm', 'effect'], { env: gitEnv() });
+    await run('git', ['-C', rig.root, 'push', 'origin', 'HEAD'], { env: gitEnv() });
+    const controlFile = path.join(rig.root, 'gate-control.json');
+    await writeFile(controlFile, JSON.stringify({ verdict: 'SHIP' }), 'utf8');
+    await installClaude(rig.bin, claudeScriptSource({ marker: rig.marker, controlFile }));
+    const result = await invokeWithGh(
+      rig.root,
+      rig.env,
+      rig.bin,
+      "if (args[0] === 'pr' && args[1] === 'list') return { exitCode: 0, stdout: '[]' };",
+    );
+    const record = (await readAttemptRecord(rig.root))!;
+    expect((record.gate as { result: string }).result, result.stderr).toBe(gateResult);
+    expect(record.gate).not.toHaveProperty('pr');
+    const events = (await journalEventsBelow(rig.runDir))
+      .filter(({ event }) => event.kind === 'pull-request')
+      .map(({ event }) => event.data);
+    if (secondItem) await expectSecondItemUntouched(rig.runDir);
+    return { events, stderr: result.stderr };
+  };
+
+  it('opens nothing when the branch moved on origin after the round', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    const { events } = await pullRequestAfter(
+      () =>
+        "const ref = git('ls-remote', 'origin', 'refs/heads/runner/*').split('\\t')[1]; git('push', '-qf', 'origin', 'HEAD:' + ref);",
+    );
+    expect(events).toMatchObject([{ item: ITEM_ID, result: 'hold', reason: 'pr-head-changed' }]);
+  });
+
+  it('opens nothing when a runner script changed during the round', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    const { events } = await pullRequestAfter(
+      (rig) =>
+        `appendFileSync(${JSON.stringify(path.join(rig.root, '.claude', 'scripts', 'runner', 'open-pr.mjs'))}, '\\n');`,
+      true,
+      'hold',
+    );
+    expect(events).toEqual([]);
+  });
+
+  it('stops and says why when the step itself fails', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    const { events, stderr } = await pullRequestAfter(
+      (rig) =>
+        `const { mkdirSync, readdirSync } = await import('node:fs'); const attempts = ${JSON.stringify(path.join(rig.runDir, 'attempts'))}; mkdirSync(attempts + '/' + readdirSync(attempts)[0] + '/pull-request.md');`,
+      true,
+    );
+    expect(events).toEqual([]);
+    expect(stderr).toMatch(/^pull request step stopped: .*EISDIR/m);
+  });
+
+  it('gate.enabled absent: gh is never asked about a pull request at all, not even a list', async (ctx) => {
+    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    const rig = await fixture();
+    await installClaude(rig.bin, claudeScriptSource({ marker: rig.marker }));
+
+    const createMarker = path.join(rig.root, 'gh-pr-create-args.json');
+    const listMarker = path.join(rig.root, 'gh-pr-list-called');
+    const gh = await stubCommand(
+      'gh',
+      [
+        "const fs = require('fs');",
+        "if (args[0] === 'pr' && args[1] === 'create') {",
+        `  fs.writeFileSync(${JSON.stringify(createMarker)}, JSON.stringify(args));`,
+        '  return { exitCode: 0, stdout: "https://example.invalid/pr/1\\n" };',
+        '}',
+        "if (args[0] === 'pr' && args[1] === 'list') {",
+        `  fs.writeFileSync(${JSON.stringify(listMarker)}, 'called');`,
+        "  return { exitCode: 0, stdout: '[]' };",
+        '}',
+        "process.stderr.write('none of the git remotes configured for this repository point to a known GitHub host\\n');",
+        'return { exitCode: 1 };',
+      ].join('\n'),
+    );
+
+    let result: Result;
+    try {
+      result = await invoke(rig.root, {
+        ...rig.env,
+        ...gh.env,
+        PATH: `${rig.bin}${path.delimiter}${gh.bin}${path.delimiter}${process.env.PATH ?? ''}`,
+      });
+    } finally {
+      gh.restore();
+    }
+    expect(result.code, `${result.stdout}\n${result.stderr}`).toBe(0);
+
+    const record = await readAttemptRecord(rig.root);
+    expect(record).not.toHaveProperty('gate');
+    expect(await fileText(createMarker)).toBeNull();
+    expect(await fileText(listMarker)).toBeNull();
+  });
+
+  const expectNoCreateCall = async (
+    ctx: Parameters<typeof skipUnless>[0],
+    configure: (rig: Awaited<ReturnType<typeof fixture>>) => Promise<void>,
+    stubRevalidate = false,
+  ): Promise<void> => {
+    skipUnless(ctx, onlyOnDarwin().ok, onlyOnDarwin().reason);
+    const rig = await fixture({ gate: { enabled: true }, stubRevalidate });
+    await configure(rig);
+
+    const createMarker = path.join(rig.root, 'gh-pr-create-args.json');
+    const gh = await stubCommand(
+      'gh',
+      [
+        "const fs = require('fs');",
+        "if (args[0] === 'pr' && args[1] === 'create') {",
+        `  fs.writeFileSync(${JSON.stringify(createMarker)}, JSON.stringify(args));`,
+        '  return { exitCode: 0, stdout: "https://example.invalid/pr/1\\n" };',
+        '}',
+        "if (args[0] === 'pr' && args[1] === 'list') return { exitCode: 0, stdout: '[]' };",
+        "process.stderr.write('none of the git remotes configured for this repository point to a known GitHub host\\n');",
+        'return { exitCode: 1 };',
+      ].join('\n'),
+    );
+
+    let result: Result;
+    try {
+      result = await invoke(rig.root, {
+        ...rig.env,
+        ...gh.env,
+        PATH: `${rig.bin}${path.delimiter}${gh.bin}${path.delimiter}${process.env.PATH ?? ''}`,
+      });
+    } finally {
+      gh.restore();
+    }
+    expect(result.code, `${result.stdout}\n${result.stderr}`).toBe(0);
+
+    const record = await readAttemptRecord(rig.root);
+    expect(record!.terminal).toMatchObject({ outcome: { outcome: 'completed' } });
+    const gate = record!.gate as Record<string, unknown> | undefined;
+    expect(gate?.result).not.toBe('ship');
+    expect(gate).not.toHaveProperty('pr');
+    expect(await fileText(createMarker)).toBeNull();
+  };
+
+  it('a hold at revalidation, before any reviewer ever runs: never calls gh pr create, and the record gets no pr field', async (ctx) => {
+    await expectNoCreateCall(ctx, async (rig) => {
+      await installClaude(rig.bin, claudeScriptSource({ marker: rig.marker }));
+    });
+  });
+
+  it('a reviewer hold whose one fix changes nothing (fix-no-effect), never reaching ship: never calls gh pr create, and the record gets no pr field', async (ctx) => {
+    await expectNoCreateCall(
+      ctx,
+      async (rig) => {
+        const controlFile = path.join(rig.root, 'gate-control.json');
+        await writeFile(
+          controlFile,
+          JSON.stringify({
+            reviewerSequence: ['HOLD', 'SHIP'],
+            blockers: [{ rule: 'x', note: 'found by the fixture' }],
+          }),
+          'utf8',
+        );
+        await installClaude(rig.bin, claudeScriptSource({ marker: rig.marker, controlFile }));
+      },
+      true,
+    );
   });
 });

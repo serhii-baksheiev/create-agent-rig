@@ -26,7 +26,14 @@ const load = () =>
           round: unknown;
         }) => Promise<void> | void;
       },
-    ) => Promise<{ stop: boolean; result?: FixResult; error?: Error }>;
+    ) => Promise<{
+      stop: boolean;
+      result?: FixResult;
+      error?: Error;
+      // RP-620 slice 5a: present exactly when the last round shipped.
+      answer?: Answer;
+      head?: string;
+    }>;
   }>;
 
 type Answer = {
@@ -110,19 +117,86 @@ const ports = (
 });
 
 describe('gateLoop: no fix on ship, incomplete, or a non-reviewer-hold', () => {
-  it.each<[string, Answer]>([
-    ['ship', shipAnswer()],
-    ['incomplete (reviewer-incomplete)', incompleteAnswer()],
-    ['hold: gate-round-cap', holdAnswer('gate-round-cap')],
-    ['hold: duplicate-work', holdAnswer('duplicate-work')],
-    ['hold: gate-config-changed', holdAnswer('gate-config-changed')],
-    ['hold: checkout-dirty', holdAnswer('checkout-dirty')],
+  // RP-620 slice 5a: on `ship`, the result also carries the round's own
+  // `answer` and `head`, so the caller can open a PR — every other ending
+  // here carries neither (see the dedicated describe block further below).
+  it.each<[string, Answer, { stop: boolean; answer?: Answer; head?: string }]>([
+    ['ship', shipAnswer(), { stop: false, answer: shipAnswer(), head: CTX.head }],
+    ['incomplete (reviewer-incomplete)', incompleteAnswer(), { stop: false }],
+    ['hold: gate-round-cap', holdAnswer('gate-round-cap'), { stop: false }],
+    ['hold: duplicate-work', holdAnswer('duplicate-work'), { stop: false }],
+    ['hold: gate-config-changed', holdAnswer('gate-config-changed'), { stop: false }],
+    ['hold: checkout-dirty', holdAnswer('checkout-dirty'), { stop: false }],
     // reviewer-stale is deliberately adjacent to reviewer-hold in spelling and
     // origin (both come out of gate-round's own per-reviewer loop) — a naive
     // `reason.includes('reviewer')` check would wrongly start a fix here.
-    ['hold: reviewer-stale', holdAnswer('reviewer-stale')],
+    ['hold: reviewer-stale', holdAnswer('reviewer-stale'), { stop: false }],
   ])(
-    '%s never starts a fix, never asks mayContinue, and ends with stop:false',
+    '%s never starts a fix, never asks mayContinue, and ends with the expected result',
+    async (_name, answer, expected) => {
+      const { gateLoop } = await load();
+      const rec = recorder();
+      const result = await gateLoop(
+        CTX,
+        ports(rec, { runRound: async () => ({ stop: false, answer }) }),
+      );
+
+      expect(result).toEqual(expected);
+      expect(rec.countOf('mayContinue')).toBe(0);
+      expect(rec.countOf('buildFixPrompt')).toBe(0);
+      expect(rec.countOf('runFix')).toBe(0);
+      expect(rec.countOf('recordHold')).toBe(0);
+      expect(rec.countOf('runRound')).toBe(1);
+    },
+  );
+});
+
+describe("gateLoop: RP-620 slice 5a — ship carries the round's own answer and head; every other ending carries neither", () => {
+  it("ship on the very first round: result has exactly that round's own answer and the original head", async () => {
+    const { gateLoop } = await load();
+    const rec = recorder();
+    const result = await gateLoop(
+      CTX,
+      ports(rec, { runRound: async () => ({ stop: false, answer: shipAnswer() }) }),
+    );
+
+    expect(Object.hasOwn(result, 'answer')).toBe(true);
+    expect(Object.hasOwn(result, 'head')).toBe(true);
+    expect(result.answer).toEqual(shipAnswer());
+    expect(result.head).toBe(CTX.head);
+  });
+
+  it("ship after one fix: head is the fix's own verifiedHead, never the original ctx.head", async () => {
+    const { gateLoop } = await load();
+    const rec = recorder();
+    const newHead = 'c'.repeat(40);
+    let roundCall = 0;
+    const result = await gateLoop(
+      CTX,
+      ports(rec, {
+        runRound: async () => {
+          roundCall += 1;
+          return roundCall === 1
+            ? { stop: false, answer: reviewerHold({ number: 1, max: 3 }) }
+            : { stop: false, answer: shipAnswer() };
+        },
+        runFix: async () => ({ outcome: 'completed', stop: false, verifiedHead: newHead }),
+      }),
+    );
+
+    expect(result.head).toBe(newHead);
+    expect(result.answer).toEqual(shipAnswer());
+  });
+
+  it.each<[string, Answer]>([
+    ['incomplete', incompleteAnswer()],
+    ['hold: gate-round-cap', holdAnswer('gate-round-cap')],
+    [
+      'hold: reviewer-hold, unfixable because the round cap is already spent',
+      reviewerHold({ number: 3, max: 3 }),
+    ],
+  ])(
+    '%s never carries answer or head at all — the keys are truly absent, not merely undefined',
     async (_name, answer) => {
       const { gateLoop } = await load();
       const rec = recorder();
@@ -131,12 +205,8 @@ describe('gateLoop: no fix on ship, incomplete, or a non-reviewer-hold', () => {
         ports(rec, { runRound: async () => ({ stop: false, answer }) }),
       );
 
-      expect(result).toEqual({ stop: false });
-      expect(rec.countOf('mayContinue')).toBe(0);
-      expect(rec.countOf('buildFixPrompt')).toBe(0);
-      expect(rec.countOf('runFix')).toBe(0);
-      expect(rec.countOf('recordHold')).toBe(0);
-      expect(rec.countOf('runRound')).toBe(1);
+      expect(Object.hasOwn(result, 'answer')).toBe(false);
+      expect(Object.hasOwn(result, 'head')).toBe(false);
     },
   );
 });
@@ -157,7 +227,7 @@ describe('gateLoop: a round stop:true wins over reviewer-hold with room left to 
     expect(rec.countOf('runFix')).toBe(0);
   });
 
-  it('a ship answer with stop:true also ends the loop with stop:true (stop is read independent of result)', async () => {
+  it('a ship answer with stop:true ends the loop without a ship to act on', async () => {
     const { gateLoop } = await load();
     const rec = recorder();
     const result = await gateLoop(
@@ -200,7 +270,7 @@ describe('gateLoop: one fix on a fixable reviewer-hold, then a round on the new 
       }),
     );
 
-    expect(result).toEqual({ stop: false, result: fixResult });
+    expect(result).toEqual({ stop: false, result: fixResult, answer: shipAnswer(), head: newHead });
 
     // buildFixPrompt received exactly the hold's own blockers array.
     const buildCalls = rec.calls.filter((c) => c.port === 'buildFixPrompt');

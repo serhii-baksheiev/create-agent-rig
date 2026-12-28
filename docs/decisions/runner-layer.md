@@ -220,15 +220,17 @@ rig) › "holds as gate-config-changed before any rig script starts".
 
 With `gate.enabled`, off by default, the runner starts that round after an
 attempt that completed, in the attempt's worktree. The result goes into the
-attempt record and the journal; no pull request is opened —
+attempt record and the journal. A HOLD from a reviewer starts one more session
+of the same attempt, with the findings as its task, and then the next round —
 `test/template/runner-gate-wiring.test.ts` (absent in a generated rig) ›
-"a ship is recorded the same way, with no pull request opened and no merge call made".
-A HOLD from a reviewer starts one more session of the same attempt, with the
-findings as its task, and then the next round — the same file ›
 "HOLD then SHIP runs exactly one fix session, counts two rounds for the branch, and ends with gate.result ship, terminal completed".
 The last allowed round starts none — `test/template/runner-gate-loop.test.ts`
 (absent in a generated rig) ›
 "rounds on H0, H1, H2; fixes H0->H1 and H1->H2; the third hold (3 of 3) ends it with the second fix's result".
+After a SHIP the runner opens a pull request for the reviewed commit, or takes
+the one already open there, and merges nothing —
+`test/template/runner-open-pr.test.ts` (absent in a generated rig) ›
+"no gh call across a reused PR, a created PR, an ambiguous PR, or a failed lookup ever carries one of those arguments".
 An item from `PLAN.md` never gets past revalidation, because its line is gone
 from the finished branch — `test/template/runner-gate-wiring.test.ts` (absent
 in a generated rig) ›

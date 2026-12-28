@@ -28,6 +28,7 @@ export const gateLoop = async (ctx, ports) => {
       if (stop === true) return { stop: true, result: lastFixResult };
 
       const { reason, blockers, round } = answer;
+      if (answer.result === 'ship') return { stop: false, result: lastFixResult, answer, head };
       if (reason !== 'reviewer-hold' || !isFixableRound(round)) return { stop: false, result: lastFixResult };
 
       if (!(await ports.mayContinue())) return { stop: true, result: lastFixResult };
